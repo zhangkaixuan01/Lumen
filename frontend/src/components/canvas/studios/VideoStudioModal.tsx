@@ -24,6 +24,7 @@ import {
   Button,
   Checkbox,
   Chip,
+  HelpTip,
   IconButton,
   Input,
   SegmentedControl,
@@ -1028,8 +1029,7 @@ export function VideoStudioModal() {
             {/* Interactive Shot Scrubber Strip when in Breakdown mode */}
             {activeTool === 'breakdown' && bdShots.length > 0 && (
               <div className="mt-3 w-full space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-white/60">
-                  <span>点击任意镜头色块可直接跳转预演该镜原片：</span>
+                <div className="flex items-center justify-end text-[11px] text-white/60">
                   <span className="tabular-nums text-white/75">共 {bdShots.length} 镜</span>
                 </div>
                 <div className="flex h-7 w-full gap-1 overflow-hidden rounded-[8px] border border-white/12 bg-white/[0.04] p-1">
@@ -1063,7 +1063,6 @@ export function VideoStudioModal() {
 
             {/* Quick Frame Capture Bar */}
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-white">
-              <span className="text-[11px] text-white/60">快速截帧为图片节点：</span>
               {(
                 [
                   { id: 'first', label: '截取首帧' },
@@ -1093,16 +1092,8 @@ export function VideoStudioModal() {
           <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
             {activeTool === 'breakdown' && !bdResult && (
               <div className="space-y-3.5">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[14px] font-semibold text-fg">
-                      AI 导演分镜拉片与一键复刻
-                    </span>
-                    <Badge tone="accent">语义切镜 + 磁吸抽帧</Badge>
-                  </div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    先由多模态模型理解视听转场过滤花字伪切点，再经 FFmpeg 毫秒级磁吸避开黑帧抽出高清首帧、视听脚本与复刻提示词。
-                  </p>
+                <div className="text-[14px] font-semibold text-fg">
+                  AI 导演分镜拉片与一键复刻
                 </div>
 
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
@@ -1141,24 +1132,17 @@ export function VideoStudioModal() {
                 </div>
 
                 <div className="space-y-1.5 rounded-[12px] border border-line bg-elevated p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-fg">
-                      复刻改编方向（选填，支持 @角色名）
-                    </span>
-                    <span className="text-[11px] text-fg-faint">留空则按原片反推</span>
-                  </div>
+                  <span className="block text-[12px] font-medium text-fg">
+                    复刻改编方向（选填）
+                  </span>
                   <Textarea
                     rows={3}
                     disabled={busy}
                     value={bdAdaptationHint}
                     onChange={(e) => setBdAdaptationHint(e.target.value)}
-                    placeholder="例如：将原片模特替换为 @林晚，手中产品替换为磨砂银无线耳机，保持原片机位构图、卡点节奏与冷暖光影对比..."
+                    placeholder="留空则按原片反推；支持 @角色名，例如：将原片模特替换为 @林晚，手中产品替换为磨砂银无线耳机，保持原片机位构图、卡点节奏与冷暖光影对比..."
                     className="resize-none text-[12px]"
                   />
-                </div>
-
-                <div className="rounded-[10px] border border-line bg-control/50 px-3 py-2.5 text-[11px] leading-relaxed text-fg-muted">
-                  拆解完成后可逐镜点击预演核对、微调反推提示词，并自选仅铺入「首帧 + 拉片脚本」或同步铺设待出片的「复刻首帧 → 复刻视频」骨架。
                 </div>
               </div>
             )}
@@ -1167,16 +1151,7 @@ export function VideoStudioModal() {
               <div className="space-y-3">
                 {/* Breakdown Result Top Strip */}
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-fg">拉片拆解清单</span>
-                    <Badge tone="accent">
-                      {bdResult.engine === 'seed_2_1_hybrid'
-                        ? 'Seed 2.1 视听磁吸'
-                        : bdResult.engine === 'deepseek_vision_hybrid'
-                          ? '视觉混合拉片'
-                          : 'FFmpeg 物理切镜'}
-                    </Badge>
-                  </div>
+                  <span className="text-[13px] font-semibold text-fg">拉片拆解清单</span>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1334,17 +1309,19 @@ export function VideoStudioModal() {
                         </div>
 
                         {/* Toggle Editable Reverse Prompts */}
-                        <div className="mt-2 flex items-center justify-between border-t border-line/60 pt-1.5 text-[11px]">
-                          <span className="truncate text-fg-faint">
-                            {shot.audio_dialogue ? `🎙 ${shot.audio_dialogue}` : '含反推首帧生图词 + 动态运镜词'}
-                          </span>
+                        <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/60 pt-1.5 text-[11px]">
+                          {shot.audio_dialogue && (
+                            <span className="min-w-0 truncate text-fg-faint">
+                              🎙 {shot.audio_dialogue}
+                            </span>
+                          )}
                           <button
                             type="button"
                             disabled={busy}
                             onClick={() =>
                               setBdExpandedIndex(isExpanded ? null : shot.index)
                             }
-                            className="inline-flex shrink-0 items-center gap-0.5 font-medium text-fg-muted hover:text-fg cursor-pointer"
+                            className="ml-auto inline-flex shrink-0 items-center gap-0.5 font-medium text-fg-muted hover:text-fg cursor-pointer"
                           >
                             <span>{isExpanded ? '收起复刻词' : '微调复刻词'}</span>
                             {isExpanded ? (
@@ -1412,14 +1389,13 @@ export function VideoStudioModal() {
                   </div>
 
                   <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-medium text-fg">
-                        同步铺设「复刻首帧 → 复刻镜头」待出片骨架
-                      </div>
-                      <div className="text-[10px] text-fg-faint">
-                        预填反推提示词并自动连好首帧槽位，不立即扣费生成
-                      </div>
-                    </div>
+                    <span className="inline-flex min-w-0 items-center gap-1 text-[12px] font-medium text-fg">
+                      <span className="truncate">同步铺设「复刻首帧 → 复刻镜头」待出片骨架</span>
+                      <HelpTip
+                        label="预填反推提示词并自动连好首帧槽位，不立即扣费生成"
+                        ariaLabel="复刻流水线骨架说明"
+                      />
+                    </span>
                     <Switch
                       size="sm"
                       disabled={busy}
@@ -1431,14 +1407,13 @@ export function VideoStudioModal() {
 
                   {bdIncludeReplication && (
                     <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2">
-                      <div className="min-w-0">
-                        <div className="text-[12px] text-fg-muted">
-                          将原片首帧连入复刻首帧作为构图参考
-                        </div>
-                        <div className="text-[10px] text-fg-faint">
-                          同主体复刻可开启；换主角/换产品时建议关闭以免原片人脸串色
-                        </div>
-                      </div>
+                      <span className="inline-flex min-w-0 items-center gap-1 text-[12px] text-fg-muted">
+                        <span className="truncate">将原片首帧连入复刻首帧作为构图参考</span>
+                        <HelpTip
+                          label="同主体复刻可开启；换主角/换产品时建议关闭以免原片人脸串色"
+                          ariaLabel="构图参考连线说明"
+                        />
+                      </span>
                       <Switch
                         size="sm"
                         disabled={busy}
@@ -1467,16 +1442,11 @@ export function VideoStudioModal() {
 
             {activeTool === 'trim' && (
               <div className="space-y-3">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[14px] font-semibold text-fg">
-                      FFmpeg 无损修剪与字幕压制
-                    </span>
-                    <Badge tone="ok">零模型消耗</Badge>
-                  </div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    精准截取入点至出点区间、按段均分镜头或压制画布 SRT/台词字幕。
-                  </p>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[14px] font-semibold text-fg">
+                    无损修剪与字幕压制
+                  </span>
+                  <Badge tone="ok">零模型消耗</Badge>
                 </div>
 
                 {/* Trim In / Out Range + Segment Preview */}
@@ -1710,7 +1680,7 @@ export function VideoStudioModal() {
                   <>
                     <div className="space-y-1">
                       <span className="block text-[12px] text-fg-muted">
-                        选择画布参考图片（可选，选中后将自动绑定为 @图片1）
+                        参考图片（可选）
                       </span>
                       <select
                         value={selectedRefImageNode ? selectedRefImageNode.id : ''}
@@ -1822,11 +1792,11 @@ export function VideoStudioModal() {
                 </Button>
               )}
 
-              <div className="text-[11px] leading-relaxed text-fg-faint">
-                {!canEditActiveCanvas
-                  ? '当前为只读浏览模式，申请编辑权限后可导出剪辑或生成新节点。'
-                  : '原视频节点保持不变，剪辑与编辑结果会自动作为关联节点添加到画布。'}
-              </div>
+              {!canEditActiveCanvas && (
+                <div className="text-[11px] leading-relaxed text-fg-faint">
+                  当前为只读浏览模式，申请编辑权限后可导出剪辑或生成新节点。
+                </div>
+              )}
             </div>
           </div>
         </div>

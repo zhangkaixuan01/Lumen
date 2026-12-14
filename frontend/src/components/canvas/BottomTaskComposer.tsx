@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Compass,
+  Gem,
   Globe,
   Layers,
   Loader2,
@@ -2458,9 +2459,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         (!canEditActiveCanvas ? (
           <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(660px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center justify-center gap-2.5 rounded-[12px] border border-warn/30 bg-elevated/95 px-3.5 py-2 text-[12px] text-fg-muted shadow-lm-md backdrop-blur-md">
             <Lock className="h-3.5 w-3.5 shrink-0 text-warn" />
-            <span className="font-medium text-fg">
-              只读浏览模式：可查看历史会话与画布节点详情
-            </span>
+            <span className="font-medium text-fg">只读浏览模式</span>
             <Button
               size="sm"
               variant="secondary"
@@ -2808,6 +2807,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     <div ref={modelMenuRef} className="relative">
                       {modelPopoverOpen && (
                         <div
+                          role="listbox"
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
                           className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
@@ -2817,22 +2817,22 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                               <button
                                 key={opt.id}
                                 type="button"
+                                role="option"
+                                aria-selected={selected}
+                                title={opt.desc}
                                 onClick={() => {
                                   setAgentModel(opt.id);
                                   setModelPopoverOpen(false);
                                 }}
                                 className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left cursor-pointer ${
-                                  selected ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
+                                  selected
+                                    ? 'bg-active font-medium text-fg'
+                                    : 'text-fg-muted hover:bg-hover hover:text-fg'
                                 }`}
                               >
-                                <div className="min-w-0">
-                                  <div className="truncate font-medium text-fg">
-                                    {opt.shortLabel} · {opt.label}
-                                  </div>
-                                  <div className="mt-0.5 truncate text-[11px] text-fg-faint">
-                                    {opt.desc}
-                                  </div>
-                                </div>
+                                <span className="truncate">
+                                  {opt.shortLabel} · {opt.label}
+                                </span>
                                 {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
                               </button>
                             );
@@ -2841,6 +2841,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       )}
                       <button
                         type="button"
+                        aria-haspopup="listbox"
+                        aria-expanded={modelPopoverOpen}
+                        title={`Agent 底座模型：${activeModelOpt.label}（${activeModelOpt.desc}）`}
                         onClick={() => {
                           setModelPopoverOpen((v) => !v);
                           setThinkingPopoverOpen(false);
@@ -2867,6 +2870,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                               <button
                                 key={opt.id}
                                 type="button"
+                                title={opt.desc}
                                 onClick={() => {
                                   setAgentThinkingEffort(opt.id);
                                   setThinkingPopoverOpen(false);
@@ -2895,6 +2899,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       )}
                       <button
                         type="button"
+                        aria-haspopup="listbox"
+                        aria-expanded={thinkingPopoverOpen}
                         onClick={() => {
                           setThinkingPopoverOpen((v) => !v);
                           setModelPopoverOpen(false);
@@ -2921,7 +2927,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       {mediaTierPopoverOpen && (
                         <div
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-44 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
                           {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
                             const selected = opt.id === mediaQualityTier;
@@ -2929,28 +2935,24 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                               <button
                                 key={opt.id}
                                 type="button"
+                                title={opt.desc}
                                 onClick={() => handleSelectMediaTier(opt.id)}
                                 className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left cursor-pointer ${
                                   selected
-                                    ? 'bg-active text-fg'
+                                    ? 'bg-active font-medium text-fg'
                                     : 'text-fg-muted hover:bg-hover hover:text-fg'
                                 }`}
                               >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 truncate font-medium text-fg">
-                                    {opt.id === 'economy' ? (
-                                      <Zap className="h-3.5 w-3.5 shrink-0 text-ok" />
-                                    ) : opt.id === 'auto' ? (
-                                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
-                                    ) : (
-                                      <Layers className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                                    )}
-                                    <span>{opt.label}</span>
-                                  </div>
-                                  <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
-                                    {opt.desc}
-                                  </div>
-                                </div>
+                                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                  {opt.id === 'economy' ? (
+                                    <Zap className="h-3.5 w-3.5 shrink-0 text-ok" />
+                                  ) : opt.id === 'quality' ? (
+                                    <Gem className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                                  ) : (
+                                    <Layers className="h-3.5 w-3.5 shrink-0 text-accent" />
+                                  )}
+                                  <span className="truncate">{opt.label}</span>
+                                </span>
                                 {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
                               </button>
                             );
@@ -2959,6 +2961,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       )}
                       <button
                         type="button"
+                        aria-haspopup="listbox"
+                        aria-expanded={mediaTierPopoverOpen}
                         onClick={() => {
                           setMediaTierPopoverOpen((v) => !v);
                           setModelPopoverOpen(false);
@@ -2973,11 +2977,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         }`}
                       >
                         {activeMediaTierOpt.id === 'economy' ? (
-                          <Zap className="h-3 w-3" />
-                        ) : activeMediaTierOpt.id === 'auto' ? (
-                          <Sparkles className="h-3 w-3 text-accent" />
+                          <Zap className="h-3 w-3 shrink-0" />
+                        ) : activeMediaTierOpt.id === 'quality' ? (
+                          <Gem className="h-3 w-3 shrink-0 text-fg-muted" />
                         ) : (
-                          <Layers className="h-3 w-3 opacity-80" />
+                          <Layers className="h-3 w-3 shrink-0 text-accent" />
                         )}
                         <span>出片:{activeMediaTierOpt.shortLabel}</span>
                         <ChevronDown className="h-3 w-3 opacity-70" />

@@ -1042,9 +1042,6 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                         <div className="truncate font-medium text-fg">
                           {g.nickname || g.username}
                         </div>
-                        {(g.inherited_from_folder || g.scope === 'folder') && (
-                          <div className="text-[11px] text-fg-faint">继承自项目授权</div>
-                        )}
                       </div>
                     </div>
 

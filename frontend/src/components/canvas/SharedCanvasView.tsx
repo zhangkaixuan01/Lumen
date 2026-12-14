@@ -414,10 +414,6 @@ export function SharedCanvasView() {
             <Eye className="h-3 w-3" />
             <span>只读浏览</span>
           </Badge>
-
-          <span className="hidden truncate text-[12px] text-fg-faint xl:inline">
-            双击任意节点可全屏审阅与对比版本
-          </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">

@@ -192,7 +192,7 @@ export function SlashCommandMenu({
         e.stopPropagation();
       }}
       onClick={(e) => e.stopPropagation()}
-      className={`lumen-anim-popover-up-left max-h-72 w-80 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
+      className={`lumen-anim-popover-up-left max-h-72 w-72 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
         <span>导演快捷指令 (/)</span>
@@ -212,16 +212,17 @@ export function SlashCommandMenu({
               type="button"
               role="option"
               aria-selected={isActive}
+              title={item.subtitle}
               onMouseEnter={() => onHoverIndex?.(idx)}
               onClick={() => onSelect(item)}
-              className={`flex w-full items-start gap-2.5 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+              className={`flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors cursor-pointer ${
                 isActive
                   ? 'bg-active text-fg'
                   : 'text-fg-muted hover:bg-hover hover:text-fg'
               }`}
             >
               <span
-                className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border transition-colors ${
                   isActive
                     ? 'border-accent/35 bg-accent-soft text-accent'
                     : 'border-line bg-control text-fg-muted'
@@ -230,17 +231,10 @@ export function SlashCommandMenu({
                 <Icon className="h-3.5 w-3.5" />
               </span>
 
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-[12px] font-semibold text-fg">
-                    {item.title}
-                  </span>
-                  <Kbd>{item.command}</Kbd>
-                </div>
-                <p className="mt-0.5 truncate text-[11px] text-fg-muted">
-                  {item.subtitle}
-                </p>
-              </div>
+              <span className="min-w-0 flex-1 truncate font-medium text-fg">
+                {item.title}
+              </span>
+              <Kbd>{item.command}</Kbd>
             </button>
           );
         })}

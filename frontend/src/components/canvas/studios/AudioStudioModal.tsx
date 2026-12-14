@@ -578,7 +578,7 @@ export function AudioStudioModal() {
               <div className="space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[14px] font-semibold text-fg">
-                    FFmpeg 音频裁剪与精修
+                    音频裁剪与精修
                   </span>
                   <Badge tone="ok">零模型消耗</Badge>
                 </div>
@@ -587,7 +587,7 @@ export function AudioStudioModal() {
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px] text-fg-muted">
-                      <span>入点 (start_sec)</span>
+                      <span>入点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
                         {startSec.toFixed(1)}s
                       </span>
@@ -609,7 +609,7 @@ export function AudioStudioModal() {
 
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px] text-fg-muted">
-                      <span>出点 (end_sec)</span>
+                      <span>出点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
                         {endSec.toFixed(1)}s
                       </span>
@@ -723,13 +723,8 @@ export function AudioStudioModal() {
               </div>
             ) : (
               <div className="space-y-3.5">
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">
-                    提取时间轴对齐 SRT 字幕节点
-                  </div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    粘贴或核对旁白台词文本，系统将按音频真实总时长精准切分对齐 SRT 时间码；若已配置语音识别也可留空自动转写。
-                  </p>
+                <div className="text-[14px] font-semibold text-fg">
+                  提取时间轴对齐 SRT 字幕节点
                 </div>
 
                 <Textarea
@@ -769,9 +764,11 @@ export function AudioStudioModal() {
                 </Button>
               )}
 
-              <div className="text-[11px] leading-relaxed text-fg-faint">
-                非破坏性工作流：原音频节点完整保留，导出音频或 SRT 字幕自动排布在右侧相连节点中。
-              </div>
+              {!canEditActiveCanvas && (
+                <div className="text-[11px] leading-relaxed text-fg-faint">
+                  当前为只读浏览模式，申请编辑权限后可导出精修音频或生成字幕节点。
+                </div>
+              )}
             </div>
           </div>
         </div>

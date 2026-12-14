@@ -22,4 +22,4 @@ export {
 } from './Controls';
 export { Dialog, type DialogProps } from './Dialog';
 export { GlobalToast } from './GlobalToast';
-export { Tooltip, type TooltipProps } from './Tooltip';
+export { HelpTip, type HelpTipProps, Tooltip, type TooltipProps } from './Tooltip';

@@ -166,7 +166,7 @@ export function RequestEditPermissionModal() {
           <span>申请编辑权限</span>
         </span>
       }
-      subtitle={`向 ${ownerDisplay} 申请编辑${target?.resourceTitle ? `「${target.resourceTitle}」` : ''}，审批通过后自动解锁。`}
+      subtitle={`向 ${ownerDisplay} 申请编辑${target?.resourceTitle ? `「${target.resourceTitle}」` : ''}`}
       footer={
         <>
           <Button variant="ghost" disabled={submitting} onClick={closeModal}>

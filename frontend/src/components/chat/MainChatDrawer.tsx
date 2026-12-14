@@ -1549,38 +1549,34 @@ const DrawerComposer = memo(function DrawerComposer({
       )}
 
       {!canEditActiveCanvas ? (
-        <div className="flex flex-col gap-2.5 rounded-[12px] border border-warn/30 bg-panel px-3.5 py-3 text-[12px] text-fg shadow-lm-sm">
-          <div className="flex items-start gap-2">
-            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
-            <p className="leading-relaxed text-fg-muted">
-              当前为只读浏览模式，可查看完整会话记录与画布节点详情。
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-warn/30 bg-panel px-3.5 py-2.5 text-[12px] text-fg shadow-lm-sm">
+          <div className="flex items-center gap-2">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
+            <span className="font-medium text-fg-muted">当前为只读浏览模式</span>
           </div>
-          <div className="flex items-center justify-end">
-            {activeCanvasPendingRequestId ? (
-              <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-2.5 py-1 text-[11px] font-medium text-warn">
-                等待作者审批中…
-              </span>
-            ) : (
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => {
-                  if (!activeCanvasId) return;
-                  openRequestEditModal({
-                    resourceType: 'canvas',
-                    resourceId: activeCanvasId,
-                    resourceTitle: activeCanvasTitle,
-                    folderId: activeFolderId,
-                    folderName: activeFolderName,
-                    ownerName: activeCanvasOwnerName,
-                  });
-                }}
-              >
-                申请编辑权限
-              </Button>
-            )}
-          </div>
+          {activeCanvasPendingRequestId ? (
+            <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-2.5 py-1 text-[11px] font-medium text-warn">
+              等待作者审批中…
+            </span>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                if (!activeCanvasId) return;
+                openRequestEditModal({
+                  resourceType: 'canvas',
+                  resourceId: activeCanvasId,
+                  resourceTitle: activeCanvasTitle,
+                  folderId: activeFolderId,
+                  folderName: activeFolderName,
+                  ownerName: activeCanvasOwnerName,
+                });
+              }}
+            >
+              申请编辑权限
+            </Button>
+          )}
         </div>
       ) : (
         <div
@@ -1831,6 +1827,7 @@ const DrawerComposer = memo(function DrawerComposer({
                         <button
                           key={opt.id}
                           type="button"
+                          title={opt.desc}
                           onClick={() => void handleSelectDrawerGenMode(opt.id)}
                           className={`inline-flex h-7 items-center justify-center gap-1 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
                             isSelected
@@ -1870,6 +1867,7 @@ const DrawerComposer = memo(function DrawerComposer({
                         <button
                           key={opt.id}
                           type="button"
+                          title={opt.desc}
                           onClick={() => handleSelectDrawerMediaTier(opt.id)}
                           className={`inline-flex h-7 items-center justify-center gap-1 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
                             isSelected
@@ -1909,6 +1907,7 @@ const DrawerComposer = memo(function DrawerComposer({
                         <button
                           key={opt.id}
                           type="button"
+                          title={opt.desc}
                           onClick={() => setAgentThinkingEffort(opt.id)}
                           className={`inline-flex h-7 items-center justify-center rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
                             isSelected
@@ -2044,7 +2043,7 @@ const DrawerComposer = memo(function DrawerComposer({
                 {agentModelMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-48 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                   >
                     {AGENT_MODEL_OPTIONS.map((opt) => {
                       const isSelected = opt.id === agentModel;
@@ -2052,26 +2051,18 @@ const DrawerComposer = memo(function DrawerComposer({
                         <button
                           key={opt.id}
                           type="button"
+                          title={opt.desc}
                           onClick={() => {
                             setAgentModel(opt.id);
                             setAgentModelMenuOpen(false);
                           }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSelected ? 'bg-control' : 'hover:bg-hover'
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-control font-semibold text-fg'
+                              : 'font-medium text-fg-muted hover:bg-hover hover:text-fg'
                           }`}
                         >
-                          <div className="min-w-0">
-                            <div
-                              className={`truncate text-[12px] text-fg ${
-                                isSelected ? 'font-semibold' : 'font-medium'
-                              }`}
-                            >
-                              {opt.label}
-                            </div>
-                            <div className="mt-0.5 truncate text-[11px] text-fg-faint">
-                              {opt.desc}
-                            </div>
-                          </div>
+                          <span className="truncate">{opt.label}</span>
                           {isSelected && (
                             <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
                           )}
@@ -2083,6 +2074,8 @@ const DrawerComposer = memo(function DrawerComposer({
 
                 <button
                   type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={agentModelMenuOpen}
                   onClick={() => {
                     setAgentModelMenuOpen((v) => !v);
                     setAgentThinkingMenuOpen(false);
@@ -2157,6 +2150,7 @@ const DrawerComposer = memo(function DrawerComposer({
                             <button
                               key={opt.id}
                               type="button"
+                              title={opt.desc}
                               onClick={() => {
                                 setAgentThinkingEffort(opt.id);
                                 setAgentThinkingMenuOpen(false);
@@ -2191,6 +2185,8 @@ const DrawerComposer = memo(function DrawerComposer({
 
                     <button
                       type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded={agentThinkingMenuOpen}
                       onClick={() => {
                         setAgentThinkingMenuOpen((v) => !v);
                         setAgentModelMenuOpen(false);
@@ -2223,7 +2219,7 @@ const DrawerComposer = memo(function DrawerComposer({
                     {mediaTierMenuOpen && (
                       <div
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover-up-left absolute bottom-full left-1/2 mb-2 w-56 max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                        className="lumen-anim-popover-up-left absolute bottom-full left-1/2 mb-2 w-44 max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                       >
                         {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
                           const isSelected = opt.id === mediaQualityTier;
@@ -2231,30 +2227,24 @@ const DrawerComposer = memo(function DrawerComposer({
                             <button
                               key={opt.id}
                               type="button"
+                              title={opt.desc}
                               onClick={() => handleSelectDrawerMediaTier(opt.id)}
-                              className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                                isSelected ? 'bg-control' : 'hover:bg-hover'
+                              className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-control font-semibold text-fg'
+                                  : 'font-medium text-fg-muted hover:bg-hover hover:text-fg'
                               }`}
                             >
-                              <div className="min-w-0">
-                                <div
-                                  className={`flex items-center gap-1.5 truncate text-[12px] text-fg ${
-                                    isSelected ? 'font-semibold' : 'font-medium'
-                                  }`}
-                                >
-                                  {opt.id === 'economy' ? (
-                                    <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
-                                  ) : opt.id === 'quality' ? (
-                                    <Gem className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                                  ) : (
-                                    <Layers className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
-                                  )}
-                                  <span>{opt.label}</span>
-                                </div>
-                                <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-fg-faint">
-                                  {opt.desc}
-                                </div>
-                              </div>
+                              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                {opt.id === 'economy' ? (
+                                  <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+                                ) : opt.id === 'quality' ? (
+                                  <Gem className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                                ) : (
+                                  <Layers className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+                                )}
+                                <span className="truncate">{opt.label}</span>
+                              </span>
                               {isSelected && (
                                 <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
                               )}
@@ -2266,6 +2256,8 @@ const DrawerComposer = memo(function DrawerComposer({
 
                     <button
                       type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded={mediaTierMenuOpen}
                       onClick={() => {
                         setMediaTierMenuOpen((v) => !v);
                         setAgentThinkingMenuOpen(false);
@@ -4949,9 +4941,6 @@ export function MainChatDrawer({
                 <LumenLogo size={22} tone={isDark ? 'light' : 'dark'} />
               </div>
               <h2 className="text-[14px] font-semibold text-fg">{currentThreadDisplayTitle}</h2>
-              <p className="mt-1.5 max-w-[260px] text-[12px] leading-relaxed text-fg-faint">
-                {t.canvas.receptionEmptyDesc}
-              </p>
             </div>
           ) : (
             <div className="space-y-5">

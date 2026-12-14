@@ -37,6 +37,7 @@ import {
 import {
   Badge,
   Button,
+  HelpTip,
   Input,
   SegmentedControl,
   Slider,
@@ -115,6 +116,7 @@ interface NumericFieldProps {
   decimals?: number;
   unit?: string;
   disabled?: boolean;
+  title?: string;
   ariaLabel: string;
   onCommit: (next: number) => void;
 }
@@ -133,6 +135,7 @@ function NumericField({
   decimals = 2,
   unit,
   disabled = false,
+  title,
   ariaLabel,
   onCommit,
 }: NumericFieldProps) {
@@ -167,6 +170,7 @@ function NumericField({
         inputMode="decimal"
         value={draft}
         disabled={disabled}
+        title={title}
         aria-label={ariaLabel}
         onFocus={() => setFocused(true)}
         onChange={(e) => setDraft(e.target.value)}
@@ -562,7 +566,7 @@ export function ClipInspectorPanel({
               </select>
             </div>
             <div>
-              <FieldLabel label="相对偏移" hint="支持负值抢拍" />
+              <FieldLabel label="相对偏移" />
               <NumericField
                 value={item.anchor_offset_sec}
                 min={-60}
@@ -570,6 +574,7 @@ export function ClipInspectorPanel({
                 step={0.05}
                 decimals={2}
                 unit="s"
+                title="支持负值抢拍"
                 ariaLabel="锚定相对偏移秒数"
                 onCommit={(nextOffset) => {
                   const targetLay = item.anchor_clip_id ? layout.by_id[item.anchor_clip_id] : null;
@@ -677,7 +682,7 @@ export function ClipInspectorPanel({
             />
           </div>
           <div>
-            <FieldLabel label="尾帧定格" hint="0-10s" />
+            <FieldLabel label="尾帧定格" />
             <NumericField
               value={clip.hold_sec}
               min={TIMELINE_LIMITS.HOLD[0]}
@@ -790,7 +795,7 @@ export function ClipInspectorPanel({
         <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
           <FieldLabel
             label="入场转场"
-            hint={idx === 0 ? '首镜固定无转场' : lay?.transition_sec ? `实际 ${round2(lay.transition_sec)}s` : undefined}
+            hint={idx > 0 && lay?.transition_sec ? `实际 ${round2(lay.transition_sec)}s` : undefined}
           />
           {idx === 0 ? (
             <div className="text-[11px] text-fg-faint">首镜位于片头，无需入场转场</div>
@@ -826,7 +831,7 @@ export function ClipInspectorPanel({
               </div>
               {clip.transition_in.type !== 'none' && (
                 <div>
-                  <FieldLabel label="转场时长" hint="0.1–1.5s" />
+                  <FieldLabel label="转场时长" />
                   <div className="grid grid-cols-[1fr_72px] items-center gap-2">
                     <Slider
                       min={0.1}
@@ -1186,10 +1191,10 @@ export function ClipInspectorPanel({
 
         <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[12px] font-medium text-fg">对白智能闪避 (Ducking)</div>
-              <div className="text-[11px] text-fg-faint">有人声时自动侧链压缩压低配乐</div>
-            </div>
+            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-fg">
+              <span>对白智能闪避 (Ducking)</span>
+              <HelpTip label="有人声时自动侧链压缩压低配乐" ariaLabel="对白智能闪避说明" />
+            </span>
             <Switch
               size="sm"
               checked={bgm.ducking}
@@ -1198,10 +1203,7 @@ export function ClipInspectorPanel({
             />
           </div>
           <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-            <div>
-              <div className="text-[12px] font-medium text-fg">循环铺满全片</div>
-              <div className="text-[11px] text-fg-faint">配乐短于成片时自动无缝循环</div>
-            </div>
+            <span className="text-[12px] font-medium text-fg">循环铺满全片</span>
             <Switch
               size="sm"
               checked={bgm.loop}
@@ -1500,10 +1502,7 @@ export function ClipInspectorPanel({
           </div>
 
           <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-            <div>
-              <div className="text-[12px] font-medium text-fg">响度标准化 (-14 LUFS)</div>
-              <div className="text-[10px] text-fg-faint">广播级 EBU R128 双通道响度均衡</div>
-            </div>
+            <span className="text-[12px] font-medium text-fg">响度标准化 (-14 LUFS)</span>
             <Switch
               size="sm"
               checked={spec.loudness_normalize}

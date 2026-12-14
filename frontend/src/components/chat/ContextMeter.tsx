@@ -14,24 +14,12 @@ import { LAYERS } from '@/lib/layers';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import {
-  DEFAULT_CONTEXT_WINDOW,
   DEFAULT_LIMIT_TOKENS,
   type ThreadContextUsage,
 } from '@/types/canvas';
 
 const RADIUS = 6;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
-
-function formatContextWindowLabel(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '1M';
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return Number.isInteger(m) || Math.abs(m - Math.round(m)) < 0.08
-      ? `${Math.round(m)}M`
-      : `${m.toFixed(1)}M`;
-  }
-  return formatTokens(n);
-}
 
 export function cleanCompactedSummaryText(raw: string): string {
   return raw
@@ -85,7 +73,6 @@ export const ContextMeter = memo(function ContextMeter({
 
   const tokens = Math.max(0, usage?.tokens ?? 0);
   const limitTokens = Math.max(1, usage?.limit_tokens ?? DEFAULT_LIMIT_TOKENS);
-  const contextWindow = usage?.context_window ?? DEFAULT_CONTEXT_WINDOW;
   const compactedCount = Math.max(0, usage?.compacted_count ?? 0);
   const cacheHitPct =
     typeof usage?.cache_hit_rate === 'number' && Number.isFinite(usage.cache_hit_rate)
@@ -278,9 +265,6 @@ export const ContextMeter = memo(function ContextMeter({
                 ~{formatTokens(tokens)} / {formatTokens(limitTokens)}
               </span>
             </div>
-            <p className="mt-0.5 text-[11px] text-fg-faint tabular-nums">
-              DeepSeek 物理窗口 {formatContextWindowLabel(contextWindow)} · 自动无损归档保护中
-            </p>
 
             {/* 3-Color Proportional Progress Bar */}
             <div className="mt-3 mb-2.5 flex h-1.5 w-full gap-0.5 overflow-hidden rounded-full bg-control">

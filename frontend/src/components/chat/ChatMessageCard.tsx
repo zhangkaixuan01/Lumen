@@ -131,7 +131,15 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onClientAction,
 }: ChatMessageCardProps) {
   const [compactionOpen, setCompactionOpen] = useState(false);
-  const summaryPresence = usePresence(summaryOpen, 190);
+  const canExpandProcess =
+    m.role === 'assistant' &&
+    !m.isError &&
+    Boolean(
+      (m.steps && m.steps.length > 0) ||
+        (m.reasoning && m.reasoning.trim()) ||
+        (typeof m.costCny === 'number' && m.costCny > 0 && m.costBreakdown),
+    );
+  const summaryPresence = usePresence(canExpandProcess && summaryOpen, 190);
 
   useEffect(() => {
     const rawAnns = m.rawAnnotations;
@@ -199,12 +207,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
         {hasSummary && compactionOpen && (
           <div className="mt-2 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-            <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] text-fg-faint tabular-nums">
-              <span>&lt;compacted-summary&gt;</span>
-              {m.compactionMeta?.compactedCount ? (
-                <span>第 {m.compactionMeta.compactedCount} 次归档</span>
-              ) : null}
-            </div>
+            {m.compactionMeta?.compactedCount ? (
+              <div className="mb-1.5 font-mono text-[11px] text-fg-faint tabular-nums">
+                第 {m.compactionMeta.compactedCount} 次归档
+              </div>
+            ) : null}
             <div className="max-h-60 overflow-y-auto pr-1 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
               <AssistantReplyBody
                 text={cleanedSummary}
@@ -528,6 +535,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   }
 
   const stepCount = m.steps?.length ?? 0;
+  const hasReasoning = Boolean(m.reasoning && m.reasoning.trim());
   const changesetParts = buildChangesetSummaryParts(m.changesetSummary);
   const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
   const hasCost = typeof m.costCny === 'number' && m.costCny > 0;
@@ -537,6 +545,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       m.budgetCny > 0 &&
       m.costCny! / m.budgetCny >= 0.8,
   );
+  const hasThinkingDuration = typeof m.thinkingSeconds === 'number';
   const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost;
   const canRevert = Boolean(hasChangeset && m.runId);
   const isRevertingThis = isReverting;
@@ -545,7 +554,60 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   if (stepCount > 0) factualSegments.push(`已完成 ${stepCount} 步`);
   factualSegments.push(...changesetParts);
 
+  const primarySummaryText =
+    factualSegments.length > 0
+      ? factualSegments.join(' · ')
+      : hasThinkingDuration
+        ? `已思考 ${m.thinkingSeconds}s`
+        : '';
+
+  const costTitle = m.hasUnpriced
+    ? '部分未知模型费用未计入估算'
+    : m.budgetCny
+      ? `单次预算上限 ¥${formatCostCny(m.budgetCny)}`
+      : '本次任务预估花费';
+
   const showAgentHeader = !prevMessage || prevMessage.role !== 'assistant' || showTimeSep;
+
+  const summaryLabelInner = (
+    <>
+      {hasFactualSummaryBar ? (
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
+      ) : (
+        <Brain className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
+      )}
+      {primarySummaryText ? (
+        <>
+          <span className="truncate">{primarySummaryText}</span>
+          {hasCost && (
+            <span
+              title={costTitle}
+              className={`shrink-0 font-mono text-[11px] tabular-nums ${
+                isCostWarning
+                  ? 'rounded-[6px] bg-warn/12 px-1.5 py-0.5 font-medium text-warn'
+                  : 'text-fg-faint'
+              }`}
+            >
+              · 约 ¥{formatCostCny(m.costCny!)}
+              {m.hasUnpriced ? '*' : ''}
+            </span>
+          )}
+        </>
+      ) : hasCost ? (
+        <span
+          title={costTitle}
+          className={`shrink-0 font-mono text-[11px] tabular-nums ${
+            isCostWarning
+              ? 'rounded-[6px] bg-warn/12 px-1.5 py-0.5 font-medium text-warn'
+              : 'text-fg-faint'
+          }`}
+        >
+          本次调用约 ¥{formatCostCny(m.costCny!)}
+          {m.hasUnpriced ? '*' : ''}
+        </span>
+      ) : null}
+    </>
+  );
 
   return (
     <div className="lumen-anim-msg space-y-2">
@@ -562,52 +624,28 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         </div>
       )}
 
-      {(hasFactualSummaryBar || m.thinkingSeconds !== null) && (
+      {(hasFactualSummaryBar || hasThinkingDuration) && (
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onToggleSummary(m.id)}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] py-0.5 text-left text-[12px] text-fg-muted transition-colors hover:text-fg cursor-pointer tabular-nums"
-              >
-                {hasFactualSummaryBar ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
-                ) : (
-                  <Brain className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                )}
-                <span className="truncate">
-                  {hasFactualSummaryBar
-                    ? factualSegments.length > 0
-                      ? factualSegments.join(' · ')
-                      : `已思考 ${m.thinkingSeconds ?? 1}s`
-                    : `已思考 ${m.thinkingSeconds ?? 1}s`}
-                </span>
-                {hasCost && (
-                  <span
-                    title={
-                      m.hasUnpriced
-                        ? '部分未知模型费用未计入估算'
-                        : m.budgetCny
-                          ? `单次预算上限 ¥${formatCostCny(m.budgetCny)}`
-                          : '本次任务预估花费'
-                    }
-                    className={`shrink-0 font-mono text-[11px] tabular-nums ${
-                      isCostWarning
-                        ? 'rounded-[6px] bg-warn/12 px-1.5 py-0.5 font-medium text-warn'
-                        : 'text-fg-faint'
-                    }`}
-                  >
-                    · 约 ¥{formatCostCny(m.costCny!)}
-                    {m.hasUnpriced ? '*' : ''}
-                  </span>
-                )}
-                {summaryOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                )}
-              </button>
+              {canExpandProcess ? (
+                <button
+                  type="button"
+                  onClick={() => onToggleSummary(m.id)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] py-0.5 text-left text-[12px] text-fg-muted transition-colors hover:text-fg cursor-pointer tabular-nums"
+                >
+                  {summaryLabelInner}
+                  {summaryOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                  )}
+                </button>
+              ) : (
+                <div className="inline-flex max-w-full items-center gap-1.5 py-0.5 text-left text-[12px] text-fg-muted tabular-nums">
+                  {summaryLabelInner}
+                </div>
+              )}
 
               {!readOnly && isCostWarning && (
                 <button
@@ -647,7 +685,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               ) : null)}
           </div>
 
-          {summaryPresence.mounted && (
+          {canExpandProcess && summaryPresence.mounted && (
             <div
               inert={!summaryPresence.active || undefined}
               aria-hidden={!summaryPresence.active}
@@ -728,20 +766,18 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     </div>
                   )}
 
-                  {m.reasoning && (
+                  {hasReasoning && (
                     <div className="max-h-52 overflow-y-auto border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed whitespace-pre-wrap text-fg-muted">
                       {m.reasoning}
                     </div>
                   )}
 
-                  {!m.reasoning && (!m.steps || m.steps.length === 0) && (
-                    <div className="border-l-2 border-line-strong pl-3 text-[12px] leading-relaxed text-fg-muted">
-                      已结合当前画布上下文、选中节点与项目偏好完成分析。
-                    </div>
-                  )}
-
                   {hasCost && m.costBreakdown && (
-                    <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2 font-mono text-[11px] text-fg-faint tabular-nums">
+                    <div
+                      className={`flex flex-wrap items-center gap-2 font-mono text-[11px] text-fg-faint tabular-nums ${
+                        stepCount > 0 || hasReasoning ? 'border-t border-line pt-2' : ''
+                      }`}
+                    >
                       <span>模型 ¥{formatCostCny(m.costBreakdown.llm)}</span>
                       <span>·</span>
                       <span>生成 ¥{formatCostCny(m.costBreakdown.generation)}</span>

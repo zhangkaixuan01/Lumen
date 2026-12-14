@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -15,6 +15,7 @@ import {
   Badge,
   Button,
   Dialog,
+  HelpTip,
   Input,
   SegmentedControl,
   Skeleton,
@@ -93,8 +94,6 @@ export function TeamMembersModal({
   >(null);
   const copyTimerRef = useRef<number | null>(null);
   const memberReqSeqRef = useRef(0);
-  const inviteMemberInputId = useId();
-  const joinCodeInputId = useId();
 
   const effectiveMode: 'manage' | 'join' = resolvedTeam ? mode : 'join';
 
@@ -307,14 +306,17 @@ export function TeamMembersModal({
         maxWidthClass="max-w-[520px]"
         disableClose={joiningTeam || inviting || Boolean(removingUserId) || resettingCode}
         title={
-          effectiveMode === 'manage' && resolvedTeam
-            ? `团队成员与邀请 · ${resolvedTeam.name}`
-            : '输入邀请码加入团队'
-        }
-        subtitle={
-          effectiveMode === 'manage'
-            ? '团队成员默认可浏览团队项目与画布，编辑他人作品可随时申请或直接授权'
-            : '输入协作者分享的团队邀请码（如 inv_xxx），加入后立即进入团队工作空间'
+          effectiveMode === 'manage' && resolvedTeam ? (
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate">团队成员与邀请 · {resolvedTeam.name}</span>
+              <HelpTip
+                label="成员默认可浏览团队项目与画布，编辑他人作品需申请或获授权"
+                ariaLabel="权限说明"
+              />
+            </span>
+          ) : (
+            '输入邀请码加入团队'
+          )
         }
         bodyClassName="px-6 py-5 space-y-4"
         footer={
@@ -365,46 +367,43 @@ export function TeamMembersModal({
         <div className="space-y-4">
           {/* Owner Invite & Invite Code Controls */}
           {isTeamOwner && (
-            <div className="space-y-3 rounded-[12px] border border-line bg-panel p-3.5">
-              <div>
-                <label
-                  htmlFor={inviteMemberInputId}
-                  className="mb-1.5 block text-[12px] font-medium text-fg-muted"
+            <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3.5">
+              <div className="flex items-center gap-2">
+                <Input
+                  type="text"
+                  aria-label="输入对方的用户名或注册邮箱"
+                  value={inviteIdentifier}
+                  onChange={(e) => setInviteIdentifier(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleAddMember();
+                    }
+                  }}
+                  placeholder="输入对方的用户名或注册邮箱…"
+                  className="flex-1"
+                />
+                <Button
+                  variant="primary"
+                  size="md"
+                  loading={inviting}
+                  disabled={!inviteIdentifier.trim()}
+                  icon={<UserPlus className="h-3.5 w-3.5" />}
+                  onClick={() => void handleAddMember()}
                 >
-                  通过用户名 / 邮箱邀请成员
-                </label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id={inviteMemberInputId}
-                    type="text"
-                    value={inviteIdentifier}
-                    onChange={(e) => setInviteIdentifier(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                        e.preventDefault();
-                        void handleAddMember();
-                      }
-                    }}
-                    placeholder="输入对方的用户名或注册邮箱…"
-                    className="flex-1"
-                  />
-                  <Button
-                    variant="primary"
-                    size="md"
-                    loading={inviting}
-                    disabled={!inviteIdentifier.trim()}
-                    icon={<UserPlus className="h-3.5 w-3.5" />}
-                    onClick={() => void handleAddMember()}
-                  >
-                    邀请加入
-                  </Button>
-                </div>
+                  邀请加入
+                </Button>
               </div>
 
               {/* Invite Code Copy & Reset Box */}
-              <div className="border-t border-line pt-3">
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-fg-muted">团队邀请码</span>
+              <div className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-control py-1 pr-1 pl-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                  <span className="truncate font-mono text-[12px] font-medium text-fg select-all tabular-nums">
+                    {inviteCode || '点击右侧「重置」生成邀请码'}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -414,12 +413,6 @@ export function TeamMembersModal({
                   >
                     重置
                   </Button>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-control py-1 pr-1 pl-3">
-                  <span className="truncate font-mono text-[12px] font-medium text-fg select-all tabular-nums">
-                    {inviteCode || '点击右上角「重置」生成邀请码'}
-                  </span>
                   <Button
                     variant="secondary"
                     size="sm"
@@ -527,16 +520,10 @@ export function TeamMembersModal({
         </div>
       ) : (
         /* Join Team by Invite Code Mode */
-        <div className="space-y-2 py-1">
-          <label
-            htmlFor={joinCodeInputId}
-            className="block text-[12px] font-medium text-fg-muted"
-          >
-            团队邀请码
-          </label>
+        <div className="py-1">
           <Input
-            id={joinCodeInputId}
             type="text"
+            aria-label="团队邀请码"
             autoFocus
             value={joinCodeInput}
             onChange={(e) => setJoinCodeInput(e.target.value)}
@@ -549,9 +536,6 @@ export function TeamMembersModal({
             placeholder="输入邀请码，例如 inv_xxxxxxxx…"
             className="h-10 font-mono placeholder:font-sans"
           />
-          <p className="text-[12px] text-fg-faint">
-            加入成功后将自动切换至该团队工作空间。
-          </p>
         </div>
       )}
       </Dialog>

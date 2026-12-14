@@ -30,6 +30,7 @@ import {
   Badge,
   Button,
   Chip,
+  HelpTip,
   IconButton,
   Input,
   SegmentedControl,
@@ -183,7 +184,8 @@ export function ImageStudioModal() {
   const [targetH, setTargetH] = useState(1024);
   const [lockAspect, setLockAspect] = useState(true);
 
-  // 7. Layer decomposition state (Seedream 5.5)
+  // 7. Cutout & Layer decomposition state (Seedream 5.5)
+  const [cutoutSubMode, setCutoutSubMode] = useState<'cutout' | 'layers'>('cutout');
   const [layerPrompt, setLayerPrompt] = useState('');
   const [layerMaxImages, setLayerMaxImages] = useState(15);
   const [layerTextRecognition, setLayerTextRecognition] = useState(false);
@@ -248,6 +250,7 @@ export function ImageStudioModal() {
     setPitch('平视');
     setShotZoom('中景');
     setLockAspect(true);
+    setCutoutSubMode('cutout');
     setLayerPrompt('');
     setLayerMaxImages(15);
     setLayerTextRecognition(false);
@@ -1282,12 +1285,7 @@ export function ImageStudioModal() {
 
             {activeTool === 'split' && (
               <div className="space-y-4">
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">快速切分宫格</div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    将多机位九宫格或四宫格故事板拆为独立图片节点，保留原节点并自动连线排布。
-                  </p>
-                </div>
+                <div className="text-[14px] font-semibold text-fg">快速切分宫格</div>
 
                 <div className="grid grid-cols-3 gap-2">
                   {([2, 3, 4] as const).map((d) => (
@@ -1310,96 +1308,88 @@ export function ImageStudioModal() {
 
             {activeTool === 'cutout' && (
               <div className="space-y-3">
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">智能抠图与分层拆解</div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    提取高精度发丝级透明底 PNG，或利用 Seedream 5.5 将画面拆解为独立前景与背景图层。
-                  </p>
-                </div>
+                <div className="text-[14px] font-semibold text-fg">智能抠图与分层拆解</div>
 
-                {/* Card 1: 1-Click Smart Cutout */}
-                <div className="space-y-2 rounded-[12px] border border-line bg-elevated p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-semibold text-fg">
-                      一键主体抠图去背（透明 PNG）
-                    </span>
-                    <Badge>Alpha PNG</Badge>
+                <SegmentedControl<'cutout' | 'layers'>
+                  size="sm"
+                  fullWidth
+                  value={cutoutSubMode}
+                  onChange={(next) => {
+                    if (!busy) setCutoutSubMode(next);
+                  }}
+                  options={[
+                    { value: 'cutout', label: '主体抠图去背' },
+                    { value: 'layers', label: '智能图层拆解' },
+                  ]}
+                />
+
+                {cutoutSubMode === 'cutout' ? (
+                  <div className="flex items-center justify-between gap-2 rounded-[12px] border border-line bg-elevated px-3 py-2.5">
+                    <span className="text-[13px] font-medium text-fg">主体抠图去背</span>
+                    <Badge>透明 PNG</Badge>
                   </div>
-                  <p className="text-[12px] leading-relaxed text-fg-muted">
-                    完整保留人物或产品主体轮廓与发丝边缘，精准去除背景，生成透明底图片节点。
-                  </p>
-                </div>
-
-                {/* Card 2: Seedream 5.5 Layer Decomposition */}
-                <div className="space-y-3 rounded-[12px] border border-line bg-elevated p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-semibold text-fg">
+                ) : (
+                  /* Seedream 5.5 Layer Decomposition */
+                  <div className="space-y-3 rounded-[12px] border border-line bg-elevated p-3">
+                    <div className="text-[13px] font-semibold text-fg">
                       Seedream 5.5 智能图层拆解
-                    </span>
-                    <Badge tone="accent">最多 99 层 + OCR</Badge>
-                  </div>
-                  <p className="text-[12px] leading-relaxed text-fg-muted">
-                    Seedream 5.5 支持最高 99 层拆解与富文本 OCR（5.0 最高支持 16 层），自动展开为相连的透明 PNG 图层节点。
-                  </p>
+                    </div>
 
-                  <div className="space-y-1">
-                    <span className="block text-[11px] font-medium text-fg-muted">
-                      拆解指令（可选，留空自动全图拆解）
-                    </span>
-                    <Input
-                      type="text"
-                      value={layerPrompt}
-                      disabled={busy}
-                      onChange={(e) => setLayerPrompt(e.target.value)}
-                      placeholder="例如：将人物、标题文字、装饰元素与背景分别拆层..."
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
-                      <span>最大图层数 (max_images)</span>
-                      <span className="font-mono font-medium text-fg tabular-nums">
-                        {layerMaxImages} 层
+                    <div className="space-y-1">
+                      <span className="block text-[11px] font-medium text-fg-muted">
+                        拆解指令（可选，留空自动全图拆解）
                       </span>
+                      <Input
+                        type="text"
+                        value={layerPrompt}
+                        disabled={busy}
+                        onChange={(e) => setLayerPrompt(e.target.value)}
+                        placeholder="例如：将人物、标题文字、装饰元素与背景分别拆层..."
+                      />
                     </div>
-                    <Slider
-                      min={4}
-                      max={30}
-                      step={1}
-                      disabled={busy}
-                      value={layerMaxImages}
-                      onChange={setLayerMaxImages}
-                      ariaLabel="最大拆解图层数"
-                    />
-                  </div>
 
-                  <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-medium text-fg">富文本 OCR 文字识别</div>
-                      <div className="text-[10px] leading-snug text-fg-faint">
-                        输出文字图层坐标、倾斜角、字号与排版元数据
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span>最大图层数</span>
+                        <span className="font-mono font-medium text-fg tabular-nums">
+                          {layerMaxImages} 层
+                        </span>
                       </div>
+                      <Slider
+                        min={4}
+                        max={30}
+                        step={1}
+                        disabled={busy}
+                        value={layerMaxImages}
+                        onChange={setLayerMaxImages}
+                        ariaLabel="最大拆解图层数"
+                      />
                     </div>
-                    <Switch
-                      size="sm"
-                      disabled={busy}
-                      checked={layerTextRecognition}
-                      onChange={setLayerTextRecognition}
-                      ariaLabel="富文本 OCR 文字识别"
-                    />
+
+                    <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
+                      <span className="inline-flex items-center gap-1 text-[12px] font-medium text-fg">
+                        <span>富文本 OCR 文字识别</span>
+                        <HelpTip
+                          label="输出文字图层坐标、倾斜角、字号与排版元数据"
+                          ariaLabel="富文本 OCR 文字识别说明"
+                        />
+                      </span>
+                      <Switch
+                        size="sm"
+                        disabled={busy}
+                        checked={layerTextRecognition}
+                        onChange={setLayerTextRecognition}
+                        ariaLabel="富文本 OCR 文字识别"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             )}
 
             {activeTool === 'relight' && (
               <div className="space-y-3.5">
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">交互式影棚打光</div>
-                  <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                    点击左侧画面移动光源位置，可直接导出新节点或调用模型重绘光影。
-                  </p>
-                </div>
+                <div className="text-[14px] font-semibold text-fg">交互式影棚打光</div>
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[12px] text-fg-muted">
@@ -1475,10 +1465,6 @@ export function ImageStudioModal() {
                     <span>黑白遮罩</span>
                   </Chip>
                 </div>
-
-                <p className="text-[12px] leading-relaxed text-fg-muted">
-                  在左侧画面按住鼠标或触控笔连续涂抹目标区域，支持橡皮擦修边与多步撤销。
-                </p>
 
                 {/* Paint vs Eraser Switch */}
                 <SegmentedControl
@@ -1720,27 +1706,28 @@ export function ImageStudioModal() {
                 </Button>
               )}
 
-              {activeTool === 'cutout' && (
-                <>
-                  <Button
-                    variant="primary"
-                    disabled={busy || !canEditActiveCanvas}
-                    onClick={handleSmartCutoutGenerate}
-                    icon={<Sparkles className="h-3.5 w-3.5" />}
-                    className="w-full"
-                  >
-                    一键主体抠图去背
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    disabled={busy || !canEditActiveCanvas}
-                    onClick={handleLayerDecompositionGenerate}
-                    icon={<Layers className="h-3.5 w-3.5 text-accent" />}
-                    className="w-full"
-                  >
-                    Seedream 5.5 智能图层拆解
-                  </Button>
-                </>
+              {activeTool === 'cutout' && cutoutSubMode === 'cutout' && (
+                <Button
+                  variant="primary"
+                  disabled={busy || !canEditActiveCanvas}
+                  onClick={handleSmartCutoutGenerate}
+                  icon={<Sparkles className="h-3.5 w-3.5" />}
+                  className="w-full"
+                >
+                  一键主体抠图去背
+                </Button>
+              )}
+
+              {activeTool === 'cutout' && cutoutSubMode === 'layers' && (
+                <Button
+                  variant="primary"
+                  disabled={busy || !canEditActiveCanvas}
+                  onClick={handleLayerDecompositionGenerate}
+                  icon={<Layers className="h-3.5 w-3.5" />}
+                  className="w-full"
+                >
+                  Seedream 5.5 智能图层拆解
+                </Button>
               )}
 
               {activeTool === 'relight' && (
@@ -1802,10 +1789,6 @@ export function ImageStudioModal() {
                   导出新尺寸图片节点
                 </Button>
               )}
-
-              <div className="text-[11px] leading-relaxed text-fg-faint">
-                非破坏性编辑：原节点完整保留，处理结果将自动排布在右侧相连节点中。
-              </div>
             </div>
           </div>
         </div>

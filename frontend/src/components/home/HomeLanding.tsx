@@ -15,8 +15,10 @@ import {
   ChevronDown,
   FastForward,
   Gauge,
+  Gem,
   Globe,
   Hand,
+  Layers,
   Loader2,
   Music,
   Paperclip,
@@ -395,26 +397,14 @@ export function HomeLanding() {
     locale === 'en'
       ? activeGenModeOption.shortLabelEn
       : locale === 'zh-TW'
-        ? activeGenModeOption.id === 'smart'
-          ? '確認'
-          : activeGenModeOption.id === 'manual'
-            ? '手動'
-            : '自動'
+        ? activeGenModeOption.shortLabelTw
         : activeGenModeOption.shortLabel;
 
   const activeThinkingTriggerText =
     locale === 'en'
       ? `Think · ${activeThinkingOption.labelEn}`
       : locale === 'zh-TW'
-        ? `思考 · ${
-            activeThinkingOption.id === 'auto'
-              ? '自動'
-              : activeThinkingOption.id === 'none'
-                ? '關'
-                : activeThinkingOption.id === 'max'
-                  ? '極高'
-                  : activeThinkingOption.shortLabel
-          }`
+        ? `思考 · ${activeThinkingOption.shortLabelTw}`
         : `思考 · ${activeThinkingOption.shortLabel}`;
 
   const removeAttachmentById = useCallback((targetId: string) => {
@@ -893,6 +883,13 @@ export function HomeLanding() {
                       type="button"
                       aria-haspopup="listbox"
                       aria-expanded={modelOpen}
+                      title={
+                        locale === 'en'
+                          ? `Base model: ${activeModelOption.label} (${activeModelOption.descEn})`
+                          : locale === 'zh-TW'
+                            ? `Agent 底座模型：${activeModelOption.label}（${activeModelOption.descTw}）`
+                            : `Agent 底座模型：${activeModelOption.label}（${activeModelOption.desc}）`
+                      }
                       onClick={() => {
                         setModelOpen((v) => !v);
                         setThinkingOpen(false);
@@ -922,7 +919,7 @@ export function HomeLanding() {
                               : 'Agent 底座模型'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+8px)] left-0 flex max-w-[calc(100vw-32px)] min-w-[244px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] left-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
                       >
                         {AGENT_MODEL_OPTIONS.map((opt) => {
                           const isSelected = opt.id === agentModel;
@@ -930,9 +927,7 @@ export function HomeLanding() {
                             locale === 'en'
                               ? opt.descEn
                               : locale === 'zh-TW'
-                                ? opt.id === 'deepseek:deepseek-flash'
-                                  ? '高速低延遲敏捷回應'
-                                  : '旗艦深度推理與複雜畫布任務拆解'
+                                ? opt.descTw
                                 : opt.desc;
                           return (
                             <button
@@ -940,25 +935,21 @@ export function HomeLanding() {
                               type="button"
                               role="option"
                               aria-selected={isSelected}
+                              title={descText}
                               onClick={() => {
                                 setAgentModel(opt.id);
                                 setModelOpen(false);
                               }}
-                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                                 isSelected ? 'bg-control' : 'hover:bg-hover'
                               }`}
                             >
-                              <span className="flex flex-col items-start gap-0.5">
-                                <span
-                                  className={`text-[12px] whitespace-nowrap ${
-                                    isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
-                                  }`}
-                                >
-                                  {opt.label}
-                                </span>
-                                <span className="text-[11px] whitespace-normal text-fg-faint sm:whitespace-nowrap">
-                                  {descText}
-                                </span>
+                              <span
+                                className={`text-[12px] whitespace-nowrap ${
+                                  isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
+                                }`}
+                              >
+                                {opt.label}
                               </span>
                               {isSelected && (
                                 <Check
@@ -980,6 +971,13 @@ export function HomeLanding() {
                       type="button"
                       aria-haspopup="listbox"
                       aria-expanded={thinkingOpen}
+                      title={
+                        locale === 'en'
+                          ? `Thinking intensity: ${activeThinkingOption.labelEn} (${activeThinkingOption.descEn})`
+                          : locale === 'zh-TW'
+                            ? `思考強度：${activeThinkingOption.labelTw}（${activeThinkingOption.descTw}）`
+                            : `思考强度：${activeThinkingOption.label}（${activeThinkingOption.desc}）`
+                      }
                       onClick={() => {
                         setThinkingOpen((v) => !v);
                         setModelOpen(false);
@@ -1015,18 +1013,21 @@ export function HomeLanding() {
                             locale === 'en'
                               ? opt.labelEn
                               : locale === 'zh-TW'
-                                ? opt.id === 'auto'
-                                  ? '智能自適應'
-                                  : opt.id === 'none'
-                                    ? '關閉'
-                                    : opt.label
+                                ? opt.labelTw
                                 : opt.label;
+                          const descText =
+                            locale === 'en'
+                              ? opt.descEn
+                              : locale === 'zh-TW'
+                                ? opt.descTw
+                                : opt.desc;
                           return (
                             <button
                               key={opt.id}
                               type="button"
                               role="option"
                               aria-selected={isSelected}
+                              title={descText}
                               onClick={() => {
                                 setAgentThinkingEffort(opt.id);
                                 setThinkingOpen(false);
@@ -1086,7 +1087,9 @@ export function HomeLanding() {
                       title={
                         locale === 'en'
                           ? `${activeMediaTierOption.labelEn}: ${activeMediaTierOption.descEn}`
-                          : `出片档位：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
+                          : locale === 'zh-TW'
+                            ? `出片檔位：${activeMediaTierOption.labelTw}（${activeMediaTierOption.descTw}）`
+                            : `出片档位：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
                       }
                       className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeMediaTierOption.id === 'economy'
@@ -1096,9 +1099,15 @@ export function HomeLanding() {
                     >
                       {activeMediaTierOption.id === 'economy' ? (
                         <Zap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      ) : activeMediaTierOption.id === 'quality' ? (
+                        <Gem
+                          className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
                       ) : (
-                        <Sparkles
-                          className="h-3.5 w-3.5 shrink-0"
+                        <Layers
+                          className="h-3.5 w-3.5 shrink-0 text-accent"
                           strokeWidth={1.75}
                           aria-hidden="true"
                         />
@@ -1106,49 +1115,76 @@ export function HomeLanding() {
                       <span className="hidden sm:inline">
                         {locale === 'en'
                           ? `Media · ${activeMediaTierOption.shortLabelEn}`
-                          : `出片 · ${activeMediaTierOption.shortLabel}`}
+                          : locale === 'zh-TW'
+                            ? `出片 · ${activeMediaTierOption.shortLabelTw}`
+                            : `出片 · ${activeMediaTierOption.shortLabel}`}
                       </span>
                     </button>
 
                     {mediaTierOpen && (
                       <div
                         role="listbox"
-                        aria-label={locale === 'en' ? 'Media quality tier' : '出片档位'}
+                        aria-label={
+                          locale === 'en'
+                            ? 'Media quality tier'
+                            : locale === 'zh-TW'
+                              ? '出片檔位'
+                              : '出片档位'
+                        }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[244px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg sm:right-auto sm:left-0"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg sm:right-auto sm:left-0"
                       >
                         {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
                           const isSelected = opt.id === mediaQualityTier;
+                          const labelText =
+                            locale === 'en'
+                              ? opt.labelEn
+                              : locale === 'zh-TW'
+                                ? opt.labelTw
+                                : opt.label;
+                          const descText =
+                            locale === 'en'
+                              ? opt.descEn
+                              : locale === 'zh-TW'
+                                ? opt.descTw
+                                : opt.desc;
                           return (
                             <button
                               key={opt.id}
                               type="button"
                               role="option"
                               aria-selected={isSelected}
+                              title={descText}
                               onClick={() => handleSelectHomeMediaTier(opt.id)}
-                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                                 isSelected ? 'bg-control' : 'hover:bg-hover'
                               }`}
                             >
-                              <span className="flex flex-col items-start gap-0.5">
-                                <span
-                                  className={`inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap ${
-                                    isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
-                                  }`}
-                                >
-                                  {opt.id === 'economy' ? (
-                                    <Zap className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
-                                  ) : (
-                                    <Sparkles
-                                      className="h-3.5 w-3.5 shrink-0 text-fg-muted"
-                                      strokeWidth={1.75}
-                                    />
-                                  )}
-                                  <span>{locale === 'en' ? opt.labelEn : opt.label}</span>
-                                </span>
-                                <span className="text-[11px] leading-snug text-fg-faint">
-                                  {locale === 'en' ? opt.descEn : opt.desc}
-                                </span>
+                              <span
+                                className={`inline-flex items-center gap-2 text-[12px] whitespace-nowrap ${
+                                  isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
+                                }`}
+                              >
+                                {opt.id === 'economy' ? (
+                                  <Zap
+                                    className="h-3.5 w-3.5 shrink-0 text-ok"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                ) : opt.id === 'quality' ? (
+                                  <Gem
+                                    className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Layers
+                                    className="h-3.5 w-3.5 shrink-0 text-accent"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{labelText}</span>
                               </span>
                               {isSelected && (
                                 <Check
@@ -1179,7 +1215,9 @@ export function HomeLanding() {
                       title={
                         locale === 'en'
                           ? `Execution confirmation: ${activeGenModeOption.labelEn} (${activeGenModeOption.descEn})`
-                          : `执行确认模式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
+                          : locale === 'zh-TW'
+                            ? `執行確認模式：${activeGenModeOption.labelTw}（${activeGenModeOption.descTw}）`
+                            : `执行确认模式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
                       }
                       className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeGenModeOption.id === 'auto'
@@ -1202,50 +1240,41 @@ export function HomeLanding() {
                               : '媒体生成确认模式'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[260px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
                       >
-                        <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-medium text-fg-faint">
-                          {locale === 'en'
-                            ? 'Media Generation Mode'
-                            : locale === 'zh-TW'
-                              ? '媒體生成確認模式'
-                              : '媒体生成确认模式'}
-                        </div>
                         {GENERATION_MODE_OPTIONS.map((opt) => {
                           const isSelected = opt.id === generationMode;
                           const labelText =
                             locale === 'en'
                               ? opt.labelEn
                               : locale === 'zh-TW'
-                                ? opt.id === 'smart'
-                                  ? '生成前確認'
-                                  : opt.id === 'manual'
-                                    ? '僅寫參數（手動）'
-                                    : '全自動生成'
+                                ? opt.labelTw
                                 : opt.label;
+                          const descText =
+                            locale === 'en'
+                              ? opt.descEn
+                              : locale === 'zh-TW'
+                                ? opt.descTw
+                                : opt.desc;
                           return (
                             <button
                               key={opt.id}
                               type="button"
                               role="option"
                               aria-selected={isSelected}
+                              title={descText}
                               onClick={() => handleSelectHomeGenMode(opt.id)}
-                              className={`flex w-full items-center justify-between gap-3 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                                 isSelected ? 'bg-control' : 'hover:bg-hover'
                               }`}
                             >
-                              <span className="flex flex-col items-start gap-0.5">
-                                <span
-                                  className={`inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap ${
-                                    isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
-                                  }`}
-                                >
-                                  {renderGenModeIcon(opt.id, true)}
-                                  <span>{labelText}</span>
-                                </span>
-                                <span className="text-[11px] leading-snug text-fg-faint">
-                                  {locale === 'en' ? opt.descEn : opt.desc}
-                                </span>
+                              <span
+                                className={`inline-flex items-center gap-2 text-[12px] whitespace-nowrap ${
+                                  isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
+                                }`}
+                              >
+                                {renderGenModeIcon(opt.id, true)}
+                                <span>{labelText}</span>
                               </span>
                               {isSelected && (
                                 <Check
@@ -1359,7 +1388,6 @@ export function HomeLanding() {
                     <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                   </span>
                   <span className="text-[13px] font-medium text-fg">{t.home.newProject}</span>
-                  <span className="mt-1 text-[12px] text-fg-faint">{t.workspace.emptyDesc}</span>
                 </button>
               ) : (
                 <div className="lm-home-recent-in grid grid-cols-1 gap-4 sm:grid-cols-3">

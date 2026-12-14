@@ -433,45 +433,39 @@ export function AuditDetailDrawer({
 
           {/* Admin-Only Audit-to-Eval-Case Action Strip */}
           {isAdmin && detail && (isAgentTurnRecord || agentTurnSibling) && (
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-line bg-panel px-3 py-2">
+            <div
+              className={
+                isAgentTurnRecord
+                  ? 'mt-2.5 flex items-center justify-end'
+                  : 'mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-line bg-panel px-3 py-2'
+              }
+            >
               {isAgentTurnRecord ? (
                 detail.existing_eval_case_id ? (
-                  <>
-                    <span className="inline-flex items-center gap-1.5 text-[11.5px] text-ok">
-                      <FlaskConical className="h-3.5 w-3.5 shrink-0" />
-                      <span>该对话记录已沉淀为回归评测用例</span>
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={<ArrowUpRight className="h-3.5 w-3.5" />}
-                      onClick={() => {
-                        onClose();
-                        enterAdminEvals(
-                          detail.existing_eval_case_id
-                            ? `tab=datasets&case=${encodeURIComponent(detail.existing_eval_case_id)}`
-                            : 'tab=datasets',
-                        );
-                      }}
-                    >
-                      已转入回归集（去查看）
-                    </Button>
-                  </>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<ArrowUpRight className="h-3.5 w-3.5 text-ok" />}
+                    onClick={() => {
+                      onClose();
+                      enterAdminEvals(
+                        detail.existing_eval_case_id
+                          ? `tab=datasets&case=${encodeURIComponent(detail.existing_eval_case_id)}`
+                          : 'tab=datasets',
+                      );
+                    }}
+                  >
+                    已转入回归集（去查看）
+                  </Button>
                 ) : (
-                  <>
-                    <span className="inline-flex items-center gap-1.5 text-[11.5px] text-fg-muted">
-                      <FlaskConical className="h-3.5 w-3.5 shrink-0 text-accent" />
-                      <span>沉淀线上 Case 到沙盒回归集</span>
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={<FlaskConical className="h-3.5 w-3.5" />}
-                      onClick={() => setEvalCaseModalOpen(true)}
-                    >
-                      加入回归评测集
-                    </Button>
-                  </>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<FlaskConical className="h-3.5 w-3.5 text-accent" />}
+                    onClick={() => setEvalCaseModalOpen(true)}
+                  >
+                    加入回归评测集
+                  </Button>
                 )
               ) : agentTurnSibling ? (
                 <button

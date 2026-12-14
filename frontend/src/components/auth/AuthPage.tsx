@@ -209,14 +209,9 @@ export function AuthPage() {
         <div className="m-auto flex w-full flex-col items-center px-4 py-8 sm:px-8">
           <div className="w-full max-w-[408px] rounded-[24px] border border-line-strong/75 bg-panel/92 p-8 shadow-lm-lg backdrop-blur-2xl">
             {/* Form Header */}
-            <div>
-              <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-fg">
-                {authMode === 'login' ? t.auth.loginTitle : t.auth.registerTitle}
-              </h1>
-              <p className="mt-1 text-[12px] text-fg-muted">
-                {pendingPromptPreview ? t.auth.pendingSubtitle : t.auth.defaultSubtitle}
-              </p>
-            </div>
+            <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-fg">
+              {authMode === 'login' ? t.auth.loginTitle : t.auth.registerTitle}
+            </h1>
 
             {/* Mode Segmented Control */}
             <SegmentedControl

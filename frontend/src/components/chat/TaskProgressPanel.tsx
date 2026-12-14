@@ -326,20 +326,16 @@ export function LiveStreamProgressCard({
       )}
 
       {/* waiting_generation Notice */}
-      {(threadRunStatus === 'waiting_generation' || activeStream?.waitingGeneration) && (
-        <div className="flex items-start gap-2 rounded-[8px] border border-warn/25 bg-warn/10 px-3 py-2.5 text-[12px] text-fg">
-          <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-pulse text-warn" strokeWidth={1.75} />
-          <div className="min-w-0 flex-1">
-            <div className="font-medium">等待生成完成后继续审片</div>
-            {activeStream?.waitingGeneration?.titles &&
-              activeStream.waitingGeneration.titles.length > 0 && (
-                <div className="mt-0.5 truncate text-[11px] text-fg-muted">
-                  进行中：{activeStream.waitingGeneration.titles.join('、')}
-                </div>
-              )}
+      {(threadRunStatus === 'waiting_generation' || activeStream?.waitingGeneration) &&
+        activeStream?.waitingGeneration?.titles &&
+        activeStream.waitingGeneration.titles.length > 0 && (
+          <div className="flex items-center gap-2 rounded-[8px] border border-warn/25 bg-warn/10 px-3 py-2 text-[11px] text-fg-muted">
+            <Clock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warn" strokeWidth={1.75} />
+            <span className="min-w-0 flex-1 truncate">
+              进行中：{activeStream.waitingGeneration.titles.join('、')}
+            </span>
           </div>
-        </div>
-      )}
+        )}
 
       {/* waiting_approval Notice */}
       {!showTaskBoardInCurrent && threadRunStatus === 'waiting_approval' && threadRunId && (

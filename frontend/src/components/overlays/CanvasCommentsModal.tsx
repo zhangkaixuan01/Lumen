@@ -517,8 +517,7 @@ export function CanvasCommentsModal({
           className="resize-none text-[12px]"
         />
 
-        <div className="mt-2 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-fg-faint">Shift+Enter 换行 · Enter 发送</span>
+        <div className="mt-2 flex items-center justify-end gap-2">
           <Button
             variant="primary"
             size="sm"

@@ -23,7 +23,6 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
-  Info,
   KeyRound,
   Layers,
   Loader2,
@@ -50,6 +49,7 @@ import {
   Badge,
   Button,
   EmptyState,
+  HelpTip,
   IconButton,
   Input,
   SegmentedControl,
@@ -309,17 +309,14 @@ function AvatarCropModal({
         onClick={(e) => e.stopPropagation()}
         className="w-[min(380px,calc(100vw-32px))] rounded-[22px] border border-line-strong/80 bg-elevated/98 p-6 text-fg shadow-lm-lg backdrop-blur-2xl"
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3 className="text-[15px] leading-6 font-semibold text-fg">调整头像</h3>
-            <p className="mt-0.5 text-[12px] text-fg-faint">拖动画面调整位置，滑块或滚轮缩放</p>
-          </div>
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-[15px] leading-6 font-semibold text-fg">调整头像</h3>
           <IconButton
             size="sm"
             disabled={saving}
             onClick={onCancel}
             aria-label="关闭头像裁剪"
-            className="-mt-0.5 -mr-1.5 shrink-0"
+            className="-mr-1.5 shrink-0"
           >
             <X className="h-4 w-4" />
           </IconButton>
@@ -530,18 +527,11 @@ function ChangePasswordCard() {
 
   return (
     <div className={PANEL_CLS}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5">
-          <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border border-line bg-control text-fg-muted">
-            <ShieldCheck className="h-3.5 w-3.5" />
-          </span>
-          <div>
-            <h3 className="text-[14px] font-semibold text-fg">账号安全 · 修改密码</h3>
-            <p className="mt-0.5 text-[12px] text-fg-faint">
-              修改成功后将自动签发新凭证，当前会话保持登录
-            </p>
-          </div>
-        </div>
+      <div className="flex items-center gap-2.5">
+        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border border-line bg-control text-fg-muted">
+          <ShieldCheck className="h-3.5 w-3.5" />
+        </span>
+        <h3 className="text-[14px] font-semibold text-fg">账号安全 · 修改密码</h3>
       </div>
 
       <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
@@ -585,9 +575,7 @@ function ChangePasswordCard() {
                 <span className="text-danger">新密码不能全为空格</span>
               ) : newSameAsCurrent ? (
                 <span className="text-danger">新密码不能与当前密码相同</span>
-              ) : (
-                '至少 6 位字符，且不能全为空格'
-              )
+              ) : undefined
             }
           >
             <div className="relative">
@@ -656,23 +644,30 @@ function ChangePasswordCard() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="min-w-0 flex-1 text-[12px]">
-            {errorMsg ? (
-              <span role="alert" className="inline-flex items-center gap-1.5 text-danger">
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{errorMsg}</span>
-              </span>
-            ) : successMsg ? (
-              <span className="inline-flex items-center gap-1.5 text-ok">
-                <Check className="h-3.5 w-3.5 shrink-0" />
-                <span>{successMsg}</span>
-              </span>
-            ) : (
-              <span className="text-fg-faint">建议包含字母与数字组合以增强账号安全性</span>
-            )}
-          </div>
+          {(errorMsg || successMsg) && (
+            <div className="min-w-0 flex-1 text-[12px]">
+              {errorMsg ? (
+                <span role="alert" className="inline-flex items-center gap-1.5 text-danger">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{errorMsg}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-ok">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  <span>{successMsg}</span>
+                </span>
+              )}
+            </div>
+          )}
 
-          <Button type="submit" variant="secondary" size="md" loading={submitting} disabled={!canSubmit}>
+          <Button
+            type="submit"
+            variant="secondary"
+            size="md"
+            loading={submitting}
+            disabled={!canSubmit}
+            className="ml-auto"
+          >
             更新密码
           </Button>
         </div>
@@ -933,13 +928,14 @@ function ProfileSection({
             <div className="truncate text-[15px] font-semibold text-fg">{displayName}</div>
             <div className="mt-0.5 truncate text-[12px] text-fg-faint">
               @{user?.username ?? 'user'}
-              {bio.trim() ? ` · ${bio.trim()}` : ' · 支持 JPG / PNG / WEBP / GIF（最大 10MB）'}
+              {bio.trim() ? ` · ${bio.trim()}` : ''}
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button
                 variant="secondary"
                 size="sm"
                 disabled={avatarBusy}
+                title="支持 JPG / PNG / WEBP / GIF（最大 10MB）"
                 icon={<Upload className="h-3.5 w-3.5" />}
                 onClick={() => avatarInputRef.current?.click()}
               >
@@ -1061,17 +1057,17 @@ function ProfileSection({
 /* ==========================================================================
    Section 2: 偏好
    ========================================================================== */
-const GEN_MODE_OPTIONS: readonly SegmentedOption<GenerationAutonomy>[] = [
-  { value: 'smart', label: '生成前确认' },
-  { value: 'manual', label: '仅写参数' },
-  { value: 'auto', label: '全自动' },
-];
-
 const GEN_MODE_HINTS: Record<GenerationAutonomy, string> = {
   smart: 'Agent 搭好节点与提示词后先弹勾选确认卡，可自由选择全部、部分或单个节点生成（默认）',
   manual: 'Agent 只建节点并写好提示词与参数，完全由你在画布节点上逐个点击生成',
   auto: '跳过确认卡，全流程自动拆解、生成并串联画布节点推进到底',
 };
+
+const GEN_MODE_OPTIONS: readonly SegmentedOption<GenerationAutonomy>[] = [
+  { value: 'smart', label: '生成前确认', title: GEN_MODE_HINTS.smart },
+  { value: 'manual', label: '仅写参数', title: GEN_MODE_HINTS.manual },
+  { value: 'auto', label: '全自动', title: GEN_MODE_HINTS.auto },
+];
 
 function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
   return val === 'auto' || val === 'none' || val === 'low' || val === 'high' || val === 'max'
@@ -1320,13 +1316,9 @@ function PreferencesSection({
       AGENT_THINKING_OPTIONS.map((opt) => ({
         value: opt.id,
         label: opt.id === 'auto' ? '自适应' : opt.label,
+        title: opt.desc,
       })),
     [],
-  );
-
-  const activeThinkingDesc = useMemo(
-    () => AGENT_THINKING_OPTIONS.find((opt) => opt.id === defaultThinking)?.desc ?? '',
-    [defaultThinking],
   );
 
   const mediaTierOptions = useMemo<SegmentedOption<MediaQualityTier>[]>(
@@ -1334,13 +1326,9 @@ function PreferencesSection({
       MEDIA_QUALITY_TIER_OPTIONS.map((opt) => ({
         value: opt.id,
         label: opt.label,
+        title: opt.desc,
       })),
     [],
-  );
-
-  const activeMediaTierDesc = useMemo(
-    () => MEDIA_QUALITY_TIER_OPTIONS.find((opt) => opt.id === mediaTier)?.desc ?? '',
-    [mediaTier],
   );
 
   return (
@@ -1349,10 +1337,7 @@ function PreferencesSection({
       <div className="flex flex-col gap-5">
         {/* Card 1: 界面与外观 */}
         <div className={PANEL_CLS}>
-          <div className="mb-3.5 flex items-center justify-between gap-2">
-            <span className="text-[14px] font-semibold text-fg">界面与外观</span>
-            <span className="text-[11px] text-fg-faint">立即生效</span>
-          </div>
+          <div className="mb-3.5 text-[14px] font-semibold text-fg">界面与外观</div>
 
           <FieldBlock label="界面语言">
             <SegmentedControl
@@ -1375,15 +1360,12 @@ function PreferencesSection({
 
         {/* Card 3: 全局创作指令 */}
         <div className={`${PANEL_CLS} flex flex-1 flex-col`}>
-          <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="mb-3 flex items-center justify-between gap-2">
             <span className="text-[14px] font-semibold text-fg">全局创作指令</span>
             <span className="font-mono text-[11px] text-fg-faint tabular-nums">
               {instructions.length} / 8000
             </span>
           </div>
-          <p className="mb-3 text-[12px] text-fg-faint">
-            所有画布默认遵循的长期工作流、默认画幅或审美规范。
-          </p>
           <Textarea
             value={instructions}
             maxLength={8000}
@@ -1411,9 +1393,13 @@ function PreferencesSection({
           <div className="mb-3.5 text-[14px] font-semibold text-fg">Agent 生成与思考策略</div>
 
           <FieldBlock
-            label="默认生成方式"
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>默认生成方式</span>
+                <HelpTip label="生成前确认：付费生图/视频前先弹勾选确认卡（默认）；仅写参数：只建节点填参数由你手动触发；全自动：跳过确认连续执行到底" />
+              </span>
+            }
             meta={canSyncCanvasGenMode ? '同步至当前画布' : undefined}
-            hint={GEN_MODE_HINTS[genMode]}
           >
             <SegmentedControl
               fullWidth
@@ -1424,8 +1410,12 @@ function PreferencesSection({
           </FieldBlock>
 
           <FieldBlock
-            label="默认出片档位"
-            hint={activeMediaTierDesc}
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>默认出片档位</span>
+                <HelpTip label="智能分层：分镜草稿用 Flash 省钱、角色锚点与精修上旗舰（默认）；省钱优先：默认选用 Flash 模型；画质优先：默认选用旗舰模型" />
+              </span>
+            }
             className="mt-4"
           >
             <SegmentedControl
@@ -1437,8 +1427,12 @@ function PreferencesSection({
           </FieldBlock>
 
           <FieldBlock
-            label="默认思考强度"
-            hint={activeThinkingDesc}
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>默认思考强度</span>
+                <HelpTip label="自适应：按任务复杂度自动调节推理深度（默认）；关闭：直接输出零思考延迟；低 / 高 / 最大：固定推理深度档位" />
+              </span>
+            }
             className="mt-4"
           >
             <SegmentedControl
@@ -1451,9 +1445,12 @@ function PreferencesSection({
           </FieldBlock>
 
           <FieldBlock
-            label="单次任务预算上限（元）"
-            meta="留空为不限"
-            hint="单轮累计费用达到上限 80% 时会发出温和提醒"
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>单次任务预算上限（元）</span>
+                <HelpTip label="单轮累计费用达到上限 80% 时会发出温和提醒" />
+              </span>
+            }
             className="mt-4"
           >
             <div className="relative">
@@ -1495,12 +1492,10 @@ function PreferencesSection({
           <div className="my-4 h-px bg-line" />
 
           <div className="space-y-3.5">
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-fg">沉淀创作习惯</div>
-                <div className="mt-0.5 text-[12px] leading-snug text-fg-faint">
-                  自动将反复确认的画风与规格归入个人记忆；关闭后仅在你说「记住…」时保存
-                </div>
+            <div className="flex items-center justify-between gap-4">
+              <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-fg">
+                <span>沉淀创作习惯</span>
+                <HelpTip label="自动将高频确认的画风与规格记入个人记忆" />
               </div>
               <Switch
                 checked={learnHabits}
@@ -1509,13 +1504,8 @@ function PreferencesSection({
               />
             </div>
 
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-fg">附加 AI 水印</div>
-                <div className="mt-0.5 text-[12px] leading-snug text-fg-faint">
-                  生成图像与视频节点时默认附带 AI 标识水印
-                </div>
-              </div>
+            <div className="flex items-center justify-between gap-4">
+              <div className="text-[13px] font-medium text-fg">附加 AI 水印</div>
               <Switch
                 checked={watermark}
                 onChange={setWatermark}
@@ -1637,26 +1627,16 @@ function MemorySection() {
 
   return (
     <div className="space-y-4">
-      {/* Scope Switcher + Precedence Strip */}
-      <div className="flex flex-col gap-3">
+      {/* Scope Switcher + Compact Precedence Tooltip */}
+      <div className="flex items-center gap-2.5">
         <SegmentedControl
           fullWidth
           value={activeTab}
           onChange={setActiveTab}
           options={scopeOptions}
+          className="min-w-0 flex-1"
         />
-
-        <div className="flex items-start gap-2.5 rounded-[12px] border border-line bg-panel px-4 py-2.5 text-[12px] leading-relaxed text-fg-muted">
-          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
-          <div>
-            <span className="font-medium text-fg">
-              生效优先级：当轮指令 &gt; 当前画布记忆 &gt; 项目记忆 &gt; 个人长期记忆
-            </span>
-            <span className="ml-1.5 text-fg-faint">
-              同类设定就近覆盖，增删改实时生效，也可随时暂停单条记忆。
-            </span>
-          </div>
-        </div>
+        <HelpTip label="优先级：当轮指令 > 当前画布 > 项目 > 个人长期记忆" />
       </div>
 
       {/* Scope 1: 个人长期记忆 */}
@@ -1666,7 +1646,7 @@ function MemorySection() {
             <div className="min-w-0 flex-1">
               <div className="font-medium text-fg">全局创作指令（长文本）</div>
               <div className="mt-0.5 truncate text-fg-faint">
-                {customInstructions || '尚未填写全局长文本指令，可在偏好页补充工作流规范'}
+                {customInstructions || '未设置'}
               </div>
             </div>
             <Button
@@ -1678,10 +1658,6 @@ function MemorySection() {
               <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           </div>
-
-          <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
-            跨所有项目与画布长期生效的结构化条目；对话中说「以后默认…」时 Agent 也会自动归入此处。
-          </p>
 
           <MemoryTierListEditor
             memories={userMemories}
@@ -1698,7 +1674,7 @@ function MemorySection() {
         <div className={PANEL_CLS}>
           {targetFolderId ? (
             <>
-              <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="mb-3.5 flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-fg">
                   <FolderOpen className="h-4 w-4 shrink-0 text-accent" />
                   <span className="truncate">项目「{targetFolderName}」共享记忆</span>
@@ -1708,9 +1684,6 @@ function MemorySection() {
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-fg-faint" />
                 )}
               </div>
-              <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
-                适合跨分集固定角色外观、世界观设定、品牌主视觉规范与统一禁忌约束。
-              </p>
               <MemoryTierListEditor
                 readOnly={folderReadOnly}
                 memories={folderMemories}
@@ -1737,14 +1710,11 @@ function MemorySection() {
         <div className={PANEL_CLS}>
           {inCanvas ? (
             <>
-              <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-fg">
+              <div className="mb-3.5 flex items-center gap-2 text-[13px] font-semibold text-fg">
                 <Layers className="h-4 w-4 shrink-0 text-info" />
                 <span className="truncate">画布「{activeCanvasTitle}」专属记忆</span>
                 {!canEditActiveCanvas && <Badge tone="warn">只读</Badge>}
               </div>
-              <p className="mb-3.5 text-[12px] leading-relaxed text-fg-muted">
-                仅对当前画布生效，优先级高于项目记忆与个人长期记忆。也可在对话中直接说「记住这个…」。
-              </p>
               <MemoryTierListEditor
                 readOnly={!canEditActiveCanvas}
                 memories={canvasMemories}
@@ -1774,7 +1744,7 @@ interface ProviderFieldMeta {
   key: ProviderSettingKey;
   title: string;
   subtitle: string;
-  desc: string;
+  tip?: string;
   placeholder: string;
   apiKeyUrl: string;
   apiKeyLinkLabel: string;
@@ -1787,7 +1757,6 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
     key: 'deepseek_api_key',
     title: 'DeepSeek',
     subtitle: 'Agent 推理与规划底座',
-    desc: '驱动首页与画布主 Agent 的拆解规划、工具编排与联网检索（Responses 协议）。',
     placeholder: '粘贴 DeepSeek API Key (sk-...)',
     apiKeyUrl: 'https://platform.deepseek.com/api_keys',
     apiKeyLinkLabel: '获取 Key',
@@ -1796,7 +1765,7 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
     key: 'volcengine_ark_api_key',
     title: '火山方舟',
     subtitle: 'Volcengine Ark · 文本 / 图像 / 视频 / 音频 1.5',
-    desc: '驱动画布文本（Doubao Seed）、图像（Seedream）、视频（Seedance）与音频 1.5（Seed Audio 1.5 配音 / 纯器乐配乐 / 音效 / 音频分轨 / 视频翻配）节点生成；首次调用需在开通管理启用对应模型。',
+    tip: '首次使用需在「开通管理」启用对应模型',
     placeholder: '粘贴火山方舟 API Key',
     apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
     apiKeyLinkLabel: '获取 Key',
@@ -1807,7 +1776,7 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
     key: 'volcengine_speech_api_key',
     title: '火山语音',
     subtitle: 'Volcengine Speech · 音频 1.0 与语音识别',
-    desc: '驱动画布音频生成 Seed Audio 1.0（含人声歌曲/配乐/音效/经典配音）与语音输入识别（ASR）；未配置时若已连接 DeepSeek 将自动启用语音兜底。',
+    tip: '未配置时由 DeepSeek 提供语音识别兜底',
     placeholder: '粘贴火山语音 API Key',
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
     apiKeyLinkLabel: '获取 Key',
@@ -2108,6 +2077,7 @@ function ProvidersSection({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-[14px] font-semibold text-fg">{f.title}</span>
+                {f.tip && <HelpTip label={f.tip} />}
                 <Badge tone={configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
                   {configured ? '已配置' : isCleared ? '待清除' : '未配置'}
                 </Badge>
@@ -2139,11 +2109,10 @@ function ProvidersSection({
             </div>
           </div>
 
-          <p className="mt-2 mb-3.5 text-[12px] leading-relaxed text-fg-muted">{f.desc}</p>
-
           {/* Stacked API Key Field */}
           <FieldBlock
             label="API Key"
+            className="mt-3.5"
             meta={
               isCleared ? (
                 <button
@@ -2513,7 +2482,7 @@ function ProvidersSection({
               {data.ark_enabled
                 ? modelCheck
                   ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
-                  : '已连接 · 图文 / 视频 / 音频 1.5'
+                  : '已连接'
                 : '未配置 · 节点生成不可用'}
             </div>
           </div>
@@ -2530,7 +2499,7 @@ function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
             <div className="truncate text-[11px] text-fg-faint">
               {data.dashscope_enabled
-                ? '已连接 · HappyWan 45s 视频'
+                ? '已连接'
                 : data.fields.dashscope_api_key?.configured || data.fields.dashscope_endpoint?.configured
                   ? '配置未完整 · 请补齐 Key 与空间'
                   : '未配置 · 可选'}
@@ -2549,7 +2518,7 @@ function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">火山语音</div>
             <div className="truncate text-[11px] text-fg-faint">
               {data.speech_enabled
-                ? '已连接 · 音频 1.0 与语音输入'
+                ? '已连接'
                 : data.deepseek_enabled
                   ? '未配置 · 已启用语音兜底'
                   : '未配置'}
@@ -2560,11 +2529,9 @@ function ProvidersSection({
 
       {/* Subtle Usage & Billing Audit Link */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-line bg-panel/85 px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2 text-[12px] text-fg-muted">
+        <div className="flex min-w-0 items-center gap-2 text-[12px] font-medium text-fg">
           <BarChart3 className="h-3.5 w-3.5 shrink-0 text-accent" />
-          <span className="truncate">
-            按模型、画布与第三方任务单号追踪每次调用消耗与缓存命中率
-          </span>
+          <span className="truncate">用量与费用审计</span>
         </div>
         <button
           type="button"
@@ -2608,6 +2575,7 @@ function ProvidersSection({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-[14px] font-semibold text-fg">阿里云百炼</span>
+                  <HelpTip label="API Key 须与业务空间属同一地域" />
                   <Badge
                     tone={
                       fullyConfigured
@@ -2629,7 +2597,7 @@ function ProvidersSection({
                   </Badge>
                 </div>
                 <div className="mt-0.5 text-[11px] text-fg-faint">
-                  Model Studio · HappyWan / HappyWan Prime（单次最长 45s 全能参考视频）
+                  Model Studio · HappyWan 视频生成
                 </div>
               </div>
 
@@ -2646,14 +2614,7 @@ function ProvidersSection({
               </div>
             </div>
 
-            <p className="mt-2 mb-3.5 text-[12px] leading-relaxed text-fg-muted">
-              驱动视频节点使用阿里云百炼 <strong className="font-medium text-fg">HappyWan</strong>{' '}
-              与 <strong className="font-medium text-fg">HappyWan Prime</strong>{' '}
-              模型（原生直出 2~45 秒音画同步长视频，支持首尾帧与多图/视频/音频全能参考）。HappyWan
-              须通过业务空间专属域名调用，API Key 与业务空间须属同一地域。
-            </p>
-
-            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            <div className="mt-3.5 grid grid-cols-1 gap-3.5 md:grid-cols-2">
               <FieldBlock
                 label="百炼 API Key"
                 meta={
@@ -2762,7 +2723,6 @@ function ProvidersSection({
                     </button>
                   ) : undefined
                 }
-                hint="填业务空间 ID（如 llm-xxxx，默认华北2北京）或完整专属域名（如 https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com）。"
               >
                 <div className="flex items-center gap-2">
                   <input
@@ -2876,9 +2836,7 @@ function ProvidersSection({
 
       <div className="flex items-center gap-2 px-1 text-[12px] text-fg-faint">
         <KeyRound className="h-3.5 w-3.5 shrink-0" />
-        <span>
-          密钥仅以脱敏形式回显，不向浏览器返回明文；团队与共享画布中也仅调用你本人的密钥。
-        </span>
+        <span>团队与共享画布中仅调用你本人的密钥</span>
       </div>
     </div>
   );

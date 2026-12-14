@@ -200,14 +200,10 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
           </span>
         </div>
 
-        {settledChoice ? (
+        {settledChoice && (
           <span className="inline-flex items-center gap-1 rounded-[6px] border border-ok/25 bg-ok/12 px-2 py-0.5 text-[11px] leading-none font-medium text-ok">
             <Check className="h-3 w-3" strokeWidth={2} />
             <span>已选定推进</span>
-          </span>
-        ) : (
-          <span className="text-[11px] text-fg-faint">
-            点击预览大图 · 选定一版继续推进
           </span>
         )}
       </div>

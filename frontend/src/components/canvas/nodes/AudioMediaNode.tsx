@@ -2023,12 +2023,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
             </div>
 
-            {isAudio15 && purpose === 'music' && (
-              <div className="mb-2 rounded-[7px] border border-line bg-control/60 px-2.5 py-1 text-[11px] leading-snug text-fg-faint">
-                Seed Audio 1.5 支持最长 6 分钟纯器乐配乐（不支持人声歌唱）与纯环境音效
-              </div>
-            )}
-
             {isSeparateMode && upstreamAudioMaxDurationSec > 60 && (
               <div className="mb-2 rounded-[7px] border border-warn/30 bg-warn/10 px-2.5 py-1 text-[11px] leading-snug text-warn">
                 上游音频约 {Math.round(upstreamAudioMaxDurationSec)}s：超过 60s 建议先用音频裁剪切为 45–60s 分段以提升分轨精度
@@ -2470,7 +2464,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
                     {!isSeparateMode && !isDubbingMode && (
                       <div className="space-y-2.5">
-                        <div className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}>
+                        <div
+                          title={isSpeedLockedByVideo ? '同步输出视频时语速自动锁定原速' : undefined}
+                          className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}
+                        >
                           <div className="flex items-center justify-between text-[12px]">
                             <span className="text-fg-muted">语速</span>
                             <span className="font-medium tabular-nums text-fg">
@@ -2489,11 +2486,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               syncAudioParams({ speed_ratio: val });
                             }}
                           />
-                          {isSpeedLockedByVideo && (
-                            <p className="text-[11px] leading-snug text-fg-faint">
-                              同步输出视频时语速自动锁定原速
-                            </p>
-                          )}
                         </div>
 
                         <div className="space-y-1">
@@ -2539,9 +2531,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     )}
 
                     {isDubbingMode && (
-                      <div>
+                      <div title="压低背景音">
                         <div className="mb-1.5 text-[11px] font-medium text-fg-faint">
-                          人声增强（压低背景音，免费）
+                          人声增强
                         </div>
                         <SegmentedControl<AudioDialogueEnhancement>
                           size="sm"

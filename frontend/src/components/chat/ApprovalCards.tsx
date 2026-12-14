@@ -1147,43 +1147,47 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
     case 'delete_assets': {
       const count = conf.items?.length || conf.assetIds?.length || conf.titles.length || 1;
       const isHistory = conf.deleteScope === 'history';
+      const title = isHistory
+        ? `确认删除 ${count} 条生成历史？`
+        : `确认删除 ${count} 项素材？`;
       return {
         Icon: Bookmark,
-        drawerTitle: isHistory ? '确认删除生成历史' : '确认删除素材',
-        floatingTitle: isHistory
-          ? `确认删除 ${count} 条生成历史？`
-          : `确认删除 ${count} 项素材？`,
+        drawerTitle: title,
+        floatingTitle: title,
         confirmLabel: isHistory ? '删除历史' : '删除素材',
       };
     }
     case 'delete_character_cards': {
       const count = conf.items?.length || conf.cardIds?.length || conf.titles.length || 1;
       const isProject = conf.scope === 'project' || conf.scope === 'folder';
+      const title = isProject
+        ? `确认删除 ${count} 张项目角色卡？`
+        : `确认删除 ${count} 张角色卡？`;
       return {
         Icon: UserRound,
-        drawerTitle: isProject ? '确认删除项目角色卡' : '确认删除角色卡',
-        floatingTitle: isProject
-          ? `确认删除 ${count} 张项目角色卡？`
-          : `确认删除 ${count} 张角色卡？`,
+        drawerTitle: title,
+        floatingTitle: title,
         confirmLabel: '删除角色卡',
       };
     }
     case 'delete_templates': {
       const count = conf.items?.length || conf.templateIds?.length || conf.titles.length || 1;
+      const title = `确认删除 ${count} 个工作流模板？`;
       return {
         Icon: LayoutTemplate,
-        drawerTitle: '确认删除工作流模板',
-        floatingTitle: `确认删除 ${count} 个工作流模板？`,
+        drawerTitle: title,
+        floatingTitle: title,
         confirmLabel: '删除模板',
       };
     }
     case 'delete_nodes':
     default: {
       const count = conf.items?.length || conf.nodeIds.length || conf.titles.length || 1;
+      const title = `确认删除 ${count} 个有内容的节点？`;
       return {
         Icon: Trash2,
-        drawerTitle: '确认删除有内容的节点',
-        floatingTitle: `确认删除 ${count} 个有内容的节点？`,
+        drawerTitle: title,
+        floatingTitle: title,
         confirmLabel: '确认删除',
       };
     }
@@ -1353,6 +1357,7 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
           );
         }
         const { Icon, drawerTitle, confirmLabel } = getConfirmCardMeta(conf);
+        const hasTargetChips = resolveConfirmDisplayItems(conf).length > 0;
         const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
         const isProjectCharBlocked =
           conf.kind === 'delete_character_cards' &&
@@ -1372,10 +1377,12 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                 <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
               </span>
               <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-semibold text-fg">{drawerTitle}</div>
-                <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
-                  {conf.message}
-                </p>
+                <div className="text-[13px] font-semibold text-fg tabular-nums">{drawerTitle}</div>
+                {!hasTargetChips && conf.message && (
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
+                    {conf.message}
+                  </p>
+                )}
                 <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} />
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1452,6 +1459,7 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
       {confirmations.map((conf) => {
         const isBusy = confirmingRequestId === conf.requestId;
         const { Icon, floatingTitle, confirmLabel } = getConfirmCardMeta(conf);
+        const hasTargetChips = resolveConfirmDisplayItems(conf).length > 0;
         const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
         const isProjectCharBlocked =
           conf.kind === 'delete_character_cards' &&
@@ -1476,9 +1484,11 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
                   <div className="text-[13px] font-semibold text-fg tabular-nums">
                     {floatingTitle}
                   </div>
-                  <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
-                    {conf.message}
-                  </p>
+                  {!hasTargetChips && conf.message && (
+                    <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
+                      {conf.message}
+                    </p>
+                  )}
                   <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} compact />
                 </div>
               </div>
@@ -1850,8 +1860,8 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         <Clock className="h-3.5 w-3.5 animate-pulse text-warn" strokeWidth={1.75} />
         <span>
           {readOnly
-            ? `待编辑者确认生成（${itemCount} 项）· 点击展开查看`
-            : `待确认生成（${itemCount} 项${hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）· 点击展开处理`}
+            ? `待编辑者确认生成（${itemCount} 项）`
+            : `待确认生成（${itemCount} 项${hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）`}
         </span>
       </button>
     );

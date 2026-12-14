@@ -275,7 +275,6 @@ export function SaveTemplateModal() {
       zIndex={LAYERS.MODAL}
       maxWidthClass="max-w-[480px]"
       title="存为工作流模板"
-      subtitle="沉淀多节点提示词、模型参数与拓扑连线结构，随时一键复用"
       footer={footerNode}
     >
       {savedTemplateName ? (
@@ -343,11 +342,8 @@ export function SaveTemplateModal() {
           {/* Tags */}
           <div className="space-y-1.5">
             <label className="block space-y-1.5">
-              <span className="flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
-                <span className="tabular-nums">标签（可选 · {parsedTags.length}/12）</span>
-                <span className="text-[11px] font-normal text-fg-faint">
-                  逗号或顿号分隔，便于搜索检索
-                </span>
+              <span className="block text-[12px] font-medium text-fg tabular-nums">
+                标签（可选 · {parsedTags.length}/12）
               </span>
               <Input
                 type="text"
@@ -436,12 +432,7 @@ export function SaveTemplateModal() {
             </div>
 
             <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
-              <div>
-                <div className="text-[12px] font-medium text-fg">保留当前参考媒体链接</div>
-                <div className="text-[11px] text-fg-faint">
-                  默认关闭以清空旧出片素材，让模板更干净易复用
-                </div>
-              </div>
+              <span className="text-[12px] font-medium text-fg">保留当前参考媒体链接</span>
               <Switch
                 size="sm"
                 checked={keepMediaUrls}

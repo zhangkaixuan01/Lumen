@@ -201,10 +201,9 @@ export function AuditToEvalCaseModal({
       title={
         <span className="inline-flex items-center gap-2">
           <FlaskConical className="h-4 w-4 text-accent" />
-          <span>转入回归评测集（两步脱敏预览）</span>
+          <span>转入回归评测集</span>
         </span>
       }
-      subtitle="系统已逆推还原本次运行前的初始画布并自动剥离私有媒体链接与敏感 PII，确认无误后入库"
       maxWidthClass="max-w-[760px]"
       zIndex={LAYERS.SETTINGS}
       escapePriority={LAYERS.SETTINGS}

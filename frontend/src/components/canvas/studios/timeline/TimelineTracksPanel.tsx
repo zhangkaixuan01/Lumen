@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Keyboard,
   Link2,
   Magnet,
   Maximize2,
@@ -30,7 +31,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { Button, Chip, IconButton, Slider } from '@/components/ui';
+import { Button, Chip, IconButton, Slider, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -351,7 +352,6 @@ export function TimelineTracksPanel() {
     markers,
     anchorsByNode,
     textNodes,
-    canEdit,
     runAction,
     notify,
     hotkeysBlocked,
@@ -1818,7 +1818,7 @@ export function TimelineTracksPanel() {
     transitionMenu && activeTransitionClip && typeof document !== 'undefined'
       ? (() => {
           const popW = 264;
-          const popEstH = 310;
+          const popEstH = 248;
           const left = clamp(
             Math.round(transitionMenu.anchorRect.left + transitionMenu.anchorRect.width / 2 - popW / 2),
             12,
@@ -1891,14 +1891,13 @@ export function TimelineTracksPanel() {
                           ),
                         }));
                       }}
-                      className={`flex flex-col items-start rounded-[8px] border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                      className={`flex items-center rounded-[8px] border px-2 py-1.5 text-left transition-colors cursor-pointer ${
                         sel
                           ? 'border-accent/50 bg-accent-soft text-accent'
                           : 'border-line bg-control/60 text-fg-muted hover:border-line-strong hover:text-fg'
                       }`}
                     >
                       <span className="text-[12px] font-medium">{opt.label}</span>
-                      <span className="line-clamp-1 text-[10px] opacity-75">{opt.hint}</span>
                     </button>
                   );
                 })}
@@ -2074,6 +2073,41 @@ export function TimelineTracksPanel() {
             <Maximize2 className="h-3 w-3" />
             <span>适配</span>
           </button>
+
+          <span className="mx-0.5 h-3.5 w-px bg-line" />
+
+          <Tooltip
+            side="bottom"
+            toggleOnClick
+            maxWidthClass="max-w-[min(320px,calc(100vw-24px))]"
+            label={
+              <div className="space-y-1.5 px-0.5 py-0.5 text-[11px] font-normal">
+                <div className="font-semibold text-fg">剪辑台快捷键</div>
+                <div className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1">
+                  <span className="font-mono text-[10px] text-fg-muted">Space</span>
+                  <span>播放 / 暂停</span>
+                  <span className="font-mono text-[10px] text-fg-muted">J / K / L</span>
+                  <span>倒退 / 暂停 / 快进</span>
+                  <span className="font-mono text-[10px] text-fg-muted">← / →</span>
+                  <span>微调 0.1s（Shift 1s）</span>
+                  <span className="font-mono text-[10px] text-fg-muted">S</span>
+                  <span>切分镜头</span>
+                  <span className="font-mono text-[10px] text-fg-muted">M</span>
+                  <span>静音片段</span>
+                  <span className="font-mono text-[10px] text-fg-muted">Del</span>
+                  <span>删除片段</span>
+                  <span className="font-mono text-[10px] text-fg-muted">Ctrl+Z / Ctrl+Shift+Z</span>
+                  <span>撤销 / 重做</span>
+                  <span className="font-mono text-[10px] text-fg-muted">Ctrl+滚轮</span>
+                  <span>缩放时间轴</span>
+                </div>
+              </div>
+            }
+          >
+            <IconButton size="xs" aria-label="剪辑台快捷键" className="cursor-help">
+              <Keyboard className="h-3.5 w-3.5" />
+            </IconButton>
+          </Tooltip>
         </div>
       </div>
 
@@ -2344,16 +2378,13 @@ export function TimelineTracksPanel() {
             <div
               style={{ width: HEADER_W }}
               onClick={(e) => e.stopPropagation()}
-              className="sticky left-0 z-10 flex shrink-0 flex-col justify-between border-r border-white/10 bg-[#141720] px-2.5 py-2"
+              className="sticky left-0 z-10 flex shrink-0 items-center justify-between border-r border-white/10 bg-[#141720] px-2.5"
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
-                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-                  <span>A2 音效</span>
-                </div>
-                {renderMixButtons('A2')}
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+                <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                <span>A2 音效</span>
               </div>
-              <div className="text-[10px] text-white/35">4 泳道 · 支持叠放</div>
+              {renderMixButtons('A2')}
             </div>
             <div ref={a2TrackRef} className="relative flex-1">
               {[0, 1, 2, 3].map((ln) => (
@@ -2413,21 +2444,6 @@ export function TimelineTracksPanel() {
             </div>
           </div>
         </div>
-      </div>
-
-      {/* Shortcut Legend Footer */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-panel px-2.5 py-1 text-[10px] text-fg-faint">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span>Space 播放/暂停</span>
-          <span>J/K/L 倒退/暂停/快进</span>
-          <span>←/→ 微调 0.1s（Shift 1s）</span>
-          <span>S 切分镜头</span>
-          <span>M 静音片段</span>
-          <span>Del 删除</span>
-          <span>Ctrl+Z / Ctrl+Shift+Z 撤销重做</span>
-          <span>Ctrl+滚轮 缩放</span>
-        </div>
-        {!canEdit && <span className="text-warn">只读模式：本地试剪不会改动原画布</span>}
       </div>
 
       {transitionPopoverNode}

@@ -19,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { HelpTip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchFolderDetailApi } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
@@ -274,7 +275,7 @@ export function MemoryTierListEditor({
   onChange,
   placeholder = '输入记忆内容（回车快速添加）...',
   emptyTitle = '暂无记忆条目',
-  emptyHint = '手动添加，或在对话中直接对 Agent 说「记住…」',
+  emptyHint,
   compact = false,
   readOnly = false,
   maxListHeightClass,
@@ -646,7 +647,7 @@ export function MemoryTierListEditor({
       {/* Bottom Quick-Add Bar (hidden when readOnly) */}
       {readOnly ? (
         <div className="mt-2.5 rounded-[8px] border border-line bg-control px-3 py-2 text-[11px] text-fg-muted">
-          当前为只读浏览模式，仅可查看记忆设定；「个人全局」记忆仍可自由编辑。
+          只读模式（仅「个人全局」可编辑）
         </div>
       ) : (
         <div className="mt-3 flex items-center gap-1.5">
@@ -908,6 +909,10 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
               <div className="flex items-center gap-1.5">
                 <Brain className="h-4 w-4 text-accent" strokeWidth={1.75} />
                 <span className="text-[13px] font-semibold text-fg">记忆与设定</span>
+                <HelpTip
+                  label="生效优先级：当轮指令 > 本画布 > 所属项目 > 个人全局"
+                  ariaLabel="记忆生效优先级说明"
+                />
               </div>
               <button
                 type="button"
@@ -921,9 +926,6 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                 <ArrowRight className="h-3 w-3" strokeWidth={1.75} />
               </button>
             </div>
-            <p className="mt-0.5 text-[11px] text-fg-faint">
-              优先级：当轮指令 &gt; 本画布 &gt; 所属项目 &gt; 个人全局
-            </p>
 
             {/* Segmented Scope Tabs */}
             <div className="mt-3 mb-2.5 grid grid-cols-3 gap-0.5 rounded-[8px] border border-line bg-control p-0.5">
@@ -954,9 +956,6 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
             {/* Scope Content */}
             {activeScope === 'canvas' && (
               <div>
-                <div className="mb-2 text-[11px] text-fg-faint">
-                  仅在当前画布生效，适合分镜细节、镜头规格与单次设定。
-                </div>
                 <MemoryTierListEditor
                   compact
                   readOnly={effectiveCanvasReadOnly}
@@ -964,11 +963,6 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                   onChange={updateCanvasMemories}
                   placeholder="新增本画布设定（如：主角穿深蓝风衣）..."
                   emptyTitle="暂无本画布记忆"
-                  emptyHint={
-                    effectiveCanvasReadOnly
-                      ? '作者尚未在本画布添加记忆设定'
-                      : '可手动添加，或在对话中说「这集记住…」'
-                  }
                 />
               </div>
             )}
@@ -979,9 +973,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                   <>
                     <div className="mb-2 flex items-center gap-1.5 text-[11px] text-fg-muted">
                       <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
-                      <span className="truncate">
-                        项目「{activeFolderName || '未命名项目'}」内所有画布共享
-                      </span>
+                      <span className="truncate">{activeFolderName || '未命名项目'}</span>
                     </div>
                     <MemoryTierListEditor
                       compact
@@ -992,11 +984,6 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                       }
                       placeholder="新增项目共享设定（如：固定角色与品牌色）..."
                       emptyTitle="暂无项目共享记忆"
-                      emptyHint={
-                        effectiveProjectReadOnly
-                          ? '该项目暂无共享记忆设定'
-                          : '添加后该项目内所有分集与画布自动遵循'
-                      }
                     />
                   </>
                 ) : (
@@ -1005,9 +992,6 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                     <div className="mt-2 text-[12px] font-medium text-fg">
                       归入项目文件夹后可多画布共享记忆
                     </div>
-                    <p className="mt-1 max-w-[260px] text-[11px] leading-relaxed text-fg-faint">
-                      在工作空间将多个分集或系列画布归入同一项目文件夹，即可共享角色形象、视觉基调与固定约束。
-                    </p>
                   </div>
                 )}
               </div>
@@ -1015,16 +999,12 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
 
             {activeScope === 'user' && (
               <div>
-                <div className="mb-2 text-[11px] text-fg-faint">
-                  跨所有项目与画布长期生效的个人审美偏好与协作习惯。
-                </div>
                 <MemoryTierListEditor
                   compact
                   memories={userMemories}
                   onChange={updateUserMemories}
                   placeholder="新增个人全局记忆（如：产品图默认 4:5）..."
                   emptyTitle="暂无个人长期记忆"
-                  emptyHint="对 Agent 说「以后都默认…」即可长期记住"
                 />
               </div>
             )}

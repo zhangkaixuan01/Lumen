@@ -93,7 +93,6 @@ export function ShortcutsModal() {
       zIndex={LAYERS.MODAL}
       maxWidthClass="max-w-[580px]"
       title="画布键盘快捷键"
-      subtitle="掌握高频快捷键，在无限画布与右侧 Agent 面板间高效切换"
     >
       <div className="space-y-4">
         {SHORTCUT_GROUPS.map((g) => (

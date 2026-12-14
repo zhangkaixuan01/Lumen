@@ -12,6 +12,7 @@ export interface AgentModelOption {
   label: string;
   shortLabel: string;
   desc: string;
+  descTw: string;
   descEn: string;
 }
 
@@ -21,6 +22,7 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
     label: 'deepseek-flash',
     shortLabel: 'Flash',
     desc: '高速低延迟敏捷响应',
+    descTw: '高速低延遲敏捷響應',
     descEn: 'Fast low-latency response',
   },
   {
@@ -28,6 +30,7 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
     label: 'deepseek-v4-pro',
     shortLabel: 'V4 Pro',
     desc: '旗舰深度推理与复杂画布任务拆解',
+    descTw: '旗艦深度推理與複雜畫布任務拆解',
     descEn: 'Flagship reasoning & complex planning',
   },
 ];
@@ -35,9 +38,13 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
 export interface AgentThinkingOption {
   id: DeepSeekThinkingEffort;
   label: string;
+  labelTw: string;
   shortLabel: string;
+  shortLabelTw: string;
   labelEn: string;
   desc: string;
+  descTw: string;
+  descEn: string;
   bars: 0 | 1 | 2 | 3;
 }
 
@@ -45,15 +52,63 @@ export const AGENT_THINKING_OPTIONS: AgentThinkingOption[] = [
   {
     id: 'auto',
     label: '智能自适应',
+    labelTw: '智慧自適應',
     shortLabel: '自动',
+    shortLabelTw: '自動',
     labelEn: 'Auto',
     desc: '按任务复杂度自动调节推理深度（推荐默认）',
+    descTw: '按任務複雜度自動調節推理深度（推薦預設）',
+    descEn: 'Adapt reasoning depth automatically by task complexity (default)',
     bars: 2,
   },
-  { id: 'none', label: '关闭', shortLabel: '关', labelEn: 'None', desc: '关闭思考模式，直接输出', bars: 0 },
-  { id: 'low', label: '低', shortLabel: '低', labelEn: 'Low', desc: '轻量思考，快速响应', bars: 1 },
-  { id: 'high', label: '高', shortLabel: '高', labelEn: 'High', desc: '深度思考推理', bars: 2 },
-  { id: 'max', label: '最大', shortLabel: '极高', labelEn: 'Max', desc: '最高强度深度推理', bars: 3 },
+  {
+    id: 'none',
+    label: '关闭',
+    labelTw: '關閉',
+    shortLabel: '关',
+    shortLabelTw: '關',
+    labelEn: 'None',
+    desc: '关闭思考模式，直接输出',
+    descTw: '關閉思考模式，直接輸出',
+    descEn: 'Disable thinking mode for immediate output',
+    bars: 0,
+  },
+  {
+    id: 'low',
+    label: '低',
+    labelTw: '低',
+    shortLabel: '低',
+    shortLabelTw: '低',
+    labelEn: 'Low',
+    desc: '轻量思考，快速响应',
+    descTw: '輕量思考，快速響應',
+    descEn: 'Light reasoning with fast response',
+    bars: 1,
+  },
+  {
+    id: 'high',
+    label: '高',
+    labelTw: '高',
+    shortLabel: '高',
+    shortLabelTw: '高',
+    labelEn: 'High',
+    desc: '深度思考推理',
+    descTw: '深度思考推理',
+    descEn: 'Deep reasoning for multi-step tasks',
+    bars: 2,
+  },
+  {
+    id: 'max',
+    label: '最大',
+    labelTw: '最大',
+    shortLabel: '极高',
+    shortLabelTw: '極高',
+    labelEn: 'Max',
+    desc: '最高强度深度推理',
+    descTw: '最高強度深度推理',
+    descEn: 'Maximum reasoning effort for complex planning',
+    bars: 3,
+  },
 ];
 
 export const DEFAULT_AGENT_MODEL: AgentModelSpec = 'deepseek:deepseek-flash';
@@ -65,10 +120,13 @@ export type MediaQualityTier = 'auto' | 'economy' | 'quality';
 export interface MediaQualityTierOption {
   id: MediaQualityTier;
   label: string;
+  labelTw: string;
   shortLabel: string;
+  shortLabelTw: string;
   labelEn: string;
   shortLabelEn: string;
   desc: string;
+  descTw: string;
   descEn: string;
 }
 
@@ -76,28 +134,37 @@ export const MEDIA_QUALITY_TIER_OPTIONS: MediaQualityTierOption[] = [
   {
     id: 'auto',
     label: '智能分层',
+    labelTw: '智慧分層',
     shortLabel: '分层',
+    shortLabelTw: '分層',
     labelEn: 'Smart Tier',
     shortLabelEn: 'Auto',
     desc: '批量分镜与初版试动态自动用 Flash 省钱，角色卡与多参精修上旗舰',
+    descTw: '批次分鏡與初版試動態自動用 Flash 省錢，角色卡與多參精修上旗艦',
     descEn: 'Flash for storyboard drafts & previews, Flagship for anchors & HD',
   },
   {
     id: 'economy',
     label: '省钱优先',
+    labelTw: '省錢優先',
     shortLabel: '省钱',
+    shortLabelTw: '省錢',
     labelEn: 'Economy (Flash)',
     shortLabelEn: 'Flash',
     desc: '默认采用 Seedream 5.0 Flash / Seedance 2.5 Flash，极速低成本',
+    descTw: '預設採用 Seedream 5.0 Flash / Seedance 2.5 Flash，極速低成本',
     descEn: 'Default to Flash image & video models for lowest cost & fast speed',
   },
   {
     id: 'quality',
     label: '画质优先',
+    labelTw: '畫質優先',
     shortLabel: '旗舰',
+    shortLabelTw: '旗艦',
     labelEn: 'Flagship Quality',
     shortLabelEn: 'Pro',
     desc: '默认采用 Seedream 5.5 / Seedance 2.5 旗舰模型，追求最高画质上限',
+    descTw: '預設採用 Seedream 5.5 / Seedance 2.5 旗艦模型，追求最高畫質上限',
     descEn: 'Default to flagship Seedream 5.5 & Seedance 2.5 models',
   },
 ];
@@ -117,10 +184,13 @@ export type GenerationModeSpec = 'smart' | 'manual' | 'auto';
 export interface GenerationModeOption {
   id: GenerationModeSpec;
   label: string;
+  labelTw: string;
   shortLabel: string;
+  shortLabelTw: string;
   labelEn: string;
   shortLabelEn: string;
   desc: string;
+  descTw: string;
   descEn: string;
 }
 
@@ -128,28 +198,37 @@ export const GENERATION_MODE_OPTIONS: GenerationModeOption[] = [
   {
     id: 'smart',
     label: '生成前确认',
+    labelTw: '生成前確認',
     shortLabel: '确认',
+    shortLabelTw: '確認',
     labelEn: 'Confirm First',
     shortLabelEn: 'Confirm',
     desc: 'Agent 搭好节点与提示词后先弹勾选确认卡，可自由全选、单选或跳过（推荐默认）',
+    descTw: 'Agent 搭好節點與提示詞後先彈勾選確認卡，可自由全選、單選或跳過（推薦預設）',
     descEn: 'Always ask before paid media generation with per-node checkboxes & cost estimates',
   },
   {
     id: 'manual',
     label: '仅写参数（手动）',
+    labelTw: '僅寫參數（手動）',
     shortLabel: '手动',
+    shortLabelTw: '手動',
     labelEn: 'Manual Only',
     shortLabelEn: 'Manual',
     desc: 'Agent 只建节点并写好提示词与参数，完全由你在画布节点上按需点击生成',
+    descTw: 'Agent 只建節點並寫好提示詞與參數，完全由你在畫布節點上按需點擊生成',
     descEn: 'Agent prepares nodes and prompts only; click Generate manually on canvas',
   },
   {
     id: 'auto',
     label: '全自动生成',
+    labelTw: '全自動生成',
     shortLabel: '自动',
+    shortLabelTw: '自動',
     labelEn: 'Full Auto',
     shortLabelEn: 'Auto',
     desc: '跳过确认卡，自动拆解并连续发起生图、生视频、生音频任务推进到底',
+    descTw: '跳過確認卡，自動拆解並連續發起生圖、生影片、生音訊任務推進到底',
     descEn: 'Skip approval cards and automatically execute all generated media steps',
   },
 ];

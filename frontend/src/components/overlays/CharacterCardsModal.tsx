@@ -10,7 +10,6 @@ import {
   Lock,
   Pencil,
   Plus,
-  ShieldAlert,
   Sparkles,
   Star,
   Trash2,
@@ -26,6 +25,7 @@ import {
   Button,
   Chip,
   EmptyState,
+  HelpTip,
   IconButton,
   Input,
   SegmentedControl,
@@ -699,27 +699,19 @@ export function CharacterCardsModal() {
         />
 
         {/* Header */}
-        <header className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-6 pt-5 pb-4">
-          <div className="flex min-w-0 flex-1 items-start gap-3.5">
-            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line bg-control text-accent">
+        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-6 py-4">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line bg-control text-accent">
               <UserRound className="h-4 w-4" />
             </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[16px] leading-6 font-semibold text-fg">角色资产卡</h2>
-                <Badge tone="accent">@角色名 跨镜一致性锁定</Badge>
-              </div>
-              <p className="mt-1 truncate text-[12px] leading-relaxed text-fg-muted">
-                绑定角色外观特征、多角度参考图与固定音色；在节点或对话中输入 @角色名 自动注入设定与参考锚点。
-              </p>
-            </div>
+            <h2 className="truncate text-[16px] leading-6 font-semibold text-fg">角色资产卡</h2>
           </div>
 
           <IconButton
             disabled={saving}
             onClick={() => guardUnsavedChanges(() => openCharacterModal(false))}
             aria-label="关闭"
-            className="-mt-0.5 -mr-1.5"
+            className="-mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
@@ -760,12 +752,21 @@ export function CharacterCardsModal() {
 
             {/* Scope Subtitle & Add CTA */}
             <div className="mt-3 mb-2.5 flex items-center justify-between gap-2 px-0.5">
-              <div className="min-w-0 truncate text-[12px] text-fg-muted">
+              <div
+                title={
+                  scope === 'project'
+                    ? activeFolderId
+                      ? `项目「${activeFolderName || '当前项目'}」全分集共享`
+                      : '独立画布未归属项目文件夹'
+                    : `仅「${activeCanvasTitle}」生效（同名角色卡优先覆盖项目卡）`
+                }
+                className="min-w-0 truncate text-[12px] text-fg-muted"
+              >
                 {scope === 'project'
                   ? activeFolderId
-                    ? `项目「${activeFolderName || '当前项目'}」全分集共享`
-                    : '独立画布未归属项目文件夹'
-                  : `仅「${activeCanvasTitle}」生效（同名覆盖项目卡）`}
+                    ? activeFolderName || '当前项目'
+                    : '未归属项目'
+                  : activeCanvasTitle}
               </div>
 
               {scope === 'project' && !activeFolderId ? null : canEditCurrentTab ? (
@@ -1056,13 +1057,8 @@ export function CharacterCardsModal() {
                   {/* Aliases */}
                   <div className="block">
                     <label className="block">
-                      <span className="mb-1.5 flex items-center justify-between gap-2 text-[12px] font-medium text-fg">
-                        <span className="tabular-nums">
-                          别名 / 昵称（可选 · {parsedAliases.length}/12）
-                        </span>
-                        <span className="text-[11px] font-normal text-fg-faint">
-                          逗号、顿号或分号分隔，支持 @别名 触发
-                        </span>
+                      <span className="mb-1.5 block text-[12px] font-medium text-fg tabular-nums">
+                        别名 / 昵称（可选 · {parsedAliases.length}/12）
                       </span>
                       <Input
                         type="text"
@@ -1194,9 +1190,6 @@ export function CharacterCardsModal() {
                     {/* Inline Canvas Image Picker Drawer */}
                     {canEditCurrentTab && canvasPickerOpen && canvasImageNodes.length > 0 && (
                       <div className="mt-2.5 rounded-[10px] border border-line bg-panel p-2.5">
-                        <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
-                          点击画布图片节点以加入或移除参考图：
-                        </div>
                         <div className="grid max-h-32 grid-cols-5 gap-2 overflow-y-auto sm:grid-cols-6">
                           {canvasImageNodes.map((nd) => {
                             const u = nd.data.output?.url || nd.data.output?.thumbnail_url || '';
@@ -1242,8 +1235,12 @@ export function CharacterCardsModal() {
                   {/* Ark Portrait Asset ID (Optional) */}
                   <div className="rounded-[10px] border border-line bg-panel/60 p-3">
                     <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-fg">
-                        火山方舟人像 Asset ID (可选)
+                      <span className="inline-flex items-center gap-1 text-[12px] font-medium text-fg">
+                        <span>火山方舟人像 Asset ID (可选)</span>
+                        <HelpTip
+                          label="Seedance 2.5 / 2.0 不支持直接上传未授权真人照片；写实人像请填写方舟虚拟人像库或已授权人像 Asset ID（纯文生图原图与非人脸素材不受限）。"
+                          ariaLabel="火山方舟人像 Asset ID 合规说明"
+                        />
                       </span>
                       <a
                         href={ARK_AVATAR_LIBRARY_URL}
@@ -1274,12 +1271,6 @@ export function CharacterCardsModal() {
                           <code className="font-mono">asset://asset-20260401...</code>）
                         </p>
                       )}
-                    <div className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-relaxed text-fg-muted">
-                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />
-                      <span>
-                        Seedance 2.5 / 2.0 不支持直接上传未授权真人照片；写实人像请填写方舟虚拟人像库或已授权人像 Asset ID（纯文生图原图与非人脸素材不受限）。
-                      </span>
-                    </div>
                   </div>
 
                   {/* Voice Preset & Negative Prompt */}

@@ -4,7 +4,6 @@ import {
   Captions,
   Clapperboard,
   Film,
-  Music,
   Pause,
   Play,
   Plus,
@@ -14,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { type SfxCatalogItem } from '@/api/timeline';
-import { Badge, Button, IconButton, Input } from '@/components/ui';
+import { Badge, Button, HelpTip, IconButton, Input } from '@/components/ui';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import type { LumenMediaNode } from '@/types/canvas';
 import {
@@ -270,10 +269,19 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
             {isSource && <Badge tone="ok">当前</Badge>}
           </div>
           <div className="line-clamp-2 text-[11px] leading-snug text-fg-faint">
-            {isSrt ? 'SRT 时间码字幕' : '逐行台词 · 每行对应一个镜头'} · {body.slice(0, 60)}
+            {isSrt ? `SRT · ${body.slice(0, 60)}` : body.slice(0, 60)}
           </div>
         </div>
-        <IconButton size="xs" onClick={() => addAtPlayhead(payload)} title="导入为字幕条" aria-label="导入为字幕">
+        <IconButton
+          size="xs"
+          onClick={() => addAtPlayhead(payload)}
+          title={
+            isSrt
+              ? '按 SRT 时间码导入为字幕条（替换当前字幕，可撤销）'
+              : '按逐行台词导入为字幕条，每行对应一个镜头（替换当前字幕，可撤销）'
+          }
+          aria-label="导入为字幕"
+        >
           <Plus className="h-3.5 w-3.5" />
         </IconButton>
       </div>
@@ -422,6 +430,14 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
         <div className="shrink-0 border-t border-line p-2">
           {aiOpen ? (
             <div className="space-y-1.5">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-fg-muted">
+                <Wand2 className="h-3 w-3 text-accent" />
+                <span>AI 生成音效</span>
+                <HelpTip
+                  label="预填到 Agent 输入框由 Seed Audio 1.5 生成（付费）；生成后从「画布音频」拖到 A2 轨"
+                  ariaLabel="AI 生成音效流程说明"
+                />
+              </div>
               <textarea
                 value={aiDesc}
                 onChange={(e) => setAiDesc(e.target.value)}
@@ -460,9 +476,6 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
                   交给 Agent
                 </Button>
               </div>
-              <p className="text-[11px] leading-snug text-fg-faint">
-                将预填到 Agent 输入框，由 Seed Audio 1.5 生成（付费，按智能确认）；生成后从「画布音频」拖到 A2 轨。
-              </p>
             </div>
           ) : (
             <Button
@@ -476,12 +489,6 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
               AI 生成音效
             </Button>
           )}
-        </div>
-      )}
-      {tab === 'audio' && (
-        <div className="shrink-0 border-t border-line px-2.5 py-1.5 text-[11px] leading-snug text-fg-faint">
-          <Music className="mr-1 inline h-3 w-3" />
-          按节点用途自动分轨：配音→A1，音效→A2，配乐→A3
         </div>
       )}
     </aside>

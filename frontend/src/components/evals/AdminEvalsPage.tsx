@@ -87,6 +87,7 @@ import {
   Chip,
   Dialog,
   EmptyState,
+  HelpTip,
   Input,
   SegmentedControl,
   type SegmentedOption,
@@ -656,7 +657,6 @@ function LaunchEvalModal({
         if (!submitting) onClose();
       }}
       title="发起 Agent 评测"
-      subtitle="在双层隔离 Mock-Media 沙盒中批量运行黄金回归集，不写入生产画布与生产账单"
       maxWidthClass="max-w-[640px]"
       zIndex={LAYERS.MODAL}
       disableClose={submitting}
@@ -836,17 +836,18 @@ function LaunchEvalModal({
                   type="button"
                   role="checkbox"
                   aria-checked={checked}
+                  title={s.desc}
                   onClick={() => toggleSuite(s.value)}
-                  className={`flex w-full items-start justify-between gap-2 rounded-[10px] border px-3 py-2 text-left transition-colors cursor-pointer select-none ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-left transition-colors cursor-pointer select-none ${
                     checked
                       ? 'border-accent/45 bg-accent-soft/45'
                       : 'border-line bg-control/35 hover:border-line-strong'
                   }`}
                 >
-                  <div className="flex min-w-0 items-start gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span
                       aria-hidden="true"
-                      className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
                         checked
                           ? 'border-accent bg-accent text-accent-fg'
                           : 'border-line-strong bg-control'
@@ -854,12 +855,9 @@ function LaunchEvalModal({
                     >
                       {checked && <Check className="h-3 w-3 stroke-[2.5]" />}
                     </span>
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-medium text-fg">{s.label}</div>
-                      <div className="text-[11px] text-fg-faint">{s.desc}</div>
-                    </div>
+                    <span className="truncate text-[12px] font-medium text-fg">{s.label}</span>
                   </div>
-                  <Badge tone="neutral" className="mt-0.5 shrink-0">
+                  <Badge tone="neutral" className="shrink-0">
                     {cnt}
                   </Badge>
                 </button>
@@ -898,7 +896,10 @@ function LaunchEvalModal({
               <span className="flex-1 rounded-[9px] border border-accent/45 bg-accent-soft px-2.5 py-1.5 text-center text-[12px] font-medium text-accent">
                 L1 Mock-Media
               </span>
-              <Tooltip label="Phase 3 规划中：调用真实媒体生成引擎并进行端到端成片视觉评测">
+              <Tooltip
+                wrapperClassName="flex-1"
+                label="Phase 3 规划中：调用真实媒体生成引擎并进行端到端成片视觉评测"
+              >
                 <span className="flex-1 cursor-not-allowed rounded-[9px] border border-line bg-control/40 px-2.5 py-1.5 text-center text-[11.5px] text-fg-faint opacity-60">
                   L2 Live-Media (Phase 3)
                 </span>
@@ -910,11 +911,9 @@ function LaunchEvalModal({
         {/* Judge Switch & Models & Cap */}
         <div className="rounded-[12px] border border-line bg-control/35 p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-[12.5px] font-medium text-fg">启用 L2 LLM-as-a-Judge 裁判</div>
-              <div className="text-[11px] text-fg-faint">
-                关闭后仅跑 L1 确定性代码断言（极速低成本）
-              </div>
+            <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
+              <span>启用 L2 LLM-as-a-Judge 裁判</span>
+              <HelpTip label="关闭后仅运行 L1 确定性代码断言" />
             </div>
             <Switch checked={enableJudge} onChange={setEnableJudge} ariaLabel="启用 LLM 裁判" />
           </div>
@@ -1237,9 +1236,7 @@ function EvalCaseEditorModal({
             : '新建评测用例'
       }
       subtitle={
-        readOnly
-          ? 'Git YAML 基线用例为只读真相源，如需调整请使用「复制为自定义」或直接修改仓库 YAML'
-          : '保存前服务端会执行与 Git YAML 相同的严格 Pydantic Schema 校验'
+        readOnly ? 'Git 基线只读，如需修改请使用「复制为自定义」' : undefined
       }
       maxWidthClass="max-w-[780px]"
       zIndex={LAYERS.MODAL}
@@ -2442,9 +2439,6 @@ export function AdminEvalsPage() {
                       </button>
                     ) : null}
                   </div>
-                  <p className="text-[11.5px] text-fg-faint">
-                    提示词/技能卡/工具目录版本治理、沙盒自动化回归评测与线上审计闭环
-                  </p>
                 </div>
               </div>
             </div>
@@ -2514,9 +2508,9 @@ export function AdminEvalsPage() {
               {/* Left: Version Timeline */}
               <aside className="flex flex-col rounded-[16px] border border-line bg-panel shadow-lm-sm">
                 <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3.5">
-                  <div>
+                  <div className="flex items-center gap-2">
                     <h2 className="text-[13.5px] font-semibold text-fg">Spec 版本时间轴</h2>
-                    <p className="text-[11px] text-fg-faint">共 {versions.length} 个不可变快照</p>
+                    <Badge tone="neutral">{versions.length}</Badge>
                   </div>
                   <Button
                     variant="secondary"
@@ -2528,23 +2522,6 @@ export function AdminEvalsPage() {
                     手动扫描快照
                   </Button>
                 </div>
-
-                {!versionsLoading && !liveVersionRecorded && (
-                  <div
-                    role="status"
-                    className="mx-3 mt-3 flex items-start gap-2 rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 text-[11.5px] text-warn"
-                  >
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <div className="min-w-0 leading-relaxed">
-                      <div>当前运行代码尚未快照，点击「手动扫描快照」</div>
-                      {liveSpecHash && (
-                        <div className="mt-0.5 font-mono text-[10.5px] opacity-85">
-                          spec_hash: {liveSpecHash.slice(0, 12)}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
 
                 <div className="max-h-[760px] divide-y divide-line/70 overflow-y-auto p-2">
                   {versionsLoading && versions.length === 0 ? (
@@ -2717,7 +2694,7 @@ export function AdminEvalsPage() {
                           <div className="space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-[12px] font-medium text-fg-muted">
-                                Markdown 变更说明（支持 GFM 表格与列表）
+                                变更说明
                               </span>
                               <SegmentedControl<'edit' | 'preview'>
                                 size="sm"
@@ -2765,13 +2742,11 @@ export function AdminEvalsPage() {
                     {/* Online Real Audit KPI Strip + Latest Offline Eval Link */}
                     <section className="rounded-[16px] border border-line bg-panel p-5 shadow-lm-sm">
                       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                        <div>
+                        <div className="flex items-center gap-1.5">
                           <h3 className="text-[13.5px] font-semibold text-fg">
                             线上真实审计 KPI（按版本聚合）
                           </h3>
-                          <p className="text-[11.5px] text-fg-faint">
-                            统计生产环境打标该 AgentSpecVersion 的真实用户调用表现（不含沙盒评测流量）
-                          </p>
+                          <HelpTip label="仅统计线上真实用户调用，不含沙盒评测流量" />
                         </div>
 
                         {selectedVersion.latest_eval_run && (

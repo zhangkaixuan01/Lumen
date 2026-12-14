@@ -227,12 +227,7 @@ function DailyTrendPanel({
   return (
     <section className="flex flex-col rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold text-fg">每日消耗与调用趋势</h2>
-          <p className="mt-0.5 text-[11.5px] text-fg-faint">
-            {metric === 'cost' ? '按模型类别堆叠统计每日费用 (CNY)' : '按模型类别堆叠统计每日调用次数'}
-          </p>
-        </div>
+        <h2 className="text-[14px] font-semibold text-fg">每日消耗与调用趋势</h2>
 
         <SegmentedControl<TrendMetric>
           size="sm"
@@ -502,10 +497,7 @@ function TopRankingsPanel({
   return (
     <section className="flex flex-col rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold text-fg">消耗排行 Top 5</h2>
-          <p className="mt-0.5 text-[11.5px] text-fg-faint">点击任意条目快速筛选下方明细</p>
-        </div>
+        <h2 className="text-[14px] font-semibold text-fg">消耗排行 Top 5</h2>
 
         <SegmentedControl<RankingTab>
           size="sm"
@@ -1070,7 +1062,12 @@ export function AuditPage() {
       { value: 'personal', label: '个人', icon: <User className="h-3.5 w-3.5" /> },
     ];
     if (ownedTeams.length > 0) {
-      opts.push({ value: 'team', label: '团队', icon: <Users className="h-3.5 w-3.5" /> });
+      opts.push({
+        value: 'team',
+        label: '团队',
+        icon: <Users className="h-3.5 w-3.5" />,
+        title: '仅统计归属该团队空间的画布调用',
+      });
     }
     if (isAdmin) {
       opts.push({ value: 'global', label: '全站', icon: <Globe className="h-3.5 w-3.5" /> });
@@ -1164,18 +1161,9 @@ export function AuditPage() {
                 <span className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] border border-line bg-panel text-accent shadow-lm-sm">
                   <BarChart3 className="h-4 w-4" />
                 </span>
-                <div>
-                  <h1 className="text-[18px] leading-tight font-semibold tracking-[-0.015em] text-fg">
-                    用量与审计
-                  </h1>
-                  <p className="text-[11.5px] text-fg-faint">
-                    {scope === 'team'
-                      ? '仅统计归属该团队空间的画布调用（个人空间记录不计入，且成员客户端 IP 已隐藏）'
-                      : scope === 'global'
-                        ? '全站模型调用追踪、Token 缓存分析、客户端 IP 排查与第三方账单对账'
-                        : '全链路模型调用追踪、Token 缓存分析与第三方账单对账'}
-                  </p>
-                </div>
+                <h1 className="text-[18px] leading-tight font-semibold tracking-[-0.015em] text-fg">
+                  用量与审计
+                </h1>
               </div>
 
               {scopeOptions.length > 1 && (
@@ -1189,6 +1177,7 @@ export function AuditPage() {
               {scope === 'team' && ownedTeams.length > 1 && (
                 <select
                   aria-label="选择团队"
+                  title="仅统计归属该团队空间的画布调用"
                   value={selectedTeamId}
                   onChange={(e) => handleTeamChange(e.target.value)}
                   className={SELECT_CLS}
@@ -1202,9 +1191,11 @@ export function AuditPage() {
               )}
 
               {scope === 'team' && ownedTeams.length === 1 && (
-                <Badge tone="accent" className="h-7 px-2.5 text-[12px]">
-                  {ownedTeams[0].name}
-                </Badge>
+                <span title="仅统计归属该团队空间的画布调用" className="inline-flex">
+                  <Badge tone="accent" className="h-7 px-2.5 text-[12px]">
+                    {ownedTeams[0].name}
+                  </Badge>
+                </span>
               )}
             </div>
 
@@ -1538,12 +1529,12 @@ export function AuditPage() {
                           <span className="text-[12px] font-normal text-fg-muted">条</span>
                         </span>
                       </div>
-                      <div className="mt-2 text-[11.5px] text-fg-faint tabular-nums">
+                      <div className="mt-2 min-h-[17px] text-[11.5px] text-fg-faint tabular-nums">
                         {(kpi?.total_billing_tokens ?? 0) > 0
                           ? `媒体计费 Token ${formatCompactNumber(kpi?.total_billing_tokens)}`
                           : (kpi?.audio_duration_sec ?? 0) > 0
                             ? `音频累计时长 ${formatDurationSec(kpi?.audio_duration_sec)}`
-                            : '统计成功产出的图片、视频与音频'}
+                            : '\u00A0'}
                       </div>
                     </>
                   )}

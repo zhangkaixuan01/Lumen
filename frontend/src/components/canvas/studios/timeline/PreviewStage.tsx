@@ -324,7 +324,7 @@ export function PreviewStage({ videoARef, videoBRef, flashOverlayRef, loop, setL
               <video src={proxyUrl} controls autoPlay playsInline className="h-full w-full object-contain" />
               <div className="absolute top-2 left-2 flex items-center gap-1.5 rounded-[6px] bg-black/70 px-2 py-1 text-[11px] text-white">
                 <Sparkles className="h-3 w-3 text-accent" />
-                精确预览 480P · 与成片渲染效果一致
+                精确预览 · 480P
               </div>
               <button
                 type="button"

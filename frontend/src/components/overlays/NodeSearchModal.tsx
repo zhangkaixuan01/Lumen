@@ -313,18 +313,6 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
             })
           )}
         </div>
-
-        {/* Keyboard Hint Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-line bg-panel/60 px-6 py-3 text-[11px] text-fg-faint">
-          <span className="inline-flex items-center gap-1.5">
-            <Kbd>↑↓</Kbd>
-            <span>选择节点</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <Kbd>Enter</Kbd>
-            <span>定位并高亮</span>
-          </span>
-        </div>
       </div>
     </div>,
     document.body,

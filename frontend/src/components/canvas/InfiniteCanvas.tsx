@@ -2610,7 +2610,7 @@ function CanvasInner() {
           className="lumen-anim-popover pointer-events-auto absolute top-14 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-[8px] border border-accent/35 bg-elevated/95 px-3 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md"
         >
           <MessageCircle className="h-3.5 w-3.5 text-accent" />
-          <span>评论模式：点击节点或画布任意位置添加审片评论（上限 200 字，Shift+Enter 换行）</span>
+          <span>评论模式：点击节点或空白处添加评论</span>
           <IconButton
             size="xs"
             aria-label="退出评论模式"
@@ -2932,13 +2932,13 @@ function CanvasInner() {
             data-canvas-popover="true"
             style={{
               zIndex: LAYERS.CONTEXT_PORTAL,
-              left: clampFixedLeftToStage(wireDropMenu.screenX, 244),
+              left: clampFixedLeftToStage(wireDropMenu.screenX, 216),
               top: clampFixedTopToStage(
                 wireDropMenu.screenY,
-                56 + wireDropMenu.candidates.length * 48,
+                44 + wireDropMenu.candidates.length * 34,
               ),
             }}
-            className="lumen-anim-popover-tl fixed w-[244px] rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tl fixed w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[12px] text-fg shadow-lm-lg"
           >
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] font-medium text-fg-faint select-none">
               <span className="flex min-w-0 items-center gap-1.5 truncate">
@@ -2964,6 +2964,7 @@ function CanvasInner() {
                   <button
                     key={`${cand.modality}_${cand.edgeSlot ?? idx}`}
                     type="button"
+                    title={cand.desc}
                     onClick={() => {
                       const menu = wireDropMenu;
                       setWireDropMenu(null);
@@ -2996,18 +2997,11 @@ function CanvasInner() {
                         });
                       }
                     }}
-                    className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-hover cursor-pointer"
+                    className="flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
                   >
-                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
-                      <CandIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-[12px] font-medium leading-snug text-fg">
-                        {cand.label}
-                      </span>
-                      <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
-                        {cand.desc}
-                      </span>
+                    <CandIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
+                      {cand.label}
                     </span>
                   </button>
                 );
@@ -3234,24 +3228,24 @@ function CanvasInner() {
                   ? `点击画布图片节点为「${refPickSession.targetTitle}」选择${refPickSession.slotLabel}`
                   : `点击画布节点为「${refPickSession.targetTitle}」接入参考素材`}
               </span>
-              <Badge tone="neutral">
-                {refPickSession.slotLabel
-                  ? '单选 · 仅可选有图节点'
-                  : `可选：${refPickSession.allowedModalities
-                      .map((m) =>
-                        m === 'text'
-                          ? '文本'
-                          : m === 'image'
-                            ? '图片'
-                            : m === 'video'
-                              ? '视频'
-                              : '音频',
-                      )
-                      .join(' / ')}`}
-              </Badge>
-              <span className="font-medium text-accent tabular-nums">
-                已选 {refPickSession.selectedSourceIds.length} 项
-              </span>
+              {(Boolean(refPickSession.slotLabel) ||
+                new Set(refPickSession.allowedModalities).size < 4) && (
+                <Badge tone="neutral">
+                  {refPickSession.slotLabel
+                    ? '单选 · 仅可选有图节点'
+                    : `可选：${refPickSession.allowedModalities
+                        .map((m) =>
+                          m === 'text'
+                            ? '文本'
+                            : m === 'image'
+                              ? '图片'
+                              : m === 'video'
+                                ? '视频'
+                                : '音频',
+                        )
+                        .join(' / ')}`}
+                </Badge>
+              )}
             </div>
             <span className="h-4 w-px bg-line" />
             <div className="flex items-center gap-1.5">

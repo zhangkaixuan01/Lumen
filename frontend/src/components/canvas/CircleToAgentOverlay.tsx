@@ -1939,7 +1939,7 @@ export function CircleToAgentOverlay({
 
           {/* Row 2: Helper Hint / Mark Count + Prompt Input + Voice ASR + Warm-Amber Send to Agent */}
           <div className="flex items-center gap-2 border-t border-line pt-2">
-            {marks.length > 0 ? (
+            {marks.length > 0 && (
               <button
                 type="button"
                 onMouseEnter={() => {
@@ -1957,10 +1957,6 @@ export function CircleToAgentOverlay({
               >
                 <Badge tone="accent">已标 {marks.length} 处</Badge>
               </button>
-            ) : (
-              <span className="hidden shrink-0 text-[12px] text-fg-faint md:inline select-none">
-                框选画面局部、绘制指向箭头，或点击节点添加修改说明
-              </span>
             )}
 
             <input

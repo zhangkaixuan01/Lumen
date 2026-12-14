@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, CheckCircle2, Loader2, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { Badge, Tooltip } from '@/components/ui';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type {
   AgentClientAction,
@@ -282,14 +283,9 @@ export function CreativeSpecsCard({
   if (isLocked && !isConfirmed) {
     return (
       <div className="rounded-[12px] border border-line bg-panel px-3.5 py-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg-muted">
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-            <span>规格已由后续对话指定</span>
-          </div>
-          <span className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-faint">
-            已通过对话继续
-          </span>
+        <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg-muted">
+          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+          <span>规格已由后续对话指定</span>
         </div>
       </div>
     );
@@ -339,7 +335,9 @@ export function CreativeSpecsCard({
           </span>
         </div>
 
-        {!readOnly && (
+        {readOnly ? (
+          <Badge tone="warn">只读</Badge>
+        ) : (
           <button
             type="button"
             disabled={isRunBusy || submitting}
@@ -361,6 +359,14 @@ export function CreativeSpecsCard({
         {questions.map((q) => {
           const isMulti = Boolean(q.multi_select ?? q.multiSelect);
           const curSelected = selectedByQ[q.id] ?? [];
+          const selectedDescriptions = q.options
+            .filter((opt) => curSelected.includes(opt.label) && Boolean(opt.description?.trim()))
+            .map((opt) =>
+              isMulti && curSelected.length > 1
+                ? `${stripRecommendedSuffix(opt.label)}：${opt.description!.trim()}`
+                : opt.description!.trim(),
+            );
+          const activeDescText = selectedDescriptions.join(' · ');
 
           return (
             <div
@@ -382,34 +388,32 @@ export function CreativeSpecsCard({
               <div className="flex flex-wrap gap-1.5">
                 {q.options.map((opt) => {
                   const active = curSelected.includes(opt.label);
+                  const desc = opt.description?.trim();
                   return (
-                    <button
-                      key={opt.label}
-                      type="button"
-                      disabled={readOnly}
-                      title={readOnly ? '只读模式下不可选择规格' : opt.description}
-                      onClick={() => toggleOption(q, opt.label)}
-                      className={`group/sopt inline-flex items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
-                        active
-                          ? 'border-accent bg-accent-soft font-medium text-fg ring-1 ring-accent-ring'
-                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                      }`}
-                    >
-                      {active && <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2} />}
-                      <span className="leading-snug">{opt.label}</span>
-                      {opt.description && (
-                        <span
-                          className={`text-[11px] leading-snug ${
-                            active ? 'text-fg-muted' : 'text-fg-faint'
-                          }`}
-                        >
-                          · {opt.description}
-                        </span>
-                      )}
-                    </button>
+                    <Tooltip key={opt.label} label={desc} disabled={!desc}>
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        onClick={() => toggleOption(q, opt.label)}
+                        className={`group/sopt inline-flex items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                          active
+                            ? 'border-accent bg-accent-soft font-medium text-fg ring-1 ring-accent-ring'
+                            : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                        }`}
+                      >
+                        {active && <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2} />}
+                        <span className="leading-snug">{opt.label}</span>
+                      </button>
+                    </Tooltip>
                   );
                 })}
               </div>
+
+              {activeDescText && (
+                <p className="mt-1.5 text-[11px] leading-snug text-fg-faint">
+                  {activeDescText}
+                </p>
+              )}
             </div>
           );
         })}

@@ -19,7 +19,6 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Sliders,
   XCircle,
 } from 'lucide-react';
@@ -35,7 +34,7 @@ import {
   fetchEvalSettingsApi,
   updateEvalSettingsApi,
 } from '@/api/adminEvals';
-import { Badge, Button, Input } from '@/components/ui';
+import { Badge, Button, HelpTip, Input } from '@/components/ui';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
@@ -44,40 +43,36 @@ const PANEL_CLS = 'rounded-[16px] border border-line bg-panel p-5 shadow-lm-sm s
 interface SecretFieldMeta {
   key: EvalSecretKey;
   title: string;
-  subtitle: string;
   placeholder: string;
+  reserved?: boolean;
 }
 
 const EVAL_SECRET_META: readonly SecretFieldMeta[] = [
   {
     key: 'eval_deepseek_api_key',
     title: 'DeepSeek 评测 Key',
-    subtitle: '用于 deepseek:* 候选模型与默认裁判（不与个人 BYOK 混用）',
     placeholder: '粘贴评测专用 DeepSeek API Key (sk-...)',
   },
   {
     key: 'eval_volcengine_ark_api_key',
     title: '火山方舟 Ark 评测 Key',
-    subtitle: '用于 volcengine:* 候选模型、跨模型裁判与视觉理解',
     placeholder: '粘贴评测专用火山方舟 API Key',
   },
   {
     key: 'eval_openai_api_key',
     title: 'OpenAI / 兼容网关评测 Key',
-    subtitle: '用于 openai:* 跨模型裁判（如 GPT-4.1 / Claude / Gemini 代理）',
     placeholder: '粘贴 OpenAI 或兼容网关 API Key (sk-...)',
   },
   {
     key: 'eval_dashscope_api_key',
     title: '阿里云百炼 DashScope 评测 Key',
-    subtitle: '用于 dashscope:* 通义 / HappyWan 评测模型',
     placeholder: '粘贴阿里云百炼 API Key (sk-...)',
   },
   {
     key: 'eval_volcengine_speech_api_key',
     title: '火山语音评测 Key',
-    subtitle: '用于音频合成与 Phase 3 Live-Media 评测预留',
     placeholder: '粘贴火山语音服务 API Key',
+    reserved: true,
   },
 ];
 
@@ -108,12 +103,10 @@ function SourceBadge({
 function FieldLabelRow({
   label,
   meta,
-  hint,
   children,
 }: {
   label: ReactNode;
   meta?: ReactNode;
-  hint?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -123,7 +116,6 @@ function FieldLabelRow({
         {meta && <span className="text-[11px] text-fg-faint">{meta}</span>}
       </div>
       {children}
-      {hint && <div className="mt-1.5 text-[11.5px] leading-relaxed text-fg-faint">{hint}</div>}
     </div>
   );
 }
@@ -448,23 +440,19 @@ export function EvalSettingsSection({
     <div className="space-y-4">
       {/* Top Hero Banner + Quick Action */}
       <div className={`${PANEL_CLS} flex flex-wrap items-center justify-between gap-4`}>
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] border border-line bg-control text-accent">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] border border-line bg-control text-accent">
             <FlaskConical className="h-4 w-4" />
           </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-[14px] font-semibold text-fg">评测专用密钥与护栏（仅超管）</h3>
-              <Badge tone={data.agent_ready ? 'ok' : 'warn'}>
-                候选模型{data.agent_ready ? '已就绪' : '未就绪'}
-              </Badge>
-              <Badge tone={data.judge_ready ? 'ok' : 'neutral'}>
-                裁判模型{data.judge_ready ? '已就绪' : '未就绪'}
-              </Badge>
-            </div>
-            <p className="mt-1 text-[12px] leading-relaxed text-fg-faint">
-              优先级为 <span className="font-medium text-fg-muted">管理后台加密存储 &gt; .env 专用 EVAL_* &gt; 未配置</span>，与个人 BYOK 密钥完全物理隔离。
-            </p>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h3 className="text-[14px] font-semibold text-fg">评测专用密钥与护栏（仅超管）</h3>
+            <HelpTip label="优先级：管理后台加密存储 > .env 专用 EVAL_* > 未配置（与个人 BYOK 密钥物理隔离）" />
+            <Badge tone={data.agent_ready ? 'ok' : 'warn'}>
+              候选模型{data.agent_ready ? '已就绪' : '未就绪'}
+            </Badge>
+            <Badge tone={data.judge_ready ? 'ok' : 'neutral'}>
+              裁判模型{data.judge_ready ? '已就绪' : '未就绪'}
+            </Badge>
           </div>
         </div>
 
@@ -564,7 +552,6 @@ export function EvalSettingsSection({
         <div className="mb-4 flex items-center gap-2">
           <KeyRound className="h-4 w-4 text-fg-muted" />
           <h4 className="text-[13.5px] font-semibold text-fg">评测专用 API 密钥</h4>
-          <span className="text-[11.5px] text-fg-faint">Fernet 加密落库，不向浏览器回显明文</span>
         </div>
 
         <div className="space-y-4">
@@ -583,16 +570,14 @@ export function EvalSettingsSection({
                 className="rounded-[12px] border border-line bg-control/35 p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-medium text-fg">{meta.title}</span>
-                      <SourceBadge
-                        source={st?.source}
-                        pendingClear={isCleared}
-                        decryptionError={hasDecErr}
-                      />
-                    </div>
-                    <div className="mt-0.5 text-[11.5px] text-fg-faint">{meta.subtitle}</div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-fg">{meta.title}</span>
+                    {meta.reserved && <Badge tone="neutral">预留</Badge>}
+                    <SourceBadge
+                      source={st?.source}
+                      pendingClear={isCleared}
+                      decryptionError={hasDecErr}
+                    />
                   </div>
 
                   {isCleared ? (
@@ -675,15 +660,9 @@ export function EvalSettingsSection({
 
       {/* 2. Custom Endpoints */}
       <div className={PANEL_CLS}>
-        <div className="mb-4 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Globe className="h-4 w-4 text-fg-muted" />
-            <h4 className="text-[13.5px] font-semibold text-fg">自定义模型端点</h4>
-          </div>
-          <span className="inline-flex items-center gap-1 text-[11px] text-fg-faint">
-            <ShieldCheck className="h-3 w-3 text-ok" />
-            <span>启用反 SSRF 域名解析校验</span>
-          </span>
+        <div className="mb-4 flex items-center gap-2">
+          <Globe className="h-4 w-4 text-fg-muted" />
+          <h4 className="text-[13.5px] font-semibold text-fg">自定义模型端点</h4>
         </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -693,13 +672,11 @@ export function EvalSettingsSection({
                 key: 'eval_openai_base_url' as EvalEndpointKey,
                 label: 'OpenAI 兼容 Base URL',
                 placeholder: 'https://api.openai.com/v1',
-                hint: '留空默认 https://api.openai.com/v1；生产环境强制 https 且拦截内网/元数据 IP。',
               },
               {
                 key: 'eval_dashscope_endpoint' as EvalEndpointKey,
                 label: '阿里云百炼专属端点 / 业务空间 ID',
                 placeholder: '如 llm-xxxx 或 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com',
-                hint: '与百炼评测 Key 配套使用，支持业务空间 ID 或完整 https 域名。',
               },
             ] as const
           ).map((item) => {
@@ -739,7 +716,6 @@ export function EvalSettingsSection({
                     </button>
                   ) : undefined
                 }
-                hint={item.hint}
               >
                 <Input
                   value={endpointDrafts[item.key]}
@@ -771,13 +747,11 @@ export function EvalSettingsSection({
         </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <FieldLabelRow
-            label="默认候选模型 (default_candidate_model)"
-            hint="格式为 <provider>:<model_id>，如 deepseek:deepseek-flash 或 openai:gpt-4.1"
-          >
+          <FieldLabelRow label="默认候选模型">
             <Input
               value={defaultsDraft.default_candidate_model}
               spellCheck={false}
+              placeholder="provider:model_id，如 deepseek:deepseek-flash"
               className="font-mono text-[12px]"
               onChange={(e) =>
                 setDefaultsDraft((prev) => ({ ...prev, default_candidate_model: e.target.value }))
@@ -786,12 +760,17 @@ export function EvalSettingsSection({
           </FieldLabelRow>
 
           <FieldLabelRow
-            label="默认裁判模型 (default_judge_model)"
-            hint="建议配置与候选模型不同系列的强模型以减少同源偏见，如 openai:gpt-4.1-mini"
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>默认裁判模型</span>
+                <HelpTip label="建议配置与候选模型不同系列的模型以减少同源偏见" />
+              </span>
+            }
           >
             <Input
               value={defaultsDraft.default_judge_model}
               spellCheck={false}
+              placeholder="provider:model_id，如 openai:gpt-4.1-mini"
               className="font-mono text-[12px]"
               onChange={(e) =>
                 setDefaultsDraft((prev) => ({ ...prev, default_judge_model: e.target.value }))
@@ -801,11 +780,12 @@ export function EvalSettingsSection({
         </div>
 
         <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5">
-          <FieldLabelRow label="默认并发度" hint="1 ~ 16">
+          <FieldLabelRow label="默认并发度">
             <Input
               type="number"
               min={1}
               max={16}
+              placeholder="1 ~ 16"
               value={defaultsDraft.default_concurrency}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {
@@ -815,12 +795,13 @@ export function EvalSettingsSection({
             />
           </FieldLabelRow>
 
-          <FieldLabelRow label="单次费用上限 (¥)" hint="触发 budget_stopped">
+          <FieldLabelRow label="单次费用上限 (¥)">
             <Input
               type="number"
               min={0.1}
               max={10000}
               step={0.5}
+              placeholder="0.1 ~ 10000"
               value={defaultsDraft.max_cost_cny_per_run}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {
@@ -830,12 +811,13 @@ export function EvalSettingsSection({
             />
           </FieldLabelRow>
 
-          <FieldLabelRow label="Token 上限" hint="二级安全熔断">
+          <FieldLabelRow label="Token 上限">
             <Input
               type="number"
               min={1000}
               max={100000000}
               step={100000}
+              placeholder="1000 ~ 100000000"
               value={defaultsDraft.max_total_tokens_per_run}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {
@@ -848,11 +830,12 @@ export function EvalSettingsSection({
             />
           </FieldLabelRow>
 
-          <FieldLabelRow label="Trial 超时 (秒)" hint="10 ~ 1800">
+          <FieldLabelRow label="Trial 超时 (秒)">
             <Input
               type="number"
               min={10}
               max={1800}
+              placeholder="10 ~ 1800"
               value={defaultsDraft.trial_timeout_sec}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {
@@ -862,11 +845,12 @@ export function EvalSettingsSection({
             />
           </FieldLabelRow>
 
-          <FieldLabelRow label="裁判超时 (秒)" hint="5 ~ 600">
+          <FieldLabelRow label="裁判超时 (秒)">
             <Input
               type="number"
               min={5}
               max={600}
+              placeholder="5 ~ 600"
               value={defaultsDraft.judge_timeout_sec}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {

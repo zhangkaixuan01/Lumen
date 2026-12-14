@@ -3149,20 +3149,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           );
                         })}
                       </div>
-                      {isRatioLockedByMode && (
-                        <p className="mt-1 text-[10px] leading-snug text-fg-faint">
-                          Seedance 2.5 首尾帧 / 视频编辑 / 视频延长模式自动对齐输入画幅（adaptive）
-                        </p>
-                      )}
                     </div>
 
                     <div>
-                      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
-                        <span>清晰度</span>
-                        {!modelCaps.supportsDraft && modelCaps.resolutions.length === 2 && (
-                          <span className="text-[10px] text-fg-faint">Flash 仅支持 480p / 720p</span>
-                        )}
-                      </div>
+                      <div className="mb-1.5 text-[11px] font-medium text-fg-muted">清晰度</div>
                       <SegmentedControl
                         size="sm"
                         fullWidth
@@ -3258,20 +3248,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           }`}
                         />
                       </div>
-                      {isDurationLockedByMode && (
-                        <p className="mt-1 text-[10px] leading-snug text-fg-faint">
-                          Seedance 2.5 视频编辑模式自动对齐原视频时长（adaptive）
-                        </p>
-                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
-                      <div className="min-w-0">
-                        <div className="text-[12px] font-medium text-fg">同步生成音频</div>
-                        <div className="text-[11px] text-fg-faint">
-                          自动匹配画面的环境音效与对白
-                        </div>
-                      </div>
+                      <span className="text-[12px] font-medium text-fg">同步生成音频</span>
                       <Switch
                         size="sm"
                         checked={audioOn}
@@ -3329,20 +3309,21 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                       : opt,
                                   )}
                                 />
-                                {isDraft480p ? (
-                                  <p className="mt-1 text-[10px] leading-snug text-fg-faint">
-                                    480p 样片固定输出 MP4
-                                  </p>
-                                ) : outputFormat === 'mov' ? (
+                                {!isDraft480p && outputFormat === 'mov' && (
                                   <p className="mt-1 text-[10px] leading-snug text-warn">
                                     MOV 面向专业剪辑软件，浏览器可能无法直接预览，建议下载后查看。
                                   </p>
-                                ) : null}
+                                )}
                               </div>
                             )}
 
                             {modelCaps.supportsWebSearch && (
                               <div
+                                title={
+                                  canUseWebSearch
+                                    ? '纯文生视频时可检索真实世界地标/新品/天气'
+                                    : '仅纯文生视频（无图/视/音参考）时可用'
+                                }
                                 className={`flex items-center justify-between gap-2.5 ${
                                   !canUseWebSearch ? 'opacity-55' : ''
                                 }`}
@@ -3350,13 +3331,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1 text-[11px] font-medium text-fg">
                                     <Globe className="h-3 w-3 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                                    <span>联网参考 (web_search)</span>
+                                    <span>联网参考</span>
                                   </div>
-                                  <div className="text-[10px] leading-snug text-fg-faint">
-                                    {canUseWebSearch
-                                      ? '纯文生视频时可检索真实世界地标/新品/天气'
-                                      : '仅纯文生视频（无图/视/音参考）时可用'}
-                                  </div>
+                                  {!canUseWebSearch && (
+                                    <div className="text-[10px] leading-snug text-fg-faint">
+                                      仅纯文生视频可用
+                                    </div>
+                                  )}
                                 </div>
                                 <Switch
                                   size="sm"

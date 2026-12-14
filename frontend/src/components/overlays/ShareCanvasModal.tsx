@@ -107,13 +107,11 @@ export function ShareCanvasModal() {
           : `${originPrefix}#canvas/${activeCanvasId}`;
 
   const scopeHint =
-    effectiveScope === 'share_ro'
-      ? '收到链接的人可以只读浏览整张画布、点击「解读创作思路」，或一键克隆副本到自己的空间继续创作。'
-      : effectiveScope === 'node'
-        ? selectedNode
-          ? `生成直接定位到当前已选节点「${selectedNode.data.title || '未命名节点'}」的协作链接。`
-          : '请先在画布中选中一个节点，未选中时默认定位至当前对话视图。'
-        : '分享当前对话线程深链，协作者打开后将直接进入该会话上下文。';
+    effectiveScope === 'node'
+      ? selectedNode
+        ? `生成直接定位到当前已选节点「${selectedNode.data.title || '未命名节点'}」的协作链接。`
+        : '请先在画布中选中一个节点，未选中时默认定位至当前对话视图。'
+      : null;
 
   const handleCopy = async () => {
     if (!activeCanvasId) return;
@@ -255,7 +253,9 @@ export function ShareCanvasModal() {
             <p className="text-[12px] text-warn">仅画布创建者可开启公开外部分享链接</p>
           )}
 
-          <p className="text-[12px] leading-relaxed text-fg-muted">{scopeHint}</p>
+          {scopeHint && (
+            <p className="text-[12px] leading-relaxed text-fg-muted">{scopeHint}</p>
+          )}
 
           {/* Monospace URL Copy Box */}
           <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
@@ -285,15 +285,10 @@ export function ShareCanvasModal() {
                   <Users className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">
-                  <div className="text-[13px] font-semibold text-fg">
+                  <div className="truncate text-[13px] font-semibold text-fg">
                     {activeSpaceType === 'personal'
                       ? '移动到团队空间协作'
                       : '当前位于团队共享空间'}
-                  </div>
-                  <div className="mt-0.5 truncate text-[12px] text-fg-muted">
-                    {activeSpaceType === 'personal'
-                      ? '让团队成员同时打开、编辑并跟随彼此视角'
-                      : '移回个人后，其他团队成员将无法继续访问'}
                   </div>
                 </div>
               </div>
