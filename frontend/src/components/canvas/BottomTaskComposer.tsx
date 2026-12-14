@@ -25,6 +25,7 @@ import {
   PanelRightOpen,
   Paperclip,
   PenTool,
+  Plus,
   RotateCcw,
   Sparkles,
   Square,
@@ -49,6 +50,7 @@ import {
   FloatingDeleteConfirmationCards,
   FloatingWaitingApprovalCard,
   formatConfirmResolvedToast,
+  isStaleConfirmationError,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
 import {
@@ -56,6 +58,7 @@ import {
   undoSavedMemory,
 } from '@/components/chat/CanvasMemoryPopover';
 import { getModalityIcon } from '@/components/chat/chatHelpers';
+import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import {
   FloatingAgentReplyCard,
   FloatingRunProgressPill,
@@ -642,8 +645,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
 
   const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
+  const confirmingRequestIds = useRuntimeStore((s) => s.confirmingRequestIds);
+  const setConfirmingRequest = useRuntimeStore((s) => s.setConfirmingRequest);
+  const setPendingConfirmationError = useRuntimeStore((s) => s.setPendingConfirmationError);
   const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
-  const removePendingConfirmation = useRuntimeStore((s) => s.removePendingConfirmation);
   const taskBoard = useRuntimeStore((s) => s.taskBoard);
   const activeRunId = useRuntimeStore((s) => s.activeRunId);
   const activeRunStatus = useRuntimeStore((s) => s.activeRunStatus);
@@ -687,6 +692,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [slashDismissedForDraft, setSlashDismissedForDraft] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [plusPopoverOpen, setPlusPopoverOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [thinkingPopoverOpen, setThinkingPopoverOpen] = useState(false);
   const [mediaTierPopoverOpen, setMediaTierPopoverOpen] = useState(false);
@@ -696,13 +702,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [dismissedLiveKeys, setDismissedLiveKeys] = useState<Record<string, boolean>>({});
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
-  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const confirmingRequestId = Object.keys(confirmingRequestIds)[0] ?? null;
   const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
   const [stoppingRun, setStoppingRun] = useState(false);
   const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const mediaTierMenuRef = useRef<HTMLDivElement | null>(null);
@@ -713,6 +720,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
     setDismissedLiveKeys({});
+    setPlusPopoverOpen(false);
     setModelPopoverOpen(false);
     setThinkingPopoverOpen(false);
     setMediaTierPopoverOpen(false);
@@ -772,9 +780,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
   useEscapeLayer(
     Boolean(
-      modelPopoverOpen || thinkingPopoverOpen || mediaTierPopoverOpen || genModePopoverOpen,
+      plusPopoverOpen ||
+        modelPopoverOpen ||
+        thinkingPopoverOpen ||
+        mediaTierPopoverOpen ||
+        genModePopoverOpen,
     ),
     () => {
+      setPlusPopoverOpen(false);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
@@ -813,18 +826,21 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const hasOutsideClickWatcher = Boolean(
     expanded ||
       atMatch ||
+      plusPopoverOpen ||
       modelPopoverOpen ||
       thinkingPopoverOpen ||
       mediaTierPopoverOpen ||
       genModePopoverOpen,
   );
   const outsideStateRef = useRef({
+    plusPopoverOpen,
     modelPopoverOpen,
     thinkingPopoverOpen,
     mediaTierPopoverOpen,
     dictating,
   });
   outsideStateRef.current = {
+    plusPopoverOpen,
     modelPopoverOpen,
     thinkingPopoverOpen,
     mediaTierPopoverOpen,
@@ -837,6 +853,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       const target = e.target as Node | null;
       if (!target) return;
       const st = outsideStateRef.current;
+      if (st.plusPopoverOpen && plusMenuRef.current && !plusMenuRef.current.contains(target)) {
+        setPlusPopoverOpen(false);
+      }
       if (st.modelPopoverOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelPopoverOpen(false);
       }
@@ -997,6 +1016,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (!canEditActiveCanvas) {
       stopDictation({ discardPending: true });
       setExpanded(false);
+      setPlusPopoverOpen(false);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
@@ -1140,7 +1160,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   }, [liveDismissKey, hasActualLiveRun]);
 
   const pendingDeleteConfirms = useMemo(
-    () => pendingConfirmations.filter((c) => c.status === 'pending'),
+    () =>
+      pendingConfirmations.filter(
+        (c) => c.status === 'pending' || c.status === 'executing',
+      ),
     [pendingConfirmations],
   );
 
@@ -1170,6 +1193,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
     if (activeStream && activeStream.steps.length > 0) {
       const runningStep = [...activeStream.steps].reverse().find((s) => s.status === 'running');
+      if (runningStep?.tool === 'mcp_call') {
+        return runningStep.summary || '正在调用外部连接器...';
+      }
       const latestStep = runningStep ?? activeStream.steps[activeStream.steps.length - 1];
       if (latestStep?.summary) {
         return latestStep.summary;
@@ -1364,6 +1390,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           }
         },
         onCloseComposerIfTool: () => {
+          setPlusPopoverOpen(false);
           setModelPopoverOpen(false);
           setThinkingPopoverOpen(false);
           setMediaTierPopoverOpen(false);
@@ -1383,6 +1410,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         return;
       }
       setAtMatch(null);
+      setPlusPopoverOpen(false);
       setModelPopoverOpen(false);
       setThinkingPopoverOpen(false);
       setMediaTierPopoverOpen(false);
@@ -2096,36 +2124,45 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       return;
     }
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!originCanvasId || !runId || confirmingRequestId) return;
-    const conf = useRuntimeStore
-      .getState()
-      .pendingConfirmations.find((c) => c.requestId === requestId);
-    setConfirmingRequestId(requestId);
+    const rtSnap = useRuntimeStore.getState();
+    const conf = rtSnap.pendingConfirmations.find((c) => c.requestId === requestId);
+    if (
+      !originCanvasId ||
+      !runId ||
+      Object.keys(rtSnap.confirmingRequestIds).length > 0 ||
+      conf?.status === 'executing'
+    ) {
+      return;
+    }
+    setConfirmingRequest(requestId, true);
+    if (conf?.lastError) {
+      setPendingConfirmationError(requestId, undefined);
+    }
     try {
       const res = await confirmAgentActionApi(originCanvasId, runId, requestId, approve);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      resolvePendingConfirmation(requestId, res.approved);
+      const resolvedKind = res.kind ?? conf?.kind;
+      resolvePendingConfirmation(requestId, res.approved, {
+        cancelled: Boolean(res.cancelled),
+        resultPreview: res.result_preview,
+        mediaUrls: res.media_urls,
+      });
       const summary = parseChangesetSummary(res.changeset_summary);
-      if (summary && summary.total > 0) {
+      if (summary && summary.total > 0 && resolvedKind !== 'mcp_tool_call') {
         useRuntimeStore.getState().patchRunChangesetSummary(runId, summary);
       }
       const deletedCount =
         res.deleted_count ?? res.deleted_ids?.length ?? res.deleted_node_ids?.length ?? 0;
       showToast(
-        formatConfirmResolvedToast(res.kind ?? conf?.kind, deletedCount, res.approved),
+        formatConfirmResolvedToast(resolvedKind, deletedCount, res.approved),
         res.approved ? 'success' : 'info',
       );
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const status = (err as { status?: number } | null)?.status;
       const errMsg = err instanceof Error ? err.message : '处理确认失败';
-      const isStaleConfirm =
-        status !== 403 &&
-        (status === 400 ||
-          status === 404 ||
-          /已处理|已过期|不存在|已撤销|not found|expired|already/i.test(errMsg));
-      if (isStaleConfirm) {
-        removePendingConfirmation(requestId);
+      if (isStaleConfirmationError(status, errMsg)) {
+        resolvePendingConfirmation(requestId, false, { cancelled: true });
         void fetchCanvasRuntimeSnapshot(originCanvasId)
           .then((snap) => {
             if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
@@ -2135,10 +2172,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
             }
           })
           .catch(() => {});
+      } else if (conf?.kind === 'mcp_tool_call' && !/正在执行中/.test(errMsg)) {
+        setPendingConfirmationError(requestId, errMsg);
       }
       showToast(errMsg, 'warning');
     } finally {
-      setConfirmingRequestId(null);
+      setConfirmingRequest(requestId, false);
     }
   };
 
@@ -2292,6 +2331,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           <FloatingDeleteConfirmationCards
             confirmations={pendingDeleteConfirms}
             confirmingRequestId={confirmingRequestId}
+            confirmingRequestIds={confirmingRequestIds}
             readOnly={!canEditActiveCanvas}
             folderCanEdit={activeFolderCanEdit}
             onInspectLibrary={(tab) => {
@@ -2803,6 +2843,51 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-t border-line pt-2 whitespace-nowrap"
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    {/* '+' Attachment & MCP Connectors Menu */}
+                    <div ref={plusMenuRef} className="relative">
+                      {plusPopoverOpen && (
+                        <div
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlusPopoverOpen(false);
+                              fileUploadInputRef.current?.click();
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                          >
+                            <Paperclip className="h-4 w-4 shrink-0 text-fg-muted" />
+                            <span>上传参考素材</span>
+                          </button>
+                          <div className="my-1 border-t border-line" />
+                          <McpPlusMenuSection onCloseMenu={() => setPlusPopoverOpen(false)} />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={plusPopoverOpen}
+                        aria-label="上传素材或管理外部连接器"
+                        onClick={() => {
+                          setPlusPopoverOpen((v) => !v);
+                          setModelPopoverOpen(false);
+                          setThinkingPopoverOpen(false);
+                          setMediaTierPopoverOpen(false);
+                          setGenModePopoverOpen(false);
+                        }}
+                        title="上传素材或管理外部连接器"
+                        className={`flex h-7 w-7 items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                          plusPopoverOpen
+                            ? 'border-line-strong bg-panel text-fg'
+                            : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                        }`}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
                     {/* Model Selector */}
                     <div ref={modelMenuRef} className="relative">
                       {modelPopoverOpen && (
@@ -2846,6 +2931,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         title={`Agent 底座模型：${activeModelOpt.label}（${activeModelOpt.desc}）`}
                         onClick={() => {
                           setModelPopoverOpen((v) => !v);
+                          setPlusPopoverOpen(false);
                           setThinkingPopoverOpen(false);
                           setMediaTierPopoverOpen(false);
                           setGenModePopoverOpen(false);
@@ -2903,6 +2989,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         aria-expanded={thinkingPopoverOpen}
                         onClick={() => {
                           setThinkingPopoverOpen((v) => !v);
+                          setPlusPopoverOpen(false);
                           setModelPopoverOpen(false);
                           setMediaTierPopoverOpen(false);
                           setGenModePopoverOpen(false);
@@ -2965,6 +3052,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         aria-expanded={mediaTierPopoverOpen}
                         onClick={() => {
                           setMediaTierPopoverOpen((v) => !v);
+                          setPlusPopoverOpen(false);
                           setModelPopoverOpen(false);
                           setThinkingPopoverOpen(false);
                           setGenModePopoverOpen(false);
@@ -2994,6 +3082,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       variant="floating"
                       onToggle={() => {
                         setGenModePopoverOpen((v) => !v);
+                        setPlusPopoverOpen(false);
                         setMediaTierPopoverOpen(false);
                         setModelPopoverOpen(false);
                         setThinkingPopoverOpen(false);

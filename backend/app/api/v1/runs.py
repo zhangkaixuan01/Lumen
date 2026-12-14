@@ -620,6 +620,11 @@ async def start_reception_run(
             if str(cid or "").strip()
         )
     )[:50]
+    clean_mcp_ids: list[str] | None = (
+        [str(x).strip() for x in payload.mcp_connector_ids if str(x or "").strip()][:10]
+        if payload.mcp_connector_ids is not None
+        else None
+    )
     effective_selected_node_ids = list(
         dict.fromkeys(
             str(sid).strip()
@@ -753,6 +758,7 @@ async def start_reception_run(
             "model": payload.model,
             "thinking_effort": payload.thinking_effort,
             "web_search": payload.web_search,
+            **({"mcp_connector_ids": clean_mcp_ids} if clean_mcp_ids is not None else {}),
             "generation_mode": payload.generation_mode,
             "media_tier": payload.media_tier,
             "point_anchor": payload.point_anchor,
@@ -807,6 +813,9 @@ async def start_reception_run(
                 rcfg["thinking_effort"] = payload.thinking_effort
             if payload.web_search is not None:
                 rcfg["web_search"] = bool(payload.web_search)
+            if clean_mcp_ids is not None:
+                rcfg["mcp_connector_ids"] = list(clean_mcp_ids)
+                st.pop("mcp_connector_ids", None)
             if payload.generation_mode:
                 rcfg["generation_mode"] = normalize_generation_mode(payload.generation_mode)
             if payload.media_tier:
@@ -965,6 +974,11 @@ async def start_reception_run(
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
                 "comment_ids": clean_comment_ids,
+                **(
+                    {"mcp_connector_ids": list(clean_mcp_ids)}
+                    if clean_mcp_ids is not None
+                    else {}
+                ),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1050,6 +1064,11 @@ async def start_reception_run(
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
                 "comment_ids": clean_comment_ids,
+                **(
+                    {"mcp_connector_ids": list(clean_mcp_ids)}
+                    if clean_mcp_ids is not None
+                    else {}
+                ),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1113,6 +1132,11 @@ async def start_reception_run(
                     bool(payload.web_search)
                     if payload.web_search is not None
                     else bool(user_prefs.get("agent_web_search", False))
+                ),
+                **(
+                    {"mcp_connector_ids": list(clean_mcp_ids)}
+                    if clean_mcp_ids is not None
+                    else {}
                 ),
                 "generation_mode": normalize_generation_mode(
                     next(

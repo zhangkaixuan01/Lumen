@@ -85,8 +85,9 @@ def test_model_registry_defaults_match_volcengine_docs() -> None:
     assert "web_search" in agent_no_ws._function_toolset.tools
     assert "web_search" in agent_with_ws._function_toolset.tools
     assert "web_fetch" in agent_with_ws._function_toolset.tools
-    assert len(agent_no_ws._function_toolset.tools) == 12
-    assert len(agent_with_ws._function_toolset.tools) == 12
+    assert "mcp_call" in agent_no_ws._function_toolset.tools
+    assert len(agent_no_ws._function_toolset.tools) == 13
+    assert len(agent_with_ws._function_toolset.tools) == 13
     assert agent_no_ws._system_prompts == agent_with_ws._system_prompts
     assert (
         calculate_deepseek_cost_cny(

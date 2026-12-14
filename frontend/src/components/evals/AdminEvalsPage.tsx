@@ -146,6 +146,7 @@ const AGENT_TOOLS_LIST = [
   'ui_action',
   'web_search',
   'web_fetch',
+  'mcp_call',
 ] as const;
 
 const SKILL_NAMES_LIST = [

@@ -15,6 +15,7 @@ from app.agents.context import (
     project_thread_context_tokens,
     resolve_compact_spec,
 )
+from app.agents.ops.changeset import is_mcp_confirm_executing_stale
 from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
@@ -35,10 +36,22 @@ def _is_confirm_visible_to_user(
     explicit_req_uid = str(cfm.get("requester_user_id") or "").strip() or None
     if explicit_req_uid is not None:
         return explicit_req_uid == current_user_id
-    if kind in ("delete_assets", "delete_templates"):
+    if kind in ("delete_assets", "delete_templates", "mcp_tool_call"):
         fallback_req_uid = str(run_requester_user_id or "").strip() or None
         return bool(fallback_req_uid and fallback_req_uid == current_user_id)
     return True
+
+
+def _project_snapshot_confirm_item(
+    c: dict[str, Any],
+    *,
+    run_id: str,
+    thread_id: str | None,
+) -> dict[str, Any]:
+    """Read-only projection resetting stale (`>= 45s`) `executing` cards to `pending` on snapshot."""
+    if c.get("status") == "executing" and is_mcp_confirm_executing_stale(c):
+        return {**c, "status": "pending", "run_id": run_id, "thread_id": thread_id}
+    return {**c, "run_id": run_id, "thread_id": thread_id}
 
 
 @dataclass(slots=True)
@@ -377,10 +390,10 @@ async def build_canvas_runtime_snapshot(
         p_ids = [ti["id"] for ti in scoped_items]
         ar_req_uid = ar.requester_user_id
         ar_cfms = [
-            {**c, "run_id": ar.id, "thread_id": ar.thread_id}
+            _project_snapshot_confirm_item(c, run_id=ar.id, thread_id=ar.thread_id)
             for c in list(ar_state.get("pending_confirmations") or [])
             if isinstance(c, dict)
-            and c.get("status") == "pending"
+            and c.get("status") in ("pending", "executing")
             and _is_confirm_visible_to_user(
                 c,
                 run_requester_user_id=ar_req_uid,
@@ -422,11 +435,11 @@ async def build_canvas_runtime_snapshot(
             run_entry["tasks"] = scoped_items
         active_runs_payload.append(run_entry)
 
-    # Collect unresolved (`status == "pending"`) confirmations across ALL recent runs
+    # Collect unresolved (`status in ("pending", "executing")`) confirmations across ALL recent runs
     all_pending_confirmations: list[dict[str, Any]] = []
     seen_cfm_ids: set[str] = set()
     for r in recent_run_rows:
-        if r.reverted:
+        if r.reverted or r.status == "cancelled":
             continue
         r_req_uid = r.requester_user_id
         for c in r.pending_confirmations:
@@ -434,7 +447,7 @@ async def build_canvas_runtime_snapshot(
                 continue
             req_id = str(c.get("request_id") or "")
             if (
-                c.get("status") == "pending"
+                c.get("status") in ("pending", "executing")
                 and req_id
                 and req_id not in seen_cfm_ids
                 and _is_confirm_visible_to_user(
@@ -444,7 +457,9 @@ async def build_canvas_runtime_snapshot(
                 )
             ):
                 seen_cfm_ids.add(req_id)
-                all_pending_confirmations.append({**c, "run_id": r.id, "thread_id": r.thread_id})
+                all_pending_confirmations.append(
+                    _project_snapshot_confirm_item(c, run_id=r.id, thread_id=r.thread_id)
+                )
 
     compact_spec = resolve_compact_spec(None)
     sys_tokens, tools_tokens = get_zone1_token_estimates()

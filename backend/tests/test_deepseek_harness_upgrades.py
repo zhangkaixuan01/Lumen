@@ -244,8 +244,8 @@ async def test_tier_a_compaction_spec_meter_cache_reuse_and_pruning(
             assert validated.tools_tokens == tool_tok
             assert "赛博朋克短片分镜设计" in validated.summary_preview
 
-            # Summarizer reused exact 12-tool Zone 1 schema + multi-turn history + final user instruction
-            assert captured_compaction_info["tool_count"] == 12
+            # Summarizer reused exact 13-tool Zone 1 schema + multi-turn history + final user instruction
+            assert captured_compaction_info["tool_count"] == 13
             assert captured_compaction_info["msg_count"] >= 6
             assert "<compacted-summary>" in captured_compaction_info["last_prompt"]
 

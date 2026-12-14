@@ -779,7 +779,15 @@ def calculate_actual_cost_cny(
     if status != "success" and not has_explicit_vendor_usage:
         return ActualCostBreakdown(cost_cny=0.0, cost_basis="zero", pricing_detail={"reason": status})
 
-    # 2. Web Search / Fetch
+    # 2. Web Search / Fetch & External BYOK MCP Connectors
+    if cat == "mcp_tool":
+        return ActualCostBreakdown(
+            cost_cny=0.0,
+            cost_basis="zero",
+            pricing_detail={"meter": "external_mcp_byok"},
+            media_count=safe_media_count,
+        )
+
     if cat == "web_search":
         vendor_ws_cnt = _safe_int(u.get("search_calls") or u.get("count"), 0)
         if status != "success" and vendor_ws_cnt <= 0:

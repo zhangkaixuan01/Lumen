@@ -584,6 +584,9 @@ eval_storage_override: ContextVar[Any | None] = ContextVar(
 eval_search_stub: ContextVar[Any | None] = ContextVar(
     "lumen_eval_search_stub", default=None
 )
+eval_mcp_stub: ContextVar[Any | None] = ContextVar(
+    "lumen_eval_mcp_stub", default=None
+)
 eval_suppress_bg_precompact: ContextVar[bool] = ContextVar(
     "lumen_eval_suppress_bg_precompact", default=False
 )

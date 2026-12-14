@@ -69,6 +69,12 @@ export const CATEGORY_META: Record<string, CategoryMeta> = {
     colorVar: 'var(--lm-warn)',
     bucket: 'other',
   },
+  mcp_tool: {
+    label: '外部连接器',
+    shortLabel: 'MCP',
+    colorVar: 'var(--lm-info)',
+    bucket: 'other',
+  },
 };
 
 export const TREND_BUCKETS = [
@@ -126,6 +132,7 @@ export function getProviderLabel(provider: string): string {
   if (p === 'volcengine') return '火山引擎';
   if (p === 'dashscope' || p === 'bailian') return '阿里云百炼';
   if (p === 'openai') return 'OpenAI';
+  if (p === 'mcp') return '外部 MCP';
   return provider || '—';
 }
 
@@ -375,6 +382,24 @@ export function buildUsageSummaryPills(item: AuditLogItem): string[] {
   if (cat === 'web_search') {
     const count = Math.max(0, Number(item.media_count ?? 0));
     pills.push(`${count} 次检索`);
+    return pills;
+  }
+
+  if (cat === 'mcp_tool') {
+    const rawTransport = String(params.transport || '')
+      .trim()
+      .toLowerCase();
+    if (rawTransport === 'sse') {
+      pills.push('SSE');
+    } else if (rawTransport === 'streamable_http') {
+      pills.push('Streamable HTTP');
+    } else if (rawTransport === 'auto') {
+      pills.push('Auto');
+    }
+    const mediaCount = Math.max(0, Number(item.media_count ?? 0));
+    if (mediaCount > 0) {
+      pills.push(`转存 ${mediaCount} 项媒体`);
+    }
     return pills;
   }
 
@@ -653,6 +678,11 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
     if (detail.media_count > 0) {
       rows.push({ label: '产出数量', value: `${formatInt(detail.media_count)}` });
     }
+  } else if (meter === 'external_mcp_byok') {
+    rows.push({
+      label: '计费说明',
+      value: '个人外部连接器 (BYOK，平台不计费)',
+    });
   } else if (meter === 'unknown') {
     rows.push({
       label: '结算方式',

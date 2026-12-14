@@ -89,7 +89,7 @@ def build_unified_canvas_agent(
     max_output_tokens: int | None = None,
     disable_tools: bool = False,
 ) -> Agent[AgentDeps, str]:
-    """Build the unified Canvas Agent with 12 invariant tools (preserving DeepSeek KV prefix cache).
+    """Build the unified Canvas Agent with 13 invariant tools (preserving DeepSeek KV prefix cache).
 
     `max_output_tokens` caps every model request of this turn (used for off-topic chit-chat routing);
     it never touches Zone-1 instructions or tool schemas, so the KV prefix cache stays intact.

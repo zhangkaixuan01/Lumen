@@ -101,6 +101,7 @@ const CATEGORY_FILTER_OPTIONS = [
   { value: 'audio', label: '音频生成' },
   { value: 'asr', label: '语音识别' },
   { value: 'web_search', label: '联网搜索' },
+  { value: 'mcp_tool', label: '外部连接器' },
 ];
 
 const STATUS_FILTER_OPTIONS = [

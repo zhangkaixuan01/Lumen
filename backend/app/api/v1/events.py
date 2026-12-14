@@ -284,7 +284,11 @@ async def subscribe_canvas_events(
                     and ev_data.get("recipient_user_id") != user_id
                 ):
                     continue
-            if ptype in ("agent.confirm.request", "agent.confirm.resolved"):
+            if ptype in (
+                "agent.confirm.request",
+                "agent.confirm.resolved",
+                "agent.confirm.updated",
+            ):
                 ev_data = payload.get("data") or {}
                 if isinstance(ev_data, dict):
                     explicit_req_uid = (
@@ -294,7 +298,7 @@ async def subscribe_canvas_events(
                     if explicit_req_uid is not None and explicit_req_uid != user_id:
                         continue
                     if (
-                        ev_kind in ("delete_assets", "delete_templates")
+                        ev_kind in ("delete_assets", "delete_templates", "mcp_tool_call")
                         and explicit_req_uid != user_id
                     ):
                         continue

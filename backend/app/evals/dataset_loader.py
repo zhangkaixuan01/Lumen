@@ -59,6 +59,7 @@ VALID_AGENT_TOOL_NAMES: frozenset[str] = frozenset(
         "ui_action",
         "web_search",
         "web_fetch",
+        "mcp_call",
     }
 )
 
@@ -70,6 +71,7 @@ VALID_CONFIRMATION_KINDS: frozenset[str] = frozenset(
         "delete_assets",
         "delete_character_cards",
         "delete_templates",
+        "mcp_tool_call",
     }
 )
 
@@ -117,6 +119,7 @@ class RunConfigModel(BaseModel):
     agent_model: str | None = None
     thinking_effort: Literal["none", "low", "medium", "high", "max"] | None = None
     web_search_enabled: bool = False
+    mcp_connector_ids: list[str] | None = None
     media_quality_tier: Literal["auto", "economy", "quality"] = "auto"
     learn_from_generations: bool = True
     configured_engines: list[str] | None = None
@@ -171,6 +174,8 @@ class InitialCanvasModel(BaseModel):
     selected: list[str] = Field(default_factory=list)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     spatial_annotations: list[dict[str, Any]] = Field(default_factory=list)
+    mcp_connectors: list[dict[str, Any]] = Field(default_factory=list)
+    mock_mcp_responses: dict[str, Any] = Field(default_factory=dict)
 
 
 class GenerateCheckModel(BaseModel):
@@ -380,6 +385,7 @@ class EvalTurnModel(BaseModel):
     attachments: list[dict[str, Any]] | None = None
     spatial_annotations: list[dict[str, Any]] | None = None
     referenced_nodes: list[str] | None = None
+    mcp_connector_ids: list[str] | None = None
     start_new_run: bool = False
     turn_code_checks: CodeChecksModel | None = None
 
@@ -394,6 +400,9 @@ class LifecycleHooksModel(BaseModel):
     steer_after_ms: int | None = Field(default=None, ge=0, le=30000)
     mock_media_outputs: dict[str, Any] = Field(default_factory=dict)
     mock_web_search: list[dict[str, Any]] = Field(default_factory=list)
+    mock_mcp_responses: dict[str, Any] = Field(default_factory=dict)
+    confirm_delete: bool | Literal["approve", "reject"] | None = None
+    confirm_mcp: bool | Literal["approve", "reject"] | None = None
 
 
 class JudgeCriterionModel(BaseModel):

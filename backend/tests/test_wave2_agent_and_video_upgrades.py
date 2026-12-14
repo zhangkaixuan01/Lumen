@@ -169,7 +169,7 @@ async def test_agent_canvas_ops_upsert_character_card_and_export_rough_cut(
         system_prompt=CANVAS_AGENT_SYSTEM_PROMPT,
     )
     register_canvas_agent_tools(probe_agent)
-    assert len(probe_agent._function_toolset.tools) == 12
+    assert len(probe_agent._function_toolset.tools) == 13
     assert "compare_candidates" in CANVAS_AGENT_SYSTEM_PROMPT
     assert "export_rough_cut" in CANVAS_AGENT_SYSTEM_PROMPT
     assert "upsert_character_card" in SKILL_CARDS["storyboard"]

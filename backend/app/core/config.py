@@ -113,6 +113,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
 
+    # --- Remote HTTP MCP Connectors (personal BYOK; HTTPS mandatory in staging/production) ---
+    mcp_allow_insecure_http_in_dev: bool = False
+
     # --- Agent Evals & Spec Governance (dedicated eval credentials — isolated from user BYOK) ---
     eval_deepseek_api_key: str = ""
     eval_volcengine_ark_api_key: str = ""

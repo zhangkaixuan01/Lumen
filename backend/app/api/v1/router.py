@@ -14,6 +14,7 @@ from app.api.v1 import (
     folders,
     health,
     library,
+    mcp_connectors,
     nodes,
     notifications,
     permissions,
@@ -29,6 +30,7 @@ api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(health.router)
 api_router.include_router(auth.router)
 api_router.include_router(settings.router)
+api_router.include_router(mcp_connectors.router)
 api_router.include_router(teams.router)
 api_router.include_router(permissions.router)
 api_router.include_router(notifications.router)

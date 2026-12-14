@@ -219,7 +219,7 @@ export function SegmentedControl<T extends string>({
             onClick={() => {
               if (!isDisabled) onChange(opt.value);
             }}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 ${itemH} ${
+            className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 ${itemH} ${
               fullWidth ? 'flex-1' : ''
             } ${
               isDisabled

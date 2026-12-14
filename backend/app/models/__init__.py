@@ -19,6 +19,7 @@ from app.models.evals import (
 )
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
+from app.models.mcp_connector import UserMcpConnector
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
@@ -47,6 +48,7 @@ __all__ = [
     "Thread",
     "UsageAuditLog",
     "User",
+    "UserMcpConnector",
     "UserNotification",
     "WorkflowTemplate",
 ]

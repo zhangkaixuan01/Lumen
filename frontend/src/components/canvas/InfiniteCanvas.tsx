@@ -988,7 +988,9 @@ function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number
         r.status === 'planning' ||
         r.status === 'waiting_generation',
     );
-  const hasPendingDeletes = rt.pendingConfirmations.some((c) => c.status === 'pending');
+  const hasPendingDeletes = rt.pendingConfirmations.some(
+    (c) => c.status === 'pending' || c.status === 'executing',
+  );
   const hasTallFloatingCard =
     Boolean(rt.floatingAgentCard) ||
     (hasWaitingApproval && !rt.waitingApprovalMinimized) ||

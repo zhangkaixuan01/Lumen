@@ -33,6 +33,7 @@ from app.agents.ops.ops_catalog import (
 )
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT, MAX_NODE_AUTO_RETRIES
 from app.agents.skills import SKILL_CARDS, SKILL_INDEX_LINES
+from app.agents.tools.mcp_tools import ZONE4_MCP_DIRECTORY_HEADER
 from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.evals.sandbox_context import set_cached_spec_version_id
@@ -83,6 +84,7 @@ def _extract_prompt_surface() -> tuple[dict[str, Any], str]:
     surface = {
         "system_prompt": CANVAS_AGENT_SYSTEM_PROMPT,
         "max_node_auto_retries": int(MAX_NODE_AUTO_RETRIES),
+        "zone4_mcp_directory_header": ZONE4_MCP_DIRECTORY_HEADER,
     }
     return surface, _sha256_json(surface)
 

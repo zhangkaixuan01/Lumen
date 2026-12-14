@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
@@ -347,7 +348,11 @@ async def drain_queued_steers(
     return queued_steers_now
 
 
-def _build_folded_action_log(changeset: list[dict[str, Any]], steps: list[dict[str, Any]]) -> str:
+def _build_folded_action_log(
+    changeset: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    pending_confirmations: list[dict[str, Any]] | None = None,
+) -> str:
     summary = summarize_changeset(changeset)
     parts: list[str] = []
     for k, label in (
@@ -361,13 +366,55 @@ def _build_folded_action_log(changeset: list[dict[str, Any]], steps: list[dict[s
     ):
         if summary[k] > 0:
             parts.append(f"{label} {summary[k]}")
+
+    resolved_mcp_entries: list[str] = []
+    resolved_mcp_titles: set[str] = set()
+    has_unresolved_mcp = False
+    for c in list(pending_confirmations or []):
+        if not isinstance(c, dict) or c.get("kind") != "mcp_tool_call":
+            continue
+        st = str(c.get("status") or "").strip().lower()
+        c_name = str(c.get("connector_name") or c.get("connector_slug") or "MCP").strip()
+        t_name = str(c.get("tool_name") or "").strip()
+        t_desc = f"{c_name} · {t_name}" if t_name else c_name
+        if st in ("pending", "executing"):
+            has_unresolved_mcp = True
+        elif st == "approved":
+            resolved_mcp_titles.add(t_desc)
+            clean_prev = re.sub(r"[\r\n\t]+", " ", str(c.get("result_preview") or "")).strip()
+            media_urls = [str(u) for u in list(c.get("media_urls") or []) if str(u or "").strip()]
+            prev_clause = f" (外部返回不可信摘要: {clean_prev})" if clean_prev else ""
+            media_sfx = f"（已转存媒体: {', '.join(media_urls)}）" if media_urls else ""
+            resolved_mcp_entries.append(
+                f"用户已确认执行外部连接器「{t_desc}」{prev_clause}{media_sfx}"
+            )
+        elif st == "rejected":
+            resolved_mcp_titles.add(t_desc)
+            resolved_mcp_entries.append(f"用户已取消外部连接器写入「{t_desc}」")
+        elif st == "cancelled":
+            resolved_mcp_titles.add(t_desc)
+
+    base_log = ""
     if parts:
-        return "已执行：" + " · ".join(parts)
-    if steps:
-        return "已执行：" + "、".join(
-            dict.fromkeys(str(s.get("summary") or "") for s in steps[-4:] if s.get("summary"))
-        )
-    return ""
+        base_log = "已执行：" + " · ".join(parts)
+    elif steps:
+        filtered_summaries: list[str] = []
+        for s in steps:
+            s_sum = str(s.get("summary") or "").strip()
+            if not s_sum:
+                continue
+            if pending_confirmations is not None and s_sum.startswith("等待确认外部写入："):
+                wait_target = s_sum.removeprefix("等待确认外部写入：").strip()
+                if not has_unresolved_mcp or wait_target in resolved_mcp_titles:
+                    continue
+            filtered_summaries.append(s_sum)
+        if filtered_summaries:
+            base_log = "已执行：" + "、".join(dict.fromkeys(filtered_summaries[-4:]))
+
+    if resolved_mcp_entries:
+        mcp_tail = "；".join(dict.fromkeys(resolved_mcp_entries))
+        return f"{base_log}；{mcp_tail}" if base_log else mcp_tail
+    return base_log
 
 
 async def _recompute_task_costs_ssot(db: AsyncSession, run_id: str) -> tuple[float, float]:
@@ -634,7 +681,7 @@ async def _persist_run_state(
             seen_cfm_ids: set[str] = set()
             for c in deps.pending_confirmations:
                 cid = str(c.get("request_id") or "")
-                if cid and cid in db_cfms and db_cfms[cid].get("status") != "pending":
+                if cid and cid in db_cfms:
                     merged_cfms.append(db_cfms[cid])
                 else:
                     merged_cfms.append(c)
@@ -768,6 +815,14 @@ async def _persist_run_state(
                 getattr(deps, "recent_op_signatures", []) or []
             )[-24:]
             state["step_counter"] = deps.step_counter
+            state["mcp_tool_calls_count"] = int(getattr(deps, "mcp_tool_calls_count", 0) or 0)
+            cur_cfg_mcp = (state.get("run_config") or {}).get("mcp_connector_ids")
+            if "mcp_connector_ids" in state or deps.mcp_connector_ids != cur_cfg_mcp:
+                state["mcp_connector_ids"] = (
+                    list(deps.mcp_connector_ids)
+                    if isinstance(deps.mcp_connector_ids, list)
+                    else None
+                )
             state["repeat_tool_key"] = deps.repeat_tool_key
             state["repeat_tool_count"] = deps.repeat_tool_count
             state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]

@@ -415,6 +415,7 @@ export interface SearchSourceItem {
 
 export interface AgentStepItem {
   step: number;
+  tool?: string;
   summary: string;
   nodeIds: string[];
   status: 'running' | 'done' | 'error';
@@ -424,7 +425,8 @@ export type AgentConfirmKind =
   | 'delete_nodes'
   | 'delete_assets'
   | 'delete_character_cards'
-  | 'delete_templates';
+  | 'delete_templates'
+  | 'mcp_tool_call';
 
 export interface AgentConfirmDisplayItem {
   id: string;
@@ -451,8 +453,16 @@ export interface AgentConfirmItem {
   deleteScope?: string;
   titles: string[];
   items?: AgentConfirmDisplayItem[];
+  connectorId?: string;
+  connectorSlug?: string;
+  connectorName?: string;
+  toolName?: string;
+  argumentsPreview?: string;
+  lastError?: string;
+  resultPreview?: string;
+  mediaUrls?: string[];
   message: string;
-  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  status: 'pending' | 'executing' | 'approved' | 'rejected' | 'cancelled';
 }
 
 export interface AgentCostBreakdown {

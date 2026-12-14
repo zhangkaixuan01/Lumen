@@ -7,10 +7,11 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import String, cast, func, select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
+from app.agents.ops.changeset import is_mcp_confirm_executing_stale
 from app.core.config import get_settings
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
@@ -158,6 +159,40 @@ async def _is_eval_job_queued_fail_closed(eval_run_id: str) -> bool:
 
 def _as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _cancel_unresolved_confirmations_in_state(
+    state: dict[str, Any],
+    *,
+    now: datetime,
+    fallback_requester_user_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Transition `pending` and stale `>=45s` `executing` confirmations to `cancelled`."""
+    raw_list = list(state.get("pending_confirmations") or [])
+    cancelled: list[dict[str, Any]] = []
+    for cfm in raw_list:
+        if not isinstance(cfm, dict):
+            continue
+        st_val = str(cfm.get("status") or "").strip().lower()
+        if st_val == "pending" or (
+            st_val == "executing" and is_mcp_confirm_executing_stale(cfm, now=now)
+        ):
+            cfm["status"] = "cancelled"
+            cfm.pop("executing_started_at", None)
+            cancelled.append(
+                {
+                    "request_id": str(cfm.get("request_id") or ""),
+                    "kind": str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes",
+                    "requester_user_id": (
+                        str(cfm.get("requester_user_id") or "").strip()
+                        or fallback_requester_user_id
+                    ),
+                    "titles": list(cfm.get("titles") or []),
+                }
+            )
+    if cancelled:
+        state["pending_confirmations"] = raw_list
+    return cancelled
 
 
 async def recover_orphaned_work() -> dict[str, int]:
@@ -846,6 +881,15 @@ async def recover_orphaned_work() -> dict[str, int]:
                         cancelled_node_ids=exp_node_ids,
                     )
                 exp_cp_targets = pop_run_messages_checkpoint_meta(ar_st)
+                ar_req_uid = (
+                    str((ar_st.get("run_config") or {}).get("requester_user_id") or "").strip()
+                    or None
+                )
+                exp_cancelled_cfms = _cancel_unresolved_confirmations_in_state(
+                    ar_st,
+                    now=now,
+                    fallback_requester_user_id=ar_req_uid,
+                )
                 ar_st["waiting_approval_task_ids"] = []
                 ar_st["queued_steers"] = []
                 ar_st.pop("in_flight_steers", None)
@@ -912,6 +956,30 @@ async def recover_orphaned_work() -> dict[str, int]:
                             data={"status": end.status, "progress": 0, "message": exp_msg},
                         ),
                     )
+                for c_cfm in exp_cancelled_cfms:
+                    if c_cfm["request_id"]:
+                        await _safe_publish(
+                            ar_canvas_id,
+                            CanvasEvent(
+                                type="agent.confirm.resolved",
+                                canvas_id=ar_canvas_id,
+                                run_id=ar.id,
+                                thread_id=ar_thread_id,
+                                data={
+                                    "run_id": ar.id,
+                                    "thread_id": ar_thread_id,
+                                    "request_id": c_cfm["request_id"],
+                                    "kind": c_cfm["kind"],
+                                    "requester_user_id": c_cfm.get("requester_user_id"),
+                                    "approved": False,
+                                    "cancelled": True,
+                                    "deleted_count": 0,
+                                    "deleted_ids": [],
+                                    "deleted_node_ids": [],
+                                    "titles": c_cfm["titles"],
+                                },
+                            ),
+                        )
                 await _safe_publish(
                     ar_canvas_id,
                     CanvasEvent(
@@ -1028,6 +1096,11 @@ async def recover_orphaned_work() -> dict[str, int]:
                 await db.flush()
                 _refresh_changeset_node_timestamps(st, cap_reset_nodes)
                 cap_cp_targets = pop_run_messages_checkpoint_meta(st)
+                cap_cancelled_cfms = _cancel_unresolved_confirmations_in_state(
+                    st,
+                    now=now,
+                    fallback_requester_user_id=str(req_uid or "").strip() or None,
+                )
                 st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
                 gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
@@ -1093,6 +1166,30 @@ async def recover_orphaned_work() -> dict[str, int]:
                             data={"status": snd.status, "progress": 0, "message": cap_err},
                         ),
                     )
+                for c_cfm in cap_cancelled_cfms:
+                    if c_cfm["request_id"]:
+                        await _safe_publish(
+                            r.canvas_id,
+                            CanvasEvent(
+                                type="agent.confirm.resolved",
+                                canvas_id=r.canvas_id,
+                                run_id=r.id,
+                                thread_id=r.thread_id,
+                                data={
+                                    "run_id": r.id,
+                                    "thread_id": r.thread_id,
+                                    "request_id": c_cfm["request_id"],
+                                    "kind": c_cfm["kind"],
+                                    "requester_user_id": c_cfm.get("requester_user_id"),
+                                    "approved": False,
+                                    "cancelled": True,
+                                    "deleted_count": 0,
+                                    "deleted_ids": [],
+                                    "deleted_node_ids": [],
+                                    "titles": c_cfm["titles"],
+                                },
+                            ),
+                        )
                 if cap_msg_id and r.thread_id:
                     await _safe_publish(
                         r.canvas_id,
@@ -1154,6 +1251,125 @@ async def recover_orphaned_work() -> dict[str, int]:
 
         if db.in_transaction():
             await db.rollback()
+
+        # Sweep stale (`>= 45s`) `executing` confirmations left behind by crashed `/confirm` workers
+        try:
+            exec_cfm_rids = [
+                str(rid)
+                for rid in (
+                    await db.scalars(
+                        select(AgentRun.id)
+                        .where(
+                            cast(AgentRun.state["pending_confirmations"], String).like(
+                                '%"executing"%'
+                            )
+                        )
+                        .order_by(AgentRun.updated_at.desc())
+                        .limit(50)
+                    )
+                ).all()
+            ]
+            if db.in_transaction():
+                await db.rollback()
+            for ec_rid in exec_cfm_rids:
+                try:
+                    ec_stmt = (
+                        select(AgentRun)
+                        .where(AgentRun.id == ec_rid)
+                        .execution_options(populate_existing=True)
+                    )
+                    if is_pg_rec:
+                        ec_stmt = ec_stmt.with_for_update()
+                    ec_run = await db.scalar(ec_stmt)
+                    if ec_run is None:
+                        await db.rollback()
+                        continue
+                    ec_st = dict(ec_run.state or {})
+                    ec_req_uid = (
+                        str((ec_st.get("run_config") or {}).get("requester_user_id") or "").strip()
+                        or None
+                    )
+                    if ec_run.status == "cancelled" or ec_st.get("reverted"):
+                        ec_cancelled = _cancel_unresolved_confirmations_in_state(
+                            ec_st,
+                            now=now,
+                            fallback_requester_user_id=ec_req_uid,
+                        )
+                        if not ec_cancelled:
+                            await db.rollback()
+                            continue
+                        ec_run.state = ec_st
+                        flag_modified(ec_run, "state")
+                        ec_cid = ec_run.canvas_id
+                        ec_tid = ec_run.thread_id
+                        await db.commit()
+                        for c_cfm in ec_cancelled:
+                            if c_cfm["request_id"]:
+                                await _safe_publish(
+                                    ec_cid,
+                                    CanvasEvent(
+                                        type="agent.confirm.resolved",
+                                        canvas_id=ec_cid,
+                                        run_id=ec_rid,
+                                        thread_id=ec_tid,
+                                        data={
+                                            "run_id": ec_rid,
+                                            "thread_id": ec_tid,
+                                            "request_id": c_cfm["request_id"],
+                                            "kind": c_cfm["kind"],
+                                            "requester_user_id": c_cfm.get("requester_user_id"),
+                                            "approved": False,
+                                            "cancelled": True,
+                                            "deleted_count": 0,
+                                            "deleted_ids": [],
+                                            "deleted_node_ids": [],
+                                            "titles": c_cfm["titles"],
+                                        },
+                                    ),
+                                )
+                    else:
+                        ec_cfms = list(ec_st.get("pending_confirmations") or [])
+                        reverted_to_pending: list[dict[str, Any]] = []
+                        for cfm in ec_cfms:
+                            if (
+                                isinstance(cfm, dict)
+                                and cfm.get("status") == "executing"
+                                and is_mcp_confirm_executing_stale(cfm, now=now)
+                            ):
+                                cfm["status"] = "pending"
+                                cfm.pop("executing_started_at", None)
+                                cfm["last_error"] = "外部连接器请求中断，可点击重新确认"
+                                reverted_to_pending.append(dict(cfm))
+                        if not reverted_to_pending:
+                            await db.rollback()
+                            continue
+                        ec_st["pending_confirmations"] = ec_cfms
+                        ec_run.state = ec_st
+                        flag_modified(ec_run, "state")
+                        ec_cid = ec_run.canvas_id
+                        ec_tid = ec_run.thread_id
+                        await db.commit()
+                        for p_cfm in reverted_to_pending:
+                            await _safe_publish(
+                                ec_cid,
+                                CanvasEvent(
+                                    type="agent.confirm.request",
+                                    canvas_id=ec_cid,
+                                    run_id=ec_rid,
+                                    thread_id=ec_tid,
+                                    data={
+                                        "run_id": ec_rid,
+                                        "thread_id": ec_tid,
+                                        **p_cfm,
+                                    },
+                                ),
+                            )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        await db.rollback()
+        except Exception:
+            with contextlib.suppress(Exception):
+                await db.rollback()
 
         # Sweep stale `running` UsageAuditLog rows left orphaned by worker crashes/OOM kills
         healed_audits = 0

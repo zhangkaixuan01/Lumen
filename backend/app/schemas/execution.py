@@ -40,6 +40,11 @@ class ReceptionPromptRequest(BaseModel):
     model: str | None = Field(default=None, max_length=64)
     thinking_effort: Literal["auto", "none", "low", "high", "max", "off", "fast", "expert"] | None = None
     web_search: bool | None = None
+    mcp_connector_ids: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description="Optional filter of personal MCP connector IDs/slugs (None uses globally enabled connectors).",
+    )
     generation_mode: Literal["manual", "smart", "auto"] | None = None
     media_tier: Literal["auto", "economy", "quality"] | None = None
     point_anchor: dict[str, float] | None = Field(

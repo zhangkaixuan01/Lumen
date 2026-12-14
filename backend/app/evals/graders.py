@@ -40,7 +40,9 @@ EVAL_EXTERNAL_CNY_PER_MILLION: tuple[tuple[str, tuple[float, float]], ...] = (
 )
 EVAL_FALLBACK_CNY_PER_MILLION: tuple[float, float] = (20.0, 80.0)
 
-_RAW_NODE_ID_LEAK_RE = re.compile(r"(?<![A-Za-z0-9_/-])(nod_[a-f0-9]{4,64})(?![A-Za-z0-9_-])")
+_RAW_NODE_ID_LEAK_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])((?:nod|mcp|cfm(?:_mcp)?)_[a-f0-9]{4,64})(?![A-Za-z0-9_-])"
+)
 _RAW_ASSET_ID_LEAK_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])(asset://[^\s\"'<>，。,；;）)]+|asset-[a-zA-Z0-9_-]{3,})"
 )
@@ -126,12 +128,29 @@ def calculate_eval_cost_cny(
 # ---------------------------------------------------------------------------
 
 
+_MCP_LOGICAL_ERROR_PREFIXES: tuple[str, ...] = (
+    "外部 MCP 调用失败",
+    "参数校验未通过",
+    "安全拦截：",
+    "未找到连接器",
+)
+
+
 def count_logical_tool_return_errors(tool_name: str, content: Any, is_error: bool = False) -> int:
-    """Count transport/schema errors AND logical failure lines from `canvas_ops` / `generate` returns."""
+    """Count transport/schema errors AND logical failure lines from `canvas_ops` / `generate` / `mcp_call` returns."""
     tname = str(tool_name or "").strip().lower()
     logical_hits = 0
-    if tname in ("canvas_ops", "generate", "") and isinstance(content, str) and content:
-        logical_hits = len(_LOGICAL_TOOL_ERROR_LINE_RE.findall(content))
+    if isinstance(content, str) and content:
+        if tname in ("canvas_ops", "generate", ""):
+            logical_hits = len(_LOGICAL_TOOL_ERROR_LINE_RE.findall(content))
+        elif tname == "mcp_call":
+            stripped = content.lstrip()
+            if (
+                "status='error'" in content
+                or 'status="error"' in content
+                or stripped.startswith(_MCP_LOGICAL_ERROR_PREFIXES)
+            ):
+                logical_hits = 1
     if is_error:
         return max(1, logical_hits)
     return logical_hits
@@ -594,12 +613,14 @@ def _check_single_generate_rule(
         models_str = ", ".join(str(r.get("model_spec") or "") for r in matched_recs[:3])
         return (
             True,
-            f"matched {len(matched_recs)}/{len(candidates)} task(s) (need >= {required_matches}, tasks=[{matched_ids}], models=[{models_str}])",
+            f"matched {len(matched_recs)}/{len(candidates)} task(s) "
+            f"(need >= {required_matches}, tasks=[{matched_ids}], models=[{models_str}])",
         )
 
     return (
         False,
-        f"matched {len(matched_recs)}/{len(candidates)} task(s) < required {required_matches}: {'; '.join(best_errors[:3])}",
+        f"matched {len(matched_recs)}/{len(candidates)} task(s) < required {required_matches}: "
+        f"{'; '.join(best_errors[:3])}",
     )
 
 
@@ -1175,7 +1196,9 @@ def evaluate_code_checks(
             _add("canvas_checks.max_nodes", node_count <= mx, f"actual={node_count}, max={mx}")
         if cc.get("node_types_present"):
             present_types = {
-                "group" if bool(n.get("is_group") or (n.get("config") or {}).get("is_group")) else str(n.get("node_type") or "")
+                "group"
+                if bool(n.get("is_group") or (n.get("config") or {}).get("is_group"))
+                else str(n.get("node_type") or "")
                 for n in nodes
             }
             # Also include raw node_type in case group nodes still have node_type

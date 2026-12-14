@@ -9,6 +9,7 @@ import {
 import { stopActiveVoiceAsrSession } from '@/lib/voiceAsrCoordinator';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { useMcpConnectorsStore } from '@/store/useMcpConnectorsStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import {
@@ -35,6 +36,7 @@ function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   useRuntimeStore.getState().resetRuntimeSession();
   useNavigationStore.getState().resetCanvasSession(opts);
   useTeamStore.getState().resetTeams();
+  useMcpConnectorsStore.getState().reset();
   usePreferencesStore.getState().resetAgentComposerDefaults();
   usePreferencesStore.getState().resetUserSessionPreferences();
   resetUserMemorySync();

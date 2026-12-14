@@ -1076,22 +1076,50 @@ export function useCanvasStream(canvasId: string) {
             if (soundEnabled) playAgentChime('attention');
           }
         } else if (evt.type === 'agent.confirm.resolved') {
+          if (!isEventForCurrentUser(evt.data, currentUserId)) return;
           const requestId = String(evt.data.request_id ?? '');
+          const prevConfirm = requestId
+            ? runtime.pendingConfirmations.find((c) => c.requestId === requestId)
+            : undefined;
           if (requestId) {
             runtime.resolvePendingConfirmation(requestId, Boolean(evt.data.approved), {
               cancelled: Boolean(evt.data.cancelled),
+              resultPreview:
+                typeof evt.data.result_preview === 'string'
+                  ? evt.data.result_preview
+                  : undefined,
+              mediaUrls: Array.isArray(evt.data.media_urls)
+                ? evt.data.media_urls.map(String)
+                : undefined,
             });
           }
-          const threadId = resolveEventThreadId(
-            evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
-            canvasStore,
-            evt.run_id,
-            runtime,
-          );
-          const runId = resolveEventRunId(evt, threadId, runtime);
-          const parsedSummary = parseChangesetSummary(evt.data.changeset_summary);
-          if (runId && parsedSummary) {
-            runtime.patchRunChangesetSummary(runId, parsedSummary);
+          const resolvedKind = evt.data.kind ?? prevConfirm?.kind;
+          if (resolvedKind !== 'mcp_tool_call') {
+            const threadId = resolveEventThreadId(
+              evt.thread_id ?? (typeof evt.data.thread_id === 'string' ? evt.data.thread_id : null),
+              canvasStore,
+              evt.run_id,
+              runtime,
+            );
+            const runId = resolveEventRunId(evt, threadId, runtime);
+            const parsedSummary = parseChangesetSummary(evt.data.changeset_summary);
+            if (runId && parsedSummary) {
+              runtime.patchRunChangesetSummary(runId, parsedSummary);
+            }
+          }
+        } else if ((evt.type as string) === 'agent.confirm.updated') {
+          if (!isEventForCurrentUser(evt.data, currentUserId)) return;
+          const d = evt.data;
+          const requestId = String(d.request_id ?? d.requestId ?? '').trim();
+          const nextStatus = String(d.status ?? '').trim();
+          const lastError =
+            typeof d.last_error === 'string'
+              ? d.last_error
+              : typeof d.lastError === 'string'
+                ? d.lastError
+                : null;
+          if (requestId && nextStatus === 'pending') {
+            useRuntimeStore.getState().setPendingConfirmationError(requestId, lastError);
           }
         } else if (evt.type === 'run.waiting_generation') {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);

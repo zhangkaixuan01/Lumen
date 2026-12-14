@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import json
 import shutil
 import tempfile
 import time
@@ -55,6 +56,7 @@ from app.evals.sandbox_context import (
     FakeArqPool,
     eval_arq_sandbox,
     eval_audit_session_factory_override,
+    eval_mcp_stub,
     eval_pending_audit_tasks,
     eval_redis_sandbox,
     eval_search_stub,
@@ -69,6 +71,7 @@ from app.models.base import Base, generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
+from app.models.mcp_connector import UserMcpConnector
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team
 from app.models.thread import Message, Thread
@@ -83,6 +86,142 @@ from app.orchestration.session_runner import run_canvas_agent_session
 from app.providers.registry import ModelRegistry, parse_model_spec
 from app.services.usage_audit import drain_eval_pending_audit_tasks
 from app.storage.local import LocalStorageProvider
+
+
+class EvalMcpStub:
+    """Deterministic offline Remote HTTP MCP stub mounted via `eval_mcp_stub` ContextVar."""
+
+    def __init__(
+        self,
+        *,
+        canned_responses: dict[str, Any] | None = None,
+        seeded_connectors: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._canned: dict[str, Any] = copy.deepcopy(dict(canned_responses or {}))
+        self._call_counts: dict[str, int] = {}
+        self.calls: list[dict[str, Any]] = []
+        self._tools_by_slug: dict[str, list[dict[str, Any]]] = {}
+        for idx, cspec in enumerate(list(seeded_connectors or [])):
+            if not isinstance(cspec, dict):
+                continue
+            slug = str(cspec.get("slug") or f"mcp_{idx + 1}").strip().lower()
+            raw_tools = list(cspec.get("tools_snapshot") or cspec.get("tools") or [])
+            norm_tools: list[dict[str, Any]] = []
+            for rt in raw_tools:
+                if isinstance(rt, str) and rt.strip():
+                    norm_tools.append(
+                        {
+                            "name": rt.strip(),
+                            "description": f"Mock MCP tool {rt.strip()}",
+                            "input_schema": {"type": "object", "properties": {}},
+                            "access_kind": "read",
+                        }
+                    )
+                elif isinstance(rt, dict) and str(rt.get("name") or "").strip():
+                    norm_tools.append(dict(rt))
+            self._tools_by_slug[slug] = norm_tools
+
+    def probe(
+        self,
+        *,
+        endpoint_url: str,
+        transport: str = "auto",
+        connector_slug: str = "probe",
+    ) -> dict[str, Any]:
+        _ = endpoint_url
+        slug = (connector_slug or "probe").strip().lower()
+        det = "sse" if str(transport or "").strip().lower() == "sse" else "streamable_http"
+        return {
+            "transport": det,
+            "server_name": f"mock-{slug}",
+            "server_version": "1.0",
+            "tools": copy.deepcopy(self._tools_by_slug.get(slug, [])),
+        }
+
+    def _resolve_raw_entry(self, slug: str, tool_name: str) -> tuple[str, Any, bool]:
+        for k in (f"{slug}/{tool_name}", f"{slug}:{tool_name}", f"{slug}.{tool_name}"):
+            if k in self._canned:
+                return k, self._canned[k], True
+        by_slug = self._canned.get(slug)
+        if isinstance(by_slug, dict):
+            if tool_name in by_slug:
+                return f"{slug}/{tool_name}", by_slug[tool_name], True
+            if "*" in by_slug:
+                return f"{slug}/*", by_slug["*"], True
+        if tool_name in self._canned:
+            return tool_name, self._canned[tool_name], True
+        for wk in (f"{slug}/*", "*"):
+            if wk in self._canned:
+                return wk, self._canned[wk], True
+        return f"{slug}/{tool_name}", None, False
+
+    @staticmethod
+    def _coerce_mcp_result(val: Any) -> dict[str, Any]:
+        if isinstance(val, str):
+            return {"content": [{"type": "text", "text": val}], "is_error": False}
+        if isinstance(val, dict):
+            if "content" in val or "structuredContent" in val:
+                out = copy.deepcopy(val)
+                out.setdefault("is_error", bool(val.get("isError", False)))
+                return out
+            if "error" in val and "text" not in val:
+                return {
+                    "content": [{"type": "text", "text": str(val["error"])}],
+                    "is_error": True,
+                }
+            if "text" in val:
+                return {
+                    "content": [{"type": "text", "text": str(val["text"])}],
+                    "is_error": bool(val.get("is_error", val.get("isError", False))),
+                }
+            return {
+                "content": [
+                    {"type": "text", "text": json.dumps(val, ensure_ascii=False, indent=2)}
+                ],
+                "is_error": False,
+            }
+        if isinstance(val, list):
+            return {"content": copy.deepcopy(val), "is_error": False}
+        return {"content": [{"type": "text", "text": str(val)}], "is_error": False}
+
+    def call_tool(
+        self,
+        *,
+        connector_slug: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        slug = (connector_slug or "").strip().lower()
+        tname = (tool_name or "").strip()
+        args_copy = copy.deepcopy(dict(arguments or {}))
+        self.calls.append(
+            {"connector_slug": slug, "tool_name": tname, "arguments": args_copy}
+        )
+        hit_key, entry, found = self._resolve_raw_entry(slug, tname)
+        idx = self._call_counts.get(hit_key, 0)
+        self._call_counts[hit_key] = idx + 1
+        if not found:
+            args_str = json.dumps(args_copy, ensure_ascii=False, sort_keys=True)
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"[EvalMcpStub] {slug}.{tname}({args_str}) -> ok",
+                    }
+                ],
+                "is_error": False,
+            }
+        if isinstance(entry, list):
+            is_content_blocks = bool(entry) and all(
+                isinstance(x, dict)
+                and x.get("type") in ("text", "image", "audio", "resource", "resource_link")
+                for x in entry
+            )
+            if is_content_blocks:
+                return {"content": copy.deepcopy(entry), "is_error": False}
+            chosen = entry[min(idx, len(entry) - 1)] if entry else ""
+            return self._coerce_mcp_result(chosen)
+        return self._coerce_mcp_result(entry)
 
 
 def _unwrap_case_value(val: Any) -> Any:
@@ -507,7 +646,12 @@ async def _seed_trial_database(
             alias_to_node_id.setdefault(str(nspec["title"]), nd.id)
         node_id_to_alias[nd.id] = raw_alias
         node_rows_by_id[nd.id] = nd
-        raw_group_members = nspec.get("member_node_ids") or nspec.get("member_ids") or cfg.get("member_node_ids") or cfg.get("member_ids")
+        raw_group_members = (
+            nspec.get("member_node_ids")
+            or nspec.get("member_ids")
+            or cfg.get("member_node_ids")
+            or cfg.get("member_ids")
+        )
         if is_grp and raw_group_members:
             pending_group_members.append((nd, [str(x) for x in list(raw_group_members)]))
 
@@ -670,6 +814,65 @@ async def _seed_trial_database(
                 name=str(tspec.get("name") or tspec.get("title") or f"模板 {idx + 1}"),
                 description=str(tspec.get("description") or ""),
                 graph_data=dict(tspec.get("graph_data") or {"nodes": [], "edges": []}),
+            )
+        )
+
+    # Seed Personal MCP Connectors (`UserMcpConnector`)
+    for idx, mspec in enumerate(list(ic.get("mcp_connectors") or [])):
+        if not isinstance(mspec, dict):
+            continue
+        m_slug = str(mspec.get("slug") or f"mcp_{idx + 1}").strip().lower()
+        m_name = str(mspec.get("name") or m_slug)
+        raw_m_tools = list(mspec.get("tools_snapshot") or mspec.get("tools") or [])
+        tools_snap: list[dict[str, Any]] = []
+        for rt in raw_m_tools:
+            if isinstance(rt, str) and rt.strip():
+                tools_snap.append(
+                    {
+                        "name": rt.strip(),
+                        "description": f"Mock MCP tool {rt.strip()}",
+                        "input_schema": {"type": "object", "properties": {}},
+                        "access_kind": "read",
+                    }
+                )
+            elif isinstance(rt, dict) and str(rt.get("name") or "").strip():
+                ak_raw = str(rt.get("access_kind") or "read").strip().lower()
+                tools_snap.append(
+                    {
+                        "name": str(rt["name"]).strip(),
+                        "description": str(rt.get("description") or ""),
+                        "input_schema": dict(
+                            rt.get("input_schema")
+                            or rt.get("inputSchema")
+                            or {"type": "object", "properties": {}}
+                        ),
+                        "access_kind": "write" if ak_raw == "write" else "read",
+                    }
+                )
+        raw_enabled = mspec.get("enabled_tool_names")
+        if isinstance(raw_enabled, (list, tuple)):
+            enabled_tool_names = [str(x).strip() for x in raw_enabled if str(x or "").strip()]
+        else:
+            enabled_tool_names = [str(t["name"]) for t in tools_snap if t.get("name")]
+        raw_pmode = str(mspec.get("permission_mode") or "confirm_writes").strip().lower()
+        pmode = raw_pmode if raw_pmode in ("read_only", "confirm_writes", "auto") else "confirm_writes"
+        raw_trans = str(mspec.get("transport") or "streamable_http").strip().lower()
+        m_transport = "sse" if raw_trans == "sse" else "streamable_http"
+        m_endpoint = str(mspec.get("endpoint_url") or f"https://mcp.example.com/{m_slug}").strip()
+        db.add(
+            UserMcpConnector(
+                id=str(mspec.get("id") or generate_id("mcp")),
+                user_id=user.id,
+                slug=m_slug,
+                name=m_name,
+                preset_key=str(mspec["preset_key"]).strip() if mspec.get("preset_key") else None,
+                transport=m_transport,
+                endpoint_url=m_endpoint,
+                auth_type="none",
+                permission_mode=pmode,
+                is_enabled=bool(mspec.get("is_enabled", True)),
+                tools_snapshot=tools_snap,
+                enabled_tool_names=enabled_tool_names,
             )
         )
 
@@ -859,7 +1062,11 @@ def _resolve_mock_media_override(
         val = mock_media_outputs.get(lk)
         if isinstance(val, dict):
             merged.update(val)
-        elif isinstance(val, str) and modality == "text" and lk in (modality, task_title, node_alias, str(target_node_id or "")):
+        elif (
+            isinstance(val, str)
+            and modality == "text"
+            and lk in (modality, task_title, node_alias, str(target_node_id or ""))
+        ):
             merged["text"] = val
     return merged
 
@@ -1410,6 +1617,15 @@ async def execute_single_eval_trial(
         ),
         canned_pages=dict(lifecycle_hooks.get("mock_fetch_pages") or {}),
     )
+    canned_mcp_responses: dict[str, Any] = {}
+    if isinstance(initial_canvas.get("mock_mcp_responses"), dict):
+        canned_mcp_responses.update(initial_canvas["mock_mcp_responses"])
+    if isinstance(lifecycle_hooks.get("mock_mcp_responses"), dict):
+        canned_mcp_responses.update(lifecycle_hooks["mock_mcp_responses"])
+    mcp_stub = EvalMcpStub(
+        canned_responses=canned_mcp_responses,
+        seeded_connectors=list(initial_canvas.get("mcp_connectors") or []),
+    )
     mock_registry = EvalMockMediaRegistry(
         base_settings,
         configured_engines=configured_engines,
@@ -1423,6 +1639,7 @@ async def execute_single_eval_trial(
         (eval_arq_sandbox, eval_arq_sandbox.set(arq_sb)),
         (eval_storage_override, eval_storage_override.set(trial_storage)),
         (eval_search_stub, eval_search_stub.set(search_stub)),
+        (eval_mcp_stub, eval_mcp_stub.set(mcp_stub)),
         (eval_suppress_bg_precompact, eval_suppress_bg_precompact.set(True)),
         (eval_suppress_spec_version_id, eval_suppress_spec_version_id.set(True)),
         (eval_trace_collector, eval_trace_collector.set(collector)),
@@ -1669,6 +1886,16 @@ async def execute_single_eval_trial(
                         if turn_obj.get("character_ids") is not None
                         else (run_config.get("character_ids") or [])
                     )
+                    raw_turn_mcp_ids = (
+                        turn_obj.get("mcp_connector_ids")
+                        if turn_obj.get("mcp_connector_ids") is not None
+                        else run_config.get("mcp_connector_ids")
+                    )
+                    eff_mcp_ids = (
+                        [str(x).strip() for x in raw_turn_mcp_ids if str(x or "").strip()][:10]
+                        if isinstance(raw_turn_mcp_ids, list)
+                        else None
+                    )
 
                     user_msg = Message(
                         id=generate_id("msg"),
@@ -1684,6 +1911,7 @@ async def execute_single_eval_trial(
                             "model": candidate_model_spec,
                             "thinking_effort": eff_effort,
                             "web_search": eff_ws,
+                            **({"mcp_connector_ids": eff_mcp_ids} if eff_mcp_ids is not None else {}),
                             "generation_mode": eff_gen_mode,
                             "media_tier": eff_tier,
                             "annotations": resolved_anns,
@@ -1701,6 +1929,7 @@ async def execute_single_eval_trial(
                             "model": candidate_model_spec,
                             "thinking_effort": eff_effort,
                             "web_search": eff_ws,
+                            **({"mcp_connector_ids": eff_mcp_ids} if eff_mcp_ids is not None else {}),
                             "generation_mode": eff_gen_mode,
                             "media_tier": eff_tier,
                             "budget_cny": eff_budget,
@@ -1756,23 +1985,39 @@ async def execute_single_eval_trial(
                                 turn_hit_statuses[turn_idx].append(final_run_status)
 
                             if run.status in ("completed", "failed", "cancelled"):
-                                # Flow 4: optional delete confirmation execution if explicitly configured
-                                confirm_hook = lifecycle_hooks.get("confirm_delete")
-                                if confirm_hook is not None and run.status == "completed":
-                                    approve_del = (
-                                        bool(confirm_hook)
-                                        if isinstance(confirm_hook, bool)
-                                        else str(confirm_hook).strip().lower() in ("approve", "true", "yes")
+                                # Flow 4: optional delete / MCP confirmation execution per card kind
+                                if run.status == "completed":
+                                    pending_cfms = list(
+                                        (run.state or {}).get("pending_confirmations") or []
                                     )
-                                    for cfm in list((run.state or {}).get("pending_confirmations") or []):
-                                        if isinstance(cfm, dict) and cfm.get("status") == "pending" and cfm.get("request_id"):
-                                            await execute_confirmed_delete(
-                                                db=db,
-                                                run=run,
-                                                request_id=str(cfm["request_id"]),
-                                                approve=approve_del,
-                                                actor_user_id=user_id,
-                                            )
+                                    for cfm in pending_cfms:
+                                        if not (
+                                            isinstance(cfm, dict)
+                                            and cfm.get("status") == "pending"
+                                            and cfm.get("request_id")
+                                        ):
+                                            continue
+                                        cfm_kind = str(cfm.get("kind") or "").strip()
+                                        raw_hook = (
+                                            lifecycle_hooks.get("confirm_mcp")
+                                            if cfm_kind == "mcp_tool_call"
+                                            else lifecycle_hooks.get("confirm_delete")
+                                        )
+                                        if raw_hook is None:
+                                            continue
+                                        approve_cfm = (
+                                            bool(raw_hook)
+                                            if isinstance(raw_hook, bool)
+                                            else str(raw_hook).strip().lower()
+                                            in ("approve", "true", "yes")
+                                        )
+                                        await execute_confirmed_delete(
+                                            db=db,
+                                            run=run,
+                                            request_id=str(cfm["request_id"]),
+                                            approve=approve_cfm,
+                                            actor_user_id=user_id,
+                                        )
                                 break
 
                             if _resume_round >= max_resume_rounds:
@@ -2178,6 +2423,7 @@ async def execute_single_eval_trial(
             "turns": turns_recorded,
             "search_queries": list(search_stub.queries),
             "fetched_urls": list(search_stub.fetched_urls),
+            "mcp_calls": list(mcp_stub.calls),
             "vlm_calls": list(mock_registry.vlm_calls),
             "enqueued_jobs": list(arq_sb.enqueued_jobs),
         },

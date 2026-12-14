@@ -113,6 +113,7 @@ def test_wave3_preserves_exact_12_tools_in_fixed_order() -> None:
         "ui_action",
         "web_search",
         "web_fetch",
+        "mcp_call",
     ]
     assert 'search_workspace(scope="project")' in CANVAS_AGENT_SYSTEM_PROMPT
 

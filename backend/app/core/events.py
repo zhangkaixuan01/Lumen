@@ -23,6 +23,7 @@ EventType = Literal[
     "agent.client_action",
     "agent.confirm.request",
     "agent.confirm.resolved",
+    "agent.confirm.updated",
     "task.plan.created",
     "task.item.updated",
     "run.started",

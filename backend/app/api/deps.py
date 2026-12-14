@@ -1142,6 +1142,7 @@ async def cancel_agent_run_in_tx(
         return []
 
     from app.agents.deps import RunCostTracker
+    from app.agents.ops.changeset import is_mcp_confirm_executing_stale
     from app.core.redis import set_run_cancelled
     from app.orchestration.approvals import _refresh_changeset_node_timestamps
     from app.orchestration.lease import (
@@ -1220,6 +1221,30 @@ async def cancel_agent_run_in_tx(
     st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
     st["queued_steers"] = []
     st["waiting_approval_task_ids"] = []
+    run_req_uid_default = str((st.get("run_config") or {}).get("requester_user_id") or "").strip() or None
+    pending_cfms: list[dict[str, Any]] = list(st.get("pending_confirmations") or [])
+    cancelled_cfms: list[dict[str, Any]] = []
+    for cfm in pending_cfms:
+        if not isinstance(cfm, dict):
+            continue
+        cfm_status = str(cfm.get("status") or "").strip().lower()
+        if cfm_status == "pending" or (
+            cfm_status == "executing" and is_mcp_confirm_executing_stale(cfm)
+        ):
+            cfm["status"] = "cancelled"
+            cfm.pop("executing_started_at", None)
+            cancelled_cfms.append(
+                {
+                    "request_id": str(cfm.get("request_id") or ""),
+                    "kind": str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes",
+                    "requester_user_id": (
+                        str(cfm.get("requester_user_id") or "").strip() or run_req_uid_default
+                    ),
+                    "titles": list(cfm.get("titles") or []),
+                }
+            )
+    if cancelled_cfms:
+        st["pending_confirmations"] = pending_cfms
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
     gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
     cost_obj.generation_cny = gen_cny
@@ -1281,6 +1306,29 @@ async def cancel_agent_run_in_tx(
                 },
             )
         )
+    for c_cfm in cancelled_cfms:
+        if c_cfm["request_id"]:
+            events.append(
+                CanvasEvent(
+                    type="agent.confirm.resolved",
+                    canvas_id=run.canvas_id,
+                    run_id=run.id,
+                    thread_id=run.thread_id,
+                    data={
+                        "run_id": run.id,
+                        "thread_id": run.thread_id,
+                        "request_id": c_cfm["request_id"],
+                        "kind": c_cfm["kind"],
+                        "requester_user_id": c_cfm.get("requester_user_id"),
+                        "approved": False,
+                        "cancelled": True,
+                        "deleted_count": 0,
+                        "deleted_ids": [],
+                        "deleted_node_ids": [],
+                        "titles": c_cfm["titles"],
+                    },
+                )
+            )
     events.append(
         CanvasEvent(
             type="run.cost",

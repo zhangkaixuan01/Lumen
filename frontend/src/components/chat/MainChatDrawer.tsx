@@ -58,8 +58,10 @@ import {
 import {
   DrawerDeleteConfirmationCards,
   formatConfirmResolvedToast,
+  isStaleConfirmationError,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
+import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import {
   ChatMessageCard,
   type SendPromptOptions,
@@ -1962,7 +1964,7 @@ const DrawerComposer = memo(function DrawerComposer({
                 {plusMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                   >
                     <button
                       type="button"
@@ -2014,11 +2016,16 @@ const DrawerComposer = memo(function DrawerComposer({
                         </span>
                       )}
                     </button>
+                    <div className="my-1 border-t border-line" />
+                    <McpPlusMenuSection onCloseMenu={() => setPlusMenuOpen(false)} />
                   </div>
                 )}
 
                 <button
                   type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={plusMenuOpen}
+                  aria-label="添加参考、角色卡或外部连接器"
                   onClick={() => {
                     setPlusMenuOpen((v) => !v);
                     setAgentModelMenuOpen(false);
@@ -2027,7 +2034,7 @@ const DrawerComposer = memo(function DrawerComposer({
                     setGenModeMenuOpen(false);
                     setCompactSettingsOpen(false);
                   }}
-                  title="添加参考或管理角色卡"
+                  title="添加参考、角色卡或外部连接器"
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
                     plusMenuOpen
                       ? 'border-line-strong bg-control text-fg'
@@ -2520,6 +2527,9 @@ export function MainChatDrawer({
   const prependOlderThreadMessages = useRuntimeStore((s) => s.prependOlderThreadMessages);
   const setLoadingOlderMessages = useRuntimeStore((s) => s.setLoadingOlderMessages);
   const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
+  const confirmingRequestIds = useRuntimeStore((s) => s.confirmingRequestIds);
+  const setConfirmingRequest = useRuntimeStore((s) => s.setConfirmingRequest);
+  const setPendingConfirmationError = useRuntimeStore((s) => s.setPendingConfirmationError);
   const queuedSteers = useRuntimeStore((s) => s.queuedSteers);
   const currentContextUsage = useRuntimeStore((s) =>
     currentThreadId ? s.threadContextUsage[currentThreadId] : undefined,
@@ -2567,7 +2577,7 @@ export function MainChatDrawer({
   const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
-  const [confirmingRequestId, setConfirmingRequestId] = useState<string | null>(null);
+  const confirmingRequestId = Object.keys(confirmingRequestIds)[0] ?? null;
   const [compactingThread, setCompactingThread] = useState(false);
   const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
   const [busySteerId, setBusySteerId] = useState<string | null>(null);
@@ -2810,7 +2820,7 @@ export function MainChatDrawer({
         ? conf.threadId === currentThread.id
         : currentThread.id === receptionThread?.id;
       if (!belongsToThread) return false;
-      if (conf.status === 'pending') return true;
+      if (conf.status === 'pending' || conf.status === 'executing') return true;
       return Boolean(latestThreadRunId && conf.runId === latestThreadRunId);
     });
   }, [currentThread, latestThreadRunId, pendingConfirmations, receptionThread?.id]);
@@ -3758,35 +3768,44 @@ export function MainChatDrawer({
       return;
     }
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!originCanvasId || !runId || confirmingRequestId) return;
-    const conf = useRuntimeStore
-      .getState()
-      .pendingConfirmations.find((c) => c.requestId === requestId);
-    setConfirmingRequestId(requestId);
+    const rtSnap = useRuntimeStore.getState();
+    const conf = rtSnap.pendingConfirmations.find((c) => c.requestId === requestId);
+    if (
+      !originCanvasId ||
+      !runId ||
+      Object.keys(rtSnap.confirmingRequestIds).length > 0 ||
+      conf?.status === 'executing'
+    ) {
+      return;
+    }
+    setConfirmingRequest(requestId, true);
+    if (conf?.lastError) {
+      setPendingConfirmationError(requestId, undefined);
+    }
     try {
       const res = await confirmAgentActionApi(originCanvasId, runId, requestId, approve);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      resolvePendingConfirmation(requestId, res.approved);
+      const resolvedKind = res.kind ?? conf?.kind;
+      resolvePendingConfirmation(requestId, res.approved, {
+        cancelled: Boolean(res.cancelled),
+        resultPreview: res.result_preview,
+        mediaUrls: res.media_urls,
+      });
       const summary = parseChangesetSummary(res.changeset_summary);
-      if (summary && summary.total > 0) {
+      if (summary && summary.total > 0 && resolvedKind !== 'mcp_tool_call') {
         useRuntimeStore.getState().patchRunChangesetSummary(runId, summary);
       }
       const deletedCount =
         res.deleted_count ?? res.deleted_ids?.length ?? res.deleted_node_ids?.length ?? 0;
       showToast(
-        formatConfirmResolvedToast(res.kind ?? conf?.kind, deletedCount, res.approved),
+        formatConfirmResolvedToast(resolvedKind, deletedCount, res.approved),
         res.approved ? 'success' : 'info',
       );
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const status = (err as { status?: number } | null)?.status;
       const errMsg = err instanceof Error ? err.message : '处理确认失败';
-      const isStaleConfirm =
-        status !== 403 &&
-        (status === 400 ||
-          status === 404 ||
-          /已处理|已过期|不存在|已撤销|not found|expired|already/i.test(errMsg));
-      if (isStaleConfirm) {
+      if (isStaleConfirmationError(status, errMsg)) {
         resolvePendingConfirmation(requestId, false, { cancelled: true });
         void fetchCanvasRuntimeSnapshot(originCanvasId)
           .then((snap) => {
@@ -3797,10 +3816,12 @@ export function MainChatDrawer({
             }
           })
           .catch(() => {});
+      } else if (conf?.kind === 'mcp_tool_call' && !/正在执行中/.test(errMsg)) {
+        setPendingConfirmationError(requestId, errMsg);
       }
       showToast(errMsg, 'warning');
     } finally {
-      setConfirmingRequestId(null);
+      setConfirmingRequest(requestId, false);
     }
   };
 
@@ -4691,7 +4712,7 @@ export function MainChatDrawer({
                         thRun?.status === 'waiting_generation';
                       const hasPendingConfirmForThread = pendingConfirmations.some(
                         (c) =>
-                          c.status === 'pending' &&
+                          (c.status === 'pending' || c.status === 'executing') &&
                           (c.threadId
                             ? c.threadId === th.id
                             : th.id === receptionThread?.id),
@@ -5051,6 +5072,7 @@ export function MainChatDrawer({
               <DrawerDeleteConfirmationCards
                 confirmations={visibleConfirmations}
                 confirmingRequestId={confirmingRequestId}
+                confirmingRequestIds={confirmingRequestIds}
                 readOnly={!canEditActiveCanvas}
                 folderCanEdit={activeFolderCanEdit}
                 onInspectLibrary={stableInspectLibrary}

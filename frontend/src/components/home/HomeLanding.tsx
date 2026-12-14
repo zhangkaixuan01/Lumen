@@ -31,6 +31,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type { MediaLightboxItem } from '@/components/common/MediaLightboxModal';
+import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import { TopNavBar } from '@/components/common/TopNavBar';
 import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
@@ -156,7 +157,8 @@ export function HomeLanding() {
   );
   const [recentReady, setRecentReady] = useState<boolean>(hasWarmCache);
 
-  // Agent Model, Thinking Intensity, Media Tier & Generation Confirmation dropdown states
+  // Agent Model, Thinking Intensity, Media Tier, Generation Confirmation & Plus dropdown states
+  const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [mediaTierOpen, setMediaTierOpen] = useState(false);
@@ -169,6 +171,7 @@ export function HomeLanding() {
 
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const homeUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const plusRef = useRef<HTMLDivElement | null>(null);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const thinkingRef = useRef<HTMLDivElement | null>(null);
   const mediaTierRef = useRef<HTMLDivElement | null>(null);
@@ -251,8 +254,9 @@ export function HomeLanding() {
 
   // Escape layer & outside-click listener for model / thinking / tier / generation-mode dropdowns
   useEscapeLayer(
-    modelOpen || thinkingOpen || mediaTierOpen || genModeOpen,
+    plusOpen || modelOpen || thinkingOpen || mediaTierOpen || genModeOpen,
     () => {
+      setPlusOpen(false);
       setModelOpen(false);
       setThinkingOpen(false);
       setMediaTierOpen(false);
@@ -263,9 +267,12 @@ export function HomeLanding() {
   );
 
   useEffect(() => {
-    if (!modelOpen && !thinkingOpen && !mediaTierOpen && !genModeOpen) return;
+    if (!plusOpen && !modelOpen && !thinkingOpen && !mediaTierOpen && !genModeOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const tgt = e.target as Node;
+      if (plusOpen && plusRef.current && !plusRef.current.contains(tgt)) {
+        setPlusOpen(false);
+      }
       if (modelOpen && modelRef.current && !modelRef.current.contains(tgt)) {
         setModelOpen(false);
       }
@@ -283,7 +290,7 @@ export function HomeLanding() {
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [modelOpen, thinkingOpen, mediaTierOpen, genModeOpen]);
+  }, [plusOpen, modelOpen, thinkingOpen, mediaTierOpen, genModeOpen]);
 
   // Auto-resize hero textarea up to 168px
   useEffect(() => {
@@ -864,15 +871,76 @@ export function HomeLanding() {
 
               {/* Bottom Composer Toolbar */}
               <div className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1.5 cursor-default">
-                <button
-                  type="button"
-                  onClick={() => homeUploadInputRef.current?.click()}
-                  title={attachTooltip}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control/85 hover:text-fg cursor-pointer"
-                >
-                  <Paperclip className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                  <span className="hidden sm:inline">{t.home.attachLabel}</span>
-                </button>
+                {isAuthenticated ? (
+                  <div ref={plusRef} className="relative">
+                    {plusOpen && (
+                      <div
+                        style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                        className="lumen-anim-popover absolute top-[calc(100%+8px)] left-0 w-60 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusOpen(false);
+                            homeUploadInputRef.current?.click();
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                        >
+                          <Paperclip
+                            className="h-4 w-4 shrink-0 text-fg-muted"
+                            strokeWidth={1.75}
+                          />
+                          <span>{t.home.attachLabel}</span>
+                        </button>
+                        <div className="my-1 border-t border-line" />
+                        <McpPlusMenuSection onCloseMenu={() => setPlusOpen(false)} />
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={plusOpen}
+                      aria-label={
+                        locale === 'en'
+                          ? 'Attach files or manage MCP connectors'
+                          : locale === 'zh-TW'
+                            ? '新增附件或外部連接器'
+                            : '添加附件或外部连接器'
+                      }
+                      onClick={() => {
+                        setPlusOpen((v) => !v);
+                        setModelOpen(false);
+                        setThinkingOpen(false);
+                        setMediaTierOpen(false);
+                        setGenModeOpen(false);
+                      }}
+                      title={
+                        locale === 'en'
+                          ? 'Attach files or manage MCP connectors'
+                          : locale === 'zh-TW'
+                            ? '新增附件或外部連接器'
+                            : '添加附件或外部连接器'
+                      }
+                      className={`flex h-7 w-7 items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                        plusOpen
+                          ? 'border-line-strong bg-panel text-fg'
+                          : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                      }`}
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => homeUploadInputRef.current?.click()}
+                    title={attachTooltip}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control/85 hover:text-fg cursor-pointer"
+                  >
+                    <Paperclip className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span className="hidden sm:inline">{t.home.attachLabel}</span>
+                  </button>
+                )}
 
                 <div className="flex-1" />
 
@@ -892,6 +960,7 @@ export function HomeLanding() {
                       }
                       onClick={() => {
                         setModelOpen((v) => !v);
+                        setPlusOpen(false);
                         setThinkingOpen(false);
                         setMediaTierOpen(false);
                         setGenModeOpen(false);
@@ -980,6 +1049,7 @@ export function HomeLanding() {
                       }
                       onClick={() => {
                         setThinkingOpen((v) => !v);
+                        setPlusOpen(false);
                         setModelOpen(false);
                         setMediaTierOpen(false);
                         setGenModeOpen(false);
@@ -1080,6 +1150,7 @@ export function HomeLanding() {
                       aria-expanded={mediaTierOpen}
                       onClick={() => {
                         setMediaTierOpen((v) => !v);
+                        setPlusOpen(false);
                         setModelOpen(false);
                         setThinkingOpen(false);
                         setGenModeOpen(false);
@@ -1208,6 +1279,7 @@ export function HomeLanding() {
                       aria-expanded={genModeOpen}
                       onClick={() => {
                         setGenModeOpen((v) => !v);
+                        setPlusOpen(false);
                         setModelOpen(false);
                         setThinkingOpen(false);
                         setMediaTierOpen(false);

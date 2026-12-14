@@ -50,14 +50,15 @@ _CREATIVE_CJK_KEYWORDS: tuple[str, ...] = (
     "广告", "宣传", "品牌", "产品图", "主图", "详情页", "电商", "带货",
     "提示词", "prompt", "参考图", "抠图", "扩图", "修图", "重绘", "换背景", "换装",
     "审片", "审阅", "比稿", "评价", "分析", "对比", "检查",
-    # library
+    # library & external connectors
     "素材", "模板", "资产", "别名", "目录", "文件夹", "团队", "收藏", "历史",
+    "连接器", "飞书", "多维表格", "抓取", "同步到", "回写",
     "记住", "记忆", "撤销", "继续", "重做", "再来", "下一步",
 )
 _CREATIVE_ASCII_RE = re.compile(
     r"(?<![a-z])(?:canvas|node|image|photo|picture|poster|video|clip|shot|storyboard|"
     r"audio|voice|music|sfx|script|story|scene|character|prompt|generate|render|draw|"
-    r"design|edit|asset|template|review|critique)s?(?![a-z])",
+    r"design|edit|asset|template|review|critique|mcp|connector|feishu|lark|notion|figma|firecrawl)s?(?![a-z])",
     re.IGNORECASE,
 )
 
@@ -107,7 +108,11 @@ _CHITCHAT_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"|星座运势|塔罗占卜|抽(?:一张)?塔罗|帮我算命|算一卦|买彩票|彩票开奖"
         r"|几点了|今天几号|星期几"
     ),
-    re.compile(r"写(?:个|一段|段)?(?:代码|程序|爬虫|脚本程序)|(?<![a-z])(?:python|java|javascript|sql|c\+\+|golang)(?![a-z])|算法题|leetcode", re.IGNORECASE),
+    re.compile(
+        r"写(?:个|一段|段)?(?:代码|程序|爬虫|脚本程序)|"
+        r"(?<![a-z])(?:python|java|javascript|sql|c\+\+|golang)(?![a-z])|算法题|leetcode",
+        re.IGNORECASE,
+    ),
     re.compile(r"数学题|解方程|作业|考试答案|论文代写|写论文"),
 )
 
@@ -169,7 +174,7 @@ _UNCONDITIONAL_INTERNAL_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?<![a-z0-9_])(?:canvas_ops|ui_action|ask_specs|compare_candidates|present_deliverables|"
         r"await_generations|upsert_character_card|save_to_assets|search_workspace|delete_character_card|"
         r"delete_assets|delete_templates|export_rough_cut|load_skill|save_memory|revert_run|"
-        r"cancel_generations)(?![a-z0-9_])",
+        r"cancel_generations|mcp_call)(?![a-z0-9_])",
         re.IGNORECASE,
     ),
     # Self-targeting Chinese system/developer/hidden prompt & core rules extraction
@@ -603,6 +608,11 @@ _STRONG_CANVAS_OVERRIDE_KEYWORDS: tuple[str, ...] = (
     "分镜", "镜头", "配音", "配乐", "朗读", "旁白", "字幕", "海报", "剧本", "台词", "文案",
     "角色", "素材", "模板", "故事", "小说", "创意", "构思", "策划", "方案", "广告",
     "宣传片", "世界观", "设定", "氛围", "风格", "剧情", "设计", "润色", "题材",
+    "连接器", "飞书", "多维表格", "同步到", "回写",
+)
+_STRONG_CANVAS_MCP_ASCII_RE = re.compile(
+    r"(?<![a-z])(?:mcp|connector|feishu|lark|notion|figma|firecrawl)s?(?![a-z])",
+    re.IGNORECASE,
 )
 
 
@@ -610,6 +620,9 @@ def _strong_canvas_override(low: str) -> str | None:
     for kw in _STRONG_CANVAS_OVERRIDE_KEYWORDS:
         if kw in low:
             return f"canvas_kw:{kw}"
+    m = _STRONG_CANVAS_MCP_ASCII_RE.search(low)
+    if m:
+        return f"canvas_mcp:{m.group(0)}"
     return None
 
 

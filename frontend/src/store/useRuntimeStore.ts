@@ -199,7 +199,13 @@ export type ImageStudioTool =
   | 'resize';
 export type VideoStudioTool = 'trim' | 'breakdown' | 'retake' | 'replace' | 'erase';
 export type AudioStudioTool = 'trim' | 'subtitles';
-export type SettingsSection = 'profile' | 'preferences' | 'memory' | 'providers' | 'eval';
+export type SettingsSection =
+  | 'profile'
+  | 'preferences'
+  | 'memory'
+  | 'providers'
+  | 'connectors'
+  | 'eval';
 
 /* ==========================================================================
    Null-safe payload parsers (shared by hydrateFromSnapshot & useCanvasStream)
@@ -242,8 +248,10 @@ export function parseAgentStep(raw: unknown, fallbackStep = 1): AgentStepItem | 
     rawStatus === 'running' || rawStatus === 'done' || rawStatus === 'error'
       ? rawStatus
       : 'done';
+  const rawTool = typeof r.tool === 'string' && r.tool.trim() ? r.tool.trim() : undefined;
   return {
     step: typeof r.step === 'number' ? r.step : fallbackStep,
+    ...(rawTool ? { tool: rawTool } : {}),
     summary: String(r.summary ?? r.tool ?? '执行操作'),
     nodeIds: rawNodeIds.map(String),
     status,
@@ -255,7 +263,8 @@ function normalizeConfirmKind(raw: unknown): AgentConfirmKind {
     raw === 'delete_assets' ||
     raw === 'delete_character_cards' ||
     raw === 'delete_templates' ||
-    raw === 'delete_nodes'
+    raw === 'delete_nodes' ||
+    raw === 'mcp_tool_call'
   ) {
     return raw;
   }
@@ -359,7 +368,11 @@ export function parseConfirmItem(
       : (items ?? []).map((it) => it.title).filter(Boolean);
   const st = r.status;
   const status: AgentConfirmItem['status'] =
-    st === 'approved' || st === 'rejected' || st === 'cancelled' || st === 'pending'
+    st === 'approved' ||
+    st === 'rejected' ||
+    st === 'cancelled' ||
+    st === 'executing' ||
+    st === 'pending'
       ? st
       : 'pending';
   const rawTid = r.thread_id ?? r.threadId ?? defaultThreadId;
@@ -370,21 +383,58 @@ export function parseConfirmItem(
     typeof rawDeleteScope === 'string' && rawDeleteScope.trim()
       ? rawDeleteScope.trim()
       : undefined;
+  const rawConnId = r.connector_id ?? r.connectorId;
+  const connectorId =
+    typeof rawConnId === 'string' && rawConnId.trim() ? rawConnId.trim() : undefined;
+  const rawConnSlug = r.connector_slug ?? r.connectorSlug;
+  const connectorSlug =
+    typeof rawConnSlug === 'string' && rawConnSlug.trim() ? rawConnSlug.trim() : undefined;
+  const rawConnName = r.connector_name ?? r.connectorName;
+  const connectorName =
+    typeof rawConnName === 'string' && rawConnName.trim() ? rawConnName.trim() : undefined;
+  const rawToolName = r.tool_name ?? r.toolName;
+  const toolName =
+    typeof rawToolName === 'string' && rawToolName.trim() ? rawToolName.trim() : undefined;
+  const rawArgsPrev = r.arguments_preview ?? r.argumentsPreview;
+  const argumentsPreview =
+    typeof rawArgsPrev === 'string' && rawArgsPrev.trim()
+      ? rawArgsPrev.trim()
+      : r.arguments && typeof r.arguments === 'object'
+        ? JSON.stringify(r.arguments, null, 2).slice(0, 1200)
+        : undefined;
+  const rawLastErr = r.last_error ?? r.lastError;
+  const lastError =
+    typeof rawLastErr === 'string' && rawLastErr.trim() ? rawLastErr.trim() : undefined;
+  const rawResPrev = r.result_preview ?? r.resultPreview;
+  const resultPreview =
+    typeof rawResPrev === 'string' && rawResPrev.trim() ? rawResPrev.trim() : undefined;
+  const rawMediaUrls = Array.isArray(r.media_urls)
+    ? r.media_urls
+    : Array.isArray(r.mediaUrls)
+      ? r.mediaUrls
+      : undefined;
+  const mediaUrls = rawMediaUrls
+    ? rawMediaUrls.map((u) => String(u ?? '').trim()).filter(Boolean)
+    : undefined;
 
   const targetNoun =
-    kind === 'delete_assets'
-      ? deleteScope === 'history'
-        ? '生成历史'
-        : '素材'
-      : kind === 'delete_character_cards'
-        ? '角色卡'
-        : kind === 'delete_templates'
-          ? '工作流模板'
-          : '节点';
+    kind === 'mcp_tool_call'
+      ? '外部连接器调用'
+      : kind === 'delete_assets'
+        ? deleteScope === 'history'
+          ? '生成历史'
+          : '素材'
+        : kind === 'delete_character_cards'
+          ? '角色卡'
+          : kind === 'delete_templates'
+            ? '工作流模板'
+            : '节点';
   const fallbackMsg =
-    titles.length > 0
-      ? `确认删除以下${targetNoun}：${titles.slice(0, 6).join('、')}${titles.length > 6 ? ` 等 ${titles.length} 项` : ''}？`
-      : `确认删除所选${targetNoun}？`;
+    kind === 'mcp_tool_call'
+      ? `确认执行外部连接器调用${titles[0] ? `「${titles[0]}」` : ''}？`
+      : titles.length > 0
+        ? `确认删除以下${targetNoun}：${titles.slice(0, 6).join('、')}${titles.length > 6 ? ` 等 ${titles.length} 项` : ''}？`
+        : `确认删除所选${targetNoun}？`;
 
   return {
     runId: String(r.run_id ?? r.runId ?? defaultRunId),
@@ -398,6 +448,14 @@ export function parseConfirmItem(
     ...(rawTemplateIds ? { templateIds: rawTemplateIds.map(String) } : {}),
     ...(scope ? { scope } : {}),
     ...(deleteScope ? { deleteScope } : {}),
+    ...(connectorId ? { connectorId } : {}),
+    ...(connectorSlug ? { connectorSlug } : {}),
+    ...(connectorName ? { connectorName } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(argumentsPreview ? { argumentsPreview } : {}),
+    ...(lastError ? { lastError } : {}),
+    ...(resultPreview ? { resultPreview } : {}),
+    ...(mediaUrls && mediaUrls.length > 0 ? { mediaUrls } : {}),
     titles,
     ...(items ? { items } : {}),
     message: typeof r.message === 'string' && r.message.trim() ? r.message : fallbackMsg,
@@ -901,6 +959,7 @@ interface RuntimeStoreState {
 
   // AI-Native Agent runtime state
   pendingConfirmations: AgentConfirmItem[];
+  confirmingRequestIds: Record<string, boolean>;
   libraryRefreshTicks: { assets: number; templates: number };
   runCostByRunId: Record<string, AgentCostState>;
   queuedSteers: QueuedSteerItem[];
@@ -1060,10 +1119,12 @@ interface RuntimeStoreState {
   patchRunChangesetSummary: (runId: string, summary: AgentChangesetSummary) => void;
   bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'all') => void;
   upsertPendingConfirmation: (item: AgentConfirmItem) => void;
+  setConfirmingRequest: (requestId: string, busy: boolean) => void;
+  setPendingConfirmationError: (requestId: string, errorMsg: string | null | undefined) => void;
   resolvePendingConfirmation: (
     requestId: string,
     approved: boolean,
-    opts?: { cancelled?: boolean },
+    opts?: { cancelled?: boolean; resultPreview?: string; mediaUrls?: string[] },
   ) => void;
   removePendingConfirmation: (requestId: string) => void;
   setRunCost: (runId: string, cost: AgentCostState) => void;
@@ -1758,6 +1819,77 @@ function scheduleCursorFadeOut(
   }, delayMs);
 }
 
+const MCP_WAITING_WRITE_PREFIX = '等待确认外部写入';
+
+function extractMcpWaitingWriteSuffix(summary: string): string {
+  const rest = summary.slice(MCP_WAITING_WRITE_PREFIX.length);
+  if (rest.startsWith('：') || rest.startsWith(':')) {
+    return rest.slice(1).trim();
+  }
+  return rest.trim();
+}
+
+function resolveMcpWaitingSteps(
+  steps: AgentStepItem[],
+  targetConf: AgentConfirmItem,
+  isApproved: boolean,
+): AgentStepItem[] | null {
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  const rawLabel = `${targetConf.connectorName || targetConf.connectorSlug || 'MCP'} · ${targetConf.toolName || ''}`;
+  const cleanLabel = targetConf.toolName
+    ? rawLabel.trim()
+    : targetConf.titles?.[0]?.trim() || rawLabel.trim();
+
+  const candidateIndices: number[] = [];
+  for (let i = 0; i < steps.length; i += 1) {
+    const st = steps[i];
+    if (
+      st &&
+      (!st.tool || st.tool === 'mcp_call') &&
+      typeof st.summary === 'string' &&
+      st.summary.startsWith(MCP_WAITING_WRITE_PREFIX)
+    ) {
+      candidateIndices.push(i);
+    }
+  }
+  if (candidateIndices.length === 0) return null;
+
+  let matchIdx = candidateIndices.find(
+    (idx) =>
+      extractMcpWaitingWriteSuffix(steps[idx].summary) === rawLabel.trim() ||
+      extractMcpWaitingWriteSuffix(steps[idx].summary) === cleanLabel,
+  );
+  if (matchIdx === undefined && targetConf.toolName) {
+    const toolSuffix = `· ${targetConf.toolName.trim()}`;
+    matchIdx = candidateIndices.find((idx) => {
+      const sfx = extractMcpWaitingWriteSuffix(steps[idx].summary);
+      return sfx === targetConf.toolName?.trim() || sfx.endsWith(toolSuffix);
+    });
+  }
+  if (matchIdx === undefined) {
+    matchIdx = candidateIndices[0];
+  }
+
+  const targetStep = steps[matchIdx];
+  const preservedSuffix = extractMcpWaitingWriteSuffix(targetStep.summary) || cleanLabel;
+  const nextSummary = isApproved
+    ? `已确认调用外部连接器：${preservedSuffix}`
+    : `已取消外部连接器：${preservedSuffix}`;
+  if (targetStep.summary === nextSummary && targetStep.status === 'done') {
+    return null;
+  }
+
+  return steps.map((st, idx) =>
+    idx === matchIdx
+      ? {
+          ...st,
+          summary: nextSummary,
+          ...(st.status === 'running' ? { status: 'done' as const } : {}),
+        }
+      : st,
+  );
+}
+
 function mergeDefinedTaskBoardItem(
   existing: TaskBoardItem,
   incoming: Partial<TaskBoardItem>,
@@ -1798,6 +1930,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   pendingByokAction: null,
 
   pendingConfirmations: [],
+  confirmingRequestIds: {},
   libraryRefreshTicks: { assets: 0, templates: 0 },
   runCostByRunId: {},
   queuedSteers: [],
@@ -2368,7 +2501,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     }
     set((state) => {
       const nextConfs = state.pendingConfirmations.filter(
-        (c) => c.status === 'pending' || c.threadId !== threadId,
+        (c) => c.status === 'pending' || c.status === 'executing' || c.threadId !== threadId,
       );
       return nextConfs.length !== state.pendingConfirmations.length
         ? { pendingConfirmations: nextConfs }
@@ -2740,7 +2873,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       }
       let confirmsChanged = false;
       const nextConfirms = state.pendingConfirmations.map((c) => {
-        if (c.runId === runId && c.status === 'pending') {
+        if (c.runId === runId && (c.status === 'pending' || c.status === 'executing')) {
           confirmsChanged = true;
           return { ...c, status: 'cancelled' as const };
         }
@@ -2852,22 +2985,173 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       return { pendingConfirmations: [...state.pendingConfirmations, item] };
     }),
 
-  resolvePendingConfirmation: (requestId, approved, opts) =>
-    set((state) => ({
-      pendingConfirmations: state.pendingConfirmations.map((c) =>
-        c.requestId === requestId
-          ? {
-              ...c,
-              status: opts?.cancelled ? 'cancelled' : approved ? 'approved' : 'rejected',
+  setConfirmingRequest: (requestId, busy) =>
+    set((state) => {
+      if (!requestId) return state;
+      if (busy) {
+        if (state.confirmingRequestIds[requestId]) return state;
+        return {
+          confirmingRequestIds: { ...state.confirmingRequestIds, [requestId]: true },
+        };
+      }
+      if (!state.confirmingRequestIds[requestId]) return state;
+      const next = { ...state.confirmingRequestIds };
+      delete next[requestId];
+      return { confirmingRequestIds: next };
+    }),
+
+  setPendingConfirmationError: (requestId, errorMsg) =>
+    set((state) => {
+      if (!requestId) return state;
+      let changed = false;
+      const cleanErr =
+        typeof errorMsg === 'string' && errorMsg.trim() ? errorMsg.trim() : undefined;
+      const next = state.pendingConfirmations.map((c) => {
+        if (c.requestId !== requestId) return c;
+        if (c.status !== 'pending' && c.status !== 'executing') return c;
+        if (c.status === 'pending' && c.lastError === cleanErr) return c;
+        changed = true;
+        return {
+          ...c,
+          status: 'pending' as const,
+          lastError: cleanErr,
+        };
+      });
+      const hadConfirming = Boolean(state.confirmingRequestIds[requestId]);
+      if (!changed && !hadConfirming) return state;
+      const nextConfirming = hadConfirming
+        ? (() => {
+            const copy = { ...state.confirmingRequestIds };
+            delete copy[requestId];
+            return copy;
+          })()
+        : state.confirmingRequestIds;
+      return {
+        ...(changed ? { pendingConfirmations: next } : {}),
+        ...(hadConfirming ? { confirmingRequestIds: nextConfirming } : {}),
+      };
+    }),
+
+  resolvePendingConfirmation: (requestId, approved, opts) => {
+    const preTarget = get().pendingConfirmations.find((c) => c.requestId === requestId);
+    const wasUnresolved =
+      preTarget?.status === 'pending' || preTarget?.status === 'executing';
+    const isApproved = approved && !opts?.cancelled;
+
+    if (wasUnresolved && preTarget?.kind === 'mcp_tool_call' && preTarget.runId) {
+      const chatStream = useChatStreamStore.getState();
+      for (const [tid, stream] of Object.entries(chatStream.streamingByThread)) {
+        if (stream.runId === preTarget.runId && stream.steps.length > 0) {
+          const nextStreamSteps = resolveMcpWaitingSteps(
+            stream.steps,
+            preTarget,
+            isApproved,
+          );
+          if (nextStreamSteps) {
+            chatStream.setThreadStreaming(tid, {
+              ...stream,
+              steps: nextStreamSteps,
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    set((state) => {
+      const targetConf = state.pendingConfirmations.find((c) => c.requestId === requestId);
+      const shouldSyncMcpStep =
+        (targetConf?.status === 'pending' || targetConf?.status === 'executing') &&
+        targetConf.kind === 'mcp_tool_call' &&
+        Boolean(targetConf.runId);
+
+      let nextMessagesByThread: Record<string, ReceptionMessage[]> | undefined;
+      if (shouldSyncMcpStep && targetConf) {
+        let anyThreadChanged = false;
+        let stepUpdated = false;
+        const draftByThread: Record<string, ReceptionMessage[]> = {};
+        for (const [tid, list] of Object.entries(state.messagesByThread)) {
+          if (stepUpdated) {
+            draftByThread[tid] = list;
+            continue;
+          }
+          let threadChanged = false;
+          const nextList = list.map((msg) => {
+            if (
+              !stepUpdated &&
+              msg.role === 'assistant' &&
+              msg.runId === targetConf.runId &&
+              Array.isArray(msg.steps) &&
+              msg.steps.length > 0
+            ) {
+              const updatedSteps = resolveMcpWaitingSteps(
+                msg.steps,
+                targetConf,
+                isApproved,
+              );
+              if (updatedSteps) {
+                stepUpdated = true;
+                threadChanged = true;
+                anyThreadChanged = true;
+                return { ...msg, steps: updatedSteps };
+              }
             }
-          : c,
-      ),
-    })),
+            return msg;
+          });
+          draftByThread[tid] = threadChanged ? nextList : list;
+        }
+        if (anyThreadChanged) {
+          nextMessagesByThread = draftByThread;
+        }
+      }
+
+      const cleanResultPreview =
+        typeof opts?.resultPreview === 'string' && opts.resultPreview.trim()
+          ? opts.resultPreview.trim()
+          : undefined;
+      const cleanMediaUrls =
+        Array.isArray(opts?.mediaUrls) && opts.mediaUrls.length > 0
+          ? opts.mediaUrls.map((u) => String(u ?? '').trim()).filter(Boolean)
+          : undefined;
+      const nextConfirming = state.confirmingRequestIds[requestId]
+        ? (() => {
+            const copy = { ...state.confirmingRequestIds };
+            delete copy[requestId];
+            return copy;
+          })()
+        : state.confirmingRequestIds;
+      return {
+        confirmingRequestIds: nextConfirming,
+        ...(nextMessagesByThread ? { messagesByThread: nextMessagesByThread } : {}),
+        pendingConfirmations: state.pendingConfirmations.map((c) =>
+          c.requestId === requestId
+            ? {
+                ...c,
+                status: opts?.cancelled ? 'cancelled' : approved ? 'approved' : 'rejected',
+                lastError: undefined,
+                ...(cleanResultPreview !== undefined ? { resultPreview: cleanResultPreview } : {}),
+                ...(cleanMediaUrls !== undefined ? { mediaUrls: cleanMediaUrls } : {}),
+              }
+            : c,
+        ),
+      };
+    });
+  },
 
   removePendingConfirmation: (requestId) =>
-    set((state) => ({
-      pendingConfirmations: state.pendingConfirmations.filter((c) => c.requestId !== requestId),
-    })),
+    set((state) => {
+      const nextConfirming = state.confirmingRequestIds[requestId]
+        ? (() => {
+            const copy = { ...state.confirmingRequestIds };
+            delete copy[requestId];
+            return copy;
+          })()
+        : state.confirmingRequestIds;
+      return {
+        confirmingRequestIds: nextConfirming,
+        pendingConfirmations: state.pendingConfirmations.filter((c) => c.requestId !== requestId),
+      };
+    }),
 
   setRunCost: (runId, cost) =>
     set((state) => ({
@@ -4305,6 +4589,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         viewportFocusRequest: preserveTransientUi ? prevState.viewportFocusRequest : null,
         ...(!preserveTransientUi
           ? {
+              confirmingRequestIds: {},
               lastSubmittedPrompt: null,
               pendingByokAction: null,
               spacePanning: false,
@@ -4396,6 +4681,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       lastSubmittedPrompt: null,
       pendingByokAction: null,
       pendingConfirmations: [],
+  confirmingRequestIds: {},
       runCostByRunId: {},
       queuedSteers: [],
       threadContextUsage: {},

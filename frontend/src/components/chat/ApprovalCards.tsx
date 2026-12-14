@@ -1,14 +1,18 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, type ReactNode, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Bookmark,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Crosshair,
   HelpCircle,
   LayoutTemplate,
   Loader2,
   Lock,
+  Plug,
   Sparkles,
   Trash2,
   UserRound,
@@ -1101,11 +1105,64 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   );
 });
 
+const RETRYABLE_OR_INFLIGHT_CONFIRM_RE =
+  /可重试|正在执行中|请先在「设置|只读模式|启用白名单/;
+const TERMINAL_STALE_CONFIRM_RE =
+  /未找到对应的确认请求|未找到对应的对话任务记录|该轮操作已撤销|该对话任务已停止|已停止或已取消|已处理/;
+
+export function isStaleConfirmationError(
+  status: number | undefined,
+  errMsg: string,
+): boolean {
+  if (status === 403) return false;
+  if (RETRYABLE_OR_INFLIGHT_CONFIRM_RE.test(errMsg)) return false;
+  if (status === 404) return true;
+  return TERMINAL_STALE_CONFIRM_RE.test(errMsg);
+}
+
+function getReadOnlyConfirmHint(kind: AgentConfirmKind): string {
+  if (
+    kind === 'mcp_tool_call' ||
+    kind === 'delete_assets' ||
+    kind === 'delete_templates'
+  ) {
+    return '当前画布为只读模式';
+  }
+  return '等待编辑者确认…';
+}
+
+function renderResultPreviewWithLinks(text: string): ReactNode {
+  const parts = text.split(/(https?:\/\/[^\s<>")]+)/g);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      const cleaned = part.replace(/[.,;!?，。；！？、)\]}]+$/, '');
+      const trailing = part.slice(cleaned.length);
+      return (
+        <span key={idx}>
+          <a
+            href={cleaned}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-accent underline underline-offset-2 hover:opacity-85"
+          >
+            {cleaned}
+          </a>
+          {trailing}
+        </span>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
 export function formatConfirmResolvedToast(
   kind: AgentConfirmKind | string | undefined,
   deletedCount: number,
   approved: boolean,
 ): string {
+  if (kind === 'mcp_tool_call') {
+    return approved ? '已执行外部连接器调用' : '已取消外部连接器调用';
+  }
   if (!approved) {
     return '已取消删除';
   }
@@ -1144,6 +1201,20 @@ function getConfirmInspectMeta(
 
 function getConfirmCardMeta(conf: AgentConfirmItem) {
   switch (conf.kind) {
+    case 'mcp_tool_call': {
+      const label =
+        conf.connectorName && conf.toolName
+          ? `${conf.connectorName} · ${conf.toolName}`
+          : conf.titles[0] || '外部连接器';
+      const title = `确认调用外部连接器「${label}」？`;
+      return {
+        Icon: Plug,
+        drawerTitle: title,
+        floatingTitle: title,
+        confirmLabel: '确认执行',
+        isDanger: false,
+      };
+    }
     case 'delete_assets': {
       const count = conf.items?.length || conf.assetIds?.length || conf.titles.length || 1;
       const isHistory = conf.deleteScope === 'history';
@@ -1155,6 +1226,7 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
         drawerTitle: title,
         floatingTitle: title,
         confirmLabel: isHistory ? '删除历史' : '删除素材',
+        isDanger: true,
       };
     }
     case 'delete_character_cards': {
@@ -1168,6 +1240,7 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
         drawerTitle: title,
         floatingTitle: title,
         confirmLabel: '删除角色卡',
+        isDanger: true,
       };
     }
     case 'delete_templates': {
@@ -1178,6 +1251,7 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
         drawerTitle: title,
         floatingTitle: title,
         confirmLabel: '删除模板',
+        isDanger: true,
       };
     }
     case 'delete_nodes':
@@ -1189,12 +1263,50 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
         drawerTitle: title,
         floatingTitle: title,
         confirmLabel: '确认删除',
+        isDanger: true,
       };
     }
   }
 }
 
+function McpArgumentsPreviewBlock({ conf }: { conf: AgentConfirmItem }) {
+  const [open, setOpen] = useState(false);
+  if (conf.kind !== 'mcp_tool_call') return null;
+  if (!conf.argumentsPreview && !conf.lastError) return null;
+
+  return (
+    <div className="mt-2 space-y-1.5">
+      {conf.argumentsPreview && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg cursor-pointer"
+          >
+            {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            <span>{open ? '收起调用参数' : '查看调用参数 JSON'}</span>
+          </button>
+          {open && (
+            <pre className="mt-1 max-h-36 overflow-auto rounded-[8px] border border-line bg-control/60 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg-muted">
+              {conf.argumentsPreview}
+            </pre>
+          )}
+        </div>
+      )}
+      {conf.lastError && (
+        <div className="flex items-start gap-1.5 rounded-[7px] border border-danger/30 bg-danger/10 px-2 py-1.5 text-[11px] text-danger">
+          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
+          <span className="break-words">{conf.lastError}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function resolveConfirmDisplayItems(conf: AgentConfirmItem): AgentConfirmDisplayItem[] {
+  if (conf.kind === 'mcp_tool_call') {
+    return [];
+  }
   if (conf.items && conf.items.length > 0) {
     return conf.items;
   }
@@ -1253,6 +1365,30 @@ function ConfirmTargetChips({
   onFocusNode: (nodeId: string) => void;
   compact?: boolean;
 }) {
+  if (conf.kind === 'mcp_tool_call') {
+    const badgeSizeCls = compact ? 'text-[10.5px]' : 'text-[11px]';
+    return (
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <span
+          className={`inline-flex items-center rounded-[5px] border border-accent/25 bg-accent/10 px-1.5 py-0.5 ${badgeSizeCls} font-medium text-accent`}
+        >
+          个人连接器
+        </span>
+        <span
+          className={`inline-flex items-center rounded-[5px] border border-warn/30 bg-warn/10 px-1.5 py-0.5 ${badgeSizeCls} font-medium text-warn`}
+        >
+          外部写入
+        </span>
+        {conf.connectorSlug && (
+          <span
+            className={`inline-flex items-center rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono ${badgeSizeCls} text-fg-muted`}
+          >
+            {conf.connectorSlug}
+          </span>
+        )}
+      </div>
+    );
+  }
   const displayItems = resolveConfirmDisplayItems(conf);
   if (displayItems.length === 0) return null;
   const isClickableNode = conf.kind === 'delete_nodes';
@@ -1312,6 +1448,7 @@ function ConfirmTargetChips({
 export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmationCards({
   confirmations,
   confirmingRequestId,
+  confirmingRequestIds,
   onFocusNode,
   onConfirmRequest,
   readOnly = false,
@@ -1320,6 +1457,7 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
 }: {
   confirmations: AgentConfirmItem[];
   confirmingRequestId: string | null;
+  confirmingRequestIds?: Record<string, boolean>;
   onFocusNode: (nodeId: string) => void;
   onConfirmRequest: (runId: string, requestId: string, approve: boolean) => void;
   readOnly?: boolean;
@@ -1327,53 +1465,81 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
   onInspectLibrary?: (tab: 'assets' | 'templates' | 'characters') => void;
 }) {
   if (confirmations.length === 0) return null;
-  const isAnyConfirming = Boolean(confirmingRequestId);
+  const hasStoreConfirming = Boolean(
+    confirmingRequestIds && Object.keys(confirmingRequestIds).some((k) => confirmingRequestIds[k]),
+  );
+  const isAnyConfirming = Boolean(confirmingRequestId) || hasStoreConfirming;
 
   return (
     <div className="space-y-2.5">
       {confirmations.map((conf) => {
-        const isBusy = confirmingRequestId === conf.requestId;
-        if (conf.status !== 'pending') {
+        const isBusy = Boolean(
+          confirmingRequestId === conf.requestId ||
+            confirmingRequestIds?.[conf.requestId] ||
+            conf.status === 'executing',
+        );
+        if (conf.status !== 'pending' && conf.status !== 'executing') {
+          const showResultPreview =
+            conf.kind === 'mcp_tool_call' &&
+            conf.status === 'approved' &&
+            Boolean(conf.resultPreview?.trim());
           return (
             <div
               key={conf.requestId}
-              className="flex items-center justify-between rounded-[8px] border border-line bg-panel px-3 py-2 text-[12px] text-fg-muted"
+              className="rounded-[8px] border border-line bg-panel px-3 py-2 text-[12px] text-fg-muted"
             >
-              <span className="truncate">{conf.message}</span>
-              <span
-                className={`ml-2 shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[11px] leading-none font-medium ${
-                  conf.status === 'approved'
-                    ? 'border-ok/25 bg-ok/12 text-ok'
-                    : 'border-line bg-control text-fg-faint'
-                }`}
-              >
-                {conf.status === 'approved'
-                  ? '已确认删除'
-                  : conf.status === 'cancelled'
-                    ? '已自动取消'
-                    : '已取消'}
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate">{conf.message}</span>
+                <span
+                  className={`shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[11px] leading-none font-medium ${
+                    conf.status === 'approved'
+                      ? 'border-ok/25 bg-ok/12 text-ok'
+                      : 'border-line bg-control text-fg-faint'
+                  }`}
+                >
+                  {conf.status === 'approved'
+                    ? conf.kind === 'mcp_tool_call'
+                      ? '已确认执行'
+                      : '已确认删除'
+                    : conf.status === 'cancelled'
+                      ? '已自动取消'
+                      : '已取消'}
+                </span>
+              </div>
+              {showResultPreview && conf.resultPreview && (
+                <div className="mt-1.5 max-h-28 overflow-y-auto rounded-[6px] border border-line/80 bg-control/55 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-fg-muted">
+                  {renderResultPreviewWithLinks(conf.resultPreview)}
+                </div>
+              )}
             </div>
           );
         }
-        const { Icon, drawerTitle, confirmLabel } = getConfirmCardMeta(conf);
-        const hasTargetChips = resolveConfirmDisplayItems(conf).length > 0;
+        const { Icon, drawerTitle, confirmLabel, isDanger } = getConfirmCardMeta(conf);
+        const hasTargetChips =
+          conf.kind === 'mcp_tool_call' || resolveConfirmDisplayItems(conf).length > 0;
         const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
         const isProjectCharBlocked =
           conf.kind === 'delete_character_cards' &&
           (conf.scope === 'project' || conf.scope === 'folder') &&
           folderCanEdit === false;
-        const approveDisabled = isAnyConfirming || isProjectCharBlocked;
+        const cancelDisabled = isAnyConfirming || conf.status === 'executing';
+        const approveDisabled = cancelDisabled || isProjectCharBlocked;
         const blockedTooltip = isProjectCharBlocked
           ? '当前无项目编辑权限，无法操作项目级角色卡'
           : undefined;
         return (
           <div
             key={conf.requestId}
-            className="lumen-anim-msg rounded-[12px] border border-warn/35 bg-panel p-3.5 shadow-lm-sm"
+            className={`lumen-anim-msg rounded-[12px] border bg-panel p-3.5 shadow-lm-sm ${
+              isDanger ? 'border-warn/35' : 'border-accent/35'
+            }`}
           >
             <div className="flex items-start gap-2.5">
-              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-warn/14 text-warn">
+              <span
+                className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${
+                  isDanger ? 'bg-warn/14 text-warn' : 'bg-accent/14 text-accent'
+                }`}
+              >
                 <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
               </span>
               <div className="min-w-0 flex-1">
@@ -1384,6 +1550,7 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                   </p>
                 )}
                 <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} />
+                <McpArgumentsPreviewBlock conf={conf} />
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     {inspectMeta && onInspectLibrary && (
@@ -1400,13 +1567,13 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                   <div className="ml-auto flex items-center gap-2">
                     {readOnly ? (
                       <span className="text-[12px] font-medium text-warn">
-                        等待编辑者确认…
+                        {getReadOnlyConfirmHint(conf.kind)}
                       </span>
                     ) : (
                       <>
                         <button
                           type="button"
-                          disabled={isAnyConfirming}
+                          disabled={cancelDisabled}
                           onClick={() => onConfirmRequest(conf.runId, conf.requestId, false)}
                           className="h-7 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                         >
@@ -1417,7 +1584,11 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                           disabled={approveDisabled}
                           title={blockedTooltip}
                           onClick={() => onConfirmRequest(conf.runId, conf.requestId, true)}
-                          className="lm-press inline-flex h-7 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                          className={`lm-press inline-flex h-7 items-center gap-1 rounded-[8px] px-3 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
+                            isDanger
+                              ? 'bg-danger text-white hover:opacity-92'
+                              : 'bg-cta text-cta-fg shadow-lm-cta hover:bg-cta-hover'
+                          }`}
                         >
                           {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                           <span>{confirmLabel}</span>
@@ -1438,6 +1609,7 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
 export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfirmationCards({
   confirmations,
   confirmingRequestId,
+  confirmingRequestIds,
   onFocusNode,
   onConfirmDelete,
   readOnly = false,
@@ -1446,26 +1618,36 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
 }: {
   confirmations: AgentConfirmItem[];
   confirmingRequestId: string | null;
+  confirmingRequestIds?: Record<string, boolean>;
   onFocusNode: (nodeId: string) => void;
   onConfirmDelete: (runId: string, requestId: string, approve: boolean) => void;
   readOnly?: boolean;
   folderCanEdit?: boolean;
   onInspectLibrary?: (tab: 'assets' | 'templates' | 'characters') => void;
 }) {
-  const isAnyConfirming = Boolean(confirmingRequestId);
+  const hasStoreConfirming = Boolean(
+    confirmingRequestIds && Object.keys(confirmingRequestIds).some((k) => confirmingRequestIds[k]),
+  );
+  const isAnyConfirming = Boolean(confirmingRequestId) || hasStoreConfirming;
 
   return (
     <>
       {confirmations.map((conf) => {
-        const isBusy = confirmingRequestId === conf.requestId;
-        const { Icon, floatingTitle, confirmLabel } = getConfirmCardMeta(conf);
-        const hasTargetChips = resolveConfirmDisplayItems(conf).length > 0;
+        const isBusy = Boolean(
+          confirmingRequestId === conf.requestId ||
+            confirmingRequestIds?.[conf.requestId] ||
+            conf.status === 'executing',
+        );
+        const { Icon, floatingTitle, confirmLabel, isDanger } = getConfirmCardMeta(conf);
+        const hasTargetChips =
+          conf.kind === 'mcp_tool_call' || resolveConfirmDisplayItems(conf).length > 0;
         const inspectMeta = onInspectLibrary ? getConfirmInspectMeta(conf.kind) : null;
         const isProjectCharBlocked =
           conf.kind === 'delete_character_cards' &&
           (conf.scope === 'project' || conf.scope === 'folder') &&
           folderCanEdit === false;
-        const approveDisabled = isAnyConfirming || isProjectCharBlocked;
+        const cancelDisabled = isAnyConfirming || conf.status === 'executing';
+        const approveDisabled = cancelDisabled || isProjectCharBlocked;
         const blockedTooltip = isProjectCharBlocked
           ? '当前无项目编辑权限，无法操作项目级角色卡'
           : undefined;
@@ -1473,11 +1655,17 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
           <div
             key={conf.requestId}
             onClick={(e) => e.stopPropagation()}
-            className="lumen-anim-pill-float pointer-events-auto w-full rounded-[12px] border border-warn/35 bg-elevated p-3.5 shadow-lm-md"
+            className={`lumen-anim-pill-float pointer-events-auto w-full rounded-[12px] border bg-elevated p-3.5 shadow-lm-md ${
+              isDanger ? 'border-warn/35' : 'border-accent/35'
+            }`}
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-warn/14 text-warn">
+                <span
+                  className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${
+                    isDanger ? 'bg-warn/14 text-warn' : 'bg-accent/14 text-accent'
+                  }`}
+                >
                   <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </span>
                 <div className="min-w-0 flex-1">
@@ -1490,6 +1678,7 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
                     </p>
                   )}
                   <ConfirmTargetChips conf={conf} onFocusNode={onFocusNode} compact />
+                  <McpArgumentsPreviewBlock conf={conf} />
                 </div>
               </div>
 
@@ -1506,13 +1695,13 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
                 )}
                 {readOnly ? (
                   <span className="rounded-[8px] bg-warn/12 px-2.5 py-1.5 text-[12px] font-medium text-warn">
-                    等待编辑者确认…
+                    {getReadOnlyConfirmHint(conf.kind)}
                   </span>
                 ) : (
                   <>
                     <button
                       type="button"
-                      disabled={isAnyConfirming}
+                      disabled={cancelDisabled}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, false)}
                       className="h-8 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
@@ -1523,7 +1712,11 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
                       disabled={approveDisabled}
                       title={blockedTooltip}
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, true)}
-                      className="lm-press inline-flex h-8 items-center gap-1 rounded-[8px] bg-danger px-3 text-[12px] font-medium text-white transition hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                      className={`lm-press inline-flex h-8 items-center gap-1 rounded-[8px] px-3 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer ${
+                        isDanger
+                          ? 'bg-danger text-white hover:opacity-92'
+                          : 'bg-cta text-cta-fg shadow-lm-cta hover:bg-cta-hover'
+                      }`}
                     >
                       {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                       <span>{confirmLabel}</span>

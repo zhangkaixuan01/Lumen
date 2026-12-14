@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import copy
 import logging
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -28,6 +31,7 @@ from app.agents.ops.spatial import _recompute_group_bounds
 from app.api.deps import has_canvas_access, is_team_member_or_owner, resolve_folder_access
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
+from app.core.pricing import estimate_tokens_from_text
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
@@ -340,6 +344,565 @@ async def _cleanup_created_folder_if_empty(
     return True
 
 
+MCP_CONFIRM_EXECUTING_STALE_SEC = 45.0
+
+
+def is_mcp_confirm_executing_stale(
+    cfm: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    stale_sec: float = MCP_CONFIRM_EXECUTING_STALE_SEC,
+) -> bool:
+    """Return True if an `executing` confirmation has no valid `executing_started_at` or is >= `stale_sec` old."""
+    raw_ts = str(cfm.get("executing_started_at") or "").strip()
+    if not raw_ts:
+        return True
+    try:
+        started = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        started = started.replace(tzinfo=UTC) if started.tzinfo is None else started.astimezone(UTC)
+    except ValueError:
+        return True
+    ref_now = now or datetime.now(UTC)
+    return (ref_now - started).total_seconds() >= stale_sec
+
+
+def _rewrite_mcp_confirm_step_in_list(
+    raw_steps: Any,
+    *,
+    label: str | None,
+    approved: bool,
+) -> tuple[list[Any], bool]:
+    if not isinstance(raw_steps, list) or not raw_steps:
+        return [], False
+    steps_copy = list(raw_steps)
+    pending_prefix = "等待确认外部写入："
+    clean_lbl = (label or "").strip()
+    exact_target = f"{pending_prefix}{clean_lbl}" if clean_lbl else None
+    target_idx: int | None = None
+    first_pending_idx: int | None = None
+    for idx, item in enumerate(steps_copy):
+        if not isinstance(item, dict) or item.get("tool") != "mcp_call":
+            continue
+        s_sum = str(item.get("summary") or "")
+        if not s_sum.startswith(pending_prefix):
+            continue
+        if first_pending_idx is None:
+            first_pending_idx = idx
+        if exact_target and s_sum == exact_target:
+            target_idx = idx
+            break
+    chosen_idx = target_idx if target_idx is not None else first_pending_idx
+    if chosen_idx is None:
+        return steps_copy, False
+    chosen_step = dict(steps_copy[chosen_idx])
+    old_sum = str(chosen_step.get("summary") or "")
+    eff_label = old_sum.removeprefix(pending_prefix).strip() or clean_lbl
+    resolved_prefix = "已确认调用外部连接器：" if approved else "已取消外部连接器："
+    chosen_step["summary"] = f"{resolved_prefix}{eff_label}"
+    steps_copy[chosen_idx] = chosen_step
+    return steps_copy, True
+
+
+async def _append_folded_action_log_for_run(
+    db: AsyncSession,
+    *,
+    thread_id: str | None,
+    run_id: str,
+    entry_text: str,
+    has_remaining_pending: bool = False,
+    mcp_step_label: str | None = None,
+    mcp_step_approved: bool | None = None,
+) -> None:
+    clean_entry = re.sub(r"[\r\n\t]+", " ", str(entry_text or "")).strip()
+    if not thread_id or not clean_entry:
+        return
+    assistant_msgs = list(
+        (
+            await db.scalars(
+                select(Message)
+                .where(
+                    Message.thread_id == thread_id,
+                    Message.sender_role == "assistant",
+                )
+                .order_by(Message.created_at.desc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    for am in assistant_msgs:
+        mmeta = dict(am.metadata_json or {})
+        if mmeta.get("run_id") == run_id:
+            if mcp_step_approved is not None:
+                updated_steps, changed_step = _rewrite_mcp_confirm_step_in_list(
+                    mmeta.get("steps"),
+                    label=mcp_step_label,
+                    approved=mcp_step_approved,
+                )
+                if changed_step:
+                    mmeta["steps"] = updated_steps
+            existing_log = str(mmeta.get("folded_action_log") or "").strip()
+            if existing_log and not has_remaining_pending:
+                first_seg, sep, rest_segs = existing_log.partition("；")
+                if first_seg.startswith("已执行："):
+                    sub_items = [
+                        x.strip()
+                        for x in first_seg.removeprefix("已执行：").split("、")
+                        if x.strip()
+                    ]
+                    kept_items = [
+                        x for x in sub_items if not x.startswith("等待确认外部写入：")
+                    ]
+                    if len(kept_items) != len(sub_items):
+                        if kept_items:
+                            rebuilt_first = "已执行：" + "、".join(kept_items)
+                            existing_log = (
+                                f"{rebuilt_first}；{rest_segs}" if sep and rest_segs else rebuilt_first
+                            )
+                        else:
+                            existing_log = rest_segs.strip() if sep else ""
+            if not existing_log:
+                next_log = clean_entry
+            elif clean_entry not in existing_log:
+                next_log = f"{existing_log}；{clean_entry}"
+            else:
+                next_log = existing_log
+            mmeta["folded_action_log"] = next_log
+            mmeta["estimated_tokens"] = estimate_tokens_from_text(
+                f"{am.content or ''}\n{next_log}"
+            )
+            am.metadata_json = mmeta
+            flag_modified(am, "metadata_json")
+            break
+
+
+async def _execute_confirmed_mcp_tool_call(
+    *,
+    db: AsyncSession,
+    locked_run: AgentRun,
+    state: dict[str, Any],
+    confirmations: list[dict[str, Any]],
+    target_cfm: dict[str, Any],
+    request_id: str,
+    approve: bool,
+    clean_actor: str | None,
+    req_uid: str | None,
+    is_pg: bool,
+) -> dict[str, Any]:
+    """Three-phase non-locking execution for `kind == 'mcp_tool_call'` HITL confirmations."""
+    from sqlalchemy import or_
+
+    from app.agents.tools.search_tools import _escape_external_content
+    from app.core.database import release_readonly_tx
+    from app.mcp.client import execute_mcp_tool_call
+    from app.mcp.security import TOOL_NAME_RE, MCPSecurityError
+    from app.models.mcp_connector import UserMcpConnector
+    from app.services.usage_audit import audit_scope
+    from app.storage import get_storage_provider
+
+    # Fail-closed requester check: even Canvas Owners cannot fire a collaborator's personal MCP credentials
+    if not clean_actor or not req_uid or clean_actor != req_uid:
+        raise PermissionError("仅发起该外部连接器调用的本人可处理此确认卡片")
+
+    if locked_run.status == "cancelled":
+        raise ValueError("该对话任务已停止或已取消，无法继续执行确认操作")
+
+    cur_status = str(target_cfm.get("status") or "pending").strip().lower()
+    if cur_status == "executing":
+        if not is_mcp_confirm_executing_stale(target_cfm):
+            raise ValueError("该外部连接器调用正在执行中，请勿重复提交")
+        cur_status = "pending"
+
+    titles_out = list(target_cfm.get("titles") or [])
+    cur_summary = summarize_changeset(list(state.get("changeset") or []))
+    if cur_status != "pending":
+        return {
+            "request_id": request_id,
+            "kind": "mcp_tool_call",
+            "approved": cur_status == "approved",
+            "cancelled": cur_status == "cancelled",
+            "deleted_count": 0,
+            "deleted_ids": [],
+            "deleted_node_ids": [],
+            "titles": titles_out,
+            "result_preview": str(target_cfm.get("result_preview") or ""),
+            "media_urls": list(target_cfm.get("media_urls") or []),
+            "changeset_summary": cur_summary,
+        }
+
+    run_id = locked_run.id
+    run_canvas_id = locked_run.canvas_id
+    run_thread_id = locked_run.thread_id
+    conn_name_disp = str(
+        target_cfm.get("connector_name") or target_cfm.get("connector_slug") or "MCP"
+    ).strip()
+    tool_name = str(target_cfm.get("tool_name") or "").strip()
+    title_desc = f"{conn_name_disp} · {tool_name}" if tool_name else conn_name_disp
+
+    if not approve:
+        target_cfm["status"] = "rejected"
+        target_cfm.pop("executing_started_at", None)
+        target_cfm.pop("last_error", None)
+        rem_pending_rej = any(
+            isinstance(c, dict) and c.get("status") in ("pending", "executing")
+            for c in confirmations
+        )
+        await _append_folded_action_log_for_run(
+            db,
+            thread_id=run_thread_id,
+            run_id=run_id,
+            entry_text=f"用户已取消外部连接器写入「{title_desc}」",
+            has_remaining_pending=rem_pending_rej,
+            mcp_step_label=title_desc,
+            mcp_step_approved=False,
+        )
+        upd_steps_rej, changed_rej = _rewrite_mcp_confirm_step_in_list(
+            state.get("steps"),
+            label=title_desc,
+            approved=False,
+        )
+        if changed_rej:
+            state["steps"] = upd_steps_rej
+        state["pending_confirmations"] = confirmations
+        locked_run.state = state
+        flag_modified(locked_run, "state")
+        await db.commit()
+
+        await _safe_publish(
+            run_canvas_id,
+            CanvasEvent(
+                type="agent.confirm.resolved",
+                canvas_id=run_canvas_id,
+                run_id=run_id,
+                thread_id=run_thread_id,
+                data={
+                    "run_id": run_id,
+                    "thread_id": run_thread_id,
+                    "request_id": request_id,
+                    "kind": "mcp_tool_call",
+                    "requester_user_id": req_uid,
+                    "approved": False,
+                    "deleted_count": 0,
+                    "deleted_ids": [],
+                    "deleted_node_ids": [],
+                    "titles": titles_out,
+                    "changeset_summary": cur_summary,
+                },
+            ),
+        )
+        return {
+            "request_id": request_id,
+            "kind": "mcp_tool_call",
+            "approved": False,
+            "deleted_count": 0,
+            "deleted_ids": [],
+            "deleted_node_ids": [],
+            "titles": titles_out,
+            "changeset_summary": cur_summary,
+        }
+
+    # --- Phase 1: Validate connector & claim `executing` under short DB transaction ---
+    if not tool_name or not TOOL_NAME_RE.fullmatch(tool_name):
+        raise ValueError("目标外部工具名称包含非法字符或为空")
+
+    conn_id = str(target_cfm.get("connector_id") or "").strip()
+    conn_slug = str(target_cfm.get("connector_slug") or "").strip().lower()
+    conn = await db.scalar(
+        select(UserMcpConnector).where(
+            UserMcpConnector.user_id == req_uid,
+            or_(
+                UserMcpConnector.id == conn_id,
+                UserMcpConnector.slug == conn_slug,
+            ),
+        )
+    )
+    if conn is None or not conn.is_enabled:
+        raise ValueError(
+            f"连接器「{conn_name_disp}」已被关闭或删除，请先在「设置 → 连接器」启用后再确认"
+        )
+    if conn.permission_mode == "read_only":
+        raise ValueError(f"连接器「{conn.name}」当前处于只读模式，无法执行写入调用")
+    enabled_set = {str(x) for x in list(conn.enabled_tool_names or [])}
+    in_snapshot = any(
+        isinstance(t, dict) and t.get("name") == tool_name
+        for t in list(conn.tools_snapshot or [])
+    )
+    if tool_name not in enabled_set or not in_snapshot:
+        raise ValueError(f"工具 `{tool_name}` 已不在连接器「{conn.name}」的启用白名单中")
+
+    raw_args = target_cfm.get("arguments")
+    call_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+
+    # Detached ORM value snapshot so releasing the DB transaction cannot expire attributes
+    conn_snap = UserMcpConnector(
+        id=conn.id,
+        user_id=conn.user_id,
+        slug=conn.slug,
+        name=conn.name,
+        preset_key=conn.preset_key,
+        transport=conn.transport,
+        endpoint_url=conn.endpoint_url,
+        auth_type=conn.auth_type,
+        auth_header_name=conn.auth_header_name,
+        auth_token_encrypted=conn.auth_token_encrypted,
+        custom_headers_encrypted=conn.custom_headers_encrypted,
+        permission_mode=conn.permission_mode,
+        is_enabled=True,
+        tools_snapshot=list(conn.tools_snapshot or []),
+        enabled_tool_names=list(conn.enabled_tool_names or []),
+    )
+
+    target_cfm["status"] = "executing"
+    target_cfm["executing_started_at"] = datetime.now(UTC).isoformat()
+    target_cfm.pop("last_error", None)
+    state["pending_confirmations"] = confirmations
+    locked_run.state = state
+    flag_modified(locked_run, "state")
+    await db.commit()
+    await release_readonly_tx(db)
+
+    # --- Phase 2: Lock-free outbound MCP execution (zero PG row locks held!) ---
+    exec_res = None
+    exec_err_msg: str | None = None
+    storage_prov = get_storage_provider()
+    try:
+        with audit_scope(
+            user_id=req_uid,
+            canvas_id=run_canvas_id,
+            thread_id=run_thread_id,
+            run_id=run_id,
+        ):
+            exec_res = await execute_mcp_tool_call(
+                connector=conn_snap,
+                tool_name=tool_name,
+                arguments=call_args,
+                canvas_id=run_canvas_id,
+                storage=storage_prov,
+            )
+            if exec_res.is_error:
+                exec_err_msg = exec_res.plain_preview or "远端工具返回执行错误"
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            if db.in_transaction():
+                await db.rollback()
+            c_stmt = (
+                select(AgentRun)
+                .where(AgentRun.id == run_id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg:
+                c_stmt = c_stmt.with_for_update()
+            c_run = await db.scalar(c_stmt)
+            if c_run is not None:
+                c_state = dict(c_run.state or {})
+                c_cfms: list[dict[str, Any]] = list(c_state.get("pending_confirmations") or [])
+                c_target = next(
+                    (
+                        c
+                        for c in c_cfms
+                        if isinstance(c, dict) and c.get("request_id") == request_id
+                    ),
+                    None,
+                )
+                if c_target is not None and c_target.get("status") == "executing":
+                    was_cancelled_or_reverted = bool(
+                        c_state.get("reverted") or c_run.status == "cancelled"
+                    )
+                    if was_cancelled_or_reverted:
+                        c_target["status"] = "cancelled"
+                    else:
+                        c_target["status"] = "pending"
+                    c_target.pop("executing_started_at", None)
+                    c_state["pending_confirmations"] = c_cfms
+                    c_run.state = c_state
+                    flag_modified(c_run, "state")
+                    await db.commit()
+                    if not was_cancelled_or_reverted:
+                        await _safe_publish(
+                            run_canvas_id,
+                            CanvasEvent(
+                                type="agent.confirm.updated",
+                                canvas_id=run_canvas_id,
+                                run_id=run_id,
+                                thread_id=run_thread_id,
+                                data={
+                                    "run_id": run_id,
+                                    "thread_id": run_thread_id,
+                                    "request_id": request_id,
+                                    "kind": "mcp_tool_call",
+                                    "requester_user_id": req_uid,
+                                    "status": "pending",
+                                    "last_error": c_target.get("last_error"),
+                                },
+                            ),
+                        )
+        raise
+    except MCPSecurityError as exc:
+        exec_err_msg = str(exc)
+    except Exception as exc:
+        exec_err_msg = str(exc)[:240] or "外部 MCP 调用异常"
+
+    # --- Phase 3: Re-lock AgentRun in short transaction to finalize state ---
+    stmt2 = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    if is_pg:
+        stmt2 = stmt2.with_for_update()
+    locked_run2 = await db.scalar(stmt2)
+    if locked_run2 is None:
+        raise ValueError("未找到对应的对话任务记录")
+
+    state2 = dict(locked_run2.state or {})
+    confirmations2: list[dict[str, Any]] = list(state2.get("pending_confirmations") or [])
+    target_cfm2 = next((c for c in confirmations2 if c.get("request_id") == request_id), None)
+    if target_cfm2 is not None:
+        target_cfm2.pop("executing_started_at", None)
+
+    if state2.get("reverted") or locked_run2.status == "cancelled":
+        if exec_res is not None and exec_res.materialized_media:
+            for m in exec_res.materialized_media:
+                obj_k = str(m.get("object_key") or "").strip() if isinstance(m, dict) else ""
+                if obj_k:
+                    with contextlib.suppress(Exception):
+                        await storage_prov.delete(obj_k)
+        if target_cfm2 is not None:
+            target_cfm2["status"] = "cancelled"
+            state2["pending_confirmations"] = confirmations2
+            locked_run2.state = state2
+            flag_modified(locked_run2, "state")
+            await db.commit()
+            summary_cancel = summarize_changeset(list(state2.get("changeset") or []))
+            await _safe_publish(
+                run_canvas_id,
+                CanvasEvent(
+                    type="agent.confirm.resolved",
+                    canvas_id=run_canvas_id,
+                    run_id=run_id,
+                    thread_id=run_thread_id,
+                    data={
+                        "run_id": run_id,
+                        "thread_id": run_thread_id,
+                        "request_id": request_id,
+                        "kind": "mcp_tool_call",
+                        "requester_user_id": req_uid,
+                        "approved": False,
+                        "cancelled": True,
+                        "deleted_count": 0,
+                        "deleted_ids": [],
+                        "deleted_node_ids": [],
+                        "titles": titles_out,
+                        "changeset_summary": summary_cancel,
+                    },
+                ),
+            )
+        raise ValueError("该轮操作已撤销或已停止")
+
+    if exec_err_msg is not None or exec_res is None:
+        if target_cfm2 is not None:
+            # Revert status back to `pending` so the user can retry directly without re-running the LLM
+            target_cfm2["status"] = "pending"
+            target_cfm2["last_error"] = exec_err_msg[:300] if exec_err_msg else "执行失败"
+            state2["pending_confirmations"] = confirmations2
+            locked_run2.state = state2
+            flag_modified(locked_run2, "state")
+            await db.commit()
+            await _safe_publish(
+                run_canvas_id,
+                CanvasEvent(
+                    type="agent.confirm.updated",
+                    canvas_id=run_canvas_id,
+                    run_id=run_id,
+                    thread_id=run_thread_id,
+                    data={
+                        "run_id": run_id,
+                        "thread_id": run_thread_id,
+                        "request_id": request_id,
+                        "kind": "mcp_tool_call",
+                        "requester_user_id": req_uid,
+                        "status": "pending",
+                        "last_error": target_cfm2.get("last_error"),
+                    },
+                ),
+            )
+        raise ValueError(f"外部连接器执行失败（可重试）：{exec_err_msg}")
+
+    media_urls = [m["url"] for m in exec_res.materialized_media]
+    collapsed_preview = re.sub(r"[\r\n\t]+", " ", str(exec_res.plain_preview or "")).strip()[:200]
+    safe_preview = _escape_external_content(collapsed_preview)
+    if target_cfm2 is not None:
+        target_cfm2["status"] = "approved"
+        target_cfm2["result_preview"] = safe_preview
+        target_cfm2["media_urls"] = media_urls
+        target_cfm2.pop("last_error", None)
+
+    rem_pending_ok = any(
+        isinstance(c, dict) and c.get("status") in ("pending", "executing")
+        for c in confirmations2
+    )
+    preview_clause = f" (外部返回不可信摘要: {safe_preview})" if safe_preview else ""
+    media_sfx = f"（已转存媒体: {', '.join(media_urls)}）" if media_urls else ""
+    entry_ok = (
+        f"用户已确认执行外部连接器「{conn_snap.name} · {tool_name}」"
+        f"{preview_clause}{media_sfx}"
+    )
+    await _append_folded_action_log_for_run(
+        db,
+        thread_id=run_thread_id,
+        run_id=run_id,
+        entry_text=entry_ok,
+        has_remaining_pending=rem_pending_ok,
+        mcp_step_label=title_desc,
+        mcp_step_approved=True,
+    )
+    upd_steps_ok, changed_ok = _rewrite_mcp_confirm_step_in_list(
+        state2.get("steps"),
+        label=title_desc,
+        approved=True,
+    )
+    if changed_ok:
+        state2["steps"] = upd_steps_ok
+
+    state2["pending_confirmations"] = confirmations2
+    locked_run2.state = state2
+    flag_modified(locked_run2, "state")
+    await db.commit()
+
+    summary2 = summarize_changeset(list(state2.get("changeset") or []))
+    await _safe_publish(
+        run_canvas_id,
+        CanvasEvent(
+            type="agent.confirm.resolved",
+            canvas_id=run_canvas_id,
+            run_id=run_id,
+            thread_id=run_thread_id,
+            data={
+                "run_id": run_id,
+                "thread_id": run_thread_id,
+                "request_id": request_id,
+                "kind": "mcp_tool_call",
+                "requester_user_id": req_uid,
+                "approved": True,
+                "deleted_count": 0,
+                "deleted_ids": [],
+                "deleted_node_ids": [],
+                "titles": titles_out,
+                "result_preview": safe_preview,
+                "media_urls": media_urls,
+                "changeset_summary": summary2,
+            },
+        ),
+    )
+    return {
+        "request_id": request_id,
+        "kind": "mcp_tool_call",
+        "approved": True,
+        "deleted_count": 0,
+        "deleted_ids": [],
+        "deleted_node_ids": [],
+        "titles": titles_out,
+        "result_preview": safe_preview,
+        "media_urls": media_urls,
+        "changeset_summary": summary2,
+    }
+
+
 async def execute_confirmed_delete(
     *,
     db: AsyncSession,
@@ -358,6 +921,8 @@ async def execute_confirmed_delete(
     locked_run = (await db.scalar(stmt)) or run
 
     state = dict(locked_run.state or {})
+    if locked_run.status == "cancelled":
+        raise ValueError("该对话任务已停止或已取消，无法继续执行确认操作")
     if state.get("reverted"):
         raise ValueError("该轮操作已撤销，无法再执行确认删除")
     confirmations: list[dict[str, Any]] = list(state.get("pending_confirmations") or [])
@@ -377,7 +942,21 @@ async def execute_confirmed_delete(
     )
     clean_actor = str(actor_user_id or "").strip() or None
 
-    # Private library confirmations (assets & templates) strictly belong to their requester
+    # Private library & personal MCP confirmations strictly belong to their requester
+    if kind == "mcp_tool_call":
+        return await _execute_confirmed_mcp_tool_call(
+            db=db,
+            locked_run=locked_run,
+            state=state,
+            confirmations=confirmations,
+            target_cfm=target_cfm,
+            request_id=request_id,
+            approve=approve,
+            clean_actor=clean_actor,
+            req_uid=req_uid,
+            is_pg=is_pg,
+        )
+
     if kind in ("delete_assets", "delete_templates") and clean_actor and req_uid and clean_actor != req_uid:
         raise PermissionError("仅该删除请求的发起人本人可处理此确认卡片")
 
@@ -1002,6 +1581,23 @@ async def revert_run_changeset(
     clean_actor = str(actor_user_id or "").strip() or None
     is_foreign_actor = bool(clean_actor and run_uid_rev and clean_actor != run_uid_rev)
 
+    pending_confirmations_pre: list[dict[str, Any]] = list(state.get("pending_confirmations") or [])
+    now_rev = datetime.now(UTC)
+    for cfm_pre in pending_confirmations_pre:
+        if not isinstance(cfm_pre, dict) or cfm_pre.get("status") != "executing":
+            continue
+        cfm_pre_kind = str(cfm_pre.get("kind") or "delete_nodes").strip() or "delete_nodes"
+        cfm_pre_uid = str(cfm_pre.get("requester_user_id") or run_uid_rev or "").strip() or None
+        if (
+            cfm_pre_kind in ("delete_assets", "delete_templates", "mcp_tool_call")
+            and clean_actor
+            and cfm_pre_uid
+            and clean_actor != cfm_pre_uid
+        ):
+            continue
+        if not is_mcp_confirm_executing_stale(cfm_pre, now=now_rev):
+            raise RuntimeError("当前有外部连接器写入正在执行中，请等待其完成后再撤销")
+
     # Cancel any lingering non-terminal TaskItems for this run & release their Redis node locks BEFORE reverting!
     lingering_tasks = list(
         (
@@ -1045,23 +1641,30 @@ async def revert_run_changeset(
                     except Exception:
                         pass
 
-    # Cancel any still-pending HITL confirmation cards so zombie cards never linger after revert
+    # Cancel any still-pending (or stale `executing`) HITL confirmation cards so zombie cards never linger after revert
     pending_confirmations: list[dict[str, Any]] = list(state.get("pending_confirmations") or [])
     cancelled_confirmations: list[dict[str, Any]] = []
     for cfm in pending_confirmations:
-        if isinstance(cfm, dict) and cfm.get("status") == "pending":
+        if isinstance(cfm, dict) and (
+            cfm.get("status") == "pending"
+            or (
+                cfm.get("status") == "executing"
+                and is_mcp_confirm_executing_stale(cfm, now=now_rev)
+            )
+        ):
             cfm_kind = str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes"
             cfm_req_uid = (
                 str(cfm.get("requester_user_id") or run_uid_rev or "").strip() or None
             )
             if (
-                cfm_kind in ("delete_assets", "delete_templates")
+                cfm_kind in ("delete_assets", "delete_templates", "mcp_tool_call")
                 and clean_actor
                 and cfm_req_uid
                 and clean_actor != cfm_req_uid
             ):
                 continue
             cfm["status"] = "cancelled"
+            cfm.pop("executing_started_at", None)
             cancelled_confirmations.append(
                 {
                     "request_id": str(cfm.get("request_id") or ""),
@@ -1071,7 +1674,7 @@ async def revert_run_changeset(
                 }
             )
     has_remaining_pending_confirmations = any(
-        isinstance(c, dict) and c.get("status") == "pending"
+        isinstance(c, dict) and c.get("status") in ("pending", "executing")
         for c in pending_confirmations
     )
     if cancelled_confirmations:

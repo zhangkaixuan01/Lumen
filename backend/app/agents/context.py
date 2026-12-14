@@ -209,7 +209,7 @@ _BG_IN_FLIGHT_THREADS: set[str] = set()
 
 
 def get_zone1_token_estimates() -> tuple[int, int]:
-    """Return cached `(system_tokens, tools_tokens)` for Zone 1 (`CANVAS_AGENT_SYSTEM_PROMPT` + 12 tools)."""
+    """Return cached `(system_tokens, tools_tokens)` for Zone 1 (`CANVAS_AGENT_SYSTEM_PROMPT` + 13 tools)."""
     global _ZONE1_TOKEN_CACHE
     if _ZONE1_TOKEN_CACHE is not None:
         return _ZONE1_TOKEN_CACHE

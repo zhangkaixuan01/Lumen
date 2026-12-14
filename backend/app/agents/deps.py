@@ -106,6 +106,8 @@ class AgentDeps:
     agent_model: str = "deepseek-flash"
     thinking_effort: str = "auto"
     web_search_enabled: bool = False
+    mcp_connector_ids: list[str] | None = None
+    mcp_tool_calls_count: int = 0
     generation_mode: str = "smart"  # manual | smart (confirm before generate) | auto
     media_tier: str = "auto"  # auto | economy | quality
     allow_sandbox: bool = False

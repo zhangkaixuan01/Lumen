@@ -100,6 +100,7 @@ def test_zone1_kv_cache_12_tools_and_4tier_effort_routing() -> None:
         "ui_action",
         "web_search",
         "web_fetch",
+        "mcp_call",
     ]
     assert len(canvas_ops.__doc__ or "") <= 2350
 

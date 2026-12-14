@@ -27,6 +27,7 @@ import {
   parseErrorMessage,
   TOKEN_STORAGE_KEY,
 } from './client';
+import { awaitPendingMcpToggles } from './mcpConnectors';
 
 export interface AgentRunDefaults {
   agentModel: AgentModelSpec | string;
@@ -274,6 +275,7 @@ export async function triggerReceptionRun(
   message_id?: string | null;
   status: string;
 }> {
+  await awaitPendingMcpToggles();
   const prefs = getAgentRunDefaults();
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs`, {
     method: 'POST',
@@ -408,6 +410,9 @@ export async function confirmAgentActionApi(
   request_id: string;
   kind?: AgentConfirmKind;
   approved: boolean;
+  cancelled?: boolean;
+  result_preview?: string;
+  media_urls?: string[];
   deleted_count?: number;
   deleted_ids?: string[];
   deleted_node_ids?: string[];
@@ -616,7 +621,10 @@ export function subscribeCanvasEvents(
     'notification.created',
     'timeline.render_progress',
   ];
-  const allowedEventTypes = new Set<string>(eventTypes);
+  const allowedEventTypes = new Set<string>([
+    ...eventTypes,
+    'agent.confirm.updated',
+  ]);
 
   let closedByCaller = false;
   let activeController: AbortController | null = null;

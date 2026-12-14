@@ -12,6 +12,7 @@ import {
   Download,
   Eye,
   Loader2,
+  Plug,
   Settings,
   Sparkles,
   Square,
@@ -190,6 +191,9 @@ export function LiveStreamProgressCard({
     visibleQueuedSteers.length > 0
       ? visibleQueuedSteers[visibleQueuedSteers.length - 1].content
       : null;
+  const activeRunningStep = activeStream?.steps.length
+    ? [...activeStream.steps].reverse().find((s) => s.status === 'running')
+    : undefined;
   return (
     <div className="lumen-anim-msg space-y-3">
       {/* Status + Live Cost Badge Row */}
@@ -207,9 +211,11 @@ export function LiveStreamProgressCard({
                 ? '等待生成完成后继续审片'
                 : activeStream?.text
                   ? '正在回复...'
-                  : activeStream?.steps.length
-                    ? '正在执行画布操作...'
-                    : '正在思考与调度...'}
+                  : activeRunningStep?.tool === 'mcp_call'
+                    ? '正在调用外部连接器...'
+                    : activeStream?.steps.length
+                      ? '正在执行画布操作...'
+                      : '正在思考与调度...'}
           </span>
         </div>
 
@@ -283,6 +289,13 @@ export function LiveStreamProgressCard({
         <div className="space-y-1.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
           {activeStream.steps.map((st, sIdx) => {
             const isRunning = st.status === 'running';
+            const isMcpStep =
+              st.tool === 'mcp_call' ||
+              st.summary.startsWith('等待确认外部写入') ||
+              st.summary.startsWith('调用外部连接器') ||
+              st.summary.startsWith('已确认调用外部连接器') ||
+              st.summary.startsWith('已取消外部连接器');
+            const isWaitingExternalWrite = st.summary.startsWith('等待确认外部写入');
             return (
               <div
                 key={`live_st_${st.step}_${sIdx}`}
@@ -296,11 +309,24 @@ export function LiveStreamProgressCard({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
                       strokeWidth={1.75}
                     />
+                  ) : isWaitingExternalWrite ? (
+                    <Clock
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
+                      strokeWidth={1.75}
+                    />
                   ) : (
                     <Check
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
                       strokeWidth={2}
                     />
+                  )}
+                  {isMcpStep && (
+                    <span
+                      title="外部连接器 (MCP)"
+                      className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-accent/25 bg-accent/10 text-accent"
+                    >
+                      <Plug className="h-2.5 w-2.5" strokeWidth={1.85} />
+                    </span>
                   )}
                   <span
                     className={`min-w-0 leading-relaxed ${

@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Coins,
   Copy,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Loader2,
   MessageSquare,
   MoreHorizontal,
+  Plug,
   RotateCcw,
   Settings,
   SmilePlus,
@@ -703,6 +705,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         const uniqueStepNodeIds = Array.from(
                           new Set((st.nodeIds ?? []).filter(Boolean)),
                         );
+                        const isMcpStep =
+                          st.tool === 'mcp_call' ||
+                          st.summary.startsWith('等待确认外部写入') ||
+                          st.summary.startsWith('调用外部连接器') ||
+                          st.summary.startsWith('已确认调用外部连接器') ||
+                          st.summary.startsWith('已取消外部连接器');
+                        const isWaitingExternalWrite = st.summary.startsWith('等待确认外部写入');
                         return (
                           <div
                             key={`${m.id}_st_${st.step}_${sIdx}`}
@@ -714,11 +723,24 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
                                   strokeWidth={1.75}
                                 />
+                              ) : isWaitingExternalWrite ? (
+                                <Clock
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
+                                  strokeWidth={1.75}
+                                />
                               ) : (
                                 <Check
                                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
                                   strokeWidth={2}
                                 />
+                              )}
+                              {isMcpStep && (
+                                <span
+                                  title="外部连接器 (MCP)"
+                                  className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-accent/25 bg-accent/10 text-accent"
+                                >
+                                  <Plug className="h-2.5 w-2.5" strokeWidth={1.85} />
+                                </span>
                               )}
                               <span className="min-w-0 leading-relaxed text-fg-muted">
                                 {st.summary}

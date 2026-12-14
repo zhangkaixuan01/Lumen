@@ -101,12 +101,14 @@ const APP_VERSION = 'v0.1.0';
 const EMPTY_MEMORIES: CanvasMemoryItem[] = [];
 
 const EvalSettingsSection = lazy(() => import('./EvalSettingsSection'));
+const McpConnectorsSection = lazy(() => import('./McpConnectorsSection'));
 
 const BASE_SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
   { value: 'profile', label: '个人资料' },
   { value: 'preferences', label: '偏好' },
   { value: 'memory', label: '记忆' },
   { value: 'providers', label: '模型服务' },
+  { value: 'connectors', label: '连接器' },
 ];
 
 const PANEL_CLS = 'rounded-[16px] border border-line bg-panel p-5 shadow-lm-sm sm:p-6';
@@ -2872,6 +2874,7 @@ export function SettingsModal() {
   const [saveFn, setSaveFn] = useState<(() => Promise<void>) | null>(null);
   const [sectionDirty, setSectionDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [connectorBusy, setConnectorBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
@@ -2894,7 +2897,7 @@ export function SettingsModal() {
   const handleNavigateSection = useCallback(
     async (targetSection: SettingsSection, memoryScope?: MemoryScope | null) => {
       if (targetSection === section && memoryScope === undefined) return;
-      if (saving) return;
+      if (saving || connectorBusy) return;
       if (
         (section === 'profile' ||
           section === 'preferences' ||
@@ -2929,7 +2932,7 @@ export function SettingsModal() {
       if (!useRuntimeStore.getState().settingsModalOpen) return;
       openSettingsModal(true, targetSection, memoryScope);
     },
-    [saving, section, openSettingsModal],
+    [saving, connectorBusy, section, openSettingsModal],
   );
 
   const closeModal = useCallback(
@@ -2946,9 +2949,9 @@ export function SettingsModal() {
   );
 
   const handleClose = useCallback(() => {
-    if (saving) return;
+    if (saving || connectorBusy) return;
     closeModal();
-  }, [closeModal, saving]);
+  }, [closeModal, saving, connectorBusy]);
 
   useEscapeLayer(
     open && !logoutConfirmOpen,
@@ -2965,7 +2968,9 @@ export function SettingsModal() {
       setOpenSessionTick((t) => t + 1);
       dirtyRef.current = false;
       setSectionDirty(false);
+      setConnectorBusy(false);
     } else if (wasOpenRef.current && !open) {
+      setConnectorBusy(false);
       if (!keepPendingByokOnCloseRef.current) {
         useRuntimeStore.getState().setPendingByokAction(null);
       }
@@ -2991,7 +2996,10 @@ export function SettingsModal() {
     setSaveError('');
   }, [section, open]);
 
-  const hasFooter = useMemo(() => section !== 'memory', [section]);
+  const hasFooter = useMemo(
+    () => section !== 'memory' && section !== 'connectors',
+    [section],
+  );
 
   const handleSave = useCallback(async () => {
     if (!saveRef.current || saving || !dirtyRef.current) return;
@@ -3049,7 +3057,7 @@ export function SettingsModal() {
             <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
               <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">设置</span>
               <SegmentedControl
-                className="min-w-0 shrink overflow-x-auto"
+                className="min-w-0 shrink overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 value={!isAdmin && section === 'eval' ? 'profile' : section}
                 onChange={(next) => void handleNavigateSection(next)}
                 options={sectionTabs}
@@ -3061,6 +3069,7 @@ export function SettingsModal() {
 
             <IconButton
               size="md"
+              disabled={saving || connectorBusy}
               onClick={handleClose}
               title="关闭 (Esc)"
               aria-label="关闭设置"
@@ -3098,6 +3107,19 @@ export function SettingsModal() {
                   onSubmitEnter={handleSubmitEnter}
                   closeModal={closeModal}
                 />
+              )}
+              {section === 'connectors' && (
+                <Suspense
+                  fallback={
+                    <div
+                      className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}
+                    >
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    </div>
+                  }
+                >
+                  <McpConnectorsSection onBusyChange={setConnectorBusy} />
+                </Suspense>
               )}
               {section === 'eval' && isAdmin && (
                 <Suspense

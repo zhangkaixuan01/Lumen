@@ -299,7 +299,8 @@ def _format_timeline_mapped_anchors_for_agent(
 
     def _build(n: int) -> str:
         lines = [
-            f"成片时间轴坐标（r{spec.revision} · 总长 {layout.total_duration_sec:.2f}s，已按入出点/倍速/定格/循环换算）："
+            f"成片时间轴坐标（r{spec.revision} · 总长 {layout.total_duration_sec:.2f}s，"
+            "已按入出点/倍速/定格/循环换算）："
         ]
         if cut_items:
             lines.append("  - 镜头切点: " + ", ".join(cut_items[: max(2, n)]))
@@ -486,7 +487,7 @@ async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> s
     """批量执行画布操作（≤100项，每项含op）。支持：
 - create_node: {ref?, node_type:"text"|"image"|"video"|"audio", \
 title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|"above"|\
-"in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, attachment_index?, asset_id?, \
+"in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, url?, attachment_index?, asset_id?, \
 card_color?, pin_color?}
 - update_node/duplicate_node/move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?}/\
 {target, ref?, title?, placement?}/{targets:[], placement?, anchor?, dx?, dy?}
@@ -660,7 +661,8 @@ async def inspect(
     - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片（配 Ark Key 时附原生音画摘要）
     - video_audio: 调用原生视频流+内嵌音轨联合审片（核查动态流畅度、台词语气、音效与 BGM）
     - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与时长对齐警告；对成片工程节点返回完整时间轴轨道表
-    - anchors: 提取稀疏时间锚点（切镜/动作峰/重音/节拍/气口，不含波形数组）；对成片工程节点自动换算为时间轴秒数并标注 clip_id
+    - anchors: 提取稀疏时间锚点（切镜/动作峰/重音/节拍/气口，不含波形数组）；\
+对成片工程节点自动换算为时间轴秒数并标注 clip_id
     - group_members: 查看分组内的所有成员节点及位置摘要
     - upstream: 查看节点的所有上游连线及连接槽位（首帧/尾帧/参考/音驱/视频参考）
     - comments: 查看节点关联或全画布的审阅批注及完整回复串

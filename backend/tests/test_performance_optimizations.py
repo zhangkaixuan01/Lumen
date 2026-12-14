@@ -1128,8 +1128,8 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
         finally:
             conn.close()
 
-    # Step 1: upgrade head -> 0008_performance_indexes
-    _run_alembic("upgrade", "head")
+    # Step 1: upgrade to 0008_performance_indexes
+    _run_alembic("upgrade", "0008_performance_indexes")
     ver_up, idx_up = _inspect_db()
     assert ver_up == "0008_performance_indexes"
     assert portable_0008_indexes.issubset(idx_up)
@@ -1142,11 +1142,12 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
     assert portable_0008_indexes.isdisjoint(idx_down)
     assert redundant_dropped_indexes.issubset(idx_down)
 
-    # Step 3: re-upgrade head -> idempotent transition back to 0008_performance_indexes
+    # Step 3: re-upgrade head -> idempotent transition through 0008 and 0009_user_mcp_connectors
     _run_alembic("upgrade", "head")
     ver_reup, idx_reup = _inspect_db()
-    assert ver_reup == "0008_performance_indexes"
+    assert ver_reup == "0009_user_mcp_connectors"
     assert portable_0008_indexes.issubset(idx_reup)
+    assert "ix_user_mcp_connectors_user_enabled" in idx_reup
     assert redundant_dropped_indexes.isdisjoint(idx_reup)
 
 

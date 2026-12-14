@@ -10,6 +10,7 @@ import io
 import mimetypes
 import re
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict, deque
 from collections.abc import Sequence
@@ -114,6 +115,7 @@ from app.storage.auth import (
     is_storage_object_key_authorized,
     normalize_storage_object_key,
 )
+from app.storage.base import is_safe_remote_http_url
 
 MAX_CANVAS_OPS_PER_BATCH = 100
 STAGE_B_OP_TIMEOUT_SEC = 90.0
@@ -146,6 +148,205 @@ def _escape_external_content(text: str) -> str:
         lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
         text or "",
     )
+
+
+_CREATE_NODE_URL_KEYS: tuple[str, ...] = (
+    "url",
+    "media_url",
+    "image_url",
+    "video_url",
+    "audio_url",
+)
+_FORBIDDEN_DIRECT_URL_SCHEMES: tuple[str, ...] = (
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "file:",
+    "blob:",
+)
+_IMAGE_MEDIA_EXTS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".avif",
+    ".heic",
+    ".heif",
+    ".tif",
+    ".tiff",
+)
+_VIDEO_MEDIA_EXTS: tuple[str, ...] = (
+    ".mp4",
+    ".mov",
+    ".webm",
+    ".mkv",
+    ".avi",
+    ".m4v",
+    ".flv",
+    ".ogv",
+    ".3gp",
+    ".mpeg",
+    ".mpg",
+)
+_AUDIO_MEDIA_EXTS: tuple[str, ...] = (
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".oga",
+    ".m4a",
+    ".flac",
+    ".aac",
+    ".opus",
+    ".wma",
+    ".pcm",
+)
+_DOC_OR_TEXT_EXTS: tuple[str, ...] = (
+    ".txt",
+    ".md",
+    ".json",
+    ".csv",
+    ".pdf",
+    ".xml",
+    ".yaml",
+    ".yml",
+)
+
+
+def _extract_create_node_raw_url(raw_op: dict[str, Any]) -> Any:
+    return (
+        raw_op.get("url")
+        or raw_op.get("media_url")
+        or raw_op.get("image_url")
+        or raw_op.get("video_url")
+        or raw_op.get("audio_url")
+    )
+
+
+def _is_forbidden_create_node_url(raw_url: str | None) -> bool:
+    clean = str(raw_url or "").strip()
+    if not clean or any(ch in clean for ch in ("\x00", "\r", "\n")):
+        return True
+    low = clean.lower()
+    if low.startswith(_FORBIDDEN_DIRECT_URL_SCHEMES):
+        return True
+    return _is_forbidden_active_media_url(clean)
+
+
+def _is_create_node_url_modality_mismatch(raw_url: str, modality: str) -> bool:
+    path_only = raw_url.strip().lower().split("#", 1)[0].split("?", 1)[0]
+    if modality == "image":
+        return _is_non_image_media_url(raw_url) or path_only.endswith(
+            _VIDEO_MEDIA_EXTS + _AUDIO_MEDIA_EXTS + _DOC_OR_TEXT_EXTS
+        )
+    if modality == "video":
+        return path_only.endswith(_IMAGE_MEDIA_EXTS + _AUDIO_MEDIA_EXTS + _DOC_OR_TEXT_EXTS)
+    if modality == "audio":
+        return path_only.endswith(_IMAGE_MEDIA_EXTS + _VIDEO_MEDIA_EXTS + _DOC_OR_TEXT_EXTS)
+    return True
+
+
+_DEFAULT_DIRECT_MIME_BY_MODALITY: dict[str, str] = {
+    "image": "image/png",
+    "video": "video/mp4",
+    "audio": "audio/mpeg",
+}
+
+
+def _infer_direct_url_mime_type(raw_url: str, modality: str) -> str:
+    url_no_q = (raw_url or "").strip().split("#", 1)[0].split("?", 1)[0]
+    if modality == "video":
+        ext = Path(url_no_q).suffix.lower() if url_no_q else ""
+        if ext in _VIDEO_EXT_TO_MIME:
+            return _VIDEO_EXT_TO_MIME[ext]
+    guessed = (mimetypes.guess_type(url_no_q)[0] or "").strip().lower() if url_no_q else ""
+    if guessed and guessed.startswith(f"{modality}/"):
+        return guessed
+    return _DEFAULT_DIRECT_MIME_BY_MODALITY.get(modality, "application/octet-stream")
+
+
+def _is_eval_offline_stub_active() -> bool:
+    sb = sys.modules.get("app.evals.sandbox_context")
+    if sb is None:
+        return False
+    mcp_var = getattr(sb, "eval_mcp_stub", None)
+    search_var = getattr(sb, "eval_search_stub", None)
+    return bool(
+        (mcp_var is not None and mcp_var.get() is not None)
+        or (search_var is not None and search_var.get() is not None)
+    )
+
+
+async def _check_safe_remote_url(clean_url: str, *, allow_mock: bool) -> bool:
+    try:
+        coro = is_safe_remote_http_url(clean_url, allow_unresolvable_mock=allow_mock)
+    except TypeError:
+        coro = is_safe_remote_http_url(clean_url)  # type: ignore[call-arg]
+    try:
+        return bool(await asyncio.wait_for(coro, timeout=5.0))
+    except TimeoutError:
+        return False
+    except Exception:
+        return False
+
+
+async def _validate_create_node_direct_url(
+    raw_op: dict[str, Any],
+    *,
+    modality: str,
+    deps: AgentDeps,
+    db: AsyncSession,
+    preflight_remote_urls: dict[str, bool] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate & authorize `create_node(url=...)` returning `(clean_url, obj_key, error_reason)`."""
+    raw_url = _extract_create_node_raw_url(raw_op)
+    if raw_url is None:
+        for k in _CREATE_NODE_URL_KEYS:
+            val = raw_op.get(k)
+            if val is not None and not isinstance(val, str):
+                return None, None, "url 参数必须是有效字符串"
+        return None, None, None
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None, None, "url 参数必须是有效字符串"
+    clean_url = raw_url.strip()
+    if modality not in ("image", "video", "audio"):
+        return None, None, f"url 仅支持 image/video/audio 媒体节点（当前为 {modality}）"
+    if raw_op.get("attachment_index") is not None or str(raw_op.get("asset_id") or "").strip():
+        return None, None, "url 不能与 attachment_index 或 asset_id 同时使用"
+    if _is_forbidden_create_node_url(clean_url):
+        return None, None, "不允许引用 SVG/HTML 或非安全协议媒体地址"
+    if _is_create_node_url_modality_mismatch(clean_url, modality):
+        return None, None, f"url 媒体扩展名与目标节点类型 ({modality}) 不匹配"
+
+    if is_internal_storage_url(clean_url, storage=deps.storage) or not clean_url.lower().startswith(
+        ("http://", "https://")
+    ):
+        obj_key = extract_storage_object_key(clean_url, storage=deps.storage)
+        if not obj_key or _is_forbidden_create_node_url(obj_key):
+            return None, None, "无权引用该内部媒体地址"
+        if _is_create_node_url_modality_mismatch(obj_key, modality):
+            return None, None, f"url 媒体扩展名与目标节点类型 ({modality}) 不匹配"
+        authorized = await is_storage_object_key_authorized(
+            obj_key,
+            db=db,
+            requester_user_id=deps.requester_user_id,
+            canvas_id=deps.canvas_id,
+            allow_unauthenticated_same_canvas=False,
+        )
+        if not authorized:
+            return None, None, "无权引用该内部媒体地址"
+        return clean_url, obj_key, None
+
+    if preflight_remote_urls is not None:
+        is_safe = bool(preflight_remote_urls.get(clean_url, False))
+    else:
+        is_safe = await _check_safe_remote_url(
+            clean_url, allow_mock=_is_eval_offline_stub_active()
+        )
+    if not is_safe:
+        return None, None, "不允许引用内网或不可达的外部媒体地址"
+    return clean_url, None, None
 
 
 def _collect_unresolved_virt_ids(
@@ -875,7 +1076,8 @@ def _sanitize_production_bible_merge(
     prev_bible: dict[str, Any] | None,
     raw_op: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge & sanitize canvas/project `ProductionBible` via `sanitize_production_bible` (normalizing synonyms before merge)."""
+    """Merge & sanitize canvas/project `ProductionBible` via `sanitize_production_bible` \
+(normalizing synonyms before merge)."""
     from app.agents.character_cards import sanitize_production_bible
 
     prev_sanitized = sanitize_production_bible(prev_bible) if isinstance(prev_bible, dict) else None
@@ -1090,6 +1292,7 @@ async def _stage_a_and_b_prepare_media(
     deps: AgentDeps,
     executable_ops: list[dict[str, Any]],
     was_in_tx_at_entry: bool,
+    preflight_remote_urls: dict[str, bool] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Run Stage A (short read pre-flight, releasing DB read tx) + Stage B (lock-free worker-thread media I/O)."""
     from app.api.deps import has_canvas_access
@@ -1378,9 +1581,23 @@ async def _stage_a_and_b_prepare_media(
                 continue
             v_url = ""
             v_key = None
+            v_mime = ""
             v_text = str(raw_op.get("text") or raw_op.get("content") or "").strip()
+            direct_url_a, direct_key_a, direct_err_a = await _validate_create_node_direct_url(
+                raw_op,
+                modality=mod,
+                deps=deps,
+                db=db,
+                preflight_remote_urls=preflight_remote_urls,
+            )
+            if direct_err_a is not None:
+                continue
+            if direct_url_a:
+                v_url = direct_url_a
+                v_key = direct_key_a
+                v_mime = _infer_direct_url_mime_type(direct_url_a, mod)
             att_idx = raw_op.get("attachment_index")
-            if att_idx is not None:
+            if att_idx is not None and not v_url:
                 if isinstance(att_idx, bool):
                     continue
                 try:
@@ -1441,12 +1658,17 @@ async def _stage_a_and_b_prepare_media(
                 "position_y": 180.0,
                 "url": v_url,
                 "object_key": v_key,
-                "mime_type": "",
+                "mime_type": v_mime,
                 "last_frame_url": "",
                 "text": v_text,
                 "transcript": "",
                 "prompt": str(raw_op.get("prompt") or "").strip(),
-                "output": {"url": v_url, "object_key": v_key, "text": v_text},
+                "output": {
+                    "url": v_url,
+                    "object_key": v_key,
+                    "text": v_text,
+                    **({"mime_type": v_mime} if v_mime else {}),
+                },
                 "config": {
                     "prompt": str(raw_op.get("prompt") or "").strip(),
                     "params": dict(raw_op["params"])
@@ -2788,7 +3010,10 @@ async def _stage_a_and_b_prepare_media(
                 ):
                     staged_media[idx] = {
                         "ok": False,
-                        "error": "sfx_items 必须是音效对象列表（如 [{\"sfx_id\": \"sfx://whoosh_fast_01\", \"anchor_clip_id\": \"v_02\"}]）",
+                        "error": (
+                            "sfx_items 必须是音效对象列表"
+                            '（如 [{"sfx_id": "sfx://whoosh_fast_01", "anchor_clip_id": "v_02"}]）'
+                        ),
                     }
                     continue
                 for sfx_it in raw_sfx_items:
@@ -4688,6 +4913,41 @@ async def execute_canvas_ops_batch(
         for item in executable_ops
     )
 
+    candidate_external_urls: list[str] = []
+    seen_external_urls: set[str] = set()
+    for item in executable_ops:
+        if not isinstance(item, dict):
+            continue
+        item_op = str(item.get("op") or item.get("type") or "").strip().lower()
+        if item_op != "create_node":
+            continue
+        raw_ext_u = _extract_create_node_raw_url(item)
+        if not isinstance(raw_ext_u, str) or not raw_ext_u.strip():
+            continue
+        clean_ext_u = raw_ext_u.strip()
+        if not clean_ext_u.lower().startswith(("http://", "https://")):
+            continue
+        if is_internal_storage_url(clean_ext_u, storage=deps.storage):
+            continue
+        if _is_forbidden_create_node_url(clean_ext_u):
+            continue
+        if clean_ext_u not in seen_external_urls:
+            seen_external_urls.add(clean_ext_u)
+            candidate_external_urls.append(clean_ext_u)
+
+    preflight_remote_urls: dict[str, bool] = {}
+    if candidate_external_urls:
+        if not was_in_tx_at_entry:
+            await release_readonly_tx(db)
+        allow_mock_ext = _is_eval_offline_stub_active()
+        probed_results = await asyncio.gather(
+            *(
+                _check_safe_remote_url(ext_u, allow_mock=allow_mock_ext)
+                for ext_u in candidate_external_urls
+            )
+        )
+        preflight_remote_urls = dict(zip(candidate_external_urls, probed_results, strict=False))
+
     staged_media: dict[int, dict[str, Any]] = {}
     stage_b_uploaded_keys: list[str] = []
     if has_media_ops:
@@ -4695,6 +4955,7 @@ async def execute_canvas_ops_batch(
             deps=deps,
             executable_ops=executable_ops,
             was_in_tx_at_entry=was_in_tx_at_entry,
+            preflight_remote_urls=preflight_remote_urls,
         )
 
     alias_snap = deps.aliases.snapshot()
@@ -5003,7 +5264,11 @@ async def execute_canvas_ops_batch(
             if not isinstance(pre_op, dict):
                 continue
             pre_name = str(pre_op.get("op") or pre_op.get("type") or "").strip().lower()
-            if pre_name == "create_node" and pre_op.get("attachment_index") is None:
+            if (
+                pre_name == "create_node"
+                and pre_op.get("attachment_index") is None
+                and not _extract_create_node_raw_url(pre_op)
+            ):
                 pre_mod = str(pre_op.get("node_type") or pre_op.get("modality") or "text").strip().lower()
                 if pre_mod in VALID_MODALITIES:
                     batch_create_counts[pre_mod] += 1
@@ -5023,6 +5288,16 @@ async def execute_canvas_ops_batch(
                 )
                 if modality not in VALID_MODALITIES:
                     results_lines.append(f"#{idx + 1} create_node 失败: 不支持的节点类型 {modality}")
+                    continue
+                direct_url, direct_obj_key, direct_url_err = await _validate_create_node_direct_url(
+                    raw_op,
+                    modality=modality,
+                    deps=deps,
+                    db=db,
+                    preflight_remote_urls=preflight_remote_urls,
+                )
+                if direct_url_err is not None:
+                    results_lines.append(f"#{idx + 1} create_node 失败: {direct_url_err}")
                     continue
                 ref = str(raw_op.get("ref") or "").strip() or None
                 title = str(raw_op.get("title") or "").strip()[:200] or {
@@ -5070,7 +5345,12 @@ async def execute_canvas_ops_batch(
                     )
                     if was_guarded:
                         is_auto_model = True
-                if model_str is None and modality in ("image", "video", "audio") and raw_op.get("attachment_index") is None:
+                if (
+                    model_str is None
+                    and modality in ("image", "video", "audio")
+                    and raw_op.get("attachment_index") is None
+                    and not direct_url
+                ):
                     _m_set = getattr(getattr(deps, "models", None), "settings", None)
                     model_str = resolve_smart_default_node_model(
                         modality,
@@ -5155,8 +5435,31 @@ async def execute_canvas_ops_batch(
                 summary_val = ""
                 version_val = 1
 
+                if direct_url:
+                    now_iso = datetime.now(UTC).isoformat()
+                    direct_mime = _infer_direct_url_mime_type(direct_url, modality)
+                    ver_item: dict[str, Any] = {
+                        "version": 1,
+                        "url": direct_url,
+                        "mime_type": direct_mime,
+                        **({"thumbnail_url": direct_url} if modality == "image" else {}),
+                        **({"object_key": direct_obj_key} if direct_obj_key else {}),
+                        "prompt": prompt_str or "外部导入媒体",
+                        "created_at": now_iso,
+                    }
+                    out = {
+                        "url": direct_url,
+                        "mime_type": direct_mime,
+                        **({"thumbnail_url": direct_url} if modality == "image" else {}),
+                        **({"object_key": direct_obj_key} if direct_obj_key else {}),
+                        "active_version": 1,
+                        "versions": [ver_item],
+                    }
+                    status_val = "done"
+                    summary_val = f"外部导入媒体: {title}"
+
                 att_idx = raw_op.get("attachment_index")
-                if att_idx is not None:
+                if att_idx is not None and not out:
                     parsed_att_idx, idx_err = _parse_attachment_index(att_idx, deps.attachments)
                     if idx_err is not None or parsed_att_idx is None:
                         results_lines.append(f"#{idx + 1} create_node 失败: {idx_err}")
@@ -5192,7 +5495,8 @@ async def execute_canvas_ops_batch(
                         and att_media_type != modality
                     ) or (att_media_type == "file" and modality in ("image", "video", "audio")):
                         results_lines.append(
-                            f"#{idx + 1} create_node 失败: 附件类型 ({att_media_type}) 与目标节点类型 ({modality}) 不匹配"
+                            f"#{idx + 1} create_node 失败: 附件类型 ({att_media_type}) "
+                            f"与目标节点类型 ({modality}) 不匹配"
                         )
                         continue
 
@@ -5302,7 +5606,8 @@ async def execute_canvas_ops_batch(
                     ast_media_type = str(ast.media_type or "").strip().lower()
                     if ast_media_type in ("image", "video", "audio", "text") and ast_media_type != modality:
                         results_lines.append(
-                            f"#{idx + 1} create_node 失败: 素材类型 ({ast_media_type}) 与目标节点类型 ({modality}) 不匹配 ({asset_id})"
+                            f"#{idx + 1} create_node 失败: 素材类型 ({ast_media_type}) "
+                            f"与目标节点类型 ({modality}) 不匹配 ({asset_id})"
                         )
                         continue
                     ast_meta = dict(ast.meta or {})
@@ -5881,7 +6186,7 @@ async def execute_canvas_ops_batch(
                                 should_detach = True
                             elif anchor_nd is not None:
                                 if is_group_node(anchor_nd):
-                                    # Anchoring a grouped node relative to another group or outside its own group detaches it
+                                    # Anchoring relative to another group or outside its own group detaches it
                                     if anchor_nd.id != old_grp_mv.id or placement in (
                                         "right_of",
                                         "left_of",
@@ -6209,7 +6514,8 @@ async def execute_canvas_ops_batch(
                 new_changeset_entries.append({"kind": "create_edge", "edge_id": edge.id})
                 slot_suffix = f" [slot={eff_slot}]" if eff_slot else ""
                 results_lines.append(
-                    f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> {deps.aliases.alias_of(dst.id)}{slot_suffix}{notice_suffix}"
+                    f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> "
+                    f"{deps.aliases.alias_of(dst.id)}{slot_suffix}{notice_suffix}"
                 )
                 summary_tags.append("连线")
 
@@ -7318,7 +7624,8 @@ async def execute_canvas_ops_batch(
                     ).strip().lower()
                     if req_space and req_space not in ("personal", "team"):
                         results_lines.append(
-                            f"#{idx + 1} save_template 失败: 不支持的 space_type '{req_space}'（仅支持 personal 或 team）"
+                            f"#{idx + 1} save_template 失败: "
+                            f"不支持的 space_type '{req_space}'（仅支持 personal 或 team）"
                         )
                         continue
                     if req_space == "team":
@@ -8275,7 +8582,8 @@ async def execute_canvas_ops_batch(
                 grp_note = f"，含分组「{wrap_grp.title}」" if wrap_grp is not None else ""
                 card_note = f"，导入角色卡 {merged_bundled_count} 张" if merged_bundled_count else ""
                 cap_warn = (
-                    f"；注意：画布角色卡已达 {MAX_CHARACTER_CARDS} 张上限，另有 {skipped_bundled_cap} 张模板角色卡未导入"
+                    f"；注意：画布角色卡已达 {MAX_CHARACTER_CARDS} 张上限，"
+                    f"另有 {skipped_bundled_cap} 张模板角色卡未导入"
                     if skipped_bundled_cap > 0
                     else ""
                 )
@@ -8307,7 +8615,8 @@ async def execute_canvas_ops_batch(
                 raw_pb_scope = str(raw_op.get("scope") or "").strip().lower()
                 if raw_pb_scope not in ("", "canvas", "project", "folder"):
                     results_lines.append(
-                        f"#{idx + 1} upsert_production_bible 失败: 不支持的 scope '{raw_pb_scope}'（仅支持 canvas 或 project/folder）"
+                        f"#{idx + 1} upsert_production_bible 失败: "
+                        f"不支持的 scope '{raw_pb_scope}'（仅支持 canvas 或 project/folder）"
                     )
                     continue
                 req_pb_scope = raw_pb_scope or "canvas"
@@ -10944,7 +11253,8 @@ async def execute_canvas_ops_batch(
                         deferred_preview_zadd_keys.append(str(stored_proxy.object_key))
                     if base_rev_mismatch:
                         warnings_tl.append(
-                            f"480P 代理预览基于 r{base_rev_c} 生成，当前草稿（r{live_tl_spec.revision}）已被更新，未覆盖当前草稿"
+                            f"480P 代理预览基于 r{base_rev_c} 生成，"
+                            f"当前草稿（r{live_tl_spec.revision}）已被更新，未覆盖当前草稿"
                         )
                         persisted_spec_for_summary = live_tl_spec
                     else:
@@ -11152,7 +11462,8 @@ async def execute_canvas_ops_batch(
                     if base_rev_mismatch:
                         head_line = (
                             f"#{idx + 1} 已生成 480p 代理预览 {al_tl}「{target.title}」"
-                            f"（当前草稿 r{persisted_spec_for_summary.revision} · 预览链接: {s_res['stored'].public_url}）"
+                            f"（当前草稿 r{persisted_spec_for_summary.revision} · "
+                            f"预览链接: {s_res['stored'].public_url}）"
                         )
                     else:
                         head_line = (

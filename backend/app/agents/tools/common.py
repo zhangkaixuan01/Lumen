@@ -334,6 +334,14 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             ):
                 deps.explicit_character_ids.append(cid_s)
 
+        if "mcp_connector_ids" in s:
+            raw_s_mcp = s.get("mcp_connector_ids")
+            deps.mcp_connector_ids = (
+                [str(x).strip() for x in raw_s_mcp if str(x or "").strip()][:10]
+                if isinstance(raw_s_mcp, list)
+                else None
+            )
+
         txt = str(s.get("content") or "").strip()
         if txt:
             from app.agents.ops.serializers import append_user_turn_text
@@ -392,7 +400,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             else:
                 att_labels.append(
                     f"附件 #{att_idx} ({att_meta_tag}): {a_name} ({a_mime}) → "
-                    f"可用 create_node(attachment_index={att_idx}) 落到画布（入库/建角色卡亦可直传 attachment_index={att_idx}）"
+                    f"可用 create_node(attachment_index={att_idx}) 落到画布"
+                    f"（入库/建角色卡亦可直传 attachment_index={att_idx}）"
                 )
         if selected_changed:
             deps.aliases.preferred_ids = list(deps.selected_node_ids)
@@ -483,7 +492,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             seg_bits.append(
                 "指派审片批注ID: "
                 + "、".join(safe_scids)
-                + '（同步修改完成后通过 canvas_ops 调用 {op: "reply_comment", comment_id: ..., text: ..., resolve: true} '
+                + "（同步修改完成后通过 canvas_ops 调用 "
+                '{op: "reply_comment", comment_id: ..., text: ..., resolve: true} '
                 "即 reply_comment(..., resolve=True) 回写并关闭；若涉及异步生成切勿提前关闭，"
                 "须先 await_generations() 审片确认合格后再 resolve=True，未完成或失败仅 resolve=False 说明进展）"
             )

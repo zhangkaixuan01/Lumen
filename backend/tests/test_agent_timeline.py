@@ -292,16 +292,18 @@ async def test_catalog_prompt_skills_changelog_and_eval_turn_intents(tmp_path: P
     assert "edit_timeline" in CANVAS_AGENT_SYSTEM_PROMPT
     assert "export_rough_cut" in CANVAS_AGENT_SYSTEM_PROMPT
 
-    # Changelog contains v0002-timeline-studio and resolves on initial spec registration
+    # Changelog contains v0002-timeline-studio and latest active entry resolves on initial spec registration
     entries = load_spec_changelog_entries()
     tags = [e.get("tag") for e in entries]
     assert "v0002-timeline-studio" in tags
+    tl_entry = next(e for e in entries if e.get("tag") == "v0002-timeline-studio")
+    assert "Timeline Studio" in str(tl_entry.get("title") or "")
     invalidate_spec_snapshot_cache()
     engine, factory = await _make_db(tmp_path, "spec_cl.db")
     try:
         async with factory() as db:
             ver = await ensure_current_agent_spec_version(db)
-            assert "Timeline Studio" in ver.changelog_md
+            assert str(entries[-1].get("title") or "") in ver.changelog_md
             assert ver.changelog_source == "git_yaml"
     finally:
         await engine.dispose()

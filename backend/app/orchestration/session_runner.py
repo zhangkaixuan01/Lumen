@@ -1312,14 +1312,23 @@ async def _conclude_run(
         return False
 
     changeset_summary = summarize_changeset(deps.changeset)
-    folded_log = _build_folded_action_log(deps.changeset, deps.steps)
 
     refreshed_run = await db.scalar(
-        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
+        select(AgentRun)
+        .where(AgentRun.id == target_run_id)
+        .execution_options(populate_existing=True)
     )
     if refreshed_run is None:
         return False
     run = refreshed_run
+    latest_confirmations = list(
+        (refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations
+    )
+    folded_log = _build_folded_action_log(
+        deps.changeset,
+        deps.steps,
+        latest_confirmations,
+    )
     conclude_canvas_id = str(deps.canvas_id or refreshed_run.canvas_id)
     conclude_thread_id = deps.thread_id or refreshed_run.thread_id
 
@@ -1929,6 +1938,17 @@ async def run_canvas_agent_session(
         web_search_enabled = (
             bool(raw_ws) if raw_ws is not None else bool(user_prefs.get("agent_web_search", False))
         )
+        if "mcp_connector_ids" in state and resume_reason != "approval_replaced":
+            raw_mcp_ids = state.get("mcp_connector_ids")
+        elif "mcp_connector_ids" in run_cfg:
+            raw_mcp_ids = run_cfg.get("mcp_connector_ids")
+        else:
+            raw_mcp_ids = msg_meta.get("mcp_connector_ids")
+        mcp_connector_ids: list[str] | None = (
+            [str(x).strip() for x in raw_mcp_ids if str(x or "").strip()][:10]
+            if isinstance(raw_mcp_ids, list)
+            else None
+        )
         gen_mode = normalize_generation_mode(
             next(
                 (
@@ -2091,6 +2111,8 @@ async def run_canvas_agent_session(
             agent_model=agent_model,
             thinking_effort=thinking_effort,
             web_search_enabled=web_search_enabled,
+            mcp_connector_ids=mcp_connector_ids,
+            mcp_tool_calls_count=int(state.get("mcp_tool_calls_count") or 0),
             generation_mode=gen_mode,
             media_tier=media_tier,
             allow_sandbox=allow_sandbox,
@@ -2297,6 +2319,14 @@ async def run_canvas_agent_session(
                     scid_s = str(scid or "").strip()
                     if scid_s and scid_s not in deps.explicit_character_ids:
                         deps.explicit_character_ids.append(scid_s)
+                if "mcp_connector_ids" in qs_item:
+                    raw_qs_mcp = qs_item.get("mcp_connector_ids")
+                    mcp_connector_ids = (
+                        [str(x).strip() for x in raw_qs_mcp if str(x or "").strip()][:10]
+                        if isinstance(raw_qs_mcp, list)
+                        else None
+                    )
+                    deps.mcp_connector_ids = mcp_connector_ids
 
         if resume_reason in ("user_steer", "approval_replaced") or queued_steers_now:
             deps.unapproved_spent_cny = 0.0
@@ -2969,6 +2999,18 @@ async def run_canvas_agent_session(
                     perception_imgs_repl = list(perception.binary_images or [])
                     has_media_context = bool(perception_imgs_repl or perception_ctx_repl)
                 wake_parts.append(blackboard_str)
+                if req_uid and not allow_sandbox:
+                    from app.agents.tools.mcp_tools import (
+                        load_active_user_mcp_connectors,
+                        render_zone4_mcp_connectors_block,
+                    )
+
+                    active_mcp_conns = await load_active_user_mcp_connectors(
+                        db, req_uid, connector_ids_filter=deps.mcp_connector_ids
+                    )
+                    mcp_zone4_blk = render_zone4_mcp_connectors_block(active_mcp_conns)
+                    if mcp_zone4_blk:
+                        wake_parts.append(mcp_zone4_blk)
                 if perception_ctx_repl:
                     wake_parts.append(perception_ctx_repl)
                 if att_block:
@@ -3013,6 +3055,18 @@ async def run_canvas_agent_session(
                     return await _restore_empty_steer_and_release(restored_history or None)
 
                 wake_parts.append(blackboard_str)
+                if req_uid and not allow_sandbox:
+                    from app.agents.tools.mcp_tools import (
+                        load_active_user_mcp_connectors,
+                        render_zone4_mcp_connectors_block,
+                    )
+
+                    active_mcp_conns = await load_active_user_mcp_connectors(
+                        db, req_uid, connector_ids_filter=deps.mcp_connector_ids
+                    )
+                    mcp_zone4_blk = render_zone4_mcp_connectors_block(active_mcp_conns)
+                    if mcp_zone4_blk:
+                        wake_parts.append(mcp_zone4_blk)
                 if deps.active_generation_task_ids:
                     t_rows_bg = list(
                         (
@@ -3539,8 +3593,24 @@ async def run_canvas_agent_session(
                     eng_bits.append("火山语音(Seed Audio 1.0)")
                 entry_parts.append(
                     "已配置媒体引擎: "
-                    + (" | ".join(eng_bits) if eng_bits else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）")
+                    + (
+                        " | ".join(eng_bits)
+                        if eng_bits
+                        else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
+                    )
                 )
+            if req_uid and not allow_sandbox:
+                from app.agents.tools.mcp_tools import (
+                    load_active_user_mcp_connectors,
+                    render_zone4_mcp_connectors_block,
+                )
+
+                active_mcp_conns = await load_active_user_mcp_connectors(
+                    db, req_uid, connector_ids_filter=deps.mcp_connector_ids
+                )
+                mcp_zone4_blk = render_zone4_mcp_connectors_block(active_mcp_conns)
+                if mcp_zone4_blk:
+                    entry_parts.append(mcp_zone4_blk)
             if init_perc_ctx:
                 entry_parts.append(init_perc_ctx)
             if att_block:

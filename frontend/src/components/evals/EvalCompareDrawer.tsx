@@ -762,7 +762,7 @@ function TrialColumnView({
                 {Array.isArray(trial.outcome_canvas?.pending_confirmations) &&
                   (trial.outcome_canvas.pending_confirmations as unknown[]).length > 0 && (
                     <Badge tone="warn">
-                      删前确认 {(trial.outcome_canvas.pending_confirmations as unknown[]).length}
+                      待确认 {(trial.outcome_canvas.pending_confirmations as unknown[]).length}
                     </Badge>
                   )}
               </div>

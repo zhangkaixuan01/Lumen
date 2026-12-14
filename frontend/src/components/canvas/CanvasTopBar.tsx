@@ -186,7 +186,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     }
     return (
       s.taskBoard.some((tk) => tk.status === 'running') ||
-      s.pendingConfirmations.some((c) => c.status === 'pending')
+      s.pendingConfirmations.some((c) => c.status === 'pending' || c.status === 'executing')
     );
   });
   const hasStreamingThread = useChatStreamStore((s) => {
