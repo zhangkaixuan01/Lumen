@@ -187,6 +187,7 @@ async def approve_run_pending_generations(
             ).all()
         )
         state["waiting_approval_task_ids"] = []
+        state["approval_plan_note"] = ""
         state["unapproved_spent_cny"] = 0.0
         state["heartbeat_at"] = datetime.now(UTC).isoformat()
         if live_active_tasks:
@@ -372,6 +373,10 @@ async def approve_run_pending_generations(
     reset_nodes: list[tuple[CanvasNode, str]] = []
     for pt in to_cancel:
         reason_msg = skip_reasons.get(pt.id, "已跳过生成")
+        pt_pl = dict(pt.result_payload or {})
+        pt_pl["awaiting_approval"] = False
+        pt.result_payload = pt_pl
+        flag_modified(pt, "result_payload")
         pt.status = "cancelled"
         pt.error_message = reason_msg
         cancelled_ids_set.add(pt.id)
@@ -461,6 +466,7 @@ async def approve_run_pending_generations(
             f"请直接基于现有画布状态向用户总结交付或询问下一步调整需求。{b1_note}"
         )
         state["pending_wake_reason"] = "approval_rejected"
+        state["approval_plan_note"] = ""
         state["heartbeat_at"] = datetime.now(UTC).isoformat()
         locked_run.state = state
         locked_run.status = "running"
@@ -587,6 +593,7 @@ async def approve_run_pending_generations(
     state["active_generation_task_ids"] = list(
         dict.fromkeys([*list(state.get("active_generation_task_ids") or []), *approved_ids])
     )
+    state["approval_plan_note"] = ""
     reroll_counts = (
         dict(state.get("node_aesthetic_reroll_counts") or {})
         if isinstance(state.get("node_aesthetic_reroll_counts"), dict)
@@ -794,6 +801,10 @@ async def reject_run_pending_generations(
     reset_nodes: list[CanvasNode] = []
     cancelled_node_ids: set[str] = set()
     for pt in scoped_tasks:
+        pt_pl = dict(pt.result_payload or {})
+        pt_pl["awaiting_approval"] = False
+        pt.result_payload = pt_pl
+        flag_modified(pt, "result_payload")
         pt.status = "cancelled"
         rejected_ids.append(pt.id)
         if pt.target_node_id:
@@ -874,6 +885,7 @@ async def reject_run_pending_generations(
     st["resume_prompt"] = (
         f"用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。{b1_suffix}"
     )
+    st["approval_plan_note"] = ""
     st["pending_wake_reason"] = "approval_rejected"
     st["heartbeat_at"] = datetime.now(UTC).isoformat()
     locked_run.state = st

@@ -143,6 +143,7 @@ import {
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  isRunTerminated,
   markRunTerminated,
   parseChangesetSummary,
   parseServerThreadMessage,
@@ -163,6 +164,7 @@ import {
   type MessageAttachmentItem,
   type NodeModality,
   type ReceptionMessage,
+  type TaskBoardItem,
 } from '@/types/canvas';
 
 const EMPTY_REACTIONS: string[] = [];
@@ -692,6 +694,13 @@ const DrawerComposer = memo(function DrawerComposer({
   const composerExpandTick = useRuntimeStore((s) => (receptionOpen ? s.composerExpandTick : 0));
   const canvasToolMode = useRuntimeStore((s) => (receptionOpen ? s.canvasToolMode : 'select'));
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
+  const isWaitingApproval = useRuntimeStore((s) =>
+    Boolean(
+      receptionOpen &&
+        currentThreadId &&
+        s.activeRunsByThread[currentThreadId]?.status === 'waiting_approval',
+    ),
+  );
 
   const selCacheRef = useRef<{ ver: number; sig: string }>({ ver: -1, sig: '' });
   const selectedIdsSig = useCanvasStore(
@@ -1794,9 +1803,11 @@ const DrawerComposer = memo(function DrawerComposer({
             }}
             rows={2}
             placeholder={
-              isRunBusy
-                ? '运行中，可输入插话补充指令...'
-                : '继续描述，输入 / 调用技能，@ 引用节点'
+              isWaitingApproval
+                ? '待确认生成中，直接发消息可取消上版并按新指令调整...'
+                : isRunBusy
+                  ? '运行中，可输入插话补充指令...'
+                  : '继续描述，输入 / 调用技能，@ 引用节点'
             }
             className={`min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
               hasComposerClearable ? 'pr-7' : ''
@@ -2393,7 +2404,13 @@ const DrawerComposer = memo(function DrawerComposer({
                   type="button"
                   onClick={() => void onSendFromComposer(input)}
                   disabled={!canSendComposer}
-                  title={isRunBusy ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
+                  title={
+                    isWaitingApproval
+                      ? '发送新指令（将取消上版待确认生成）'
+                      : isRunBusy
+                        ? '发送插话（将在下一步处理）'
+                        : '发送 (Enter)'
+                  }
                   aria-label="发送"
                   className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                 >
@@ -2781,21 +2798,78 @@ export function MainChatDrawer({
 
   const visibleTaskBoard = useMemo(() => {
     if (!currentThread) return [];
-    if (currentThread.role === 'reception_desk') return taskBoard;
     const knownRunIds = new Set<string>();
     if (threadRunId) knownRunIds.add(threadRunId);
     for (const m of messages) {
       if (m.runId) knownRunIds.add(m.runId);
     }
-    return taskBoard.filter(
-      (tk) => tk.threadId === currentThread.id || Boolean(tk.runId && knownRunIds.has(tk.runId)),
+    const threadScoped =
+      currentThread.role === 'reception_desk'
+        ? taskBoard.filter(
+            (tk) =>
+              tk.threadId === currentThread.id ||
+              (!tk.threadId && (!tk.runId || knownRunIds.has(tk.runId))),
+          )
+        : taskBoard.filter(
+            (tk) =>
+              tk.threadId === currentThread.id ||
+              Boolean(tk.runId && knownRunIds.has(tk.runId)),
+          );
+    const isTaskLive = (tk: TaskBoardItem) =>
+      tk.status === 'running' ||
+      tk.status === 'ready' ||
+      Boolean(tk.gracefulLanding) ||
+      (!tk.runId && tk.status === 'pending');
+    const activeWorkScoped = threadScoped.filter(
+      (tk) =>
+        !tk.supersededUnapproved &&
+        (threadRunId && isLiveRunBusy
+          ? tk.runId === threadRunId || isTaskLive(tk)
+          : isTaskLive(tk)),
     );
-  }, [currentThread, messages, taskBoard, threadRunId]);
+    const chosenIdxByNodeKey = new Map<string, number>();
+    activeWorkScoped.forEach((tk, idx) => {
+      if (!tk.targetNodeId) return;
+      const key = `${tk.runId ?? '__manual__'}::${tk.targetNodeId}`;
+      const prevIdx = chosenIdxByNodeKey.get(key);
+      if (prevIdx === undefined) {
+        chosenIdxByNodeKey.set(key, idx);
+        return;
+      }
+      const prevTask = activeWorkScoped[prevIdx];
+      const prevHasMeaningfulState =
+        prevTask.status === 'completed' ||
+        prevTask.status === 'running' ||
+        prevTask.status === 'ready' ||
+        prevTask.status === 'pending';
+      if (tk.status === 'cancelled' && prevHasMeaningfulState) {
+        return;
+      }
+      chosenIdxByNodeKey.set(key, idx);
+    });
+    return activeWorkScoped.filter((tk, idx) => {
+      if (!tk.targetNodeId) return true;
+      return chosenIdxByNodeKey.get(`${tk.runId ?? '__manual__'}::${tk.targetNodeId}`) === idx;
+    });
+  }, [currentThread, isLiveRunBusy, messages, taskBoard, threadRunId]);
+
+  const hasActiveOrPendingBoardTasks = useMemo(
+    () =>
+      visibleTaskBoard.some(
+        (tk) =>
+          tk.status === 'running' ||
+          tk.status === 'ready' ||
+          Boolean(tk.gracefulLanding) ||
+          (tk.status === 'pending' && (!tk.runId || isLiveRunBusy)),
+      ),
+    [isLiveRunBusy, visibleTaskBoard],
+  );
 
   const showTaskBoardInCurrent = Boolean(
-    currentThread?.role === 'reception_desk'
-      ? visibleTaskBoard.length > 0
-      : currentThread?.role === 'general' && messages.length > 0 && visibleTaskBoard.length > 0,
+    visibleTaskBoard.length > 0 &&
+      (isLiveRunBusy || hasActiveOrPendingBoardTasks) &&
+      (currentThread?.role === 'reception_desk' ||
+        (currentThread?.role === 'general' && messages.length > 0)),
   );
 
   const visibleQueuedSteers = useMemo(() => {
@@ -4256,8 +4330,79 @@ export function MainChatDrawer({
     );
 
     const tempMsgId = `msg_${Date.now()}`;
+    const wasWaitingApproval = Boolean(
+      targetThreadId &&
+        existingRunState?.status === 'waiting_approval' &&
+        existingRunState.runId,
+    );
+    const approvalReplaceRunId = wasWaitingApproval ? existingRunState!.runId : null;
+    const prevApprovalNote = wasWaitingApproval ? existingRunState?.approvalPlanNote : undefined;
+    const prevBanner = wasWaitingApproval ? rtBeforeSend.composerBanner : null;
+    const prevStreamSnap =
+      wasWaitingApproval && targetThreadId
+        ? useChatStreamStore.getState().streamingByThread[targetThreadId]
+        : undefined;
+    const optimisticRepId = `msg_rep_${tempMsgId}`.slice(0, 64);
+
+    const syncRuntimeSnapshotSilently = () => {
+      void fetchCanvasRuntimeSnapshot(originCanvasId)
+        .then((snap) => {
+          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+            useRuntimeStore
+              .getState()
+              .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const rollbackOptimisticApprovalReplace = (tid: string) => {
+      if (!wasWaitingApproval || !tid) return;
+      const rtCur = useRuntimeStore.getState();
+      rtCur.removeThreadMessage(tid, optimisticRepId);
+      if (
+        approvalReplaceRunId &&
+        !isRunTerminated(approvalReplaceRunId) &&
+        rtCur.activeRunsByThread[tid]?.runId === approvalReplaceRunId
+      ) {
+        rtCur.setActiveRun(
+          approvalReplaceRunId,
+          'waiting_approval',
+          tid,
+          prevApprovalNote,
+        );
+        if (prevStreamSnap) {
+          useChatStreamStore.setState((s) => ({
+            streamingByThread: {
+              ...s.streamingByThread,
+              [tid]: prevStreamSnap,
+            },
+          }));
+        } else {
+          rtCur.clearThreadStreaming(tid, approvalReplaceRunId);
+        }
+        const curBannerNow = useRuntimeStore.getState().composerBanner;
+        if (
+          (curBannerNow === null || curBannerNow.kind === 'delivered') &&
+          prevBanner?.kind === 'waiting_approval'
+        ) {
+          rtCur.setComposerBanner(prevBanner);
+        }
+      }
+      syncRuntimeSnapshotSilently();
+    };
+
     if (targetThreadId) {
       clearThreadSuggestions(targetThreadId);
+      if (wasWaitingApproval && approvalReplaceRunId) {
+        useRuntimeStore.getState().upsertApprovalReplacedMessage(targetThreadId, {
+          id: optimisticRepId,
+          content: '已取消上一版待确认生成，按新指令重新调整',
+          runId: approvalReplaceRunId,
+          createdAt: new Date(Date.now() - 2).toISOString(),
+          isOptimistic: true,
+        });
+      }
       appendThreadMessage(targetThreadId, {
         id: tempMsgId,
         role: 'user',
@@ -4279,7 +4424,19 @@ export function MainChatDrawer({
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
         createdAt: new Date().toISOString(),
       });
-      if (!hadExistingRun) {
+      if (wasWaitingApproval && approvalReplaceRunId) {
+        const curBanner = useRuntimeStore.getState().composerBanner;
+        if (
+          curBanner?.kind === 'waiting_approval' &&
+          (!curBanner.runId || curBanner.runId === approvalReplaceRunId)
+        ) {
+          useRuntimeStore.getState().setComposerBanner(null);
+        }
+        setActiveRun(approvalReplaceRunId, 'running', targetThreadId);
+        startThreadStreaming(targetThreadId, approvalReplaceRunId, {
+          resetForNewTurn: true,
+        });
+      } else if (!hadExistingRun) {
         startThreadStreaming(targetThreadId, 'pending');
       }
     }
@@ -4298,6 +4455,14 @@ export function MainChatDrawer({
         cancelledLaunchIdsRef.current.has(launchId) ||
         rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
       ) {
+        if (useCanvasStore.getState().activeCanvasId === originCanvasId && targetThreadId) {
+          useRuntimeStore.getState().removeThreadMessage(targetThreadId, tempMsgId);
+          if (wasWaitingApproval) {
+            rollbackOptimisticApprovalReplace(targetThreadId);
+          } else if (!hadExistingRun) {
+            clearThreadStreaming(targetThreadId, 'pending');
+          }
+        }
         return false;
       }
       const viewportRect = resolveViewportFlowRect();
@@ -4346,7 +4511,22 @@ export function MainChatDrawer({
         reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
-        if (!hadExistingRun) {
+        if (wasWaitingApproval) {
+          const rtQueued = useRuntimeStore.getState();
+          if (targetThreadId) {
+            rtQueued.removeThreadMessage(targetThreadId, optimisticRepId);
+          }
+          if (resolvedTid) {
+            rtQueued.removeThreadMessage(resolvedTid, optimisticRepId);
+            if (res.message_id) {
+              rtQueued.removeThreadMessage(
+                resolvedTid,
+                `msg_rep_${res.message_id}`.slice(0, 64),
+              );
+            }
+          }
+          syncRuntimeSnapshotSilently();
+        } else if (!hadExistingRun) {
           if (targetThreadId) clearThreadStreaming(targetThreadId, 'pending');
           if (resolvedTid && resolvedTid !== targetThreadId) {
             clearThreadStreaming(resolvedTid, 'pending');
@@ -4363,8 +4543,12 @@ export function MainChatDrawer({
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
-      if (targetThreadId && !hadExistingRun) {
-        clearThreadStreaming(targetThreadId, 'pending');
+      if (targetThreadId) {
+        if (wasWaitingApproval) {
+          rollbackOptimisticApprovalReplace(targetThreadId);
+        } else if (!hadExistingRun) {
+          clearThreadStreaming(targetThreadId, 'pending');
+        }
       }
       useRuntimeStore.getState().setComposerBanner({ kind: 'error', text: msg });
       if (targetThreadId) {

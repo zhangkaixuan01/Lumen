@@ -108,6 +108,7 @@ import {
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  isRunTerminated,
   markRunTerminated,
   parseChangesetSummary,
   placeAgentCursorForSend,
@@ -1170,7 +1171,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const approvalRunId =
     effectiveRunStatus === 'waiting_approval' && effectiveRunId
       ? effectiveRunId
-      : composerBanner?.kind === 'waiting_approval'
+      : (!effectiveRunStatus || effectiveRunStatus === 'waiting_approval') &&
+          composerBanner?.kind === 'waiting_approval'
         ? composerBanner.runId
         : null;
 
@@ -1178,8 +1180,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (composerBanner?.kind === 'waiting_approval' && composerBanner.titles.length > 0) {
       return composerBanner.titles;
     }
-    return taskBoard.filter((t) => t.status === 'pending').map((t) => t.title);
-  }, [composerBanner, taskBoard]);
+    return taskBoard
+      .filter(
+        (t) =>
+          t.status === 'pending' &&
+          !t.supersededUnapproved &&
+          (!approvalRunId || !t.runId || t.runId === approvalRunId),
+      )
+      .map((t) => t.title);
+  }, [approvalRunId, composerBanner, taskBoard]);
 
   const liveProgressText = useMemo(() => {
     if (!hasActualLiveRun) return '';
@@ -1614,8 +1623,81 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     });
 
     const tempMsgId = `msg_u_${Date.now()}`;
+    const wasTargetWaitingApproval = Boolean(
+      targetThreadId &&
+        targetRunState?.status === 'waiting_approval' &&
+        targetRunState.runId,
+    );
+    const approvalReplaceRunId = wasTargetWaitingApproval ? targetRunState!.runId : null;
+    const prevApprovalNote = wasTargetWaitingApproval
+      ? targetRunState?.approvalPlanNote
+      : undefined;
+    const prevBanner = wasTargetWaitingApproval ? rtBeforeSend.composerBanner : null;
+    const prevStreamSnap =
+      wasTargetWaitingApproval && targetThreadId
+        ? useChatStreamStore.getState().streamingByThread[targetThreadId]
+        : undefined;
+    const optimisticRepId = `msg_rep_${tempMsgId}`.slice(0, 64);
+
+    const syncRuntimeSnapshotSilently = () => {
+      void fetchCanvasRuntimeSnapshot(originCanvasId)
+        .then((snap) => {
+          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+            useRuntimeStore
+              .getState()
+              .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const rollbackOptimisticApprovalReplace = (tid: string) => {
+      if (!wasTargetWaitingApproval || !tid) return;
+      const rtCur = useRuntimeStore.getState();
+      rtCur.removeThreadMessage(tid, optimisticRepId);
+      if (
+        approvalReplaceRunId &&
+        !isRunTerminated(approvalReplaceRunId) &&
+        rtCur.activeRunsByThread[tid]?.runId === approvalReplaceRunId
+      ) {
+        rtCur.setActiveRun(
+          approvalReplaceRunId,
+          'waiting_approval',
+          tid,
+          prevApprovalNote,
+        );
+        if (prevStreamSnap) {
+          useChatStreamStore.setState((s) => ({
+            streamingByThread: {
+              ...s.streamingByThread,
+              [tid]: prevStreamSnap,
+            },
+          }));
+        } else {
+          rtCur.clearThreadStreaming(tid, approvalReplaceRunId);
+        }
+        const curBannerNow = useRuntimeStore.getState().composerBanner;
+        if (
+          (curBannerNow === null || curBannerNow.kind === 'delivered') &&
+          prevBanner?.kind === 'waiting_approval'
+        ) {
+          rtCur.setComposerBanner(prevBanner);
+        }
+      }
+      syncRuntimeSnapshotSilently();
+    };
+
     if (targetThreadId) {
       clearThreadSuggestions(targetThreadId);
+      if (wasTargetWaitingApproval && approvalReplaceRunId) {
+        useRuntimeStore.getState().upsertApprovalReplacedMessage(targetThreadId, {
+          id: optimisticRepId,
+          content: '已取消上一版待确认生成，按新指令重新调整',
+          runId: approvalReplaceRunId,
+          createdAt: new Date(Date.now() - 2).toISOString(),
+          isOptimistic: true,
+        });
+      }
       appendThreadMessage(targetThreadId, {
         id: tempMsgId,
         role: 'user',
@@ -1631,7 +1713,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           : {}),
         createdAt: new Date().toISOString(),
       });
-      if (!targetHasLiveRun) {
+      if (wasTargetWaitingApproval && approvalReplaceRunId) {
+        useRuntimeStore.getState().setActiveRun(approvalReplaceRunId, 'running', targetThreadId);
+        startThreadStreaming(targetThreadId, approvalReplaceRunId, {
+          resetForNewTurn: true,
+        });
+      } else if (!targetHasLiveRun) {
         startThreadStreaming(targetThreadId, 'pending');
       }
     }
@@ -1677,6 +1764,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         cancelledLaunchIdsRef.current.has(launchId) ||
         rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
       ) {
+        if (useCanvasStore.getState().activeCanvasId === originCanvasId && targetThreadId) {
+          useRuntimeStore.getState().removeThreadMessage(targetThreadId, tempMsgId);
+          if (wasTargetWaitingApproval) {
+            rollbackOptimisticApprovalReplace(targetThreadId);
+          } else if (!targetHasLiveRun) {
+            clearThreadStreaming(targetThreadId, 'pending');
+          }
+        }
         return false;
       }
       const effectiveGenMode = resolveEffectiveGenerationMode(
@@ -1727,7 +1822,22 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
       if (res.status === 'queued') {
-        if (!targetHasLiveRun) {
+        if (wasTargetWaitingApproval) {
+          const rtQueued = useRuntimeStore.getState();
+          if (targetThreadId) {
+            rtQueued.removeThreadMessage(targetThreadId, optimisticRepId);
+          }
+          if (resolvedTid) {
+            rtQueued.removeThreadMessage(resolvedTid, optimisticRepId);
+            if (res.message_id) {
+              rtQueued.removeThreadMessage(
+                resolvedTid,
+                `msg_rep_${res.message_id}`.slice(0, 64),
+              );
+            }
+          }
+          syncRuntimeSnapshotSilently();
+        } else if (!targetHasLiveRun) {
           if (targetThreadId) clearThreadStreaming(targetThreadId, 'pending');
           if (resolvedTid && resolvedTid !== targetThreadId) {
             clearThreadStreaming(resolvedTid, 'pending');
@@ -1751,8 +1861,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     } catch (err) {
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
-      if (targetThreadId && !targetHasLiveRun) {
-        clearThreadStreaming(targetThreadId, 'pending');
+      if (targetThreadId) {
+        if (wasTargetWaitingApproval) {
+          rollbackOptimisticApprovalReplace(targetThreadId);
+        } else if (!targetHasLiveRun) {
+          clearThreadStreaming(targetThreadId, 'pending');
+        }
       }
       setLastFailedText(clean);
       setComposerBanner({
@@ -2580,7 +2694,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 >
                   {uploadingCount > 0
                     ? `正在上传 ${uploadingCount} 个素材…`
-                    : composerDraft.trim() || '输入创作指令，按 / 调用导演技能…'}
+                    : composerDraft.trim() ||
+                      (Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
+                        ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
+                        : '输入创作指令，按 / 调用导演技能…')}
                 </span>
 
                 <div
@@ -2832,7 +2949,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     }
                   }}
                   rows={1}
-                  placeholder="输入 / 调用导演指令，@ 关联画布节点，或粘贴/拖入参考媒体…"
+                  placeholder={
+                    Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
+                      ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
+                      : '输入 / 调用导演指令，@ 关联画布节点，或粘贴/拖入参考媒体…'
+                  }
                   className={`max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none ${
                     hasComposerClearable ? 'pr-7' : ''
                   }`}

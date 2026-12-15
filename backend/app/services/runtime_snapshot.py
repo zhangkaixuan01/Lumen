@@ -169,31 +169,47 @@ async def build_canvas_runtime_snapshot(
                     m_val if as_models else m_val.model_dump(mode="json")
                 )
 
+    active_statuses = ("planning", "running", "waiting_generation", "waiting_approval")
     recent_run_rows: list[_RunSummaryRow] = []
     if is_pg:
-        pg_rows = (
-            await db.execute(
-                select(
-                    AgentRun.id,
-                    AgentRun.thread_id,
-                    AgentRun.status,
-                    AgentRun.goal,
-                    AgentRun.summary,
-                    AgentRun.state["reverted"].label("st_reverted"),
-                    AgentRun.state["pending_confirmations"].label("st_pending_confirmations"),
-                    AgentRun.state.op("->")("run_config")
-                    .op("->>")("requester_user_id")
-                    .label("st_req_uid"),
+        pg_summary_cols = (
+            AgentRun.id,
+            AgentRun.thread_id,
+            AgentRun.status,
+            AgentRun.goal,
+            AgentRun.summary,
+            AgentRun.state["reverted"].label("st_reverted"),
+            AgentRun.state["pending_confirmations"].label("st_pending_confirmations"),
+            AgentRun.state.op("->")("run_config")
+            .op("->>")("requester_user_id")
+            .label("st_req_uid"),
+        )
+        pg_rows = list(
+            (
+                await db.execute(
+                    select(*pg_summary_cols)
+                    .where(AgentRun.canvas_id == canvas_id)
+                    .order_by(AgentRun.created_at.desc())
+                    .limit(15)
                 )
-                .where(AgentRun.canvas_id == canvas_id)
-                .order_by(AgentRun.created_at.desc())
-                .limit(15)
+            ).all()
+        )
+        seen_pg_ids = [str(row.id) for row in pg_rows]
+        extra_pg_stmt = (
+            select(*pg_summary_cols)
+            .where(
+                AgentRun.canvas_id == canvas_id,
+                AgentRun.status.in_(active_statuses),
             )
-        ).all()
+            .order_by(AgentRun.created_at.desc())
+        )
+        if seen_pg_ids:
+            extra_pg_stmt = extra_pg_stmt.where(AgentRun.id.notin_(seen_pg_ids))
+        extra_pg_rows = list((await db.execute(extra_pg_stmt)).all())
+        if extra_pg_rows:
+            pg_rows.extend(extra_pg_rows)
         active_ids = [
-            str(row.id)
-            for row in pg_rows
-            if row.status in ("planning", "running", "waiting_generation", "waiting_approval")
+            str(row.id) for row in pg_rows if row.status in active_statuses
         ]
         active_state_map: dict[str, dict[str, Any]] = {}
         if active_ids:
@@ -209,6 +225,9 @@ async def build_canvas_runtime_snapshot(
                         AgentRun.state["suggestions"].label("st_suggestions"),
                         AgentRun.state.op("->>")("partial_thinking").label("st_partial_thinking"),
                         AgentRun.state.op("->>")("partial_text").label("st_partial_text"),
+                        AgentRun.state.op("->>")("approval_plan_note").label(
+                            "st_approval_plan_note"
+                        ),
                         AgentRun.state["run_config"].label("st_run_config"),
                     ).where(AgentRun.id.in_(active_ids))
                 )
@@ -233,6 +252,9 @@ async def build_canvas_runtime_snapshot(
                     ),
                     "partial_thinking": str(arow.st_partial_thinking or ""),
                     "partial_text": str(arow.st_partial_text or ""),
+                    "approval_plan_note": str(
+                        getattr(arow, "st_approval_plan_note", None) or ""
+                    ),
                     "run_config": (
                         arow.st_run_config if isinstance(arow.st_run_config, dict) else {}
                     ),
@@ -264,6 +286,20 @@ async def build_canvas_runtime_snapshot(
                 )
             ).all()
         )
+        seen_run_ids = [r.id for r in recent_runs]
+        extra_active_stmt = (
+            select(AgentRun)
+            .where(
+                AgentRun.canvas_id == canvas_id,
+                AgentRun.status.in_(active_statuses),
+            )
+            .order_by(AgentRun.created_at.desc())
+        )
+        if seen_run_ids:
+            extra_active_stmt = extra_active_stmt.where(AgentRun.id.notin_(seen_run_ids))
+        extra_active_runs = list((await db.scalars(extra_active_stmt)).all())
+        if extra_active_runs:
+            recent_runs.extend(extra_active_runs)
         for r in recent_runs:
             rst = dict(r.state or {})
             r_run_cfg = rst.get("run_config") if isinstance(rst.get("run_config"), dict) else {}
@@ -278,12 +314,7 @@ async def build_canvas_runtime_snapshot(
                     reverted=bool(rst.get("reverted", False)),
                     pending_confirmations=list(pc) if isinstance(pc, list) else [],
                     requester_user_id=str(r_run_cfg.get("requester_user_id") or "").strip() or None,
-                    active_state=(
-                        rst
-                        if r.status
-                        in ("planning", "running", "waiting_generation", "waiting_approval")
-                        else None
-                    ),
+                    active_state=rst if r.status in active_statuses else None,
                 )
             )
 
@@ -308,7 +339,9 @@ async def build_canvas_runtime_snapshot(
         task_cond = or_(TaskItem.run_id.in_(list(run_ids_for_tasks)), task_cond)
     raw_t_items = (
         await db.scalars(
-            select(TaskItem).where(task_cond).order_by(TaskItem.created_at.asc())
+            select(TaskItem)
+            .where(task_cond)
+            .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
         )
     ).all()
     t_items = [
@@ -358,7 +391,8 @@ async def build_canvas_runtime_snapshot(
                 "status": ti.status,
                 "progress": ti.progress,
                 "error": ti.error_message,
-                "awaiting_approval": bool(meta.get("awaiting_approval")),
+                "awaiting_approval": ti.status == "pending" and bool(meta.get("awaiting_approval")),
+                "superseded_unapproved": bool(meta.get("superseded_unapproved")),
                 "graceful_landing": bool(meta.get("stop_after_land"))
                 and (
                     ti.status == "running"
@@ -383,7 +417,9 @@ async def build_canvas_runtime_snapshot(
             if ti.get("run_id") == ar.id and ti.get("status") in ("pending", "ready", "running")
         ]
         if ar.status == "waiting_approval":
-            scoped_items = [ti for ti in pending_items if ti.get("awaiting_approval")] or pending_items
+            scoped_items = [ti for ti in pending_items if ti.get("awaiting_approval")] or [
+                ti for ti in pending_items if ti.get("status") in ("pending", "ready")
+            ]
         else:
             scoped_items = pending_items
         p_titles = [ti["title"] for ti in scoped_items]
@@ -428,6 +464,7 @@ async def build_canvas_runtime_snapshot(
             "partial_text": str(ar_state.get("partial_text") or ""),
         }
         if ar.status == "waiting_approval":
+            run_entry["approval_plan_note"] = str(ar_state.get("approval_plan_note") or "")
             run_entry["estimated_cny"] = round(
                 sum(float(ti.get("estimated_cny") or 0.0) for ti in scoped_items),
                 4,

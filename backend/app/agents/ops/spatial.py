@@ -379,6 +379,8 @@ def _compute_semantic_position(
     viewport_rect: dict[str, float] | None,
     node_w: float = DEFAULT_NODE_W,
     node_h: float = DEFAULT_NODE_H,
+    modality: str | None = None,
+    upstream_nodes: list[CanvasNode] | None = None,
 ) -> tuple[float, float]:
     mode = (placement or "").strip().lower()
     media_nodes = [n for n in nodes if not is_group_node(n)]
@@ -401,6 +403,33 @@ def _compute_semantic_position(
             w=node_w,
             h=node_h,
         )
+
+    if anchor_node is None and not mode and upstream_nodes:
+        up_media = [u for u in upstream_nodes if not is_group_node(u)]
+        if up_media:
+            rx = max(_node_box(u)[0] + _node_box(u)[2] for u in up_media) + GAP_X
+            up_min_y = min(u.position_y for u in up_media)
+            up_max_b = max(_node_box(u)[1] + _node_box(u)[3] for u in up_media)
+            center_y = max(up_min_y, (up_min_y + up_max_b) / 2.0 - node_h / 2.0)
+            up_grps = [_find_containing_group(u.id, nodes) for u in up_media]
+            up_tgt_grp = (
+                up_grps[0].id
+                if (
+                    up_grps
+                    and up_grps[0] is not None
+                    and all(g is not None and g.id == up_grps[0].id for g in up_grps)
+                )
+                else None
+            )
+            return _find_non_overlapping_pos(
+                rx,
+                center_y,
+                nodes,
+                w=node_w,
+                h=node_h,
+                target_group_id=up_tgt_grp,
+                prefer_axis="column",
+            )
 
     if anchor_node is not None:
         if mode == "outside_group" and anchor_grp is not None:
@@ -482,16 +511,44 @@ def _compute_semantic_position(
     if mode == "near_selection" or (not mode and selected_ids):
         sel_nodes = [n for n in media_nodes if n.id in set(selected_ids)]
         if sel_nodes:
-            rx = max(_node_box(n)[0] + _node_box(n)[2] for n in sel_nodes) + GAP_X
-            avg_y = sum(n.position_y for n in sel_nodes) / len(sel_nodes)
-            sel_grp = _find_containing_group(sel_nodes[0].id, nodes)
+            sel_min_x = min(n.position_x for n in sel_nodes)
+            sel_max_r = max(_node_box(n)[0] + _node_box(n)[2] for n in sel_nodes)
+            sel_min_y = min(n.position_y for n in sel_nodes)
+            sel_max_b = max(_node_box(n)[1] + _node_box(n)[3] for n in sel_nodes)
+            span_w = sel_max_r - sel_min_x
+            span_h = max(1.0, sel_max_b - sel_min_y)
+            avg_single_w = sum(_node_box(n)[2] for n in sel_nodes) / len(sel_nodes)
+            centers_x = [_node_box(n)[0] + _node_box(n)[2] / 2.0 for n in sel_nodes]
+            centers_y = [_node_box(n)[1] + _node_box(n)[3] / 2.0 for n in sel_nodes]
+            center_spread_x = max(centers_x) - min(centers_x)
+            center_spread_y = max(centers_y) - min(centers_y)
+            is_horizontal_strip = (
+                len(sel_nodes) >= 2
+                and span_w > 1.5 * avg_single_w
+                and (
+                    span_w > 1.3 * span_h
+                    or center_spread_x >= max(160.0, center_spread_y * 2.0)
+                )
+            )
+            if not mode and is_horizontal_strip and (modality or "").strip().lower() == "text":
+                return _find_non_overlapping_pos(
+                    sel_min_x,
+                    sel_max_b + GAP_Y,
+                    nodes,
+                    w=node_w,
+                    h=node_h,
+                    target_group_id=None,
+                    prefer_axis="row",
+                )
+            rx = sel_max_r + GAP_X
+            center_y = max(sel_min_y, (sel_min_y + sel_max_b) / 2.0 - node_h / 2.0)
             return _find_non_overlapping_pos(
                 rx,
-                avg_y,
+                center_y,
                 nodes,
                 w=node_w,
                 h=node_h,
-                target_group_id=sel_grp.id if sel_grp else None,
+                target_group_id=None,
                 prefer_axis="column",
             )
 

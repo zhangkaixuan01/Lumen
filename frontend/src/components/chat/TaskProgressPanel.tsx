@@ -437,6 +437,9 @@ export function LiveStreamProgressCard({
         (threadRunStatus === 'waiting_approval' ||
           threadRunStatus === 'waiting_generation' ||
           Boolean(activeStream?.waitingGeneration)) &&
+        !activeStream?.clientActions?.some(
+          (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+        ) &&
         activeStream?.suggestions &&
         activeStream.suggestions.length > 0 && (
           <div className="flex flex-wrap gap-1.5 pt-1">
@@ -539,6 +542,8 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   readOnly?: boolean;
 }) {
   const completedCount = tasks.filter((t) => t.status === 'completed').length;
+  const nonCancelledCount = tasks.filter((t) => t.status !== 'cancelled').length;
+  const displayDenominator = nonCancelledCount > 0 ? nonCancelledCount : tasks.length;
   const isWaitingApproval = Boolean(threadRunStatus === 'waiting_approval' && threadRunId);
   const progressListTasks = isWaitingApproval
     ? tasks.filter(
@@ -550,13 +555,32 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
       )
     : tasks;
 
+  if (isWaitingApproval && threadRunId && progressListTasks.length === 0) {
+    return (
+      <InlineWaitingApprovalBanner
+        runId={threadRunId}
+        tasks={tasks}
+        approvingRunId={approvingRunId}
+        rejectingRunId={rejectingRunId}
+        onApprove={onApproveRun}
+        onReject={onRejectRun}
+        onFocusNode={(nid) => {
+          const matched = tasks.find((t) => t.targetNodeId === nid);
+          if (matched) onSelectTask(matched);
+        }}
+        readOnly={readOnly}
+        className="lumen-anim-msg"
+      />
+    );
+  }
+
   return (
     <div className="lumen-anim-msg rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
       <div className="mb-2 flex items-center justify-between gap-2">
         <span className="text-[12px] font-semibold text-fg">{title}</span>
         <div className="flex items-center gap-2">
           <span className="font-mono text-[12px] text-fg-faint tabular-nums">
-            {completedCount} / {tasks.length}
+            {completedCount} / {displayDenominator}
           </span>
           {isRunBusy && !readOnly && (
             <button
@@ -998,7 +1022,12 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
       )}
 
       {/* Quick-Reply Suggestion Chips */}
-      {!readOnly && card.suggestions && card.suggestions.length > 0 && (
+      {!readOnly &&
+        !richActions.some(
+          (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+        ) &&
+        card.suggestions &&
+        card.suggestions.length > 0 && (
         <div className="mt-2 flex shrink-0 flex-wrap gap-1.5 border-t border-line pt-2">
           {card.suggestions.map((sug, sIdx) => (
             <button

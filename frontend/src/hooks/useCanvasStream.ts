@@ -35,7 +35,6 @@ import {
   parseEntityLinks,
   parseThreadContextUsage,
   setLatestStreamId,
-  unmarkRunTerminated,
   upsertClientActionList,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
@@ -269,17 +268,17 @@ function mapRawTaskBoardItem(
     rawModality === 'audio'
       ? rawModality
       : undefined;
+  const resolvedStatus = (t.status as TaskBoardItem['status']) ?? 'pending';
   const item: TaskBoardItem = {
     id: String(t.id ?? t.task_id ?? ''),
     title: String(t.title ?? ''),
-    status: (t.status as TaskBoardItem['status']) ?? 'pending',
+    status: resolvedStatus,
     progress: Number(t.progress ?? 0),
     awaitingApproval:
-      t.awaiting_approval !== undefined
-        ? Boolean(t.awaiting_approval)
-        : defaultAwaitingApproval,
-    ...(t.graceful_landing === true &&
-    ((t.status as TaskBoardItem['status']) ?? 'pending') === 'running'
+      resolvedStatus === 'pending' &&
+      Boolean(defaultAwaitingApproval || t.awaiting_approval || t.awaitingApproval),
+    ...(t.superseded_unapproved === true ? { supersededUnapproved: true } : {}),
+    ...(t.graceful_landing === true && resolvedStatus === 'running'
       ? { gracefulLanding: true }
       : {}),
   };
@@ -1047,6 +1046,8 @@ export function useCanvasStream(canvasId: string) {
                 options,
                 explicitActionRunId || undefined,
               );
+            } else if (Array.isArray(evt.data.options)) {
+              runtime.clearThreadSuggestions(threadId);
             }
           } else if (threadId) {
             const parsed = parseClientAction(evt.data);
@@ -1324,13 +1325,6 @@ export function useCanvasStream(canvasId: string) {
               evt.data.entity_links ?? evt.data.entityLinks,
             );
 
-            const mergedSuggestions =
-              suggestions && suggestions.length > 0
-                ? suggestions
-                : matchedStream?.suggestions && matchedStream.suggestions.length > 0
-                  ? matchedStream.suggestions
-                  : undefined;
-
             let mergedClientActions: AgentClientAction[] | undefined;
             if (clientActions && clientActions.length > 0) {
               let combined = dedupeClientActions(matchedStream?.clientActions ?? []);
@@ -1341,6 +1335,23 @@ export function useCanvasStream(canvasId: string) {
             } else if (matchedStream?.clientActions && matchedStream.clientActions.length > 0) {
               mergedClientActions = dedupeClientActions(matchedStream.clientActions);
             }
+
+            const hasChoiceCard = Boolean(
+              mergedClientActions?.some(
+                (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+              ),
+            );
+            const explicitEmptySuggestions =
+              Array.isArray(evt.data.suggestions) && evt.data.suggestions.length === 0;
+            const mergedSuggestions = hasChoiceCard
+              ? undefined
+              : suggestions && suggestions.length > 0
+                ? suggestions
+                : explicitEmptySuggestions
+                  ? undefined
+                  : matchedStream?.suggestions && matchedStream.suggestions.length > 0
+                    ? matchedStream.suggestions
+                    : undefined;
 
             runtime.finalizeThreadStreamMessage(threadId, {
               id: serverId || `msg_done_${Date.now()}`,
@@ -1466,11 +1477,14 @@ export function useCanvasStream(canvasId: string) {
                 : status === 'completed'
                   ? { progress: 100 }
                   : {}),
-              ...('awaiting_approval' in evt.data
-                ? { awaitingApproval: Boolean(evt.data.awaiting_approval) }
-                : status && status !== 'pending'
-                  ? { awaitingApproval: false }
+              ...(status && status !== 'pending'
+                ? { awaitingApproval: false }
+                : 'awaiting_approval' in evt.data
+                  ? { awaitingApproval: Boolean(evt.data.awaiting_approval) }
                   : {}),
+              ...('superseded_unapproved' in evt.data
+                ? { supersededUnapproved: Boolean(evt.data.superseded_unapproved) }
+                : {}),
               ...(status && status !== 'running'
                 ? { gracefulLanding: false }
                 : typeof evt.data.graceful_landing === 'boolean'
@@ -1540,12 +1554,52 @@ export function useCanvasStream(canvasId: string) {
             gracefulLanding: undefined,
           });
         } else if (evt.type === 'run.started' && evt.run_id) {
+          if (isRunTerminated(evt.run_id)) return;
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          if (threadId && threadHasDifferentActiveRun(runtime, threadId, evt.run_id)) return;
           if (threadId) {
             flushBufferedDeltas(threadId);
-            unmarkRunTerminated(evt.run_id);
-            runtime.setActiveRun(evt.run_id, 'running', threadId);
-            runtime.startThreadStreaming(threadId, evt.run_id);
+            const isApprovalReplaced = Boolean(evt.data.approval_replaced);
+            if (isApprovalReplaced) {
+              const repMsgId =
+                typeof evt.data.replaced_message_id === 'string' && evt.data.replaced_message_id
+                  ? evt.data.replaced_message_id
+                  : '';
+              const repMsgText =
+                typeof evt.data.replaced_message_text === 'string' && evt.data.replaced_message_text
+                  ? evt.data.replaced_message_text
+                  : '已取消上一版待确认生成，按新指令重新调整';
+              const beforeUserMsgId =
+                typeof evt.data.before_user_message_id === 'string' &&
+                evt.data.before_user_message_id
+                  ? evt.data.before_user_message_id
+                  : undefined;
+              if (repMsgId) {
+                runtime.upsertApprovalReplacedMessage(threadId, {
+                  id: repMsgId,
+                  content: repMsgText,
+                  runId: evt.run_id,
+                  beforeMessageId: beforeUserMsgId,
+                  isOptimistic: false,
+                });
+              }
+            }
+            const curBanner = useRuntimeStore.getState().composerBanner;
+            if (
+              curBanner?.kind === 'waiting_approval' &&
+              (!curBanner.runId || curBanner.runId === evt.run_id)
+            ) {
+              runtime.setComposerBanner(null);
+            }
+            const forCurrentUser = isEventForCurrentUser(evt.data, currentUserId);
+            runtime.setActiveRun(evt.run_id, 'running', threadId, undefined, {
+              preserveGlobalIfOtherLive: !forCurrentUser,
+            });
+            runtime.startThreadStreaming(
+              threadId,
+              evt.run_id,
+              isApprovalReplaced ? { resetForNewTurn: true } : undefined,
+            );
           }
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
           if (isRunTerminated(evt.run_id)) return;
@@ -1565,7 +1619,9 @@ export function useCanvasStream(canvasId: string) {
           } else if (Array.isArray(evt.data.pending_task_ids)) {
             const pendingIdSet = new Set(evt.data.pending_task_ids.map(String));
             const patchedTasks = runtime.taskBoard
-              .filter((t) => pendingIdSet.has(t.id) && !t.awaitingApproval)
+              .filter(
+                (t) => pendingIdSet.has(t.id) && t.status === 'pending' && !t.awaitingApproval,
+              )
               .map((t) => ({ ...t, awaitingApproval: true }));
             if (patchedTasks.length > 0) {
               runtime.upsertTaskBoardItems(patchedTasks);
@@ -1581,8 +1637,17 @@ export function useCanvasStream(canvasId: string) {
           const rawTitles =
             evt.data.pending_titles ?? evt.data.waiting_titles ?? evt.data.titles;
           const titles = Array.isArray(rawTitles) ? rawTitles.map(String) : [];
+          const approvalPlanNote =
+            typeof evt.data.approval_plan_note === 'string' && evt.data.approval_plan_note.trim()
+              ? evt.data.approval_plan_note.trim()
+              : undefined;
           if (isEventForCurrentUser(evt.data, currentUserId)) {
-            runtime.setActiveRun(evt.run_id, 'waiting_approval', threadId || undefined);
+            runtime.setActiveRun(
+              evt.run_id,
+              'waiting_approval',
+              threadId || undefined,
+              approvalPlanNote,
+            );
             runtime.setWaitingApprovalMinimized(false);
             runtime.setComposerBanner({
               kind: 'waiting_approval',
@@ -1604,7 +1669,13 @@ export function useCanvasStream(canvasId: string) {
                     t.status === 'completed' &&
                     (!completedRunId || !t.runId || t.runId === completedRunId),
                 ).length;
-          const lastTask = runtime.taskBoard[runtime.taskBoard.length - 1];
+          const lastTask = [...runtime.taskBoard]
+            .reverse()
+            .find(
+              (t) =>
+                !t.supersededUnapproved &&
+                (!completedRunId || !t.runId || t.runId === completedRunId),
+            );
           const lastNodeId =
             typeof evt.data.last_node_id === 'string' && evt.data.last_node_id
               ? evt.data.last_node_id

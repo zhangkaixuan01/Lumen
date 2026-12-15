@@ -95,6 +95,7 @@ export interface RuntimeActiveRunSnapshot {
   pending_task_ids?: string[];
   partial_thinking?: string;
   partial_text?: string;
+  approval_plan_note?: string;
   client_actions?: Record<string, unknown>[];
   suggestions?: string[];
 }
@@ -188,6 +189,7 @@ export interface RuntimeSnapshotResponse {
     progress: number;
     error?: string | null;
     awaiting_approval?: boolean;
+    superseded_unapproved?: boolean;
     graceful_landing?: boolean;
     estimated_cny?: number;
     modality?: string;

@@ -948,7 +948,10 @@ interface RuntimeStoreState {
   awaitingApprovalNodeIds: Record<string, true>;
   activeRunId: string | null;
   activeRunStatus: string | null;
-  activeRunsByThread: Record<string, { runId: string; status: string }>;
+  activeRunsByThread: Record<
+    string,
+    { runId: string; status: string; approvalPlanNote?: string }
+  >;
   composerBanner: ComposerBanner | null;
   memorySavedBanner: MemorySavedBannerState | null;
   floatingAgentCard: FloatingAgentReplyState | null;
@@ -1052,6 +1055,17 @@ interface RuntimeStoreState {
     messageId: string,
     patch: Partial<ReceptionMessage>,
   ) => void;
+  upsertApprovalReplacedMessage: (
+    threadId: string,
+    opts: {
+      id: string;
+      content: string;
+      runId?: string;
+      beforeMessageId?: string;
+      createdAt?: string;
+      isOptimistic?: boolean;
+    },
+  ) => void;
   reconcileUserMessageId: (threadId: string, tempId: string, serverId: string) => void;
   removeThreadMessage: (threadId: string, messageId: string) => void;
   removeThreadMessages: (threadId: string) => void;
@@ -1061,6 +1075,8 @@ interface RuntimeStoreState {
     runId: string | null,
     status: string | null,
     threadId?: string | null,
+    approvalPlanNote?: string,
+    opts?: { preserveGlobalIfOtherLive?: boolean },
   ) => void;
   setComposerBanner: (banner: ComposerBanner | null) => void;
   setMemorySavedBanner: (banner: MemorySavedBannerState | null) => void;
@@ -1082,7 +1098,11 @@ interface RuntimeStoreState {
 
   // AI-Native Agent actions
   setLatestStreamId: (streamId: string | null) => void;
-  startThreadStreaming: (threadId: string, runId: string) => void;
+  startThreadStreaming: (
+    threadId: string,
+    runId: string,
+    opts?: { resetForNewTurn?: boolean },
+  ) => void;
   appendStreamingThinking: (threadId: string, runId: string, delta: string) => void;
   appendStreamingText: (
     threadId: string,
@@ -2132,15 +2152,161 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       };
     }),
 
+  upsertApprovalReplacedMessage: (threadId, opts) =>
+    set((state) => {
+      if (!threadId || !opts.id || !opts.content) return state;
+      const existing = state.messagesByThread[threadId] ?? [];
+      const altId = opts.beforeMessageId ? `msg_rep_${opts.beforeMessageId}`.slice(0, 64) : '';
+      const nextIsOptimistic = Boolean(opts.isOptimistic);
+      const existingIdx = existing.findIndex(
+        (m, i) =>
+          m.id === opts.id ||
+          (altId && m.id === altId) ||
+          (m.role === 'system_stopped' &&
+            (m.isOptimistic || m.id.startsWith('msg_rep_msg_')) &&
+            opts.runId &&
+            m.runId === opts.runId &&
+            i + 1 < existing.length &&
+            isOptimisticUserMessage(existing[i + 1])),
+      );
+      if (existingIdx >= 0) {
+        const cur = existing[existingIdx];
+        const sameFields =
+          cur.id === opts.id &&
+          cur.content === opts.content &&
+          Boolean(cur.isOptimistic) === nextIsOptimistic &&
+          (!opts.runId || cur.runId === opts.runId);
+        const updatedMsg: ReceptionMessage = sameFields
+          ? cur
+          : {
+              ...cur,
+              id: opts.id,
+              content: opts.content,
+              isOptimistic: nextIsOptimistic,
+              ...(opts.runId ? { runId: opts.runId } : {}),
+            };
+        const beforeIdx = opts.beforeMessageId
+          ? existing.findIndex((m) => m.id === opts.beforeMessageId)
+          : -1;
+        let moveToIdx = -1;
+        if (beforeIdx >= 0 && existingIdx > beforeIdx) {
+          moveToIdx = beforeIdx;
+        } else if (
+          beforeIdx < 0 &&
+          existingIdx > 0 &&
+          isOptimisticUserMessage(existing[existingIdx - 1])
+        ) {
+          let targetIdx = existingIdx;
+          while (targetIdx > 0 && isOptimisticUserMessage(existing[targetIdx - 1])) {
+            targetIdx -= 1;
+          }
+          moveToIdx = targetIdx;
+        }
+        if (moveToIdx >= 0 && moveToIdx < existingIdx) {
+          const withoutCur = [
+            ...existing.slice(0, existingIdx),
+            ...existing.slice(existingIdx + 1),
+          ];
+          const nextList = [
+            ...withoutCur.slice(0, moveToIdx),
+            updatedMsg,
+            ...withoutCur.slice(moveToIdx),
+          ];
+          return {
+            messagesByThread: {
+              ...state.messagesByThread,
+              [threadId]: nextList,
+            },
+          };
+        }
+        if (updatedMsg === cur) return state;
+        const nextList = existing.map((m, i) => (i === existingIdx ? updatedMsg : m));
+        return {
+          messagesByThread: {
+            ...state.messagesByThread,
+            [threadId]: nextList,
+          },
+        };
+      }
+      const dividerMsg: ReceptionMessage = {
+        id: opts.id,
+        role: 'system_stopped',
+        content: opts.content,
+        isOptimistic: nextIsOptimistic,
+        ...(opts.runId ? { runId: opts.runId } : {}),
+        createdAt: opts.createdAt || new Date(Date.now() - 2).toISOString(),
+      };
+      const beforeIdx = opts.beforeMessageId
+        ? existing.findIndex((m) => m.id === opts.beforeMessageId)
+        : -1;
+      let insertIdx = beforeIdx;
+      if (insertIdx < 0) {
+        insertIdx = existing.length;
+        while (insertIdx > 0) {
+          const prev = existing[insertIdx - 1];
+          if (isOptimisticUserMessage(prev)) {
+            insertIdx -= 1;
+            if (
+              insertIdx > 0 &&
+              existing[insertIdx - 1].role === 'system_stopped' &&
+              existing[insertIdx - 1].id.startsWith('msg_rep_')
+            ) {
+              insertIdx -= 1;
+            }
+          } else {
+            break;
+          }
+        }
+      }
+      const nextList =
+        insertIdx >= 0 && insertIdx < existing.length
+          ? [...existing.slice(0, insertIdx), dividerMsg, ...existing.slice(insertIdx)]
+          : [...existing, dividerMsg];
+      return {
+        messagesByThread: {
+          ...state.messagesByThread,
+          [threadId]: nextList,
+        },
+      };
+    }),
+
   reconcileUserMessageId: (threadId, tempId, serverId) =>
     set((state) => {
       if (!threadId || !tempId || !serverId || tempId === serverId) return state;
       const existing = state.messagesByThread[threadId];
       if (!existing || existing.length === 0) return state;
+      const tempRepId = `msg_rep_${tempId}`.slice(0, 64);
+      const serverRepId = `msg_rep_${serverId}`.slice(0, 64);
+      const hasServerRep = existing.some((m) => m.id === serverRepId);
+      const ensureRepBeforeUser = (list: ReceptionMessage[]): ReceptionMessage[] => {
+        const repIdx = list.findIndex((m) => m.id === serverRepId);
+        const userIdx = list.findIndex((m) => m.id === serverId);
+        if (repIdx >= 0 && userIdx >= 0 && repIdx > userIdx) {
+          const repMsg = list[repIdx];
+          const withoutRep = [...list.slice(0, repIdx), ...list.slice(repIdx + 1)];
+          return [...withoutRep.slice(0, userIdx), repMsg, ...withoutRep.slice(userIdx)];
+        }
+        return list;
+      };
       if (existing.some((m) => m.id === serverId)) {
         // Server ID already reconciled (e.g. via SSE), drop duplicate temp message if still around
-        const filtered = existing.filter((m) => m.id !== tempId);
-        if (filtered.length === existing.length) return state;
+        const filtered = ensureRepBeforeUser(
+          existing
+            .filter((m) => m.id !== tempId && !(hasServerRep && m.id === tempRepId))
+            .map((m) =>
+              m.id === tempRepId
+                ? { ...m, id: serverRepId, isOptimistic: false }
+                : m.id === serverRepId && m.isOptimistic
+                  ? { ...m, isOptimistic: false }
+                  : m,
+            ),
+        );
+        if (
+          filtered.length === existing.length &&
+          filtered.every((m, idx) => m === existing[idx])
+        ) {
+          return state;
+        }
         return {
           messagesByThread: {
             ...state.messagesByThread,
@@ -2150,8 +2316,15 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       }
       const idx = existing.findIndex((m) => m.id === tempId);
       if (idx < 0) return state;
-      const nextList = existing.map((m, i) =>
-        i === idx ? { ...m, id: serverId, isOptimistic: false } : m,
+      const nextList = ensureRepBeforeUser(
+        existing
+          .filter((m) => !(hasServerRep && m.id === tempRepId))
+          .map((m) => {
+            if (m.id === tempId) return { ...m, id: serverId, isOptimistic: false };
+            if (m.id === tempRepId) return { ...m, id: serverRepId, isOptimistic: false };
+            if (m.id === serverRepId && m.isOptimistic) return { ...m, isOptimistic: false };
+            return m;
+          }),
       );
       return {
         messagesByThread: {
@@ -2342,7 +2515,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       return { taskBoard: next, awaitingApprovalNodeIds };
     }),
 
-  setActiveRun: (runId, status, threadId) => {
+  setActiveRun: (runId, status, threadId, approvalPlanNote, opts) => {
     set((state) => {
       const nextByThread = { ...state.activeRunsByThread };
       if (isLiveRunStatus(status)) {
@@ -2356,19 +2529,41 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         if (!liveRunId || isRunTerminated(liveRunId)) {
           return state;
         }
+        const buildEntry = (prevNote?: string) => {
+          const effNote =
+            status === 'waiting_approval'
+              ? approvalPlanNote !== undefined
+                ? approvalPlanNote
+                : prevNote
+              : undefined;
+          return {
+            runId: liveRunId,
+            status: status!,
+            ...(effNote ? { approvalPlanNote: effNote } : {}),
+          };
+        };
         if (threadId) {
-          nextByThread[threadId] = { runId: liveRunId, status: status! };
+          const prevThreadEntry = nextByThread[threadId];
+          nextByThread[threadId] = buildEntry(
+            prevThreadEntry?.runId === liveRunId ? prevThreadEntry?.approvalPlanNote : undefined,
+          );
         } else {
           for (const [tid, info] of Object.entries(nextByThread)) {
             if (info.runId === liveRunId) {
-              nextByThread[tid] = { runId: liveRunId, status: status! };
+              nextByThread[tid] = buildEntry(info.approvalPlanNote);
             }
           }
         }
+        const keepCurrentGlobal = Boolean(
+          opts?.preserveGlobalIfOtherLive &&
+            state.activeRunId &&
+            state.activeRunId !== liveRunId &&
+            isLiveRunStatus(state.activeRunStatus),
+        );
         return {
           activeRunsByThread: nextByThread,
-          activeRunId: liveRunId,
-          activeRunStatus: status,
+          activeRunId: keepCurrentGlobal ? state.activeRunId : liveRunId,
+          activeRunStatus: keepCurrentGlobal ? state.activeRunStatus : status,
         };
       }
 
@@ -2481,11 +2676,15 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     setLatestStreamId(latestStreamId);
   },
 
-  startThreadStreaming: (threadId, runId) => {
+  startThreadStreaming: (threadId, runId, opts) => {
     if (isRunTerminated(runId)) return;
     const chatStream = useChatStreamStore.getState();
     const prev = chatStream.streamingByThread[threadId];
-    if (prev && (prev.runId === runId || (prev.runId === 'pending' && runId !== 'pending'))) {
+    if (
+      prev &&
+      !opts?.resetForNewTurn &&
+      (prev.runId === runId || (prev.runId === 'pending' && runId !== 'pending'))
+    ) {
       if (prev.runId === 'pending' && runId && runId !== 'pending') {
         chatStream.setThreadStreaming(threadId, { ...prev, runId });
       }
@@ -2494,7 +2693,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         runId,
         thinking: '',
         text: '',
-        steps: [],
+        steps: prev && prev.runId === runId ? prev.steps : [],
         startedAt: Date.now(),
         waitingGeneration: null,
       });
@@ -3991,7 +4190,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           targetNodeId: t.target_node_id,
           status: t.status as TaskBoardItem['status'],
           progress: t.progress,
-          awaitingApproval: Boolean(t.awaiting_approval),
+          awaitingApproval: t.status === 'pending' && Boolean(t.awaiting_approval),
+          ...(t.superseded_unapproved ? { supersededUnapproved: true } : {}),
           gracefulLanding: Boolean(t.graceful_landing),
           estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
           modality,
@@ -4015,7 +4215,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       }
       const activeRunsList = Array.from(activeRunsMap.values());
 
-      const nextActiveRuns: Record<string, { runId: string; status: string }> = {};
+      const nextActiveRuns: Record<
+        string,
+        { runId: string; status: string; approvalPlanNote?: string }
+      > = {};
       const runCostByRunId: Record<string, AgentCostState> = {};
       const queuedSteers: QueuedSteerItem[] = [];
       const seenSteerIds = new Set<string>();
@@ -4054,7 +4257,17 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           if (!preserveTransientUi) {
             unmarkRunTerminated(ar.id);
           }
-          nextActiveRuns[targetTid] = { runId: ar.id, status: ar.status };
+          const snapApprovalNote =
+            ar.status === 'waiting_approval' &&
+            typeof ar.approval_plan_note === 'string' &&
+            ar.approval_plan_note.trim()
+              ? ar.approval_plan_note.trim()
+              : undefined;
+          nextActiveRuns[targetTid] = {
+            runId: ar.id,
+            status: ar.status,
+            ...(snapApprovalNote ? { approvalPlanNote: snapApprovalNote } : {}),
+          };
           const steps = Array.isArray(ar.steps)
             ? ar.steps
                 .map((s, idx) => parseAgentStep(s, idx + 1))
@@ -4212,37 +4425,73 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
             }
           }
 
-          const trailingOptimistic: ReceptionMessage[] = [];
+          const trailingOptimistic: Array<{
+            userMsg: ReceptionMessage;
+            repDivider?: ReceptionMessage;
+          }> = [];
           for (let i = prevList.length - 1; i >= 0; i -= 1) {
             const msg = prevList[i];
             if (isOptimisticUserMessage(msg)) {
-              trailingOptimistic.unshift(msg);
+              const expectedRepId = `msg_rep_${msg.id}`.slice(0, 64);
+              const maybeRep = i > 0 ? prevList[i - 1] : undefined;
+              if (
+                maybeRep &&
+                maybeRep.role === 'system_stopped' &&
+                maybeRep.id === expectedRepId
+              ) {
+                trailingOptimistic.unshift({ userMsg: msg, repDivider: maybeRep });
+                i -= 1;
+              } else {
+                trailingOptimistic.unshift({ userMsg: msg });
+              }
             } else {
               break;
             }
           }
           if (trailingOptimistic.length === 0) continue;
 
+          const pairedOptimisticRepIds = new Set(
+            trailingOptimistic
+              .map((entry) => entry.repDivider?.id)
+              .filter((id): id is string => Boolean(id)),
+          );
           const prevServerIds = new Set(
-            prevList.filter((m) => !isOptimisticUserMessage(m)).map((m) => m.id),
+            prevList
+              .filter((m) => !isOptimisticUserMessage(m) && !pairedOptimisticRepIds.has(m.id))
+              .map((m) => m.id),
           );
           const serverIds = new Set(serverList.map((m) => m.id));
           const newlyArrivedUserCounts = new Map<string, number>();
+          const newlyArrivedReplacedRunIds = new Set<string>();
           for (const sm of serverList) {
             if (sm.role === 'user' && !prevServerIds.has(sm.id)) {
               const key = sm.content.trim();
               newlyArrivedUserCounts.set(key, (newlyArrivedUserCounts.get(key) ?? 0) + 1);
+            } else if (
+              sm.role === 'system_stopped' &&
+              sm.id.startsWith('msg_rep_') &&
+              sm.runId &&
+              !prevServerIds.has(sm.id)
+            ) {
+              newlyArrivedReplacedRunIds.add(sm.runId);
             }
           }
 
           const toPreserve: ReceptionMessage[] = [];
-          for (const optMsg of trailingOptimistic) {
+          for (const { userMsg: optMsg, repDivider } of trailingOptimistic) {
             if (serverIds.has(optMsg.id)) continue;
             const key = optMsg.content.trim();
             const matchCount = newlyArrivedUserCounts.get(key) ?? 0;
             if (matchCount > 0) {
               newlyArrivedUserCounts.set(key, matchCount - 1);
               continue;
+            }
+            if (
+              repDivider &&
+              !serverIds.has(repDivider.id) &&
+              !(repDivider.runId && newlyArrivedReplacedRunIds.has(repDivider.runId))
+            ) {
+              toPreserve.push(repDivider);
             }
             toPreserve.push(optMsg);
           }

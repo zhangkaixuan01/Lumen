@@ -15,7 +15,7 @@ from pydantic_ai import RunContext, ToolReturn
 from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.aliases import is_group_node
+from app.agents.aliases import is_group_node, sanitize_reply_aliases
 from app.agents.canvas_ops import (
     MODALITY_BADGES,
     _as_str_list,
@@ -95,6 +95,22 @@ def _modality_lacks_any_provider_key(modality: str, m_settings: Any) -> bool:
     if mod == "text":
         return not (has_ark or has_deepseek)
     return False
+
+
+def _has_any_media_provider_key(m_settings: Any) -> bool:
+    """True when at least one multimodal media provider credential is configured."""
+    return bool(
+        getattr(m_settings, "volcengine_ark_api_key", None)
+        or (
+            getattr(m_settings, "dashscope_api_key", None)
+            and getattr(m_settings, "dashscope_base_url", None)
+        )
+        or getattr(m_settings, "volcengine_speech_api_key", None)
+        or (
+            getattr(m_settings, "volcengine_speech_app_id", None)
+            and getattr(m_settings, "volcengine_speech_access_token", None)
+        )
+    )
 
 _MASK_RATIO_DIMS: dict[str, tuple[int, int]] = {
     "16:9": (1280, 720),
@@ -454,7 +470,8 @@ async def _maybe_inherit_spatial_annotation_mask(
     pending_cfg_ephemeral: dict[str, Any] | None = None,
     uploaded_keys_out: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Collect & union Circle-to-Agent or pending erase masks into an ephemeral payload (NEVER polluting `nd.config.params`)."""
+    """Collect & union Circle-to-Agent or pending erase masks into an ephemeral payload
+    (NEVER polluting `nd.config.params`)."""
     raw_p = raw_item.get("params") if isinstance(raw_item.get("params"), dict) else {}
     explicit_mask_u = str(raw_p.get("mask_url") or "").strip()
     explicit_bbox = raw_p.get("mask_bbox_pct") if isinstance(raw_p.get("mask_bbox_pct"), dict) else None
@@ -681,19 +698,87 @@ async def _maybe_inherit_spatial_annotation_mask(
     return ephemeral or None
 
 
-async def generate(ctx: RunContext[AgentDeps], items: list[dict[str, Any]]) -> str:
+def _build_sanitized_approval_plan_note(
+    deps: AgentDeps,
+    raw_plan_note: str | None,
+    created_tasks: list[TaskItem],
+) -> str:
+    """Sanitize optional `plan_note` (stripping internal aliases/IDs) or synthesize a crisp 1-line summary."""
+    raw_s = re.sub(r"\s+", " ", str(raw_plan_note or "").strip())
+    if raw_s:
+        cleaned = sanitize_reply_aliases(raw_s, deps.aliases)
+        cleaned = re.sub(
+            r"`?(?<![A-Za-z0-9_/-])(?:(?:nod|edg|tsk|chr|run|thd|msg|cfm)_[A-Za-z0-9_-]{4,64}|[ng][0-9][0-9a-z]{2,7})(?![A-Za-z0-9_-])`?",
+            "",
+            cleaned,
+        )
+        cleaned = re.sub(
+            r"`?(?<![A-Za-z0-9_])(?:canvas_ops|ui_action|ask_specs|compare_candidates|present_deliverables|suggest_replies|generate|cancel_generations|await_generations|inspect|mcp_call|load_skill|search_workspace|save_memory)(?![A-Za-z0-9_])`?",
+            "",
+            cleaned,
+        )
+        cleaned = re.sub(r"\(\s*\)|（\s*）|\[\s*\]|【\s*】", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，,；;：:、")
+        if cleaned:
+            return cleaned[:180]
+
+    target_nids = {t.target_node_id for t in created_tasks if t.target_node_id}
+    prep_titles: list[str] = []
+    char_names: list[str] = []
+    edge_cnt = 0
+    for cs in list(deps.changeset or []):
+        kind = str(cs.get("kind") or "")
+        if kind == "create_edge":
+            edge_cnt += 1
+        elif kind == "upsert_character_card":
+            cn = str(cs.get("name") or "").strip().lstrip("@").strip()
+            if cn and cn not in char_names:
+                char_names.append(cn)
+        elif kind in ("create_node", "update_node"):
+            nid = str(cs.get("node_id") or "")
+            ti = str(cs.get("title") or "").strip()
+            if nid and nid not in target_nids and ti and ti not in prep_titles:
+                prep_titles.append(ti)
+
+    bits: list[str] = []
+    if char_names:
+        bits.append("角色卡 " + "、".join(f"@{c}" for c in char_names[:2]))
+    if prep_titles:
+        bits.append("、".join(f"「{t}」" for t in prep_titles[:2]))
+    if edge_cnt > 0:
+        bits.append(f"{edge_cnt} 条参考/上下游连线")
+    task_titles = [str(t.title or "").strip() for t in created_tasks if str(t.title or "").strip()]
+    preview_targets = "、".join(f"「{t}」" for t in task_titles[:3])
+    if len(task_titles) > 3:
+        preview_targets += f" 等 {len(task_titles)} 项"
+    if bits:
+        return f"已备好{'与'.join(bits)}，待确认生成 {preview_targets or f'{len(created_tasks)} 项素材'}。"
+    if preview_targets:
+        return f"已填好 {preview_targets} 的提示词与参数，确认后开始生成。"
+    return ""
+
+
+async def generate(
+    ctx: RunContext[AgentDeps],
+    items: list[dict[str, Any]],
+    plan_note: str | None = None,
+) -> str:
     """异步派发多模态模型生成（图像/修图、视频、音频/配音，或指定外部文本模型）。
         每项格式：{target: 别名或ref, prompt?: 提示词(节点已填提示词且直接执行时可省略 prompt/model/params \
-原样沿用节点配置), model?: 标准模型ID, params?: {...}, depends_on?: [前置目标别名或ref]}。
+原样沿用节点配置), model?: 标准模型ID, params?: {...}, depends_on?: [前置目标别名或ref]}；
+        可选 `plan_note`：一句话简明中文方案说明（生成前确认模式下直接展示给用户说明已备好的脚本/参考线与待出素材，\
+勿含内部别名或工具名）。
         标准 model 可选（省略 model 时按用户档位与创作阶段自动分层：\
 批量分镜/试动态选 Flash 省钱，角色卡/多参精修选旗舰）：\
 image 用 `volcengine:doubao-seedream-5-5-261028`(旗舰 4K/透明底/99层拆解/角色卡) | \
 `volcengine:doubao-seedream-5-0-pro`(上限2K/fast优化) | `volcengine:doubao-seedream-5-0-flash`(上限2K/批量草稿快出)；\
-video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/10视/10音、4K/draft_task_id/web_search/output_format) | \
+video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/10视/10音、\
+4K/draft_task_id/web_search/output_format) | \
 `volcengine:doubao-seedance-2-5-flash`(极速 4~30s/-1、10图/5视/5音、仅480p/720p) | \
 `volcengine:doubao-seedance-2-0`(全模态 4~15s/-1、9图/3视/3音) | \
 `dashscope:happywan`(百炼 2~45s 长视频) | \
-`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟 Key) | \
+`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(\
+Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟 Key) | \
 `volcengine:seed-audio-1.0`(2min 经典纯配乐/音效/配音，走豆包语音 Key)。
         - 手动模式（manual）：只写入提示词与参数，不执行生成；
         - 生成前确认模式（smart，默认）：每次付费媒体生成都会先挂起等待用户审批，\
@@ -925,6 +1010,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             ep_mask_it: dict[str, Any] | None,
             *,
             item_has_explicit_chars: bool,
+            explicit_char_ids: list[str] | None = None,
             remaining_budget_cny: float | None = None,
         ) -> tuple[str | None, bool]:
             """Return `(canonical_model_spec, is_auto_routed)`."""
@@ -975,6 +1061,41 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 has_mm_vid_ref = True
 
             eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
+            matched_char_ref_cnt = 0
+            if (
+                nd_it.node_type == "image"
+                and eff_char_cards
+                and not bool(merged_p_it.get("layer_decomposition"))
+            ):
+                eff_char_prompt = _compute_effective_prompt(
+                    raw_it, nd_it, eff_params=merged_p_it
+                )
+                matched_ccs_m = match_character_cards_in_prompt(
+                    eff_char_prompt,
+                    eff_char_cards,
+                    explicit_ids=explicit_char_ids or None,
+                    order_by_appearance=True,
+                )
+                seen_cc_urls: set[str] = set()
+                seen_cc_sids: set[str] = set()
+                for cc_m in matched_ccs_m:
+                    if not isinstance(cc_m, dict):
+                        continue
+                    new_u = {
+                        str(u).strip()
+                        for u in list(cc_m.get("reference_image_urls") or [])
+                        if str(u or "").strip()
+                    } - seen_cc_urls
+                    new_s = {
+                        str(s).strip()
+                        for s in list(cc_m.get("source_node_ids") or [])
+                        if str(s or "").strip() and str(s).strip() != nd_it.id
+                    } - seen_cc_sids
+                    seen_cc_urls.update(new_u)
+                    seen_cc_sids.update(new_s)
+                    matched_char_ref_cnt += max(len(new_u), len(new_s))
+            eff_ref_img_cnt = max(ref_img_cnt, matched_char_ref_cnt)
+
             if raw_it.get("model"):
                 norm_exp, _ = normalize_node_model_spec(nd_it.node_type, raw_it.get("model"))
                 cand_exp = norm_exp or str(raw_it["model"]).strip()
@@ -985,7 +1106,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     user_text=eff_user_txt,
                     params=merged_p_it,
                     prompt=eff_prompt,
-                    ref_image_count=ref_img_cnt,
+                    ref_image_count=eff_ref_img_cnt,
                     ref_video_count=ref_vid_cnt,
                     ref_audio_count=ref_aud_cnt,
                 )
@@ -1001,7 +1122,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     user_text=eff_user_txt,
                     params=merged_p_it,
                     prompt=eff_prompt,
-                    ref_image_count=ref_img_cnt,
+                    ref_image_count=eff_ref_img_cnt,
                     ref_video_count=ref_vid_cnt,
                     ref_audio_count=ref_aud_cnt,
                 )
@@ -1044,11 +1165,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
                 batch_has_video=batch_has_video,
                 has_inpaint_mask=bool(ep_mask_it),
-                upstream_image_ref_count=ref_img_cnt,
+                upstream_image_ref_count=eff_ref_img_cnt,
                 upstream_video_ref_count=ref_vid_cnt,
                 upstream_audio_ref_count=ref_aud_cnt,
                 has_multimodal_video_ref=has_mm_vid_ref,
-                has_explicit_characters=item_has_explicit_chars,
+                has_explicit_characters=bool(
+                    item_has_explicit_chars or matched_char_ref_cnt > 0
+                ),
                 is_refining_existing_output=is_refining,
                 remaining_budget_cny=remaining_budget_cny,
                 dashscope_enabled=has_dashscope_cfg,
@@ -1138,6 +1261,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             merged_manual_p,
                             ep_manual,
                             item_has_explicit_chars=bool(item_manual_cids),
+                            explicit_char_ids=item_manual_cids,
                             remaining_budget_cny=deps.cost.remaining_cny,
                         )
                     manual_audio_task = (
@@ -1153,8 +1277,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         cfg["model"] = manual_m
                         if manual_is_auto:
                             cfg["model_source"] = "auto"
-                        else:
-                            cfg.pop("model_source", None)
+                        elif bool(str(raw.get("model") or "").strip()):
+                            cfg["model_source"] = "agent"
                     if ep_manual:
                         merged_manual_p["_ephemeral_inpaint"] = ep_manual
                     if item_manual_cids:
@@ -1369,6 +1493,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         merged_p,
                         ep_inpaint,
                         item_has_explicit_chars=bool(item_cids_i),
+                        explicit_char_ids=item_cids_i,
                         remaining_budget_cny=rem_bgt,
                     )
                 item_prompts_list.append(prompt_val_i)
@@ -1458,8 +1583,38 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             "未配置对应模态的模型服务 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
                         )
                     return await _abort_missing_keys(smart_missing_msgs)
+                if (
+                    m_settings_check is not None
+                    and resolved_items
+                    and _has_any_media_provider_key(m_settings_check)
+                ):
+                    explicit_missing_msgs: list[str] = []
+                    for (raw_chk, nd), (eff_m, model_is_auto) in zip(
+                        resolved_items, resolved_models_list, strict=False
+                    ):
+                        is_agent_explicit_model = bool(
+                            str(raw_chk.get("model") or "").strip()
+                        ) or (
+                            (nd.config or {}).get("model_source") == "agent"
+                            and not model_is_auto
+                        )
+                        if not is_agent_explicit_model:
+                            continue
+                        try:
+                            assert_registry_can_generate(
+                                deps.models,
+                                modality=nd.node_type,
+                                requires_agent=False,
+                                model_spec=eff_m,
+                            )
+                        except RuntimeError as exc:
+                            if str(exc) not in explicit_missing_msgs:
+                                explicit_missing_msgs.append(str(exc))
+                    if explicit_missing_msgs:
+                        return await _abort_missing_keys(explicit_missing_msgs)
 
-            # Only enforce full-batch upfront credential & budget rejection when NOT parking in selective `waiting_approval`
+            # Only enforce full-batch upfront credential & budget rejection
+            # when NOT parking in selective `waiting_approval`
             if not needs_approval:
                 if not deps.allow_sandbox:
                     missing_msgs: list[str] = []
@@ -1548,13 +1703,16 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 )
                 cfg = dict(nd.config or {})
                 cfg["prompt"] = prompt_val
-                cfg["params"] = {k: v for k, v in params_val.items() if k != "draft_task_id"}
+                persisted_p = {k: v for k, v in params_val.items() if k != "draft_task_id"}
+                if item_cids:
+                    persisted_p["_explicit_character_ids"] = list(item_cids)
+                cfg["params"] = persisted_p
                 if model_val:
                     cfg["model"] = model_val
                     if model_is_auto:
                         cfg["model_source"] = "auto"
-                    else:
-                        cfg.pop("model_source", None)
+                    elif bool(str(_raw.get("model") or "").strip()):
+                        cfg["model_source"] = "agent"
                 badge = MODALITY_BADGES.get(nd.node_type, MODALITY_BADGES["image"])
                 cfg.setdefault("agent_name", badge["name"])
                 cfg.setdefault("agent_color", badge["color"])
@@ -1620,8 +1778,21 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 task_changeset_by_id[task.id] = gen_cs_entry
 
             canvas_nodes_for_val: list[CanvasNode] | None = None
-            for (raw, nd), task, params_val in zip(
-                resolved_items, created_tasks, merged_params_list, strict=False
+            for (
+                (raw, nd),
+                task,
+                params_val,
+                ep_inpaint,
+                prompt_val,
+                item_cids,
+            ) in zip(
+                resolved_items,
+                created_tasks,
+                merged_params_list,
+                ephemeral_inpaint_list,
+                item_prompts_list,
+                item_cids_list,
+                strict=False,
             ):
                 dep_ids: list[str] = []
                 # 1) Explicit `depends_on` -> optionally auto-connect safe visual `CanvasEdge`
@@ -1721,6 +1892,140 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     }
                                 )
 
+                # 1b) Character-card live canvas anchor -> auto-connect visible `reference` edge
+                # so the user always sees explicit WYSIWYG reference lines on the canvas, while
+                # recording in `created_edge_ids` + `create_edge` changeset for atomic rollback.
+                is_self_inpaint = ep_inpaint is not None and bool((nd.output or {}).get("url"))
+                if (
+                    nd.node_type == "image"
+                    and eff_char_cards
+                    and not bool(params_val.get("layer_decomposition"))
+                    and not is_self_inpaint
+                ):
+                    matched_char_cards = match_character_cards_in_prompt(
+                        prompt_val,
+                        eff_char_cards,
+                        explicit_ids=item_cids or None,
+                        order_by_appearance=True,
+                    )
+                    if matched_char_cards:
+                        if canvas_nodes_for_val is None:
+                            canvas_nodes_for_val = list(
+                                (
+                                    await db.scalars(
+                                        select(CanvasNode).where(
+                                            CanvasNode.canvas_id == deps.canvas_id
+                                        )
+                                    )
+                                ).all()
+                            )
+                        by_canvas_nid = {cn.id: cn for cn in canvas_nodes_for_val}
+                        cand_char_src_nodes: list[CanvasNode] = []
+                        seen_char_src_ids: set[str] = set()
+                        covered_char_urls: set[str] = set()
+                        for cc in matched_char_cards:
+                            if not isinstance(cc, dict):
+                                continue
+                            cc_all_canvas_nodes: list[CanvasNode] = []
+                            cc_seen_ids: set[str] = set()
+                            for raw_sid in list(cc.get("source_node_ids") or []):
+                                sid_s = str(raw_sid or "").strip()
+                                src_cn = by_canvas_nid.get(sid_s) if sid_s else None
+                                if (
+                                    src_cn is not None
+                                    and not is_group_node(src_cn)
+                                    and src_cn.node_type == "image"
+                                    and src_cn.id != nd.id
+                                    and src_cn.id not in cc_seen_ids
+                                ):
+                                    cc_seen_ids.add(src_cn.id)
+                                    cc_all_canvas_nodes.append(src_cn)
+                            for raw_ru in list(cc.get("reference_image_urls") or []):
+                                ru_s = str(raw_ru or "").strip()
+                                if not ru_s:
+                                    continue
+                                for cn in canvas_nodes_for_val:
+                                    if (
+                                        not is_group_node(cn)
+                                        and cn.node_type == "image"
+                                        and cn.id != nd.id
+                                        and cn.id not in cc_seen_ids
+                                        and str((cn.output or {}).get("url") or "").strip()
+                                        == ru_s
+                                    ):
+                                        cc_seen_ids.add(cn.id)
+                                        cc_all_canvas_nodes.append(cn)
+                            if not cc_all_canvas_nodes:
+                                continue
+                            cc_all_nids = {c.id for c in cc_all_canvas_nodes}
+                            if any(
+                                e_ex.target_node_id == nd.id
+                                and e_ex.source_node_id in cc_all_nids
+                                for e_ex in existing_edges_all
+                            ):
+                                continue
+                            for src_cn in cc_all_canvas_nodes:
+                                u_s = str((src_cn.output or {}).get("url") or "").strip()
+                                if (
+                                    src_cn.status != "done"
+                                    or not u_s
+                                    or src_cn.id in node_to_task
+                                    or src_cn.id in existing_active_by_node
+                                    or src_cn.id in seen_char_src_ids
+                                    or u_s in covered_char_urls
+                                ):
+                                    continue
+                                seen_char_src_ids.add(src_cn.id)
+                                covered_char_urls.add(u_s)
+                                cand_char_src_nodes.append(src_cn)
+                        for src_cn in cand_char_src_nodes:
+                            if (src_cn.id, nd.id) in edge_pairs:
+                                continue
+                            val_char = validate_agent_connection(
+                                source=src_cn,
+                                target=nd,
+                                all_nodes=canvas_nodes_for_val,
+                                all_edges=existing_edges_all,
+                                requested_slot="reference",
+                            )
+                            if (
+                                not val_char.ok
+                                or val_char.upgrade_target_model
+                                or val_char.replace_edge_ids
+                                or val_char.target_params_patch
+                            ):
+                                continue
+                            char_ed = CanvasEdge(
+                                id=generate_id("edg"),
+                                canvas_id=deps.canvas_id,
+                                source_node_id=src_cn.id,
+                                target_node_id=nd.id,
+                                edge_meta={
+                                    "auto_dependency": True,
+                                    "slot": val_char.resolved_slot or "reference",
+                                },
+                            )
+                            db.add(char_ed)
+                            edge_pairs.add((src_cn.id, nd.id))
+                            existing_edges_all.append(char_ed)
+                            auto_created_edges.append(char_ed)
+                            t_pl_c = dict(task.result_payload or {})
+                            t_eids_c = list(t_pl_c.get("created_edge_ids") or [])
+                            t_eids_c.append(char_ed.id)
+                            t_pl_c["created_edge_ids"] = t_eids_c
+                            task.result_payload = t_pl_c
+                            flag_modified(task, "result_payload")
+                            task_changeset_by_id[task.id]["created_edge_ids"].append(char_ed.id)
+                            new_gen_changesets.append(
+                                {
+                                    "entry_id": new_changeset_entry_id(),
+                                    "kind": "create_edge",
+                                    "edge_id": char_ed.id,
+                                    "task_id": task.id,
+                                    **({"tool_call_id": tc_id} if tc_id else {}),
+                                }
+                            )
+
                 # 2) Implicit `CanvasEdge` -> auto-populate `depends_on`!
                 for src_nid, tgt_nid in list(edge_pairs):
                     if tgt_nid != nd.id or src_nid == nd.id:
@@ -1817,7 +2122,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         )
         err_note = f"；跳过：{'; '.join(errors)}" if errors else ""
         smart_out = (
-            f"当前为「生成前确认」模式，已挂起等待用户审批这 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）{err_note}。"
+            f"当前为「生成前确认」模式，已挂起等待用户审批这 {len(created_tasks)} 项生成"
+            f"（预估约 ¥{batch_est:.2f}）{err_note}。"
             "用户可在审批卡中自由勾选全部、部分或单个节点生成，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；"
             "请简明说明已准备好的节点并等待用户确认。"
             + overflow_notice
@@ -1830,6 +2136,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         )
         if needs_approval:
             deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
+            new_note = _build_sanitized_approval_plan_note(
+                deps, plan_note, created_tasks
+            )
+            prev_note = str(deps.approval_plan_note or "").strip()
+            if prev_note and new_note and new_note not in prev_note:
+                deps.approval_plan_note = f"{prev_note}；{new_note}"[:240]
+            elif new_note:
+                deps.approval_plan_note = new_note
             deps.suspend_reason = "waiting_approval"
             if tc_id:
                 deps.executed_tool_calls[tc_id] = smart_out
@@ -1965,6 +2279,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     actually_failed_ids: set[str] = set()
                     failed_nodes_sse: list[CanvasNode] = []
                     failed_task_sse_targets: list[tuple[str, str | None]] = []
+                    removed_enq_edge_ids: list[str] = []
                     try:
                         if created_ids:
                             upd_res = await db.execute(
@@ -2014,6 +2329,34 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                         )
                                     ).all()
                                 )
+                        if auto_created_edges and actually_failed_ids:
+                            if len(actually_failed_ids) == len(created_ids):
+                                cand_rb_eids = [e.id for e in auto_created_edges]
+                            else:
+                                failed_auto_eids = {
+                                    str(cs.get("edge_id"))
+                                    for cs in new_gen_changesets
+                                    if cs.get("kind") == "create_edge"
+                                    and cs.get("task_id") in actually_failed_ids
+                                    and cs.get("edge_id")
+                                }
+                                cand_rb_eids = [
+                                    e.id for e in auto_created_edges if e.id in failed_auto_eids
+                                ]
+                            if cand_rb_eids:
+                                rb_edges = list(
+                                    (
+                                        await db.scalars(
+                                            select(CanvasEdge).where(
+                                                CanvasEdge.canvas_id == deps.canvas_id,
+                                                CanvasEdge.id.in_(cand_rb_eids),
+                                            )
+                                        )
+                                    ).all()
+                                )
+                                for rb_ed in rb_edges:
+                                    await db.delete(rb_ed)
+                                    removed_enq_edge_ids.append(rb_ed.id)
                         await db.commit()
                     except Exception:
                         try:
@@ -2123,6 +2466,22 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                         serialize_node_for_sse(n) for n in failed_nodes_sse
                                     ],
                                     "edges": [],
+                                },
+                            ),
+                        )
+                    if removed_enq_edge_ids:
+                        await _safe_publish(
+                            deps.canvas_id,
+                            CanvasEvent(
+                                type="canvas.remove",
+                                canvas_id=deps.canvas_id,
+                                run_id=deps.run_id or None,
+                                thread_id=deps.thread_id,
+                                data={
+                                    "actor": "agent",
+                                    "run_id": deps.run_id,
+                                    "node_ids": [],
+                                    "edge_ids": removed_enq_edge_ids,
                                 },
                             ),
                         )
@@ -2420,14 +2779,18 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     ).all()
                 }
 
+            cancelled_task_objs: list[TaskItem] = []
             for r in all_run_rows:
                 if r.id not in cancel_set:
                     continue
                 if r.status in ("pending", "ready"):
                     pl = dict(r.result_payload or {})
+                    was_awaiting = bool(pl.get("awaiting_approval"))
+                    if was_awaiting:
+                        pl["awaiting_approval"] = False
                     item_refund = 0.0
                     item_unapproved_refund = 0.0
-                    if not pl.get("awaiting_approval") and not pl.get("refunded"):
+                    if not was_awaiting and not pl.get("refunded"):
                         est_val = _safe_float(pl.get("estimated_cny"), 0.0)
                         item_refund = est_val
                         if bool(pl.get("counted_unapproved")):
@@ -2456,6 +2819,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                         continue
                     cancelled_n += 1
                     cancelled_tids.add(r.id)
+                    cancelled_task_objs.append(r)
                     refund += item_refund
                     unapproved_refund += item_unapproved_refund
                     for ceid in list(pl.get("created_edge_ids") or []):
@@ -2505,25 +2869,50 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 elif r.status == "running":
                     running_n += 1
 
-            # Collect any auto-created dependency edges also recorded in `deps.changeset`
-            if cancelled_tids and deps.changeset:
-                for cs in deps.changeset:
-                    if cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids:
-                        for ceid in list(cs.get("created_edge_ids") or []):
-                            if str(ceid or "").strip():
-                                auto_edge_ids_to_rollback.add(str(ceid).strip())
-                    elif cs.get("kind") == "create_edge" and cs.get("task_id") in cancelled_tids:
-                        ceid = str(cs.get("edge_id") or "").strip()
-                        if ceid:
-                            auto_edge_ids_to_rollback.add(ceid)
+            # Roll back auto-created dependency edges for cancelled/unapproved tasks
+            if cancelled_tids:
+                from app.orchestration.approvals import _rollback_rejected_auto_edges
 
-            if auto_edge_ids_to_rollback:
+                cs_state: dict[str, object] = {"changeset": list(deps.changeset or [])}
+                cancelled_nids = {
+                    ct.target_node_id for ct in cancelled_task_objs if ct.target_node_id
+                }
+                helper_removed_eids = await _rollback_rejected_auto_edges(
+                    db,
+                    canvas_id=deps.canvas_id,
+                    state=cs_state,
+                    cancelled_tasks=cancelled_task_objs,
+                    cancelled_task_ids=cancelled_tids,
+                    cancelled_node_ids=cancelled_nids,
+                )
+                for heid in helper_removed_eids:
+                    auto_edge_ids_to_rollback.add(heid)
+                    if heid not in removed_auto_edge_ids:
+                        removed_auto_edge_ids.append(heid)
+                if deps.changeset:
+                    for cs in deps.changeset:
+                        if cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids:
+                            for ceid in list(cs.get("created_edge_ids") or []):
+                                if str(ceid or "").strip():
+                                    auto_edge_ids_to_rollback.add(str(ceid).strip())
+                        elif (
+                            cs.get("kind") == "create_edge"
+                            and cs.get("task_id") in cancelled_tids
+                        ):
+                            ceid = str(cs.get("edge_id") or "").strip()
+                            if ceid:
+                                auto_edge_ids_to_rollback.add(ceid)
+
+            remaining_auto_eids = [
+                eid for eid in auto_edge_ids_to_rollback if eid not in set(removed_auto_edge_ids)
+            ]
+            if remaining_auto_eids:
                 rollback_edges = list(
                     (
                         await db.scalars(
                             select(CanvasEdge).where(
                                 CanvasEdge.canvas_id == deps.canvas_id,
-                                CanvasEdge.id.in_(list(auto_edge_ids_to_rollback)),
+                                CanvasEdge.id.in_(remaining_auto_eids),
                             )
                         )
                     ).all()
@@ -2564,8 +2953,10 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 deps.waiting_approval_task_ids = [
                     tid for tid in deps.waiting_approval_task_ids if tid not in cancelled_tids
                 ]
-            if not deps.waiting_approval_task_ids and deps.suspend_reason == "waiting_approval":
-                deps.suspend_reason = None
+            if not deps.waiting_approval_task_ids:
+                deps.approval_plan_note = ""
+                if deps.suspend_reason == "waiting_approval":
+                    deps.suspend_reason = None
             rem_cs_ids = getattr(deps, "removed_changeset_task_ids", None)
             if isinstance(rem_cs_ids, set):
                 rem_cs_ids.update(cancelled_tids)

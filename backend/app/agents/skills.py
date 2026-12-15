@@ -5,10 +5,15 @@ from __future__ import annotations
 SKILL_INDEX_LINES = (
     "可用按需参数规范卡（仅在涉及以下精细生成/后期工坊/排版任务前调用 "
     "`load_skill(name)` 查阅，日常简单任务无需调用）：\n"
-    "- `image_edit`: 图像生成、交互编辑(<point>/<bbox>)/透明底/拆层、写实人像纯T2I合规、网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
-    "- `video_motion`: Seedance 2.5/2.0/HappyWan 能力边界、2.5阶段/四符号/闸门/编辑延长与2.0兜底包、写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
-    "- `audio_voice`: Seed Audio 1.5/1.0 纯音乐/音效与多模态配音、逐字保真与不猜音色、画面→声音转写、分轨(separate)/翻配(dubbing)与音频裁剪(audio_clip)规范\n"
-    "- `storyboard`: 制片圣经(upsert_production_bible)、角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删、多轨粗剪建工程(export_rough_cut)与成片时间轴增量精剪/音效卡点(edit_timeline)规范\n"
+    "- `image_edit`: 图像生成、交互编辑(<point>/<bbox>)/透明底/拆层、写实人像分场景锁脸合规、"
+    "网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
+    "- `video_motion`: Seedance 2.5/2.0/HappyWan 能力边界、2.5阶段/四符号/闸门/编辑延长与2.0兜底包、"
+    "写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
+    "- `audio_voice`: Seed Audio 1.5/1.0 纯音乐/音效与多模态配音、逐字保真与不猜音色、"
+    "画面→声音转写、分轨(separate)/翻配(dubbing)与音频裁剪(audio_clip)规范\n"
+    "- `storyboard`: 制片圣经(upsert_production_bible)、"
+    "角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删、"
+    "多轨粗剪建工程(export_rough_cut)与成片时间轴增量精剪/音效卡点(edit_timeline)规范\n"
     "- `layout`: 多模式专业排版(storyboard/ab_compare/moodboard/scenes)、审片钉色与批注回复规范"
 )
 
@@ -17,75 +22,161 @@ SKILL_CARDS: dict[str, str] = {
         "【Skill · image_edit 图像生成、交互编辑、透明底/拆层与工坊精修规范】\n"
         "- 模型 (`model`，须带 `volcengine:` 前缀；省略时按档位智能分层)：\n"
         '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与多图一致性，约 ¥0.25）\n'
-        '  - `"volcengine:doubao-seedream-5-0-pro"`（5.0 Pro：上限 2K、独占 `optimize_prompt_options:{mode:"fast"}`，约 ¥0.25）\n'
+        '  - `"volcengine:doubao-seedream-5-0-pro"`'
+        '（5.0 Pro：上限 2K、独占 `optimize_prompt_options:{mode:"fast"}`，约 ¥0.25）\n'
         '  - `"volcengine:doubao-seedream-5-0-flash"`（5.0 Flash：上限 2K、批量草稿极速低成本，约 ¥0.16）\n'
         "- `params` 核心参数：\n"
-        '  - `ratio`: `"1:1"|"16:9"|"9:16"|"4:3"|"3:4"|"3:2"|"2:3"|"4:5"|"21:9"`（默认 `"16:9"`）；原生支持 14 语种文字渲染。\n'
-        '  - `size`: `"1K" | "1.5K" | "2K"(默认) | "4K"(仅 Seedream 5.5，16:9 最高 3840×2160；5.0 Pro/Flash 上限 2K)`。\n'
-        '  - `background`: `"opaque"`（多轮 RGB 编辑推荐，保一致性）| `"transparent"`（文生 RGBA 与普通 RGB 抠图**仅 5.5 支持**，5.0 仅限单张已带透明通道 PNG）。\n'
-        "  - `layer_decomposition: true`：仅单张 `png/jpeg`、**禁传 `background`**、`size` 仅 `1K/1.5K/2K/auto`；5.5 最多 99 层且支持 `layer_decomposition_options:{max_images, text_recognition}`，5.0 最多 16 层且无 options。\n"
-        "  - **多图/套图规范**：Seedream 5.x 单次生成 1 张（不支持 `sequential_image_generation`）；需画风一致的多镜/套图用 **5.5 多格宫格 + `split_grid`** 或 **并发多节点 + 角色卡**。\n"
+        '  - `ratio`: `"1:1"|"16:9"|"9:16"|"4:3"|"3:4"|"3:2"|"2:3"|"4:5"|"21:9"`'
+        '（默认 `"16:9"`）；原生支持 14 语种文字渲染。\n'
+        '  - `size`: `"1K" | "1.5K" | "2K"(默认) | '
+        '"4K"(仅 Seedream 5.5，16:9 最高 3840×2160；5.0 Pro/Flash 上限 2K)`。\n'
+        '  - `background`: `"opaque"`（多轮 RGB 编辑推荐，保一致性）| `"transparent"`'
+        "（文生 RGBA 与普通 RGB 抠图**仅 5.5 支持**，5.0 仅限单张已带透明通道 PNG）。\n"
+        "  - `layer_decomposition: true`：仅单张 `png/jpeg`、**禁传 `background`**、"
+        "`size` 仅 `1K/1.5K/2K/auto`；5.5 最多 99 层且支持 "
+        "`layer_decomposition_options:{max_images, text_recognition}`，5.0 最多 16 层且无 options。\n"
+        "  - **多图/套图规范**：Seedream 5.x 单次生成 1 张（不支持 `sequential_image_generation`）；"
+        "需画风一致的多镜/套图用 **5.5 多格宫格 + `split_grid`** 或 **并发多节点 + 角色卡**。\n"
         "- **交互编辑协议（5.0/5.5 通用）**：\n"
         "  - 严格按 Zone-4 `输入映射` 的 `图1/图2` 确定性编号指代参考图；\n"
         "  - `[0, 999]` 精准定位：点选 `<point>x y</point>`、框选 `<bbox>x1 y1 x2 y2</bbox>`；\n"
-        "  - 跨图迁移：`将图1 <bbox>...</bbox> 的主体放到图2 <bbox>...</bbox>`；多主体编辑用双框选显式写「仅改框1，保持框2主体不变」；涂鸦标注图编修加「移除所有标注/涂鸦线条」。\n"
-        "- **⚠️ 写实人像入 Seedance 合规铁律**：\n"
-        "  - 拟入 Seedance 2.5/2.0 的写实真人定妆图**必须用纯零图 Seedream T2I** 直出原图保 30 天同账号受信；\n"
-        "  - **严禁**对拟入视频的写实人脸做 I2I/局部重绘/`multi_angle`/`relight`/`split_grid`；非人脸素材无此限制。\n"
-        "- `generate` 单项支持 `character_ids:[card_id,...]` 显式锁角；修图用 `connect(slot:\"reference\")`。\n"
+        "  - 跨图迁移：`将图1 <bbox>...</bbox> 的主体放到图2 <bbox>...</bbox>`；"
+        "多主体编辑用双框选显式写「仅改框1，保持框2主体不变」；涂鸦标注图编修加「移除所有标注/涂鸦线条」。\n"
+        "- **⚠️ 写实人像分场景铁律（严禁丢参考图盲抽假人）**：\n"
+        "  - **场景 A · 从零原创虚拟角色拟入 Seedance**：须用**纯零图 Seedream T2I** 直出定妆原图"
+        "（保 30 天同方舟账号白名单受信），勿对拟入 Seedance 的原创人脸做 "
+        "I2I/局部重绘/`multi_angle`/`relight`/`split_grid`。\n"
+        "  - **场景 B · 用户已上传/选中外部人物或萌娃图要求保样貌**：Seedream 生图正常支持外部人像 "
+        '`connect(slot:"reference")` I2I 锁脸出新动作关键帧'
+        "（**严禁偷偷丢掉用户参考图去盲抽陌生人 T2I**！用角色卡时画布仍须保持可见 `reference` 连线）；"
+        "但外部人像及其 I2I 派生写实图入 Seedance 均会触发 `PrivacyInformation`（见 `video_motion` ④ 分流）。\n"
+        '- `generate` 单项支持 `character_ids:[card_id,...]` 显式锁角；修图用 `connect(slot:"reference")`。\n'
         "- 图像工坊 `canvas_ops`：\n"
-        '  - `{op:"image_process", target, mode:"split_grid"|"crop"|"resize", grid?:"2x2"|"3x3"|"4x4", crop_pct?, target_size?, save_as_new?, ref?, refs?, title?}`；\n'
-        '  - `{op:"multi_angle"|"relight"|"erase"|"cutout", target, angle?|lighting?|mask_url?|mask_bbox_pct?|region_norm?, prompt?, ref?}`（`cutout` 自动走 5.5 透明抠图）；\n'
-        '  - 定向审图：`inspect(targets=[...], detail="image", version=N, question="核查手部/文字/@角色一致性")`।'
+        '  - `{op:"image_process", target, mode:"split_grid"|"crop"|"resize", '
+        'grid?:"2x2"|"3x3"|"4x4", crop_pct?, target_size?, save_as_new?, ref?, refs?, title?}`；\n'
+        '  - `{op:"multi_angle"|"relight"|"erase"|"cutout", target, '
+        "angle?|lighting?|mask_url?|mask_bbox_pct?|region_norm?, prompt?, ref?}`"
+        "（`cutout` 自动走 5.5 透明抠图）；\n"
+        '  - 定向审图：`inspect(targets=[...], detail="image", version=N, '
+        'question="核查手部/文字/@角色一致性")`।'
     ),
     "video_motion": (
         "【Skill · video_motion 视频模型边界、槽位闸门、2.5/2.0 提示词铁律与人像合规】\n"
         "\n"
         "### ① 模型与参数边界\n"
-        '- `"volcengine:doubao-seedance-2-5-260628"`（2.5 旗舰）：`duration` `4~30`s/`-1`，上限 **30图/10视/10音(总≤50)**，`480p|720p(默认)|1080p|4k(并发仅1)`；支持 `is_draft:true` 480p 样片 → `draft_task_id` 升清 `1080p/4k`（升清禁带他参）；`output_format:"mp4"`(默认) / `"mov"`(浏览器不可播)。\n'
-        '- `"volcengine:doubao-seedance-2-5-flash"`（2.5 Flash）：`4~30`s/`-1`，**10图/5视/5音(总≤20)**，**仅 `480p/720p`，无 `1080p/4k/is_draft`**。\n'
-        '- `"volcengine:doubao-seedance-2-0"`（2.0 全模态）：`4~15`s/`-1`，**9图/3视/3音(总≤15)**，无 `mov/is_draft`，**禁纯音频或「文+音」**（须含≥1图或视频）。\n'
+        '- `"volcengine:doubao-seedance-2-5-260628"`（2.5 旗舰）：`duration` `4~30`s/`-1`，'
+        "上限 **30图/10视/10音(总≤50)**，`480p|720p(默认)|1080p|4k(并发仅1)`；"
+        "支持 `is_draft:true` 480p 样片 → `draft_task_id` 升清 `1080p/4k`（升清禁带他参）；"
+        '`output_format:"mp4"`(默认) / `"mov"`(浏览器不可播)。\n'
+        '- `"volcengine:doubao-seedance-2-5-flash"`（2.5 Flash）：`4~30`s/`-1`，'
+        "**10图/5视/5音(总≤20)**，**仅 `480p/720p`，无 `1080p/4k/is_draft`**。\n"
+        '- `"volcengine:doubao-seedance-2-0"`（2.0 全模态）：`4~15`s/`-1`，'
+        "**9图/3视/3音(总≤15)**，无 `mov/is_draft`，**禁纯音频或「文+音」**（须含≥1图或视频）。\n"
         '- `"dashscope:happywan"` / `"dashscope:happywan-prime"`：`2~45`s/`-1`（长片 31~45s 首选），50图/10视/10音。\n'
-        "- **共性**：**Seedance 全系 5 模型纯 T2V 均支持 `web_search: true`**；首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`、`generate_audio` 默认 `true`；**禁用废弃参数 `camera_fixed`/`seed`/`frames`/`prompt_extend`/`service_tier=\"flex\"`**（定机位写「固定机位」）。\n"
+        "- **共性**：**Seedance 全系 5 模型纯 T2V 均支持 `web_search: true`**；"
+        "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`、`generate_audio` 默认 `true`；"
+        '**禁用废弃参数 `camera_fixed`/`seed`/`frames`/`prompt_extend`/`service_tier="flex"`**'
+        "（定机位写「固定机位」）。\n"
         "\n"
         "### ② 槽位、兼容性闸门、编辑五段与延长拓扑\n"
         '- 连线 `slot:"first_frame"|"last_frame"|"reference"|"audio_drive"|"video_ref"`；单项支持 `character_ids`。\n'
-        "- **严格锁首尾帧 (`first_last`)**：2.5 锁 `ratio=\"adaptive\"`，与全模态槽互斥。\n"
-        "- **软首尾帧 (`reference`)**：分独立句写 `@图片1作为首帧。` / `@图片2作为尾帧。` + `其余参考图不改变首尾帧构图`（可叠角色图/音驱；注意 API `reference_image` 不强锁比例，`ratio` 须对齐首帧或 `adaptive`，严格锁比例仍用 `first_last`）；多关键帧写「以图片1至图片N顺序作为关键帧」。\n"
-        "- **画幅/时长兼容性闸门**：改画幅或时长差 `>0.3s`（非延长）**必须走 `video_mode=\"reference\"`、禁写编辑动词**，并在目标句后紧跟 `请注意这不是视频编辑。`（真实 edit/extend 或无冲突严禁加此句！）。\n"
-        "- **素材正反职责 & 未采用素材**：每个启用素材写清「用什么+不用什么」；已连入但不用的编号显式写入 `【未采用素材】@图片X未参与本任务…` 防串戏。\n"
-        "- **视频编辑 (`edit` + `video_ref`)**：2.5 锁 `adaptive`/`-1`（4~30s，佳≤20s），必含触发词 `编辑视频/增加/加上/删除/去掉/修改/替换/改成`；五段母版：`@视频1是唯一编辑母版` + 修改指令 + 范围闭环（`除以上修改对象外其余保持原样`）+ 动态替换「运动槽位覆盖」+ 纯声音编辑锁死原画面/口型/节奏。\n"
-        "- **视频延长 (`extend` + `video_ref`)**：2.5 锁 `adaptive`，必含 `向前延长/向后延长/延续/续写`；写清首/尾帧边界承接 + `同一主体保持单一连续实例，不复制分裂` + 向前延长防剧透（`后续角色/道具/特效不得提前出现`）；默认只出新增段（连播写「最后接@视频1」）；**编辑与延长不合写**（先 edit 再 extend）。\n"
-        "- **2.0 `edit`/`extend` 硬规**：须写 `严格编辑 @视频1` / `向前(后)延长 @视频1`，**严禁出现 `参考 @视频1 / 参考视频1`**。\n"
-        "- **续拍与高阶工坊**：连续声画优先 `extend_video(mode=\"native\", direction:\"forward\"(向后延长/片尾)|\"backward\"(向前延长/片头))`，跨场切镜用 `mode=\"last_frame\"`；甜蜜点 1–8 图（>5 主体拆单图）、1–5 音视；粗/细 3D 白模均走 `reference`（非 `edit`）；支持无缝转场/一键成片；工坊 `video_breakdown`、`extract_video_frame`、`video_clip`（含 `burn_subtitles`）、`inspect(detail=\"keyframes\"|\"video_audio\"|\"timeline\")`。\n"
+        '- **严格锁首尾帧 (`first_last`)**：2.5 锁 `ratio="adaptive"`，与全模态槽互斥。\n'
+        "- **软首尾帧 (`reference`)**：分独立句写 `@图片1作为首帧。` / `@图片2作为尾帧。` + "
+        "`其余参考图不改变首尾帧构图`（可叠角色图/音驱；注意 API `reference_image` 不强锁比例，"
+        "`ratio` 须对齐首帧或 `adaptive`，严格锁比例仍用 `first_last`）；"
+        "多关键帧写「以图片1至图片N顺序作为关键帧」。\n"
+        "- **画幅/时长兼容性闸门**：改画幅或时长差 `>0.3s`（非延长）"
+        '**必须走 `video_mode="reference"`、禁写编辑动词**，并在目标句后紧跟 `请注意这不是视频编辑。`'
+        "（真实 edit/extend 或无冲突严禁加此句！）。\n"
+        "- **素材正反职责 & 未采用素材**：每个启用素材写清「用什么+不用什么」；"
+        "已连入但不用的编号显式写入 `【未采用素材】@图片X未参与本任务…` 防串戏。\n"
+        "- **视频编辑 (`edit` + `video_ref`)**：2.5 锁 `adaptive`/`-1`（4~30s，佳≤20s），"
+        "必含触发词 `编辑视频/增加/加上/删除/去掉/修改/替换/改成`；五段母版：`@视频1是唯一编辑母版` + "
+        "修改指令 + 范围闭环（`除以上修改对象外其余保持原样`）+ 动态替换「运动槽位覆盖」+ "
+        "纯声音编辑锁死原画面/口型/节奏。\n"
+        "- **视频延长 (`extend` + `video_ref`)**：2.5 锁 `adaptive`，"
+        "必含 `向前延长/向后延长/延续/续写`；写清首/尾帧边界承接 + "
+        "`同一主体保持单一连续实例，不复制分裂` + 向前延长防剧透（`后续角色/道具/特效不得提前出现`）；"
+        "默认只出新增段（连播写「最后接@视频1」）；**编辑与延长不合写**（先 edit 再 extend）。\n"
+        "- **2.0 `edit`/`extend` 硬规**：须写 `严格编辑 @视频1` / `向前(后)延长 @视频1`，"
+        "**严禁出现 `参考 @视频1 / 参考视频1`**。\n"
+        '- **续拍与高阶工坊**：连续声画优先 `extend_video(mode="native", '
+        'direction:"forward"(向后延长/片尾)|"backward"(向前延长/片头))`，'
+        '跨场切镜用 `mode="last_frame"`；甜蜜点 1–8 图（>5 主体拆单图）、1–5 音视；'
+        "粗/细 3D 白模均走 `reference`（非 `edit`）；支持无缝转场/一键成片；"
+        "工坊 `video_breakdown`、`extract_video_frame`、`video_clip`（含 `burn_subtitles`）、"
+        '`inspect(detail="keyframes"|"video_audio"|"timeline")`。\n'
         "\n"
         "### ③ 2.5 vs 2.0 叙事、四通道符号与工艺红线\n"
-        "- **2.5 默认结构**：无数字 **`阶段一/二/三（每段单变化+可观察结束状态）+ 保持一致`**；仅用户已给或明求卡点时用连续整数秒；**严禁据 `duration` 反造数字时间段或把时长/画幅写进正文**；**2.5 严禁自动加通用画质/稳定/水印兜底包**。\n"
-        "- **2.0 A/B 分流与必挂兜底包**：简单 1 段 vs 复杂 3 段配 `镜头1/2/3`（禁秒数时间戳）；动作偏低缓流畅；**必挂画质/稳定/水印/防双胞胎/防字幕兜底包**。\n"
-        "- **官方四通道符号**：`()` 音乐、`<>` 音效（**严禁包人物/道具/场景名**）、`{}` 台词（`语种+口音/表达+说话人+{台词}` 防英飘中；禁复述台词解释语气；无对白四锁：闭口+无旁白+仅指定环境声+无字幕标牌）、`【】` 画面字幕（除官方 2.5 顶层头如 `【生成目标】`/`【未采用素材】` 外，正文禁随意用 `【】`）；精确文字/字幕交后期 `video_clip(burn_subtitles)`。\n"
-        "- **多主体与工艺**：按首次出场编号；一行只绑 1 主体（禁范围映射、禁单图分饰两角）；用门/桌等固定参照物锚定站位（非仅画面左右）；道具交接守恒；先因后果；假伤写皮肤衣物完整；情绪外化为 2–4 个可观察微表情/动作；单镜单一主导运镜；防瞳孔发光（写「正常人眼不发光」）；严禁 BGM 首尾穷举；音色参考 `@音频N` 后补质感/情绪词。\n"
+        "- **2.5 默认结构**：无数字 **`阶段一/二/三（每段单变化+可观察结束状态）+ 保持一致`**；"
+        "仅用户已给或明求卡点时用连续整数秒；**严禁据 `duration` 反造数字时间段或把时长/画幅写进正文**；"
+        "**2.5 严禁自动加通用画质/稳定/水印兜底包**。\n"
+        "- **2.0 A/B 分流与必挂兜底包**：简单 1 段 vs 复杂 3 段配 `镜头1/2/3`（禁秒数时间戳）；"
+        "动作偏低缓流畅；**必挂画质/稳定/水印/防双胞胎/防字幕兜底包**。\n"
+        "- **官方四通道符号**：`()` 音乐、`<>` 音效（**严禁包人物/道具/场景名**）、`{}` 台词"
+        "（`语种+口音/表达+说话人+{台词}` 防英飘中；禁复述台词解释语气；"
+        "无对白四锁：闭口+无旁白+仅指定环境声+无字幕标牌）、`【】` 画面字幕"
+        "（除官方 2.5 顶层头如 `【生成目标】`/`【未采用素材】` 外，正文禁随意用 `【】`）；"
+        "精确文字/字幕交后期 `video_clip(burn_subtitles)`。\n"
+        "- **多主体与工艺**：按首次出场编号；一行只绑 1 主体（禁范围映射、禁单图分饰两角）；"
+        "用门/桌等固定参照物锚定站位（非仅画面左右）；道具交接守恒；先因后果；假伤写皮肤衣物完整；"
+        "情绪外化为 2–4 个可观察微表情/动作；单镜单一主导运镜；防瞳孔发光（写「正常人眼不发光」）；"
+        "严禁 BGM 首尾穷举；音色参考 `@音频N` 后补质感/情绪词。\n"
         "\n"
-        "### ④ 写实人像合规红线\n"
-        "- 禁传未授权真人人脸（`PrivacyInformation` 改词无效）；合规 3 路径：① 预置虚拟人像 `asset://`；② 同账号 30 天内纯零图 Seedream T2I 未二次编辑原图 / Seedance 原生视频或 `last_frame`；③ 已授权真人 `asset://`。提示词禁写 `asset-` 原 ID（统一 `图片N`）。"
+        "### ④ 写实人像合规与外部锁脸分流红线\n"
+        "- Seedance 2.5/2.0 严格白名单拦截一切未授权写实真人/婴儿脸及外部人脸派生的 Seedream I2I 图"
+        "（报 `PrivacyInformation`，改词或换槽位均无效，严禁重试）；仅放行：① 预置虚拟人像 `asset://`；"
+        "② 同账号 30 天内纯零图 Seedream T2I 未二次编辑原图 / Seedance 原生视频或 `last_frame`；"
+        "③ 已实名认证真人 `asset://`（提示词禁写 `asset-` 原 ID，统一写 `图片N`）。\n"
+        "- **用户锁定外部写实人像做视频时（除非用户点名强行直测 Seedance）**："
+        "① 若黑板显示已配置百炼 `HappyWan`，用 Seedream I2I 显式连 `reference` 锁脸出关键帧 → "
+        "`dashscope:happywan`；② 若未配置百炼且无 `asset://`，"
+        "**绝不偷丢参考图盲抽假人、绝不建无 Key 模型节点**，先备好脚本/角色卡并用 `ask_specs` 让用户选："
+        "路线1(推荐·立即可出且100%保真) Seedream I2I 锁脸多镜关键帧+配音音效+"
+        "`export_rough_cut` 时间轴动态转场合成有声成片；"
+        "路线2 保留五官发型穿搭特征转 3D 萌偶/绘本动画风关键帧进 Seedance 出真动态视频；"
+        "路线3 配置百炼 Key 或绑定方舟 `asset://` 后直出写实视频。"
     ),
     "audio_voice": (
         "【Skill · audio_voice Seed Audio 1.5/1.0 声音脚本、逐字保真、跨模态转写与分轨翻配】\n"
         "- 模型能力边界：\n"
-        '  - `"volcengine:doubao-seed-audio-1-5-261128"`（**1.5，方舟 Key**）：最长 **6 分钟**、21 语种、Prompt ≤10,000 字、采样率 `8k~48k`（`ogg_opus` 仅 `48k`，无 `40k`）；**已正式支持纯器乐背景音乐与纯环境音效（无需台词，BGM 仅纯器乐禁人声歌唱，绝不擅编台词）**；不支持纯方言；支持 ≤6 音频/音色 + 1 视频(≤1080p)、分轨(`separate`)与翻配(`dubbing`)。\n'
-        '  - `"volcengine:seed-audio-1.0"`（**1.0，豆包语音 Key**）：**20 语种（含印尼语/瑞典语）**、纯配乐/纯 SFX/单人口播，最长 2 分钟（约 ¥0.08）；纯配音写干净台词，连参考音频勿同传 `voice_id`。\n'
+        '  - `"volcengine:doubao-seed-audio-1-5-261128"`（**1.5，方舟 Key**）：'
+        "最长 **6 分钟**、21 语种、Prompt ≤10,000 字、采样率 `8k~48k`（`ogg_opus` 仅 `48k`，无 `40k`）；"
+        "**已正式支持纯器乐背景音乐与纯环境音效（无需台词，BGM 仅纯器乐禁人声歌唱，绝不擅编台词）**；"
+        "不支持纯方言；支持 ≤6 音频/音色 + 1 视频(≤1080p)、分轨(`separate`)与翻配(`dubbing`)。\n"
+        '  - `"volcengine:seed-audio-1.0"`（**1.0，豆包语音 Key**）：'
+        "**20 语种（含印尼语/瑞典语）**、纯配乐/纯 SFX/单人口播，最长 2 分钟（约 ¥0.08）；"
+        "纯配音写干净台词，连参考音频勿同传 `voice_id`。\n"
         "- **Seed Audio 1.5 六大核心铁律 (`seed-audio-1-5-pe`)**：\n"
-        "  1. **台词 100% 逐字保真**：双引号包裹原词，零增删改字/数字/叠词（仅微调句间标点）；重音/语气写引号外（如 `重音轻落在“...”`）；**绝不朗读屏幕字幕或招牌**。\n"
-        "  2. **严禁脑补未给音色**：用 `角色（用户已给固有属性，@音频X）以…语气/语速说：“原台词”`——绝不猜填未给的年龄/性别/音色/口音；仅用户明确要求从零设计新音色且无 `@音频X` 时，才用音色 6 要素（禁「好听/高级」空词）；电话/哭腔/距离等渠道与表演写括号外。\n"
-        "  3. **时间轴授权锁**：严禁仅凭总时长或参考视频自造 `[0.0s:5.0s]`、`<end_of_timestamp>` 或硬塞三段结构头（仅用户已提供或显式要求时间轴时方可使用）。\n"
-        "  4. **克制声景与规格头**：移除机械 `【录音约束】`，不硬凑 3–5 音效，无人声不盲目压低配乐；完整成片声景（非干声/非分轨）可选开头加 `音频规格：采样率约为40.00 kHz，双声道。整体为……风格。`；中文语速容量约 **3–5 字/秒**（硬超载先提示不偷删字）。\n"
-        "  5. **多模态参考**：`@音频N` 与 `voice_id`(`speaker://`/`file://`) 共计 **≤6**；图片(`reference`)/视频(`video_ref`, ≤1080p) 隐式绑定无需写 `@图片1/@视频1`；`include_video:true` 时禁传 `speech_rate`。\n"
+        "  1. **台词 100% 逐字保真**：双引号包裹原词，零增删改字/数字/叠词（仅微调句间标点）；"
+        "重音/语气写引号外（如 `重音轻落在“...”`）；**绝不朗读屏幕字幕或招牌**。\n"
+        "  2. **严禁脑补未给音色**：用 `角色（用户已给固有属性，@音频X）以…语气/语速说：“原台词”`——"
+        "绝不猜填未给的年龄/性别/音色/口音；仅用户明确要求从零设计新音色且无 `@音频X` 时，"
+        "才用音色 6 要素（禁「好听/高级」空词）；电话/哭腔/距离等渠道与表演写括号外。\n"
+        "  3. **时间轴授权锁**：严禁仅凭总时长或参考视频自造 `[0.0s:5.0s]`、`<end_of_timestamp>` "
+        "或硬塞三段结构头（仅用户已提供或显式要求时间轴时方可使用）。\n"
+        "  4. **克制声景与规格头**：移除机械 `【录音约束】`，不硬凑 3–5 音效，无人声不盲目压低配乐；"
+        "完整成片声景（非干声/非分轨）可选开头加 `音频规格：采样率约为40.00 kHz，双声道。整体为……风格。`；"
+        "中文语速容量约 **3–5 字/秒**（硬超载先提示不偷删字）。\n"
+        "  5. **多模态参考**：`@音频N` 与 `voice_id`(`speaker://`/`file://`) 共计 **≤6**；"
+        "图片(`reference`)/视频(`video_ref`, ≤1080p) 隐式绑定无需写 `@图片1/@视频1`；"
+        "`include_video:true` 时禁传 `speech_rate`。\n"
         "  6. **跨模态 `Seedance → Seed Audio` 3 行转写律**：\n"
-        "     - 剥离纯视觉词（画幅/4K/景别/运镜），过滤所有 `【】` 屏幕字幕，将 `{}`/`()`/`<>` 转为台词/配乐/音效脚本；\n"
-        "     - 严守 6 反幻觉禁令：推拉运镜≠呼啸声、雨后≠正在下雨、静物特写≠喷洒/咔哒、慢放≠台词慢读、闭眼≠叹气、胶片颗粒≠底噪；\n"
+        "     - 剥离纯视觉词（画幅/4K/景别/运镜），过滤所有 `【】` 屏幕字幕，"
+        "将 `{}`/`()`/`<>` 转为台词/配乐/音效脚本；\n"
+        "     - 严守 6 反幻觉禁令：推拉运镜≠呼啸声、雨后≠正在下雨、静物特写≠喷洒/咔哒、"
+        "慢放≠台词慢读、闭眼≠叹气、胶片颗粒≠底噪；\n"
         "     - 无对白风景/产品视频只出纯声景或配乐，绝不擅编旁白或假时间轴。\n"
-        "- **音频分轨 (`purpose:\"separate\"`)**：≤6 轨，>60s 先 `audio_clip` 切 45–60s；纯听觉特征（禁视觉词）；**正向定义为主、勿罗列无关排除声源防串音**；多人/同性别/长音频给 **1–3 句带原标点代表原话**；留歌声明写 `包含男声/女声演唱部分`；音效写 `材质+动作+质感`。\n"
-        "- **视频翻配 (`purpose:\"dubbing\"`)**：连 1 源视频、禁传文本 prompt；源语 `zh`/`en` → 30 目标语；`dubbing_config` 含 `target_language`/`dialogue_enhancement`/`glossaries`(≤20)/`custom_subtitle`(与 `glossaries` 互斥)；`subtitles:true` 派双语 SRT。\n"
-        "- 通用参数与工坊：`format`(`wav|mp3|pcm|ogg_opus`)、`speed_ratio`/`volume_ratio`/`pitch`、`subtitles:true`；`audio_clip(mode:\"process\"|\"extract_subtitles\")`；合成前 `inspect(detail=\"timeline\")` 核查音画对齐。"
+        '- **音频分轨 (`purpose:"separate"`)**：≤6 轨，>60s 先 `audio_clip` 切 45–60s；'
+        "纯听觉特征（禁视觉词）；**正向定义为主、勿罗列无关排除声源防串音**；"
+        "多人/同性别/长音频给 **1–3 句带原标点代表原话**；留歌声明写 `包含男声/女声演唱部分`；"
+        "音效写 `材质+动作+质感`。\n"
+        '- **视频翻配 (`purpose:"dubbing"`)**：连 1 源视频、禁传文本 prompt；源语 `zh`/`en` → 30 目标语；'
+        "`dubbing_config` 含 `target_language`/`dialogue_enhancement`/`glossaries`(≤20)/"
+        "`custom_subtitle`(与 `glossaries` 互斥)；`subtitles:true` 派双语 SRT。\n"
+        "- 通用参数与工坊：`format`(`wav|mp3|pcm|ogg_opus`)、`speed_ratio`/`volume_ratio`/`pitch`、"
+        '`subtitles:true`；`audio_clip(mode:"process"|"extract_subtitles")`；'
+        '合成前 `inspect(detail="timeline")` 核查音画对齐。'
     ),
     "storyboard": (
         "【Skill · storyboard 全片制片圣经、多镜头串联与多轨粗剪规范】\n"
@@ -95,54 +186,100 @@ SKILL_CARDS: dict[str, str] = {
         '（跨集/多画布项目传 `scope:"project"` 共享至项目文件夹）；'
         "圣经常驻黑板 Zone 4，确保全片多镜色调、镜头语言与审美禁区前后如一。\n"
         "- **角色/资产锚点固化与全生命周期管理 (`upsert_character_card` / `delete_character_card`)**：\n"
-        "  - 先用纯零图 Seedream T2I 生成核心定妆图（拟入 Seedance 2.0 或多人场景时**勿直接喂整张合并三视图**，易致双胞胎/串脸；请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n"
-        '  - 创建/更新：`{op:"upsert_character_card", card_id?, name?, aliases?:["小雨","Rain"], scope?:"project"|"canvas", '
+        "  - 从零原创角色先用纯零图 Seedream T2I 生成核心定妆图，"
+        "用户已提供外部人物图则直接原图建卡或连 reference 锁脸"
+        "（拟入 Seedance 2.0 或多人场景时**勿直接喂整张合并三视图**，易致双胞胎/串脸；"
+        "请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n"
+        '  - 创建/更新：`{op:"upsert_character_card", card_id?, name?, '
+        'aliases?:["小雨","Rain"], scope?:"project"|"canvas", '
         'source_nodes?:[定妆图别名], attachment_index?, asset_id?, ark_asset_id?:"asset://...", '
         "role_tag?, description?, negative_prompt?, voice_id?}`；\n"
-        "  - 精确改名/改别名：传黑板或 `search_workspace(scope=\"characters\")` 返回的 `card_id` + 新 `name`/`aliases`（避免重复建卡）；\n"
-        "  - 增量增删参考图：`add_source_nodes` / `remove_source_nodes` / `add_reference_image_urls` / `remove_reference_image_urls`（上限 6 张，直绑上传图优先用 `attachment_index` 或 `asset_id`）；\n"
-        '  - 跨画布/项目复用：先 `search_workspace(scope="characters", query=...)` 查到 `card_id` 与来源 ID，再 `{op:"upsert_character_card", copy_from_card_id:"chr_xxx", from_canvas_id?|from_folder_id?, scope?:"canvas"|"project"}`；\n'
-        '  - 删除角色卡：`{op:"delete_character_card", card_id?, name?, cards?:[], scope?:"canvas"|"project"}`（弹确认卡片，支持一键撤销）；\n'
-        "  - 后续提示词写 `@角色名` 或 `@别名` 或在 `generate` 单项传 `character_ids:[...]` 自动注入锁脸参考与绑定音色（写实真人已授权资产可填 `ark_asset_id`）。\n"
+        '  - 精确改名/改别名：传黑板或 `search_workspace(scope="characters")` 返回的 `card_id` + '
+        "新 `name`/`aliases`（避免重复建卡）；\n"
+        "  - 增量增删参考图：`add_source_nodes` / `remove_source_nodes` / "
+        "`add_reference_image_urls` / `remove_reference_image_urls`"
+        "（上限 6 张，直绑上传图优先用 `attachment_index` 或 `asset_id`）；\n"
+        '  - 跨画布/项目复用：先 `search_workspace(scope="characters", query=...)` 查到 `card_id` 与来源 ID，'
+        '再 `{op:"upsert_character_card", copy_from_card_id:"chr_xxx", '
+        'from_canvas_id?|from_folder_id?, scope?:"canvas"|"project"}`；\n'
+        '  - 删除角色卡：`{op:"delete_character_card", card_id?, name?, cards?:[], '
+        'scope?:"canvas"|"project"}`（弹确认卡片，支持一键撤销）；\n'
+        "  - 后续提示词写 `@角色名` 或 `@别名` 或在 `generate` 单项传 `character_ids:[...]` "
+        "自动注入锁脸参考与绑定音色（写实真人已授权资产可填 `ark_asset_id`）。\n"
         "- **文本分镜与无缝接戏**：\n"
         '  - 文本分镜节点由 `create_node(..., node_type:"text", text=...)` 写明景别、动作、单一主导运镜、台词与时长；\n'
-        '  - 单场景连续声画优先 `extend_video(mode="native")`，跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
+        '  - 单场景连续声画优先 `extend_video(mode="native")`，'
+        '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
-        "  - **新建成片** → 一律调用 `export_rough_cut`（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
+        "  - **新建成片** → 一律调用 `export_rough_cut`"
+        "（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
         '    `{op:"export_rough_cut", ref?, video_targets:[...], group?, audio_target?, bgm_target?, '
         'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, '
         'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"|"top_caption", '
-        'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], '
-        'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"none"|"fade_black"|"dissolve"|"fadewhite"|"wipeleft"|"slideleft"|"circleopen", '
+        'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", '
+        'anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], '
+        'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"none"|"fade_black"|"dissolve"|'
+        '"fadewhite"|"wipeleft"|"slideleft"|"circleopen", '
         'resolution?:"720p"|"1080p", title?}`；\n'
-        "  - **已有成片工程的任何改动**（调转场、裁切/倍速/尾帧定格、平移或贴音效、改配乐/字幕）→ **一律调用 `edit_timeline`**，严禁重建新成片节点！\n"
-        "  - 用户只说「成片 / 剪辑 / 时间轴」时，先在黑板节点概览中找带 `成片工程 rN` 标记的节点；若有多个成片工程且未选中目标，先向用户确认，切勿盲猜。\n"
-        "  - **纯 FFmpeg 零费用说明**：`export_rough_cut`、`edit_timeline`（含内置 `sfx://` 音效与多轨渲染）均为纯 FFmpeg 确定性处理，**零 AI 模型费用、不受 smart 确认拦截**；若需新生成雨声/火焰/脚步等写实拟音或补拍镜头，则仍走 `create_node` + `generate` 的常规确认流程。\n"
+        "  - **已有成片工程的任何改动**（调转场、裁切/倍速/尾帧定格、平移或贴音效、改配乐/字幕）→ "
+        "**一律调用 `edit_timeline`**，严禁重建新成片节点！\n"
+        "  - 用户只说「成片 / 剪辑 / 时间轴」时，先在黑板节点概览中找带 `成片工程 rN` 标记的节点；"
+        "若有多个成片工程且未选中目标，先向用户确认，切勿盲猜。\n"
+        "  - **纯 FFmpeg 零费用说明**：`export_rough_cut`、`edit_timeline`"
+        "（含内置 `sfx://` 音效与多轨渲染）均为纯 FFmpeg 确定性处理，"
+        "**零 AI 模型费用、不受 smart 确认拦截**；若需新生成雨声/火焰/脚步等写实拟音或补拍镜头，"
+        "则仍走 `create_node` + `generate` 的常规确认流程。\n"
         "- **时间轴增量精剪协议 (`edit_timeline`) 与锚点卡点工作流**：\n"
-        '  - `{op:"edit_timeline", target, expected_revision?, render?:false, quality?:"final"|"proxy", title?, timeline_ops:[{type:...}, ...]}`：\n'
-        "    - **`render` 默认 `false`**：优先只保存时间轴草稿供用户在分镜剪辑台预览微调，避免反复耗时重出片；仅在用户明确要求渲染成片/导出视频时传 `render:true`；\n"
-        '    - 携带黑板或 `inspect(detail="timeline")` 中的 `expected_revision` 防并发覆盖（若报版本冲突，先 `inspect(detail="timeline")` 读取最新轨道再改）；\n'
-        "    - 片段引用同时接受稳定的 `clip_id`（`v_01`/`vo_01`/`sfx_01`）与画布节点别名（对应多段时报错列候选，改用 `clip_id`）；\n"
-        '  - **卡点贴音效标准流程**：① 先对成片节点调用 `inspect(targets=[成片别名], detail="anchors")` 获取**已换算为成片时间轴秒数**的切镜点、动作峰、重音与配乐节拍（含 `@clip_id`）；② 调用 `search_workspace(scope="sfx", query=..., category=...)` 检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n'
+        '  - `{op:"edit_timeline", target, expected_revision?, render?:false, '
+        'quality?:"final"|"proxy", title?, timeline_ops:[{type:...}, ...]}`：\n'
+        "    - **`render` 默认 `false`**：优先只保存时间轴草稿供用户在分镜剪辑台预览微调，"
+        "避免反复耗时重出片；仅在用户明确要求渲染成片/导出视频时传 `render:true`；\n"
+        '    - 携带黑板或 `inspect(detail="timeline")` 中的 `expected_revision` 防并发覆盖'
+        '（若报版本冲突，先 `inspect(detail="timeline")` 读取最新轨道再改）；\n'
+        "    - 片段引用同时接受稳定的 `clip_id`（`v_01`/`vo_01`/`sfx_01`）与画布节点别名"
+        "（对应多段时报错列候选，改用 `clip_id`）；\n"
+        '  - **卡点贴音效标准流程**：① 先对成片节点调用 `inspect(targets=[成片别名], detail="anchors")` '
+        "获取**已换算为成片时间轴秒数**的切镜点、动作峰、重音与配乐节拍（含 `@clip_id`）；"
+        '② 调用 `search_workspace(scope="sfx", query=..., category=...)` '
+        "检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n"
         "  - `timeline_ops` 算子速查：\n"
-        "    - 视频：`add_video` / `remove_video` / `reorder_videos`(`order:[...]`) / `trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格) / `set_video_speed`(`speed` 0.5~2.0) / `set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / `set_transition`(`transition`,`duration_sec`,`clip_id`|`clip_ids`|`all:true`) / `split_video`(`clip_id`,`at_sec`)\n"
-        "    - 音频：`add_voice` / `update_voice` / `remove_voice` / `add_sfx`(`sfx_id` 或画布音频 `node_id`，支持 `anchor_clip_id`+`anchor_offset_sec` 或 `start_sec`) / `update_sfx`(`start_sec`,`shift_sec`,`volume_db`,`muted`) / `remove_sfx`\n"
-        "    - 高阶确定性指令：`add_transition_sfx`(`sfx_id?`,`cuts?`,`offset_sec?:-0.15`，自动跳过±0.3s内已有音效切点) / `fit_video_to_voice`(`mode:\"hold\"|\"speed\"`) / `snap_to_anchors`(`clip_id`|`clip_ids`,`max_shift_sec?:0.5`,`kinds?`)\n"
-        "    - 全局：`set_bgm`(`node_id`|`sfx_id`,`volume_db`,`in_sec`,`ducking`,`loop`) / `clear_bgm` / `set_subtitle`(`style_preset`,`srt`|`cues`|`enabled`) / `set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
+        "    - 视频：`add_video` / `remove_video` / `reorder_videos`(`order:[...]`) / "
+        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格) / "
+        "`set_video_speed`(`speed` 0.5~2.0) / "
+        "`set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / "
+        "`set_transition`(`transition`,`duration_sec`,`clip_id`|`clip_ids`|`all:true`) / "
+        "`split_video`(`clip_id`,`at_sec`)\n"
+        "    - 音频：`add_voice` / `update_voice` / `remove_voice` / "
+        "`add_sfx`(`sfx_id` 或画布音频 `node_id`，支持 `anchor_clip_id`+`anchor_offset_sec` 或 `start_sec`) / "
+        "`update_sfx`(`start_sec`,`shift_sec`,`volume_db`,`muted`) / `remove_sfx`\n"
+        "    - 高阶确定性指令：`add_transition_sfx`(`sfx_id?`,`cuts?`,`offset_sec?:-0.15`，"
+        "自动跳过±0.3s内已有音效切点) / "
+        '`fit_video_to_voice`(`mode:"hold"|"speed"`) / '
+        "`snap_to_anchors`(`clip_id`|`clip_ids`,`max_shift_sec?:0.5`,`kinds?`)\n"
+        "    - 全局：`set_bgm`(`node_id`|`sfx_id`,`volume_db`,`in_sec`,`ducking`,`loop`) / "
+        "`clear_bgm` / `set_subtitle`(`style_preset`,`srt`|`cues`|`enabled`) / "
+        "`set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
         "- **导演声音审美克制五铁律**：\n"
         "  1. 默认**每个切镜点最多放 1 个转场音效**，绝不密集堆砌廉价音效；\n"
         "  2. **不在对白/旁白正下方叠加非剧情音效**，确保台词清晰不被掩蔽；\n"
         "  3. 有对白/旁白时，**配乐音量压在 `-14` 到 `-18` dB** 并开启 `ducking:true`；\n"
         "  4. **用户未要求时不擅自添加环境底床 (`ambience`)**；\n"
-        "  5. **每次新增或修改音效后，必须在自然语言回复中列出音效中文名与所在镜头/时间位置**（严禁暴露内部别名/工具名），方便用户审听删减；若执行了 `render:true`，结合返回的 QC 自检（时长偏差、削波次数、意外静音、离线素材）简明汇报。\n"
+        "  5. **每次新增或修改音效后，必须在自然语言回复中列出音效中文名与所在镜头/时间位置**"
+        "（严禁暴露内部别名/工具名），方便用户审听删减；若执行了 `render:true`，"
+        "结合返回的 QC 自检（时长偏差、削波次数、意外静音、离线素材）简明汇报。\n"
         "- **素材库与目录管理 (`save_to_assets` / `update_asset` / `delete_assets` / `manage_asset_folder`)**：\n"
         '  - 检索素材与目录：`search_workspace(scope="assets", folder?, query?)`；\n'
-        '  - 入库/原地归类：`{op:"save_to_assets", target?|attachment_index?, title?, folder?, space_type?:"personal"|"team"}`（聊天附件已有入库记录时自动原地升级，零重复）；\n'
-        '  - 编辑素材：`{op:"update_asset", asset_id, title?, folder?, space_type?}`（`folder:""` 移出目录，仅限本人素材）；\n'
-        '  - 建/删目录：`{op:"manage_asset_folder", action:"create"|"delete", name, space_type?:"personal"|"team"}`（删目录仅移除标签，保留素材）；\n'
-        '  - 删除素材：`{op:"delete_assets", asset_ids:[...], scope?:"library"|"history"}`（弹确认卡片软删，支持撤销）。\n'
+        '  - 入库/原地归类：`{op:"save_to_assets", target?|attachment_index?, title?, folder?, '
+        'space_type?:"personal"|"team"}`（聊天附件已有入库记录时自动原地升级，零重复）；\n'
+        '  - 编辑素材：`{op:"update_asset", asset_id, title?, folder?, space_type?}`'
+        '（`folder:""` 移出目录，仅限本人素材）；\n'
+        '  - 建/删目录：`{op:"manage_asset_folder", action:"create"|"delete", name, '
+        'space_type?:"personal"|"team"}`（删目录仅移除标签，保留素材）；\n'
+        '  - 删除素材：`{op:"delete_assets", asset_ids:[...], scope?:"library"|"history"}`'
+        "（弹确认卡片软删，支持撤销）。\n"
         "- **工作流模板全链路管理 (`save_template` / `update_template` / `delete_templates`)**：\n"
-        '  - 新建或覆写：`{op:"save_template", name:"模板名称", description:"...", targets?:[...], group?, overwrite_template_id?}`；\n'
+        '  - 新建或覆写：`{op:"save_template", name:"模板名称", description:"...", '
+        'targets?:[...], group?, overwrite_template_id?}`；\n'
         '  - 编辑名称/描述：`{op:"update_template", template_id, name?, description?}`；\n'
         '  - 删除模板：`{op:"delete_templates", template_ids:[...]}`（弹确认卡片，仅限创建者本人且非公开系统模板）。'
     ),
@@ -151,7 +288,7 @@ SKILL_CARDS: dict[str, str] = {
         "- 分组规范：同一场次/方案的 2 个及以上节点优先用 `group` 打组并起清晰中文组名"
         "（如「第一场 · 雨夜街头」「方案 A · 胶片暖调」），组色可选 `slate | blue | emerald | amber | violet | rose`；"
         '分组不可嵌套，跨组重组传 `{op:"group", targets:[...], regroup:true}`，'
-        '新建或放置独立汇总节点避开包围组时传 `outside_group: true`。\n'
+        "新建或放置独立汇总节点避开包围组时传 `outside_group: true`。\n"
         "- 专业排版模式 `auto_layout`：\n"
         '  - `{op:"auto_layout", mode:"flow" | "grid" | "row" | '
         '"storyboard" | "ab_compare" | "moodboard" | "scenes", targets?:[], group?}`\n'

@@ -722,6 +722,9 @@ async def _persist_run_state(
                 state.pop("messages_checkpoint_token", None)
                 state["partial_thinking"] = ""
                 state["partial_text"] = ""
+                state["approval_plan_note"] = ""
+                if hasattr(deps, "approval_plan_note"):
+                    deps.approval_plan_note = ""
                 state["throttler_thinking_sec"] = 0.0
                 if had_prev_redis_cp:
                     checkpoints_to_delete_after_commit.append((prev_cp_epoch, prev_cp_token))
@@ -802,6 +805,18 @@ async def _persist_run_state(
             state["client_actions"] = deps.client_actions
             state["cost"] = deps.cost.to_dict()
             state["dispatched_generation_batches"] = deps.dispatched_generation_batches
+            state["approval_plan_note"] = (
+                str(getattr(deps, "approval_plan_note", "") or "")
+                if not prune_messages
+                and (
+                    new_status == "waiting_approval"
+                    or (
+                        new_status in (None, "running", "planning")
+                        and bool(deps.waiting_approval_task_ids)
+                    )
+                )
+                else ""
+            )
             state["unapproved_spent_cny"] = round(
                 float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6
             )

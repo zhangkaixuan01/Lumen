@@ -616,6 +616,7 @@ export interface TaskBoardItem {
   status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress: number;
   awaitingApproval?: boolean;
+  supersededUnapproved?: boolean;
   gracefulLanding?: boolean;
   estimatedCny?: number;
   modality?: NodeModality | string;

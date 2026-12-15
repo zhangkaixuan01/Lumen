@@ -1144,7 +1144,10 @@ async def cancel_agent_run_in_tx(
     from app.agents.deps import RunCostTracker
     from app.agents.ops.changeset import is_mcp_confirm_executing_stale
     from app.core.redis import set_run_cancelled
-    from app.orchestration.approvals import _refresh_changeset_node_timestamps
+    from app.orchestration.approvals import (
+        _refresh_changeset_node_timestamps,
+        _rollback_rejected_auto_edges,
+    )
     from app.orchestration.lease import (
         _recompute_task_costs_ssot,
         pop_run_messages_checkpoint_meta,
@@ -1173,6 +1176,7 @@ async def cancel_agent_run_in_tx(
     seen_node_ids: set[str] = set()
     landing_node_ids: set[str] = set()
     cancelled_tasks: list[TaskItem] = []
+    unapproved_cancelled_tasks: list[TaskItem] = []
     landing_tasks: list[TaskItem] = []
     landing_node_events: list[tuple[CanvasNode, int]] = []
     # Pass 1: mark in-flight `running` tasks for graceful landing FIRST so any sibling
@@ -1197,6 +1201,12 @@ async def cancel_agent_run_in_tx(
     for pt in active_tasks:
         if graceful_land_running and pt.status == "running":
             continue
+        if bool((pt.result_payload or {}).get("awaiting_approval")):
+            unapproved_cancelled_tasks.append(pt)
+            pl_c = dict(pt.result_payload or {})
+            pl_c["awaiting_approval"] = False
+            pt.result_payload = pl_c
+            flag_modified(pt, "result_payload")
         pt.status = "cancelled"
         cancelled_tasks.append(pt)
         await _safe_set_task_cancelled(pt.id)
@@ -1221,6 +1231,39 @@ async def cancel_agent_run_in_tx(
     st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
     st["queued_steers"] = []
     st["waiting_approval_task_ids"] = []
+    st["approval_plan_note"] = ""
+    removed_auto_edge_ids: list[str] = []
+    if unapproved_cancelled_tasks:
+        unapproved_tids = {pt.id for pt in unapproved_cancelled_tasks}
+        unapproved_nids = {
+            str(pt.target_node_id)
+            for pt in unapproved_cancelled_tasks
+            if pt.target_node_id and pt.target_node_id not in landing_node_ids
+        }
+        if st.get("changeset"):
+            st["changeset"] = [
+                cs
+                for cs in list(st.get("changeset") or [])
+                if not (
+                    isinstance(cs, dict)
+                    and cs.get("kind") == "generate"
+                    and (
+                        cs.get("task_id") in unapproved_tids
+                        if cs.get("task_id")
+                        else cs.get("node_id") in unapproved_nids
+                    )
+                )
+            ]
+        removed_auto_edge_ids = await _rollback_rejected_auto_edges(
+            db,
+            canvas_id=run.canvas_id,
+            state=st,
+            cancelled_tasks=unapproved_cancelled_tasks,
+            cancelled_task_ids=unapproved_tids,
+            cancelled_node_ids=unapproved_nids,
+        )
+        if removed_auto_edge_ids:
+            await db.flush()
     run_req_uid_default = str((st.get("run_config") or {}).get("requester_user_id") or "").strip() or None
     pending_cfms: list[dict[str, Any]] = list(st.get("pending_confirmations") or [])
     cancelled_cfms: list[dict[str, Any]] = []
@@ -1256,6 +1299,21 @@ async def cancel_agent_run_in_tx(
     queue_run_checkpoint_cleanup(db, run.id, cp_targets)
 
     events: list[CanvasEvent] = []
+    if removed_auto_edge_ids:
+        events.append(
+            CanvasEvent(
+                type="canvas.remove",
+                canvas_id=run.canvas_id,
+                run_id=run.id,
+                thread_id=run.thread_id,
+                data={
+                    "actor": "agent",
+                    "run_id": run.id,
+                    "node_ids": [],
+                    "edge_ids": removed_auto_edge_ids,
+                },
+            )
+        )
     for pt in cancelled_tasks:
         events.append(
             CanvasEvent(

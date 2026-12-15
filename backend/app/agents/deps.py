@@ -143,6 +143,7 @@ class AgentDeps:
     unapproved_spent_cny: float = 0.0
     active_generation_task_ids: list[str] = field(default_factory=list)
     waiting_approval_task_ids: list[str] = field(default_factory=list)
+    approval_plan_note: str = ""
     node_retry_counts: dict[str, int] = field(default_factory=dict)
     node_aesthetic_reroll_counts: dict[str, int] = field(default_factory=dict)
     pending_spec_confirmation: bool = False

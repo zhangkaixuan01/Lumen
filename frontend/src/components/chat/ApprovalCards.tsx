@@ -41,6 +41,7 @@ import {
   type VideoRefCounts,
 } from '@/lib/connectionValidator';
 import { useCanvasStore } from '@/store/useCanvasStore';
+import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentConfirmDisplayItem,
@@ -318,6 +319,23 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   className?: string;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
+  const planNote = useRuntimeStore((s) => {
+    for (const info of Object.values(s.activeRunsByThread)) {
+      if (info.runId === runId && info.approvalPlanNote) {
+        return info.approvalPlanNote;
+      }
+    }
+    return '';
+  });
+  const hasLiveStreamText = useChatStreamStore((s) => {
+    for (const st of Object.values(s.streamingByThread)) {
+      if (st?.runId === runId && st.text.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  });
+  const visiblePlanNote = !hasLiveStreamText ? planNote.trim() : '';
   const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
   const canvasNodes = useMemo(() => {
     void approvalNodesSig;
@@ -416,7 +434,9 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   const sourceTasks = tasks && tasks.length > 0 ? tasks : storeTasks;
 
   const pendingTasks = useMemo(() => {
-    const runTasks = sourceTasks.filter((t) => !t.runId || t.runId === runId);
+    const runTasks = sourceTasks.filter(
+      (t) => !t.supersededUnapproved && (!t.runId || t.runId === runId),
+    );
     const explicitAwaiting = runTasks.filter(
       (t) =>
         t.awaitingApproval &&
@@ -793,6 +813,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
           </div>
         )}
       </div>
+
+      {visiblePlanNote && (
+        <p className="mb-2 text-[12px] leading-relaxed text-fg-muted">
+          {visiblePlanNote}
+        </p>
+      )}
 
       <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
         {pendingTasks.map((task) => {
@@ -1756,6 +1782,15 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   readOnly?: boolean;
 }) {
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
+  const planNote = useRuntimeStore((s) => {
+    for (const info of Object.values(s.activeRunsByThread)) {
+      if (info.runId === approvalRunId && info.approvalPlanNote) {
+        return info.approvalPlanNote;
+      }
+    }
+    return '';
+  });
+  const visiblePlanNote = planNote.trim();
   const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
   const canvasNodes = useMemo(() => {
     void approvalNodesSig;
@@ -1805,7 +1840,9 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   }, [canvasEdges, canvasNodes]);
 
   const runAwaitingTasks = useMemo(() => {
-    const runTasks = storeTasks.filter((t) => !t.runId || t.runId === approvalRunId);
+    const runTasks = storeTasks.filter(
+      (t) => !t.supersededUnapproved && (!t.runId || t.runId === approvalRunId),
+    );
     const awaiting = runTasks.filter(
       (t) =>
         t.awaitingApproval &&
@@ -2083,6 +2120,12 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
           <X className="h-3.5 w-3.5" strokeWidth={1.75} />
         </button>
       </div>
+
+      {visiblePlanNote && (
+        <p className="mt-1.5 text-[12px] leading-relaxed text-fg-muted">
+          {visiblePlanNote}
+        </p>
+      )}
 
       {floatingPricing.length > 0 ? (
         <div className="mt-2 flex flex-wrap gap-1.5">

@@ -25,10 +25,19 @@ entries:
       - **黑板感知与导演声音克制规范（`context.py` + `prompt.py` + `storyboard` Skill）**：黑板 L1 为成片节点自动附加 `成片工程 rN · M 镜 · 时长 · SFX` 标记；明确 `export_rough_cut`（新建）与 `edit_timeline`（修改）分工铁律、纯 FFmpeg 零模型费用说明，以及声音审美克制五铁律（单切点最多 1 音效、对白下不叠非剧情音效、配乐压至 -14~-18dB、不擅加环境底床、回复列出新增/修改音效）。
 
   - tag: "v0003-remote-mcp-connectors"
-    match_latest_if_unmatched: true
+    match_latest_if_unmatched: false
     title: "远端 HTTP MCP 连接器安全协同版（13 固定工具 + 零 KV-Cache 损耗 + 七层抗 SSRF/防注入护栏）"
     changelog_md: |
       ### 本版核心能力与变更记录
       - **Zone-1 第 13 个固定桥接工具 `mcp_call`**：支持 `inspect_tools`（零网络开销查看已启用工具 Schema）与 `call_tool`（受控调用远端 `Streamable HTTP` / `SSE` MCP 工具，外部图片/音频经真实魔数校验后自动转存自有 Storage 直落画布）；未启用连接器时 Zone-4 零额外 Token 开销，Zone-1 DeepSeek KV Prefix Cache 100% 保持命中。
       - **七层纵深安全与外发门禁**：物理禁绝 `stdio`；建连级 IP Pinning 防 DNS Rebinding 与全量 IPv6 过渡地址拆解；传输层严格同源 `(scheme, host, port)` 锁定与 `Accept-Encoding: identity` 512KB 流熔断；默认 `confirm_writes` 写入门禁通过三阶段无锁确认流弹出个人专属聊天确认卡；Rule 6 强化外部不可信数据边界与最小外发原则。
       - **意图分类与保密边界（`turn_intent.py`）**：将 `mcp_call` 纳入内部工具名探测拦截，并将连接器/飞书/Notion/Figma/Firecrawl/抓取等协同指令纳入创作路由信号。
+
+  - tag: "v0004-intent-portrait-ux-and-dag-layout"
+    match_latest_if_unmatched: true
+    title: "意图纠偏对齐、写实人像合规分流、DAG 拓扑排版与待确认即时交互版"
+    changelog_md: |
+      ### 本版核心能力与变更记录
+      - **意图理解与外部写实人像风控智能分流（`prompt.py` + `skills.py` + `session_runner.py`）**：严禁在用户要求保样貌时丢弃参考图盲抽纯零图 T2I；精准对齐「样貌变了 = 补连 reference 原地重绘」纠偏意图；Zone 4 明确标注未配置凭证不可直接执行的媒体引擎并在 `smart` 确认模式下前置拦截显式无 Key 厂商模型；重构 `PrivacyInformation` 止损红线与 `ask_specs` 单列可落地路线选择。
+      - **角色卡显式参考补线与三层 DAG 空间坐标引擎（`generation_tools.py` + `spatial.py` + `batch_executor.py`）**：角色卡生图自动补齐画布可见且支持原子回滚的 `reference` 连线；新增同批次 `connect` 拓扑预扫同列对齐、横排多选原图下方剧本/右侧关键帧分区，以及 `connect` 对 Agent 新建 `idle` 末端节点的左右防倒挂自动归位。
+      - **生成前确认摘要与对话收尾净化（`generate` + `runs.py` + 前端聊天栏）**：`generate` 支持 `plan_note` 一句话准备摘要随 `waiting_approval` 下发展示；修复待确认态发消息改派的即时流式切换与保序分隔留痕；清理单列选择卡重复胶囊与完成后常驻的任务进度历史面板。

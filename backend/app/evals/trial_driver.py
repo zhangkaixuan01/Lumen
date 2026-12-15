@@ -963,7 +963,10 @@ async def _seed_trial_database(
             continue
         role = str(hmsg.get("role") or hmsg.get("sender_role") or "user").strip()
         content = str(hmsg.get("content") or "")
-        if role in ("user", "assistant", "system") and content:
+        if (
+            role in ("user", "assistant", "system", "system_stopped", "system_compacted")
+            and content
+        ):
             db.add(
                 Message(
                     id=generate_id("msg"),

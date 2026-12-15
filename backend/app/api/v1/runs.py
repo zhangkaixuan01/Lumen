@@ -744,11 +744,13 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
+    msg_now = datetime.now(UTC)
     user_msg = Message(
         thread_id=target_thread.id,
         sender_role="user",
         content=payload.message,
         attachments=clean_attachments,
+        created_at=msg_now,
         metadata_json={
             "selected_node_ids": effective_selected_node_ids,
             "selected_node_titles": selected_node_titles,
@@ -790,16 +792,73 @@ async def start_reception_run(
                 ).all()
             )
             scoped_tasks = select_approval_scoped_tasks(pending_tasks)
+            scoped_target_nids = list(
+                dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id)
+            )
+            scoped_nodes_by_id: dict[str, CanvasNode] = {}
+            if scoped_target_nids:
+                scoped_node_rows = (
+                    await db.scalars(
+                        select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids))
+                    )
+                ).all()
+                scoped_nodes_by_id = {n.id: n for n in scoped_node_rows}
             cancelled_tasks_sse: list[TaskItem] = []
             reset_nodes_sse: list[CanvasNode] = []
             for pt in scoped_tasks:
+                pt_pl = dict(pt.result_payload or {})
+                pt_pl["superseded_unapproved"] = True
+                pt_pl["awaiting_approval"] = False
+                pt.result_payload = pt_pl
+                flag_modified(pt, "result_payload")
                 pt.status = "cancelled"
                 cancelled_tasks_sse.append(pt)
                 if pt.target_node_id:
-                    nd = await db.get(CanvasNode, pt.target_node_id)
+                    nd = scoped_nodes_by_id.get(str(pt.target_node_id))
                     if nd and nd.status in ("needs_review", "queued"):
                         nd.status = _reset_cancelled_node_status(nd)
                         reset_nodes_sse.append(nd)
+
+            def _norm_utc_ts(val: datetime | str | None) -> datetime | None:
+                if val is None:
+                    return None
+                if isinstance(val, str):
+                    try:
+                        val = datetime.fromisoformat(val)
+                    except ValueError:
+                        return None
+                if not isinstance(val, datetime):
+                    return None
+                return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
+
+            prev_max_ts = _norm_utc_ts(
+                await db.scalar(
+                    select(func.max(Message.created_at)).where(
+                        Message.thread_id == target_thread.id,
+                        Message.id != user_msg.id,
+                    )
+                )
+            )
+            user_msg_ts = _norm_utc_ts(user_msg.created_at) or msg_now
+            if prev_max_ts is not None and user_msg_ts <= prev_max_ts + timedelta(milliseconds=2):
+                user_msg_ts = prev_max_ts + timedelta(milliseconds=4)
+                user_msg.created_at = user_msg_ts
+            rep_created_at = user_msg_ts - timedelta(milliseconds=2)
+
+            replaced_notice_text = (
+                f"已取消上一版 {len(cancelled_tasks_sse)} 项待确认生成，按新指令重新调整"
+                if cancelled_tasks_sse
+                else "已取消上一版待确认生成，按新指令重新调整"
+            )
+            replaced_msg = Message(
+                id=f"msg_rep_{user_msg.id}"[:64],
+                thread_id=target_thread.id,
+                sender_role="system_stopped",
+                content=replaced_notice_text,
+                metadata_json={"run_id": active_run.id, "approval_replaced": True},
+                created_at=rep_created_at,
+            )
+            db.add(replaced_msg)
             await db.flush()
 
             await db.refresh(active_run)
@@ -835,6 +894,11 @@ async def start_reception_run(
                 st["client_ip"] = client_ip
             st["unapproved_spent_cny"] = 0.0
             st["waiting_approval_task_ids"] = []
+            st["approval_plan_note"] = ""
+            st["partial_text"] = ""
+            st["partial_thinking"] = ""
+            st["throttler_emitted"] = False
+            st["throttler_thinking_sec"] = 0.0
             st["pending_wake_reason"] = "approval_replaced"
             st["heartbeat_at"] = datetime.now(UTC).isoformat()
             st.pop("resume_prompt", None)
@@ -906,7 +970,12 @@ async def start_reception_run(
                         canvas_id=canvas_id,
                         run_id=active_run.id,
                         node_id=pt.target_node_id,
-                        data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+                        data={
+                            "task_id": pt.id,
+                            "status": "cancelled",
+                            "progress": 0,
+                            "superseded_unapproved": True,
+                        },
                     ),
                 )
             for nd in reset_nodes_sse:
@@ -920,6 +989,24 @@ async def start_reception_run(
                         data={"status": nd.status, "progress": 0},
                     ),
                 )
+            await _safe_publish(
+                canvas_id,
+                CanvasEvent(
+                    type="run.started",
+                    canvas_id=canvas_id,
+                    run_id=active_run.id,
+                    thread_id=target_thread.id,
+                    data={
+                        "run_id": active_run.id,
+                        "thread_id": target_thread.id,
+                        "requester_user_id": current_user.id,
+                        "approval_replaced": True,
+                        "replaced_message_id": replaced_msg.id,
+                        "replaced_message_text": replaced_notice_text,
+                        "before_user_message_id": user_msg.id,
+                    },
+                ),
+            )
             try:
                 pool = await get_arq_pool()
                 await pool.enqueue_job(
@@ -1748,6 +1835,9 @@ async def delete_queued_steer(
     msg_row = await db.get(Message, message_id)
     if msg_row is not None and msg_row.thread_id == run.thread_id:
         await db.delete(msg_row)
+    rep_msg = await db.get(Message, f"msg_rep_{message_id}"[:64])
+    if rep_msg is not None and rep_msg.thread_id == run.thread_id:
+        await db.delete(rep_msg)
     await db.commit()
 
     await _safe_publish(

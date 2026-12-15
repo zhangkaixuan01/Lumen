@@ -14,7 +14,7 @@ import re
 import sys
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic_ai import Agent, UsageLimits
@@ -29,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
@@ -86,6 +86,7 @@ from app.core.events import CanvasEvent
 from app.core.pricing import calculate_actual_cost_cny, estimate_tokens_from_text
 from app.core.redis import get_arq_pool, load_run_messages_checkpoint, set_task_cancelled
 from app.core.user_credentials import assert_registry_can_generate
+from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
@@ -1825,6 +1826,7 @@ async def run_canvas_agent_session(
                     unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
                     active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
                     waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
+                    approval_plan_note=str(state.get("approval_plan_note") or ""),
                     node_retry_counts=dict(state.get("node_retry_counts") or {}),
                     node_aesthetic_reroll_counts=dict(
                         state.get("node_aesthetic_reroll_counts") or {}
@@ -2139,6 +2141,11 @@ async def run_canvas_agent_session(
             unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
             active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
             waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
+            approval_plan_note=(
+                ""
+                if resume_reason in ("approval_replaced", "approval_rejected")
+                else str(state.get("approval_plan_note") or "")
+            ),
             node_retry_counts=dict(state.get("node_retry_counts") or {}),
             node_aesthetic_reroll_counts=dict(state.get("node_aesthetic_reroll_counts") or {}),
             pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
@@ -2558,9 +2565,20 @@ async def run_canvas_agent_session(
                         )
                         if is_input_portrait_privacy:
                             policy_note = (
-                                "（输入素材触发真人肖像/隐私合规拒审：修改提示词措辞无法解决，严禁仅改词重试！"
-                                "请改用预置虚拟人像 asset://、同账号 30 天内纯 Seedream 零图 T2I 未剪裁原图、"
-                                "或已授权入库的真人 asset:// 资产，或直接向用户说明并请其更换合规素材）"
+                                "（输入素材触发火山方舟真人肖像/隐私白名单拒审 PrivacyInformation："
+                                "不论外部实拍还是外部人脸派生的 Seedream I2I 图均会被拦，"
+                                "改提示词或换首尾帧/参考槽位均无效，严禁同一模型重试！"
+                                "止损红线：① 严禁删除已成功生成的高还原图片节点；"
+                                "② 若用户要求保留原参考人物样貌，严禁擅自断线盲抽陌生人纯零图 T2I"
+                                "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
+                                "③ 请立即停止重试，向用户清晰说明方舟仅放行同账号 30 天内"
+                                "纯零图 T2I 原图或已认证 asset:// 资产，"
+                                "并用 ask_specs 提供当前账号立即可落地的替代方案："
+                                "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
+                                "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
+                                "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
+                                "（若当前账号未配百炼凭证，仅可补充提示配置后可用 HappyWan，"
+                                "严禁直接建无 Key 模型节点））"
                             )
                         elif is_output_safety:
                             policy_note = (
@@ -3579,22 +3597,51 @@ async def run_canvas_agent_session(
             )
             m_cfg_s = getattr(models, "settings", None)
             if m_cfg_s is not None and not allow_sandbox:
+                has_ark_eng = bool(getattr(m_cfg_s, "volcengine_ark_api_key", ""))
+                has_ds_eng = bool(
+                    getattr(m_cfg_s, "dashscope_api_key", "")
+                    and getattr(m_cfg_s, "dashscope_base_url", "")
+                )
+                has_sp_eng = bool(
+                    getattr(m_cfg_s, "volcengine_speech_api_key", "")
+                    or (
+                        getattr(m_cfg_s, "volcengine_speech_app_id", "")
+                        and getattr(m_cfg_s, "volcengine_speech_access_token", "")
+                    )
+                )
                 eng_bits: list[str] = []
-                if getattr(m_cfg_s, "volcengine_ark_api_key", ""):
+                if has_ark_eng:
                     eng_bits.append("火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5音频)")
-                if getattr(m_cfg_s, "dashscope_api_key", "") and getattr(
-                    m_cfg_s, "dashscope_base_url", ""
-                ):
+                if has_ds_eng:
                     eng_bits.append("阿里云百炼(HappyWan/HappyWan Prime 2~45s视频)")
-                if getattr(m_cfg_s, "volcengine_speech_api_key", "") or (
-                    getattr(m_cfg_s, "volcengine_speech_app_id", "")
-                    and getattr(m_cfg_s, "volcengine_speech_access_token", "")
-                ):
+                if has_sp_eng:
                     eng_bits.append("火山语音(Seed Audio 1.0)")
+                unavail_bits: list[str] = []
+                if eng_bits:
+                    if not has_ds_eng:
+                        unavail_bits.append(
+                            "阿里云百炼(dashscope:happywan / happywan-prime 未配齐百炼 Key 与业务空间域名，"
+                            "严禁建该模型节点或作为默认执行方案，仅可在补充选项提示用户去个人设置配置)"
+                        )
+                    if not has_ark_eng:
+                        unavail_bits.append(
+                            "火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)"
+                        )
+                    if not has_sp_eng:
+                        unavail_bits.append(
+                            "火山语音(volcengine:seed-audio-1.0 未配置语音 Key，配音/音效请用方舟 1.5)"
+                            if has_ark_eng
+                            else "火山语音(volcengine:seed-audio-1.0 未配置语音 Key)"
+                        )
                 entry_parts.append(
                     "已配置媒体引擎: "
                     + (
                         " | ".join(eng_bits)
+                        + (
+                            f"；未配置不可直接执行: {' | '.join(unavail_bits)}"
+                            if unavail_bits
+                            else ""
+                        )
                         if eng_bits
                         else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
                     )
@@ -4823,6 +4870,28 @@ async def run_canvas_agent_session(
             else:
                 deps.active_generation_task_ids = []
 
+        if deps.suspend_reason is None and deps.waiting_approval_task_ids:
+            live_wa_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(
+                            TaskItem.run_id == run_id,
+                            TaskItem.id.in_(list(deps.waiting_approval_task_ids)),
+                            TaskItem.status.in_(("pending", "ready")),
+                        )
+                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            if live_wa_rows:
+                deps.waiting_approval_task_ids = [r.id for r in live_wa_rows]
+                deps.suspend_reason = "waiting_approval"
+            else:
+                deps.waiting_approval_task_ids = []
+                deps.approval_plan_note = ""
+
         if deps.suspend_reason == "waiting_generation":
             wg_raw_reply = final_output_text or throttler.accumulated_text or ""
             pending_interim_clean = ""
@@ -5033,6 +5102,9 @@ async def run_canvas_agent_session(
             wa_reset_nodes: list[CanvasNode] = []
             wa_removed_auto_edge_ids: list[str] = []
             wa_cost_payload: dict[str, Any] = {}
+            wa_replaced_msg_id = ""
+            wa_replaced_msg_text = ""
+            wa_first_steer_mid = ""
             async with _fresh_db_scope(db) as sdb:
                 wa_stmt = (
                     select(AgentRun)
@@ -5072,6 +5144,11 @@ async def run_canvas_agent_session(
                         ).all()
                         wa_nodes_by_id = {n.id: n for n in wa_node_rows}
                     for pt in wa_scoped:
+                        pt_pl_wa = dict(pt.result_payload or {})
+                        pt_pl_wa["superseded_unapproved"] = True
+                        pt_pl_wa["awaiting_approval"] = False
+                        pt.result_payload = pt_pl_wa
+                        flag_modified(pt, "result_payload")
                         pt.status = "cancelled"
                         wa_cancelled_tasks.append(pt)
                         if pt.target_node_id:
@@ -5092,10 +5169,179 @@ async def run_canvas_agent_session(
 
                     wa_st = dict(wa_run.state or {})
                     _refresh_changeset_node_timestamps(wa_st, wa_reset_nodes)
+                    wa_steers_list = list(wa_st.get("queued_steers") or [])
+                    first_steer: dict[str, Any] = (
+                        dict(wa_steers_list.pop(0))
+                        if (wa_steers_list and isinstance(wa_steers_list[0], dict))
+                        else {}
+                    )
+                    wa_st["queued_steers"] = wa_steers_list
+                    wa_first_steer_mid = str(first_steer.get("message_id") or "").strip()
+                    first_steer_text = str(
+                        first_steer.get("content") or first_steer.get("message") or ""
+                    ).strip()
+                    if first_steer_text:
+                        wa_run.goal = first_steer_text
+
+                    first_steer_msg: Message | None = None
+                    if wa_first_steer_mid:
+                        first_steer_msg = await sdb.get(Message, wa_first_steer_mid)
+                    first_steer_meta: dict[str, Any] = (
+                        dict(first_steer_msg.metadata_json or {})
+                        if first_steer_msg is not None
+                        else {}
+                    )
+                    wa_rcfg = dict(wa_st.get("run_config") or {})
+                    if wa_first_steer_mid:
+                        wa_rcfg["trigger_message_id"] = wa_first_steer_mid
+                    fs_req_uid = str(first_steer.get("requester_user_id") or "").strip()
+                    if fs_req_uid:
+                        wa_rcfg["requester_user_id"] = fs_req_uid
+                        req_uid = fs_req_uid
+                    elif str(first_steer.get("user_id") or "").strip():
+                        wa_rcfg["requester_user_id"] = str(first_steer["user_id"]).strip()
+                    fs_model = (
+                        first_steer.get("model")
+                        if "model" in first_steer
+                        else first_steer_meta.get("model")
+                    )
+                    if fs_model:
+                        wa_rcfg["model"] = str(fs_model).strip()
+                    fs_effort = (
+                        first_steer.get("thinking_effort")
+                        if "thinking_effort" in first_steer
+                        else first_steer_meta.get("thinking_effort")
+                    )
+                    if fs_effort:
+                        wa_rcfg["thinking_effort"] = str(fs_effort).strip()
+                    fs_ws = (
+                        first_steer.get("web_search")
+                        if "web_search" in first_steer
+                        else first_steer_meta.get("web_search")
+                    )
+                    if fs_ws is not None:
+                        wa_rcfg["web_search"] = bool(fs_ws)
+                    if "mcp_connector_ids" in first_steer or "mcp_connector_ids" in first_steer_meta:
+                        raw_fs_mcp = (
+                            first_steer.get("mcp_connector_ids")
+                            if "mcp_connector_ids" in first_steer
+                            else first_steer_meta.get("mcp_connector_ids")
+                        )
+                        if raw_fs_mcp is not None:
+                            wa_rcfg["mcp_connector_ids"] = (
+                                [str(x).strip() for x in raw_fs_mcp if str(x or "").strip()]
+                                if isinstance(raw_fs_mcp, list)
+                                else []
+                            )
+                            wa_st.pop("mcp_connector_ids", None)
+                    fs_gmode = (
+                        first_steer.get("generation_mode")
+                        if "generation_mode" in first_steer
+                        else first_steer_meta.get("generation_mode")
+                    )
+                    if fs_gmode:
+                        wa_rcfg["generation_mode"] = normalize_generation_mode(str(fs_gmode))
+                    fs_mtier = (
+                        first_steer.get("media_tier")
+                        if "media_tier" in first_steer
+                        else first_steer_meta.get("media_tier")
+                    )
+                    if fs_mtier:
+                        wa_rcfg["media_tier"] = str(fs_mtier).strip()
+                    for _list_key in (
+                        "selected_node_ids",
+                        "character_ids",
+                        "comment_ids",
+                        "attachments",
+                        "annotations",
+                    ):
+                        if _list_key in first_steer and isinstance(first_steer.get(_list_key), list):
+                            wa_rcfg[_list_key] = list(first_steer[_list_key])
+                    if "point_anchor" in first_steer:
+                        wa_rcfg["point_anchor"] = first_steer.get("point_anchor")
+                    if first_steer.get("viewport_rect") is not None:
+                        wa_rcfg["viewport_rect"] = first_steer["viewport_rect"]
+                    fs_cid = (
+                        first_steer.get("client_id")
+                        if "client_id" in first_steer
+                        else first_steer_meta.get("client_id")
+                    )
+                    if fs_cid:
+                        wa_rcfg["client_id"] = str(fs_cid).strip()
+                    wa_st["run_config"] = wa_rcfg
+
                     wa_st["waiting_approval_task_ids"] = []
+                    wa_st["approval_plan_note"] = ""
                     wa_st["unapproved_spent_cny"] = 0.0
-                    wa_st["pending_wake_reason"] = "user_steer"
+                    wa_st["partial_text"] = ""
+                    wa_st["partial_thinking"] = ""
+                    wa_st["throttler_emitted"] = False
+                    wa_st["throttler_thinking_sec"] = 0.0
+                    wa_st.pop("resume_prompt", None)
+                    wa_st["pending_wake_reason"] = "approval_replaced"
                     wa_st["heartbeat_at"] = datetime.now(UTC).isoformat()
+
+                    def _norm_wa_utc(val: datetime | str | None) -> datetime | None:
+                        if val is None:
+                            return None
+                        if isinstance(val, str):
+                            try:
+                                val = datetime.fromisoformat(val)
+                            except ValueError:
+                                return None
+                        if not isinstance(val, datetime):
+                            return None
+                        return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
+
+                    if run.thread_id and await _thread_still_exists(sdb, run.thread_id):
+                        wa_replaced_msg_id = (
+                            f"msg_rep_{wa_first_steer_mid}"[:64]
+                            if wa_first_steer_mid
+                            else generate_id("msg")
+                        )
+                        steer_msg_ts = (
+                            (
+                                _norm_wa_utc(first_steer_msg.created_at)
+                                if first_steer_msg is not None
+                                else None
+                            )
+                            or datetime.now(UTC)
+                        )
+                        prev_max_conds = [
+                            Message.thread_id == run.thread_id,
+                            Message.id != wa_replaced_msg_id,
+                        ]
+                        if wa_first_steer_mid:
+                            prev_max_conds.append(Message.id != wa_first_steer_mid)
+                        prev_max_ts = _norm_wa_utc(
+                            await sdb.scalar(
+                                select(func.max(Message.created_at)).where(*prev_max_conds)
+                            )
+                        )
+                        if prev_max_ts is not None and steer_msg_ts <= prev_max_ts + timedelta(
+                            milliseconds=2
+                        ):
+                            steer_msg_ts = prev_max_ts + timedelta(milliseconds=4)
+                            if first_steer_msg is not None:
+                                first_steer_msg.created_at = steer_msg_ts
+                        rep_created_at = steer_msg_ts - timedelta(milliseconds=2)
+                        wa_replaced_msg_text = (
+                            f"已取消上一版 {len(wa_cancelled_tasks)} 项待确认生成，按新指令重新调整"
+                            if wa_cancelled_tasks
+                            else "已取消上一版待确认生成，按新指令重新调整"
+                        )
+                        existing_rep = await sdb.get(Message, wa_replaced_msg_id)
+                        if existing_rep is None:
+                            sdb.add(
+                                Message(
+                                    id=wa_replaced_msg_id,
+                                    thread_id=run.thread_id,
+                                    sender_role="system_stopped",
+                                    content=wa_replaced_msg_text,
+                                    metadata_json={"run_id": run_id, "approval_replaced": True},
+                                    created_at=rep_created_at,
+                                )
+                            )
                     c_tids = {pt.id for pt in wa_cancelled_tasks}
                     c_nids = {
                         str(pt.target_node_id)
@@ -5171,7 +5417,12 @@ async def run_canvas_agent_session(
                             canvas_id=run.canvas_id,
                             run_id=run_id,
                             node_id=pt.target_node_id,
-                            data={"task_id": pt.id, "status": "cancelled", "progress": 0},
+                            data={
+                                "task_id": pt.id,
+                                "status": "cancelled",
+                                "progress": 0,
+                                "superseded_unapproved": True,
+                            },
                         ),
                     )
                 for nd_r in wa_reset_nodes:
@@ -5195,10 +5446,53 @@ async def run_canvas_agent_session(
                         data={"run_id": run_id, **wa_cost_payload},
                     ),
                 )
+                if wa_first_steer_mid:
+                    await _safe_publish(
+                        run.canvas_id,
+                        CanvasEvent(
+                            type="run.steer.removed",
+                            canvas_id=run.canvas_id,
+                            run_id=run_id,
+                            thread_id=run.thread_id,
+                            data={
+                                "run_id": run_id,
+                                "thread_id": run.thread_id,
+                                "message_id": wa_first_steer_mid,
+                            },
+                        ),
+                    )
+                await _safe_publish(
+                    run.canvas_id,
+                    CanvasEvent(
+                        type="run.started",
+                        canvas_id=run.canvas_id,
+                        run_id=run_id,
+                        thread_id=run.thread_id,
+                        data={
+                            "run_id": run_id,
+                            "thread_id": run.thread_id,
+                            "requester_user_id": req_uid,
+                            "approval_replaced": True,
+                            **(
+                                {
+                                    "replaced_message_id": wa_replaced_msg_id,
+                                    "replaced_message_text": wa_replaced_msg_text,
+                                }
+                                if wa_replaced_msg_id
+                                else {}
+                            ),
+                            **(
+                                {"before_user_message_id": wa_first_steer_mid}
+                                if wa_first_steer_mid
+                                else {}
+                            ),
+                        },
+                    ),
+                )
                 try:
                     pool = await get_arq_pool()
                     await pool.enqueue_job(
-                        "job_run_reception", run_id, req_uid, "user_steer"
+                        "job_run_reception", run_id, req_uid, "approval_replaced"
                     )
                 except Exception:
                     pass
@@ -5243,6 +5537,9 @@ async def run_canvas_agent_session(
                             "pending_task_ids": [t.id for t in approval_rows],
                             "pending_titles": [t.title for t in approval_rows],
                             "waiting_titles": [t.title for t in approval_rows],
+                            "approval_plan_note": str(
+                                getattr(deps, "approval_plan_note", "") or ""
+                            ),
                             "estimated_cny": round(
                                 sum(
                                     float((t.result_payload or {}).get("estimated_cny") or 0.0)

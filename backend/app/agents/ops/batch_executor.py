@@ -103,6 +103,7 @@ from app.agents.ops.spatial import (
 )
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
+from app.core.user_credentials import assert_registry_can_generate
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -5259,8 +5260,22 @@ async def execute_canvas_ops_batch(
                 }
             )
 
+        def normalize_node_ref_token(raw_tok: str | None) -> str:
+            if not raw_tok:
+                return ""
+            raw_clean = str(raw_tok).strip()
+            return (
+                raw_clean.strip("[]「」【】\"'“”‘’")
+                .lstrip("@")
+                .strip("[]「」【】\"'“”‘’")
+                .strip()
+            )
+
         batch_create_counts: dict[str, int] = defaultdict(int)
-        for pre_op in executable_ops:
+        batch_incoming_sources_by_target: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        explicitly_positioned_nids: set[str] = set()
+        batch_created_nids: set[str] = set()
+        for pre_idx, pre_op in enumerate(executable_ops):
             if not isinstance(pre_op, dict):
                 continue
             pre_name = str(pre_op.get("op") or pre_op.get("type") or "").strip().lower()
@@ -5272,7 +5287,54 @@ async def execute_canvas_ops_batch(
                 pre_mod = str(pre_op.get("node_type") or pre_op.get("modality") or "text").strip().lower()
                 if pre_mod in VALID_MODALITIES:
                     batch_create_counts[pre_mod] += 1
+            elif pre_name == "connect":
+                raw_pre_src = str(pre_op.get("source") or "")
+                raw_pre_dst = str(pre_op.get("target") or "")
+                norm_src = normalize_node_ref_token(raw_pre_src) or raw_pre_src.strip()
+                norm_dst = normalize_node_ref_token(raw_pre_dst) or raw_pre_dst.strip()
+                if norm_src and norm_dst and norm_src != norm_dst:
+                    batch_incoming_sources_by_target[norm_dst].append((pre_idx, norm_src))
         batch_create_has_video = batch_create_counts.get("video", 0) > 0
+
+        def _build_unconfigured_model_warning(
+            mod_name: str,
+            resolved_model_spec: str | None,
+            is_auto_m: bool,
+        ) -> str:
+            if deps.allow_sandbox or is_auto_m or not resolved_model_spec:
+                return ""
+            if mod_name not in ("image", "video", "audio"):
+                return ""
+            m_set_chk = getattr(getattr(deps, "models", None), "settings", None)
+            if m_set_chk is None:
+                return ""
+            has_any_media_key = bool(
+                getattr(m_set_chk, "volcengine_ark_api_key", "")
+                or (
+                    getattr(m_set_chk, "dashscope_api_key", "")
+                    and getattr(m_set_chk, "dashscope_base_url", "")
+                )
+                or getattr(m_set_chk, "volcengine_speech_api_key", "")
+                or (
+                    getattr(m_set_chk, "volcengine_speech_app_id", "")
+                    and getattr(m_set_chk, "volcengine_speech_access_token", "")
+                )
+            )
+            if not has_any_media_key:
+                return ""
+            try:
+                assert_registry_can_generate(
+                    deps.models,
+                    modality=mod_name,
+                    requires_agent=False,
+                    model_spec=resolved_model_spec,
+                )
+            except RuntimeError as exc:
+                return (
+                    f"（⚠️ 注意：{exc}；当前账号无法直接执行该模型生成，"
+                    "请改用已配置引擎或仅通过 ask_specs 提示用户配置）"
+                )
+            return ""
 
         for idx, raw_op in enumerate(executable_ops):
             if not isinstance(raw_op, dict):
@@ -5401,6 +5463,22 @@ async def execute_canvas_ops_batch(
                 )
 
                 active_nodes_now = [n for n in all_nodes if n.id not in removed_node_ids]
+                inferred_upstreams: list[CanvasNode] = []
+                if not placement and anchor_nd is None and ref:
+                    norm_ref = normalize_node_ref_token(ref) or ref
+                    seen_up_ids: set[str] = set()
+                    for pre_idx, src_tok_pre in batch_incoming_sources_by_target.get(norm_ref, ()):
+                        if pre_idx <= idx:
+                            continue
+                        cand_up = _resolve_node(src_tok_pre)
+                        if (
+                            cand_up is not None
+                            and cand_up.id not in removed_node_ids
+                            and not is_group_node(cand_up)
+                            and cand_up.id not in seen_up_ids
+                        ):
+                            seen_up_ids.add(cand_up.id)
+                            inferred_upstreams.append(cand_up)
                 px, py = _compute_semantic_position(
                     placement=placement,
                     anchor_node=anchor_nd,
@@ -5410,6 +5488,8 @@ async def execute_canvas_ops_batch(
                     viewport_rect=deps.viewport_rect,
                     node_w=est_w,
                     node_h=est_h,
+                    modality=modality,
+                    upstream_nodes=inferred_upstreams or None,
                 )
 
                 cfg: dict[str, Any] = {
@@ -5424,6 +5504,8 @@ async def execute_canvas_ops_batch(
                 }
                 if is_auto_model:
                     cfg["model_source"] = "auto"
+                elif raw_model_in is not None and str(raw_model_in).strip() and model_str:
+                    cfg["model_source"] = "agent"
                 if raw_pin is not None:
                     norm_pins, _ = normalize_pin_colors(raw_pin)
                     if norm_pins:
@@ -5671,12 +5753,25 @@ async def execute_canvas_ops_batch(
                 db.add(new_node)
                 all_nodes.append(new_node)
                 by_id[new_node.id] = new_node
+                batch_created_nids.add(new_node.id)
+                if placement or anchor_tok:
+                    explicitly_positioned_nids.add(new_node.id)
                 _record_op_node(idx, new_node.id)
                 alias = deps.aliases.register_node(new_node, ref=ref)
                 upserted_nodes[new_node.id] = new_node
                 _touch(new_node.id)
 
-                _auto_enroll_derived_node(anchor_nd, new_node, placement)
+                eff_enroll_anchor = anchor_nd
+                if eff_enroll_anchor is None and inferred_upstreams:
+                    inferred_grps = [
+                        _find_containing_group(u.id, all_nodes, removed_node_ids)
+                        for u in inferred_upstreams
+                    ]
+                    if inferred_grps[0] is not None and all(
+                        g is not None and g.id == inferred_grps[0].id for g in inferred_grps
+                    ):
+                        eff_enroll_anchor = inferred_upstreams[0]
+                _auto_enroll_derived_node(eff_enroll_anchor, new_node, placement)
 
                 new_changeset_entries.append(
                     {"kind": "create_node", "node_id": new_node.id, "title": new_node.title}
@@ -5684,8 +5779,12 @@ async def execute_canvas_ops_batch(
                 model_note = (
                     f" [模型:{format_node_model_label(model_str)}]" if model_str else ""
                 )
+                key_warn_note = _build_unconfigured_model_warning(
+                    modality, model_str, is_auto_model
+                )
                 results_lines.append(
-                    f"#{idx + 1} 已创建 {modality} 节点 {alias}「{title}」@({int(px)},{int(py)}){model_note}"
+                    f"#{idx + 1} 已创建 {modality} 节点 {alias}「{title}」"
+                    f"@({int(px)},{int(py)}){model_note}{key_warn_note}"
                 )
                 summary_tags.append(f"新建{title[:10]}")
 
@@ -5836,9 +5935,14 @@ async def execute_canvas_ops_batch(
                         if was_upd_guarded:
                             cfg["model_source"] = "auto"
                         else:
-                            cfg.pop("model_source", None)
+                            cfg["model_source"] = "agent"
                         if norm_upd_m:
-                            model_switch_note = f", 模型→{format_node_model_label(norm_upd_m)}"
+                            upd_key_warn = _build_unconfigured_model_warning(
+                                target.node_type, norm_upd_m, was_upd_guarded
+                            )
+                            model_switch_note = (
+                                f", 模型→{format_node_model_label(norm_upd_m)}{upd_key_warn}"
+                            )
                 if raw_op.get("prompt") is not None:
                     cfg["prompt"] = str(raw_op["prompt"])
                 raw_params_patch = (
@@ -6123,6 +6227,7 @@ async def execute_canvas_ops_batch(
 
                     step_dx = nd.position_x - old_x
                     step_dy = nd.position_y - old_y
+                    explicitly_positioned_nids.add(nd.id)
                     upserted_nodes[nd.id] = nd
                     _touch(nd.id)
                     moved_count += 1
@@ -6138,6 +6243,7 @@ async def execute_canvas_ops_batch(
                                     mbefore = _node_snapshot(mnd)
                                     mnd.position_x = round(mnd.position_x + step_dx, 1)
                                     mnd.position_y = round(mnd.position_y + step_dy, 1)
+                                    explicitly_positioned_nids.add(mnd.id)
                                     upserted_nodes[mnd.id] = mnd
                                     new_changeset_entries.append(
                                         {
@@ -6512,10 +6618,97 @@ async def execute_canvas_ops_batch(
                 _touch(src.id)
                 _touch(dst.id)
                 new_changeset_entries.append({"kind": "create_edge", "edge_id": edge.id})
+
+                # Anti-inversion guard: if `dst` is an Agent-created `idle` empty leaf node
+                # that landed to the left of (or overlapping) its upstream sources because it was
+                # created before `connect` ran, smoothly shift it to the right workflow column.
+                reposition_note = ""
+                if (
+                    not is_group_node(dst)
+                    and dst.execution_mode == "agent"
+                    and dst.status == "idle"
+                    and not _node_has_content(dst)
+                    and dst.id not in explicitly_positioned_nids
+                    and await _check_node_writable(dst, deps) is None
+                    and not any(
+                        e_out.id not in removed_edge_ids and e_out.source_node_id == dst.id
+                        for e_out in all_edges
+                    )
+                ):
+                    up_nodes_dst = [
+                        by_id[e_in.source_node_id]
+                        for e_in in all_edges
+                        if e_in.id not in removed_edge_ids
+                        and e_in.target_node_id == dst.id
+                        and e_in.source_node_id in by_id
+                        and e_in.source_node_id not in removed_node_ids
+                        and not is_group_node(by_id[e_in.source_node_id])
+                    ]
+                    if up_nodes_dst:
+                        dst_grp = _find_containing_group(dst.id, all_nodes, removed_node_ids)
+                        dst_grp_mids = (
+                            set(dict(dst_grp.config or {}).get("member_node_ids") or [])
+                            if dst_grp is not None
+                            else set()
+                        )
+                        align_ups = (
+                            [u for u in up_nodes_dst if u.id in dst_grp_mids]
+                            if dst_grp is not None
+                            else up_nodes_dst
+                        )
+                        if align_ups:
+                            dw, dh = get_node_dimensions(dst)
+                            max_up_right = max(
+                                u.position_x + get_node_dimensions(u)[0] for u in align_ups
+                            )
+                            up_min_y = min(u.position_y for u in align_ups)
+                            up_max_b = max(
+                                u.position_y + get_node_dimensions(u)[1] for u in align_ups
+                            )
+                            target_y = max(up_min_y, (up_min_y + up_max_b) / 2.0 - dh / 2.0)
+                            if dst.position_x < max_up_right + 24.0 or (
+                                dst.id in batch_created_nids
+                                and len(align_ups) >= 2
+                                and abs(dst.position_y - target_y) > 24.0
+                            ):
+                                other_nodes_dst = [
+                                    n
+                                    for n in all_nodes
+                                    if n.id not in removed_node_ids and n.id != dst.id
+                                ]
+                                nx_dst, ny_dst = _find_non_overlapping_pos(
+                                    max(dst.position_x, max_up_right + GAP_X),
+                                    target_y,
+                                    other_nodes_dst,
+                                    w=dw,
+                                    h=dh,
+                                    target_group_id=dst_grp.id if dst_grp is not None else None,
+                                    prefer_axis="column",
+                                )
+                                if (nx_dst, ny_dst) != (dst.position_x, dst.position_y):
+                                    if dst.id not in batch_created_nids and not any(
+                                        cs.get("kind") == "move_node"
+                                        and cs.get("node_id") == dst.id
+                                        for cs in new_changeset_entries
+                                    ):
+                                        new_changeset_entries.append(
+                                            {
+                                                "kind": "move_node",
+                                                "node_id": dst.id,
+                                                "title": dst.title,
+                                                "before": _node_snapshot(dst),
+                                            }
+                                        )
+                                    dst.position_x, dst.position_y = nx_dst, ny_dst
+                                    upserted_nodes[dst.id] = dst
+                                    if dst_grp is not None:
+                                        _sync_group_bounds(dst_grp, push_apart=True)
+                                    reposition_note = f"（下游节点已自动右移对齐 @({int(nx_dst)},{int(ny_dst)})）"
+
                 slot_suffix = f" [slot={eff_slot}]" if eff_slot else ""
                 results_lines.append(
                     f"#{idx + 1} 已连接 {deps.aliases.alias_of(src.id)} -> "
-                    f"{deps.aliases.alias_of(dst.id)}{slot_suffix}{notice_suffix}"
+                    f"{deps.aliases.alias_of(dst.id)}{slot_suffix}{notice_suffix}{reposition_note}"
                 )
                 summary_tags.append("连线")
 

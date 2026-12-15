@@ -2072,6 +2072,11 @@ async def ui_action(
             return f"已向发起人发送视口聚焦建议（{len(resolved_ids)} 个目标）。"
 
         if kind == "suggest_replies":
+            if any(
+                a.get("action") in ("ask_specs", "compare_candidates")
+                for a in deps.client_actions
+            ):
+                return "当前回合已包含结构化交互选择卡片，无需重复附加快捷回复胶囊。"
             clean_opts = [str(o).strip()[:40] for o in _as_str_list(options) if str(o).strip()][:4]
             if not clean_opts:
                 return "快捷选项为空，已忽略。"
@@ -2109,6 +2114,23 @@ async def ui_action(
                 a for a in deps.client_actions if a.get("action") != "ask_specs"
             ]
             deps.client_actions.append(spec_payload)
+            had_suggestions = bool(deps.suggestions)
+            deps.suggestions = []
+            if had_suggestions:
+                await _safe_publish(
+                    deps.canvas_id,
+                    CanvasEvent(
+                        type="agent.client_action",
+                        canvas_id=deps.canvas_id,
+                        run_id=deps.run_id or None,
+                        thread_id=deps.thread_id,
+                        data={
+                            "run_id": deps.run_id,
+                            "action": "suggest_replies",
+                            "options": [],
+                        },
+                    ),
+                )
             await _safe_publish(
                 deps.canvas_id,
                 CanvasEvent(
@@ -2154,6 +2176,23 @@ async def ui_action(
                 )
             ]
             deps.client_actions.append(cmp_payload)
+            had_suggestions = bool(deps.suggestions)
+            deps.suggestions = []
+            if had_suggestions:
+                await _safe_publish(
+                    deps.canvas_id,
+                    CanvasEvent(
+                        type="agent.client_action",
+                        canvas_id=deps.canvas_id,
+                        run_id=deps.run_id or None,
+                        thread_id=deps.thread_id,
+                        data={
+                            "run_id": deps.run_id,
+                            "action": "suggest_replies",
+                            "options": [],
+                        },
+                    ),
+                )
             await _safe_publish(
                 deps.canvas_id,
                 CanvasEvent(

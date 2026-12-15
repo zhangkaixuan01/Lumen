@@ -944,6 +944,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       {!readOnly &&
         isLastMessage &&
         !showLiveStreamCard &&
+        !m.clientActions?.some(
+          (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
+        ) &&
         m.suggestions &&
         m.suggestions.length > 0 && (
           <div className="flex flex-wrap gap-1.5 pt-1">
