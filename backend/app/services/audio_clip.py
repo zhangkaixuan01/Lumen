@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import logging
 import mimetypes
 import re
@@ -168,6 +169,8 @@ class NodeAudioClipRequest(BaseModel):
     fade_out_sec: float = Field(default=0.0, ge=0.0, le=15.0)
     volume_gain_db: float = Field(default=0.0, ge=-20.0, le=20.0)
     normalize_loudness: bool = False
+    pitch_semitones: float = Field(default=0.0, ge=-12.0, le=12.0)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
     output_format: Literal["mp3", "wav"] = "wav"
     dialogue_hint: str | None = Field(default=None, max_length=10000)
     save_to_canvas: bool = True
@@ -203,6 +206,37 @@ def probe_audio_duration_sync(ffmpeg_exe: str, audio_path: Path) -> float:
     return 0.0
 
 
+@functools.lru_cache(maxsize=4)
+def _ffmpeg_has_rubberband(ffmpeg_exe: str) -> bool:
+    """Return True if the bundled FFmpeg binary was compiled with the `rubberband` pitch/tempo filter."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return " rubberband " in (proc.stdout or "")
+    except Exception:
+        return False
+
+
+def _build_atempo_chain(factor: float) -> list[str]:
+    """Decompose an arbitrary positive tempo factor into FFmpeg `atempo` stages within [0.5, 2.0]."""
+    rem = max(0.125, min(8.0, float(factor)))
+    stages: list[str] = []
+    while rem > 2.0:
+        stages.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5:
+        stages.append("atempo=0.5")
+        rem /= 0.5
+    if abs(rem - 1.0) >= 0.0005 or not stages:
+        stages.append(f"atempo={rem:.6f}")
+    return stages
+
+
 def _run_audio_process_sync(
     *,
     ffmpeg_exe: str,
@@ -215,39 +249,152 @@ def _run_audio_process_sync(
     normalize_loudness: bool,
     output_format: Literal["mp3", "wav"],
     work_dir: Path,
+    pitch_semitones: float = 0.0,
+    speed: float = 1.0,
 ) -> tuple[bytes, float]:
-    """Execute lossless WAV / 192k MP3 trim + gain + loudness normalization + fades in `work_dir`."""
+    """Execute lossless WAV / 192k MP3 trim + pitch-shift/tempo + gain + loudness + fades in `work_dir`."""
     clip_dur = max(0.2, eff_end - start_sec)
-    af_parts: list[str] = []
-    if abs(volume_gain_db) >= 0.05:
-        af_parts.append(f"volume={volume_gain_db:.2f}dB")
-    if normalize_loudness:
-        af_parts.append("dynaudnorm=f=150:g=15")
-    if fade_in_sec > 0.02:
-        d_in = min(fade_in_sec, clip_dur)
-        af_parts.append(f"afade=t=in:st=0:d={d_in:.2f}")
-    if fade_out_sec > 0.02:
-        d_out = min(fade_out_sec, clip_dur)
-        st_out = max(0.0, clip_dur - d_out)
-        af_parts.append(f"afade=t=out:st={st_out:.2f}:d={d_out:.2f}")
+    eff_pitch = max(-12.0, min(12.0, float(pitch_semitones)))
+    eff_speed = max(0.5, min(2.0, float(speed)))
+    needs_pitch = abs(eff_pitch) >= 0.05
+    needs_speed = abs(eff_speed - 1.0) >= 0.01
+    scaled_dur = max(0.2, clip_dur / eff_speed) if needs_speed else clip_dur
+
+    def _build_af_chain(use_rubberband: bool) -> list[str]:
+        parts: list[str] = []
+        if needs_pitch or needs_speed:
+            pitch_ratio = 2.0 ** (eff_pitch / 12.0) if needs_pitch else 1.0
+            if use_rubberband:
+                parts.append(
+                    f"rubberband=pitch={pitch_ratio:.6f}:tempo={eff_speed:.6f}:formant=preserved:pitchq=quality"
+                )
+            elif needs_pitch:
+                new_rate = max(8000, min(192000, round(44100 * pitch_ratio)))
+                tempo_comp = eff_speed / (new_rate / 44100.0)
+                parts.extend(
+                    [
+                        "aresample=44100",
+                        f"asetrate={new_rate}",
+                        "aresample=44100",
+                        *_build_atempo_chain(tempo_comp),
+                    ]
+                )
+            else:
+                parts.extend(_build_atempo_chain(eff_speed))
+        if abs(volume_gain_db) >= 0.05:
+            parts.append(f"volume={volume_gain_db:.2f}dB")
+        if normalize_loudness:
+            parts.append("dynaudnorm=f=150:g=15")
+        if fade_in_sec > 0.02:
+            d_in = min(fade_in_sec, scaled_dur)
+            parts.append(f"afade=t=in:st=0:d={d_in:.2f}")
+        if fade_out_sec > 0.02:
+            d_out = min(fade_out_sec, scaled_dur)
+            st_out = max(0.0, scaled_dur - d_out)
+            parts.append(f"afade=t=out:st={st_out:.2f}:d={d_out:.2f}")
+        return parts
 
     out_ext = ".mp3" if output_format == "mp3" else ".wav"
     out_path = work_dir / f"processed{out_ext}"
 
-    cmd: list[str] = [
-        ffmpeg_exe,
-        "-y",
-        "-hide_banner",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-to",
-        f"{eff_end:.3f}",
-        "-i",
-        str(in_path.resolve()),
-        "-vn",
-    ]
-    if af_parts:
-        cmd.extend(["-af", ",".join(af_parts)])
+    def _invoke(use_rubberband: bool) -> subprocess.CompletedProcess[str]:
+        af_parts = _build_af_chain(use_rubberband=use_rubberband)
+        cmd: list[str] = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-to",
+            f"{eff_end:.3f}",
+            "-i",
+            str(in_path.resolve()),
+            "-vn",
+        ]
+        if af_parts:
+            cmd.extend(["-af", ",".join(af_parts)])
+        if output_format == "mp3":
+            cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+        else:
+            cmd.extend(["-c:a", "pcm_s16le"])
+        cmd.append(str(out_path.resolve()))
+        return run_ffmpeg_killable(
+            cmd,
+            cwd=str(work_dir),
+            timeout=120,
+        )
+
+    prefer_rb = (needs_pitch or needs_speed) and _ffmpeg_has_rubberband(ffmpeg_exe)
+    proc = _invoke(use_rubberband=prefer_rb)
+    if (proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0) and prefer_rb:
+        logger.warning(
+            "FFmpeg rubberband failed (rc=%s), falling back to asetrate+atempo chain",
+            proc.returncode,
+        )
+        proc = _invoke(use_rubberband=False)
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip()[-320:]
+        raise RuntimeError(f"FFmpeg 音频处理失败：{err_tail}")
+
+    probed = probe_audio_duration_sync(ffmpeg_exe, out_path)
+    actual_dur = probed if probed > 0 else scaled_dur
+    return out_path.read_bytes(), actual_dur
+
+
+def _run_audio_concat_sync(
+    *,
+    ffmpeg_exe: str,
+    in_paths: list[Path],
+    gap_sec: float = 0.3,
+    volume_gain_db: float = 0.0,
+    normalize_loudness: bool = False,
+    output_format: Literal["mp3", "wav"] = "wav",
+    work_dir: Path,
+) -> tuple[bytes, float]:
+    """Concatenate 2..10 heterogeneous audio files into one uniform 44.1kHz stereo WAV/MP3 with optional silence gap."""
+    if len(in_paths) < 2:
+        raise ValueError("音频拼接至少需要 2 段音频")
+    eff_gap = max(0.0, min(3.0, float(gap_sec)))
+    out_ext = ".mp3" if output_format == "mp3" else ".wav"
+    out_path = work_dir / f"concatenated{out_ext}"
+
+    cmd: list[str] = [ffmpeg_exe, "-y", "-hide_banner"]
+    for p in in_paths:
+        cmd.extend(["-i", str(p.resolve())])
+
+    fc_parts: list[str] = []
+    concat_labels: list[str] = []
+    for i in range(len(in_paths)):
+        fc_parts.append(
+            f"[{i}:a]aresample=44100,"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS[a{i}]"
+        )
+        concat_labels.append(f"[a{i}]")
+        if eff_gap > 0.01 and i < len(in_paths) - 1:
+            fc_parts.append(
+                f"anullsrc=r=44100:cl=stereo:d={eff_gap:.3f}[g{i}]"
+            )
+            concat_labels.append(f"[g{i}]")
+
+    post_chain: list[str] = []
+    if abs(volume_gain_db) >= 0.05:
+        post_chain.append(f"volume={volume_gain_db:.2f}dB")
+    if normalize_loudness:
+        post_chain.append("dynaudnorm=f=150:g=15")
+
+    n_segs = len(concat_labels)
+    if post_chain:
+        fc_parts.append(
+            f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[cat_raw]"
+        )
+        fc_parts.append(f"[cat_raw]{','.join(post_chain)}[aout]")
+    else:
+        fc_parts.append(
+            f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[aout]"
+        )
+
+    cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-vn"])
     if output_format == "mp3":
         cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
     else:
@@ -261,10 +408,10 @@ def _run_audio_process_sync(
     )
     if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
         err_tail = (proc.stderr or "").strip()[-320:]
-        raise RuntimeError(f"FFmpeg 音频处理失败：{err_tail}")
+        raise RuntimeError(f"FFmpeg 音频拼接失败：{err_tail}")
 
     probed = probe_audio_duration_sync(ffmpeg_exe, out_path)
-    actual_dur = probed if probed > 0 else clip_dur
+    actual_dur = probed if probed > 0 else max(0.2, eff_gap * (len(in_paths) - 1))
     return out_path.read_bytes(), actual_dur
 
 
@@ -1130,13 +1277,16 @@ async def execute_node_audio_clip(
                             fade_out_sec=float(payload.fade_out_sec or 0.0),
                             volume_gain_db=float(payload.volume_gain_db or 0.0),
                             normalize_loudness=bool(payload.normalize_loudness),
+                            pitch_semitones=float(payload.pitch_semitones or 0.0),
+                            speed=float(payload.speed or 1.0),
                             output_format=payload.output_format,
                             work_dir=tmpdir,
                         )
                     else:
                         out_bytes = b""
                         actual_dur = eff_probed_dur
-                        # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall while `src_path` is alive in `tmpdir`!
+                        # Run Tier 1 / Tier 2 / Tier 3 subtitle extraction waterfall
+                        # while `src_path` is alive in `tmpdir`!
                         with audit_scope(
                             user_id=requester_user_id,
                             canvas_id=canvas_id,

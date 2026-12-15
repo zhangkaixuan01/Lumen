@@ -7,6 +7,7 @@ import copy
 import difflib
 import heapq
 import io
+import math
 import mimetypes
 import re
 import subprocess
@@ -1300,6 +1301,7 @@ async def _stage_a_and_b_prepare_media(
     from app.api.v1.teams import get_user_accessible_team_ids
     from app.core.user_credentials import resolve_user_registry
     from app.services.audio_clip import (
+        _run_audio_concat_sync,
         _run_audio_process_sync,
         probe_audio_duration_sync,
     )
@@ -2468,16 +2470,177 @@ async def _stage_a_and_b_prepare_media(
                 _register_virtual_spec(v_ev_vid, ref=ref_ev)
 
         elif op_name == "audio_clip":
+            mode = str(raw_op.get("mode") or "process").strip().lower()
+            if mode not in ("process", "extract_subtitles", "concat"):
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": f"不支持的 audio_clip 模式: {mode}（可选 process / concat / extract_subtitles）",
+                }
+                continue
+            ac_common_keys = {
+                "op",
+                "type",
+                "mode",
+                "target",
+                "ref",
+                "title",
+                "placement",
+                "output_format",
+                "save_as_new",
+            }
+            if mode == "process":
+                ac_allowed_keys = ac_common_keys | {
+                    "start_sec",
+                    "end_sec",
+                    "fade_in_sec",
+                    "fade_out_sec",
+                    "volume_gain_db",
+                    "normalize_loudness",
+                    "pitch_semitones",
+                    "pitch",
+                    "pitch_shift",
+                    "speed",
+                    "tempo",
+                    "speed_ratio",
+                }
+            elif mode == "concat":
+                ac_allowed_keys = ac_common_keys | {
+                    "targets",
+                    "gap_sec",
+                    "volume_gain_db",
+                    "normalize_loudness",
+                }
+            else:
+                ac_allowed_keys = ac_common_keys | {"dialogue_hint"}
+            ac_unknown_keys = sorted(
+                str(k) for k, v in raw_op.items() if k not in ac_allowed_keys and v is not None
+            )
+            if ac_unknown_keys:
+                if mode == "process":
+                    ac_hint = (
+                        "start_sec / end_sec / pitch_semitones(-12~+12) / speed(0.5~2.0) / "
+                        "volume_gain_db(-20~+20) / normalize_loudness / fade_in_sec / fade_out_sec / "
+                        "output_format / save_as_new / title / placement / ref"
+                    )
+                elif mode == "concat":
+                    ac_hint = (
+                        "targets / target / gap_sec(0~3) / volume_gain_db(-20~+20) / "
+                        "normalize_loudness / output_format / title / placement / ref"
+                    )
+                else:
+                    ac_hint = "target / dialogue_hint / title / placement / ref"
+                staged_media[idx] = {
+                    "ok": False,
+                    "error": (
+                        f"audio_clip(mode='{mode}') 不支持参数: {', '.join(ac_unknown_keys)}。"
+                        f"当前支持的参数为：{ac_hint}。"
+                        "如需变调或变速，请使用 pitch_semitones(-12~+12) / speed(0.5~2.0)；"
+                        "如需大幅改变声线质感或情绪，请在配音节点重新生成。"
+                    ),
+                }
+                continue
+            out_fmt_raw = str(raw_op.get("output_format") or "wav").strip().lower()
+            out_fmt: Literal["mp3", "wav"] = "mp3" if out_fmt_raw == "mp3" else "wav"
+            ref = str(raw_op.get("ref") or "").strip() or None
+
+            if mode == "concat":
+                raw_concat_toks: list[str] = []
+                for raw_t in _as_str_list(raw_op.get("targets")):
+                    if raw_t:
+                        raw_concat_toks.append(raw_t)
+                single_tgt = str(raw_op.get("target") or "").strip()
+                if single_tgt and single_tgt not in raw_concat_toks:
+                    raw_concat_toks.insert(0, single_tgt)
+                if len(raw_concat_toks) < 2:
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": "audio_clip(mode='concat') 至少需要传入 2 个音频节点（targets:[...]）",
+                    }
+                    continue
+                if len(raw_concat_toks) > 10:
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": "audio_clip(mode='concat') 单次最多拼接 10 段音频",
+                    }
+                    continue
+                concat_specs: list[dict[str, Any]] = []
+                concat_err: str | None = None
+                concat_refused = False
+                for tok_c in raw_concat_toks:
+                    cspec = _sim_resolve_spec(tok_c)
+                    if cspec is None or cspec["is_group"] or cspec["node_type"] != "audio":
+                        concat_err = f"未找到待拼接的音频节点: {tok_c}"
+                        break
+                    if not cspec["url"] and not cspec.get("from_stage_b_ref"):
+                        concat_err = f"待拼接音频节点「{cspec['title']}」尚未生成音频文件"
+                        break
+                    auth_c_err = await _verify_stage_a_spec_authorized(cspec)
+                    if auth_c_err:
+                        concat_err = auth_c_err
+                        concat_refused = True
+                        break
+                    concat_specs.append(_clone_vspec(cspec))
+                if concat_err:
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": concat_err,
+                        **({"refused": True} if concat_refused else {}),
+                    }
+                    continue
+                stage_a_jobs[idx] = {
+                    "op": "audio_clip",
+                    "mode": "concat",
+                    "save_as_new": True,
+                    "inplace_ref": None,
+                    "target_spec": concat_specs[0],
+                    "target_specs": concat_specs,
+                    "target_tokens": raw_concat_toks,
+                    "gap_sec": max(0.0, min(3.0, _safe_float(raw_op.get("gap_sec"), 0.3))),
+                    "volume_gain_db": max(
+                        -20.0, min(20.0, _safe_float(raw_op.get("volume_gain_db"), 0.0))
+                    ),
+                    "normalize_loudness": bool(raw_op.get("normalize_loudness", False)),
+                    "output_format": out_fmt,
+                    "ref": ref,
+                }
+                if ref:
+                    v_aud_cat = {
+                        "id": f"virt_{idx}_{ref}",
+                        "ref": ref,
+                        "from_stage_b_ref": ref,
+                        "source_op_idx": idx,
+                        "source_sub_idx": 0,
+                        "node_type": "audio",
+                        "status": "done",
+                        "title": str(raw_op.get("title") or "").strip()[:200]
+                        or f"{concat_specs[0]['title']} 等{len(concat_specs)}段合并参考音",
+                        "is_group": False,
+                        "position_x": max(
+                            _safe_float(cs.get("position_x"), 180.0) for cs in concat_specs
+                        )
+                        + 360.0,
+                        "position_y": _safe_float(concat_specs[0].get("position_y"), 180.0),
+                        "url": "",
+                        "object_key": None,
+                        "mime_type": f"audio/{out_fmt}",
+                        "last_frame_url": "",
+                        "text": "",
+                        "transcript": "",
+                        "prompt": "",
+                        "output": {},
+                        "config": {},
+                        "orm_node": None,
+                        "auth_orm_node": None,
+                    }
+                    _register_virtual_spec(v_aud_cat, ref=ref)
+                continue
+
             tspec = _sim_resolve_spec(str(raw_op.get("target") or ""))
             if tspec is None or tspec["is_group"] or tspec["node_type"] != "audio":
                 staged_media[idx] = {"ok": False, "error": "未找到目标音频节点"}
                 continue
             if not tspec["url"] and not tspec.get("from_stage_b_ref"):
                 staged_media[idx] = {"ok": False, "error": "目标音频节点尚未生成音频文件"}
-                continue
-            mode = str(raw_op.get("mode") or "process").strip().lower()
-            if mode not in ("process", "extract_subtitles"):
-                staged_media[idx] = {"ok": False, "error": f"不支持的 audio_clip 模式: {mode}"}
                 continue
             save_as_new = True if mode == "extract_subtitles" else bool(raw_op.get("save_as_new", False))
             if mode == "process" and not save_as_new and tspec["orm_node"] is not None:
@@ -2503,9 +2666,106 @@ async def _stage_a_and_b_prepare_media(
                         cached_asr_models = None
                 user_models_asr = cached_asr_models
 
-            out_fmt_raw = str(raw_op.get("output_format") or "wav").strip().lower()
-            out_fmt: Literal["mp3", "wav"] = "mp3" if out_fmt_raw == "mp3" else "wav"
-            ref = str(raw_op.get("ref") or "").strip() or None
+            ac_start_sec = max(0.0, _safe_float(raw_op.get("start_sec"), 0.0))
+            ac_end_sec = (
+                _safe_float(raw_op.get("end_sec"), -1.0)
+                if raw_op.get("end_sec") is not None
+                else None
+            )
+            ac_fade_in = max(0.0, min(15.0, _safe_float(raw_op.get("fade_in_sec"), 0.0)))
+            ac_fade_out = max(0.0, min(15.0, _safe_float(raw_op.get("fade_out_sec"), 0.0)))
+            ac_vol_gain = max(
+                -20.0, min(20.0, _safe_float(raw_op.get("volume_gain_db"), 0.0))
+            )
+            ac_norm_loud = bool(raw_op.get("normalize_loudness", False))
+            ac_pitch_semi = 0.0
+            ac_speed = 1.0
+            ac_applied_ops: list[str] = []
+
+            if mode == "process":
+                raw_pitch: Any = None
+                for p_key in ("pitch_semitones", "pitch", "pitch_shift"):
+                    if raw_op.get(p_key) is not None:
+                        raw_pitch = raw_op.get(p_key)
+                        break
+                if raw_pitch is not None:
+                    try:
+                        ac_pitch_semi = float(raw_pitch)
+                        if not math.isfinite(ac_pitch_semi):
+                            raise ValueError("non-finite")
+                    except (TypeError, ValueError):
+                        staged_media[idx] = {
+                            "ok": False,
+                            "error": f"pitch_semitones 必须为有效数字（范围 -12 ~ +12 半音），收到: {raw_pitch!r}",
+                        }
+                        continue
+                    if ac_pitch_semi < -12.0 or ac_pitch_semi > 12.0:
+                        staged_media[idx] = {
+                            "ok": False,
+                            "error": (
+                                f"pitch_semitones={ac_pitch_semi:g} 超出有效范围（-12 ~ +12 半音）；"
+                                "超过 ±12 半音会严重失真，请控制在 -12 ~ +12 之间（人声压低推荐 -2 ~ -6 半音）。"
+                            ),
+                        }
+                        continue
+
+                raw_speed: Any = None
+                for s_key in ("speed", "tempo", "speed_ratio"):
+                    if raw_op.get(s_key) is not None:
+                        raw_speed = raw_op.get(s_key)
+                        break
+                if raw_speed is not None:
+                    try:
+                        ac_speed = float(raw_speed)
+                        if not math.isfinite(ac_speed):
+                            raise ValueError("non-finite")
+                    except (TypeError, ValueError):
+                        staged_media[idx] = {
+                            "ok": False,
+                            "error": f"speed 必须为有效数字（范围 0.5 ~ 2.0），收到: {raw_speed!r}",
+                        }
+                        continue
+                    if ac_speed < 0.5 or ac_speed > 2.0:
+                        staged_media[idx] = {
+                            "ok": False,
+                            "error": f"speed={ac_speed:g} 超出有效范围（0.5 ~ 2.0，1.0 为原速）。",
+                        }
+                        continue
+
+                if ac_start_sec > 0.0 or (ac_end_sec is not None and ac_end_sec > 0.0):
+                    if ac_end_sec is not None and ac_end_sec > 0.0:
+                        ac_applied_ops.append(f"裁剪 {ac_start_sec:g}s~{ac_end_sec:g}s")
+                    else:
+                        ac_applied_ops.append(f"从 {ac_start_sec:g}s 起裁剪")
+                if abs(ac_pitch_semi) >= 0.05:
+                    ac_applied_ops.append(
+                        f"降调 {ac_pitch_semi:+.1f} 半音"
+                        if ac_pitch_semi < 0
+                        else f"升调 +{ac_pitch_semi:.1f} 半音"
+                    )
+                if abs(ac_speed - 1.0) >= 0.01:
+                    ac_applied_ops.append(f"变速 {ac_speed:.2f}x")
+                if abs(ac_vol_gain) >= 0.05:
+                    ac_applied_ops.append(f"音量 {ac_vol_gain:+.1f}dB")
+                if ac_norm_loud:
+                    ac_applied_ops.append("响度均衡")
+                if ac_fade_in > 0.02:
+                    ac_applied_ops.append(f"淡入 {ac_fade_in:g}s")
+                if ac_fade_out > 0.02:
+                    ac_applied_ops.append(f"淡出 {ac_fade_out:g}s")
+                if raw_op.get("output_format") is not None and not ac_applied_ops:
+                    ac_applied_ops.append(f"转码 {out_fmt.upper()}")
+                if not ac_applied_ops:
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": (
+                            "audio_clip(mode='process') 未指定任何有效音频处理参数（至少提供一项："
+                            "start_sec/end_sec、pitch_semitones(-12~+12)、speed(0.5~2.0)、"
+                            "volume_gain_db(-20~+20)、normalize_loudness、fade_in_sec/fade_out_sec 或 output_format）。"
+                        ),
+                    }
+                    continue
+
             inplace_ref_ac = f"__inplace_{idx}" if (mode == "process" and not save_as_new) else None
             job_tspec_ac = _clone_vspec(tspec)
             stage_a_jobs[idx] = {
@@ -2514,16 +2774,15 @@ async def _stage_a_and_b_prepare_media(
                 "save_as_new": save_as_new,
                 "inplace_ref": inplace_ref_ac,
                 "target_spec": job_tspec_ac,
-                "start_sec": max(0.0, _safe_float(raw_op.get("start_sec"), 0.0)),
-                "end_sec": _safe_float(raw_op.get("end_sec"), -1.0)
-                if raw_op.get("end_sec") is not None
-                else None,
-                "fade_in_sec": max(0.0, min(15.0, _safe_float(raw_op.get("fade_in_sec"), 0.0))),
-                "fade_out_sec": max(0.0, min(15.0, _safe_float(raw_op.get("fade_out_sec"), 0.0))),
-                "volume_gain_db": max(
-                    -20.0, min(20.0, _safe_float(raw_op.get("volume_gain_db"), 0.0))
-                ),
-                "normalize_loudness": bool(raw_op.get("normalize_loudness", False)),
+                "start_sec": ac_start_sec,
+                "end_sec": ac_end_sec,
+                "fade_in_sec": ac_fade_in,
+                "fade_out_sec": ac_fade_out,
+                "volume_gain_db": ac_vol_gain,
+                "normalize_loudness": ac_norm_loud,
+                "pitch_semitones": ac_pitch_semi,
+                "speed": ac_speed,
+                "applied_ops": ac_applied_ops,
                 "output_format": out_fmt,
                 "dialogue_hint": str(raw_op.get("dialogue_hint") or "").strip(),
                 "eff_uid": eff_uid_asr,
@@ -3787,6 +4046,77 @@ async def _stage_a_and_b_prepare_media(
                             }
 
                     elif op_type == "audio_clip":
+                        if job["mode"] == "concat":
+                            out_fmt = job["output_format"]
+                            hydrated_specs = [
+                                _hydrate_from_staged_ref(cs)
+                                for cs in list(job.get("target_specs") or [])
+                            ]
+
+                            def _do_audio_concat(
+                                specs_in: list[dict[str, Any]] = hydrated_specs,
+                                tmp_dir: Path = tmp_dir,
+                                job: dict[str, Any] = job,
+                                out_fmt: str = out_fmt,
+                            ) -> tuple[bytes, float]:
+                                ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                                in_paths: list[Path] = []
+                                for ci, cs in enumerate(specs_in):
+                                    c_path = load_studio_media_to_path_sync(
+                                        cs["url"],
+                                        tmp_dir,
+                                        filename_prefix=f"src_cat_{ci}",
+                                        default_ext=".wav",
+                                        storage=deps.storage,
+                                        object_key=cs.get("object_key"),
+                                        authorized_internal=_is_stage_b_internal_authorized(
+                                            cs["url"], cs.get("object_key")
+                                        ),
+                                        event_loop=stage_b_loop,
+                                    )
+                                    in_paths.append(c_path)
+                                return _run_audio_concat_sync(
+                                    ffmpeg_exe=ffmpeg_exe,
+                                    in_paths=in_paths,
+                                    gap_sec=float(job.get("gap_sec", 0.3)),
+                                    volume_gain_db=float(job.get("volume_gain_db", 0.0)),
+                                    normalize_loudness=bool(job.get("normalize_loudness", False)),
+                                    output_format=out_fmt,
+                                    work_dir=tmp_dir,
+                                )
+
+                            aud_bytes, aud_dur = await asyncio.wait_for(
+                                asyncio.to_thread(_do_audio_concat),
+                                timeout=STAGE_B_OP_TIMEOUT_SEC,
+                            )
+                            a_mime = "audio/mpeg" if out_fmt == "mp3" else "audio/wav"
+                            a_key = deps.storage.build_object_key(
+                                category=f"canvas/{deps.canvas_id}/audio_clips",
+                                filename=f"audio_concat.{out_fmt}",
+                                content_type=a_mime,
+                            )
+                            stored_a = await deps.storage.put_bytes(
+                                aud_bytes, object_key=a_key, content_type=a_mime
+                            )
+                            op_uploaded_keys.append(stored_a.object_key)
+                            all_uploaded_keys.append(stored_a.object_key)
+                            staged_media[idx] = {
+                                "ok": True,
+                                "mode": "concat",
+                                "save_as_new": True,
+                                "stored": stored_a,
+                                "mime_type": a_mime,
+                                "duration": round(aud_dur, 2),
+                                "target_tokens": list(job.get("target_tokens") or []),
+                                "uploaded_keys": op_uploaded_keys,
+                            }
+                            if job["ref"]:
+                                staged_ref_outputs[job["ref"]] = {
+                                    "url": stored_a.public_url,
+                                    "object_key": stored_a.object_key,
+                                }
+                            continue
+
                         tspec = _hydrate_from_staged_ref(job["target_spec"])
                         if job["mode"] == "process":
                             out_fmt = job["output_format"]
@@ -3828,6 +4158,8 @@ async def _stage_a_and_b_prepare_media(
                                     fade_out_sec=job["fade_out_sec"],
                                     volume_gain_db=job["volume_gain_db"],
                                     normalize_loudness=job["normalize_loudness"],
+                                    pitch_semitones=float(job.get("pitch_semitones") or 0.0),
+                                    speed=float(job.get("speed") or 1.0),
                                     output_format=out_fmt,
                                     work_dir=tmp_dir,
                                 )
@@ -3854,6 +4186,7 @@ async def _stage_a_and_b_prepare_media(
                                 "stored": stored_a,
                                 "mime_type": a_mime,
                                 "duration": round(aud_dur, 2),
+                                "applied_ops": list(job.get("applied_ops") or []),
                                 "uploaded_keys": op_uploaded_keys,
                             }
                             a_payload = {
@@ -9930,14 +10263,156 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} audio_clip {tag}: {err_msg}")
                     continue
 
+                ref_ac = str(raw_op.get("ref") or "").strip() or None
+                placement_ac = str(raw_op.get("placement") or "right_of").strip().lower()
+
+                if s_res["mode"] == "concat":
+                    src_nodes_cat: list[CanvasNode] = []
+                    for tok_cat in list(s_res.get("target_tokens") or []):
+                        cand_c = _resolve_node(str(tok_cat))
+                        if (
+                            cand_c is not None
+                            and not is_group_node(cand_c)
+                            and cand_c.node_type == "audio"
+                        ):
+                            src_nodes_cat.append(cand_c)
+                    if not src_nodes_cat:
+                        unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                        results_lines.append(f"#{idx + 1} audio_clip 失败: 待拼接音频节点不存在")
+                        continue
+                    anchor_cat = src_nodes_cat[0]
+                    stored_cat = s_res["stored"]
+                    cat_mime = str(s_res["mime_type"])
+                    cat_dur = float(s_res["duration"])
+                    aw_card, ah_card = get_node_dimensions(anchor_cat)
+                    px, py = _compute_semantic_position(
+                        placement=None if not raw_op.get("placement") else placement_ac,
+                        anchor_node=anchor_cat if raw_op.get("placement") else None,
+                        nodes=[n for n in all_nodes if n.id not in removed_node_ids],
+                        selected_ids=[],
+                        point_anchor=None,
+                        viewport_rect=deps.viewport_rect,
+                        node_w=aw_card,
+                        node_h=ah_card,
+                        modality="audio",
+                        upstream_nodes=src_nodes_cat,
+                    )
+                    new_aid = generate_id("nod")
+                    a_title = (
+                        str(raw_op.get("title") or "").strip()[:200]
+                        or f"{anchor_cat.title} 等{len(src_nodes_cat)}段合并参考音"
+                    )
+                    ast = Asset(
+                        id=generate_id("ast"),
+                        canvas_id=deps.canvas_id,
+                        media_type="audio",
+                        storage_provider=stored_cat.provider,
+                        object_key=stored_cat.object_key,
+                        public_url=stored_cat.public_url,
+                        thumbnail_url=None,
+                        mime_type=cat_mime,
+                        file_size=stored_cat.size,
+                        meta={
+                            "user_id": deps.requester_user_id or canvas.user_id,
+                            "source_node_id": new_aid,
+                            "title": a_title,
+                            "saved": False,
+                        },
+                    )
+                    db.add(ast)
+                    now_iso = datetime.now(UTC).isoformat()
+                    base_out = {
+                        "url": stored_cat.public_url,
+                        "object_key": stored_cat.object_key,
+                        "asset_id": ast.id,
+                        "mime_type": cat_mime,
+                        "size_bytes": stored_cat.size,
+                        "duration": cat_dur,
+                    }
+                    badge_aud = MODALITY_BADGES["audio"]
+                    aud_nd = CanvasNode(
+                        id=new_aid,
+                        canvas_id=deps.canvas_id,
+                        node_type="audio",
+                        title=a_title,
+                        status="done",
+                        execution_mode="agent",
+                        position_x=px,
+                        position_y=py,
+                        width=aw_card,
+                        height=ah_card,
+                        config={
+                            "prompt": a_title,
+                            "params": {},
+                            "model": None,
+                            "locked": False,
+                            "agent_name": badge_aud["name"],
+                            "agent_color": badge_aud["color"],
+                            "agent_role": badge_aud["role_label"],
+                        },
+                        output={
+                            **base_out,
+                            "active_version": 1,
+                            "versions": [
+                                {
+                                    "version": 1,
+                                    "prompt": a_title,
+                                    "created_at": now_iso,
+                                    **base_out,
+                                }
+                            ],
+                            "error": None,
+                        },
+                        summary=f"{a_title} ({cat_dur}s)"[:110],
+                        version=1,
+                    )
+                    db.add(aud_nd)
+                    all_nodes.append(aud_nd)
+                    by_id[aud_nd.id] = aud_nd
+                    _record_op_node(idx, aud_nd.id)
+                    al_new_a = deps.aliases.register_node(aud_nd, ref=ref_ac)
+                    if ref_ac:
+                        deps.aliases.bind_ref(ref_ac, aud_nd.id)
+                    upserted_nodes[aud_nd.id] = aud_nd
+                    _touch(aud_nd.id)
+                    seen_src_cat_ids: set[str] = set()
+                    for src_c in src_nodes_cat:
+                        if src_c.id not in seen_src_cat_ids:
+                            seen_src_cat_ids.add(src_c.id)
+                            _create_edge_internal(src_c.id, aud_nd.id)
+                    src_cat_grps = [
+                        _find_containing_group(u.id, all_nodes, removed_node_ids)
+                        for u in src_nodes_cat
+                    ]
+                    if (
+                        src_cat_grps
+                        and src_cat_grps[0] is not None
+                        and all(g is not None and g.id == src_cat_grps[0].id for g in src_cat_grps)
+                    ):
+                        _auto_enroll_derived_node(anchor_cat, aud_nd, placement_ac)
+                    new_changeset_entries.append(
+                        {
+                            "kind": "create_asset",
+                            "asset_id": ast.id,
+                            "linked_node_id": aud_nd.id,
+                            "created_storage_object": True,
+                        }
+                    )
+                    new_changeset_entries.append(
+                        {"kind": "create_node", "node_id": aud_nd.id, "title": aud_nd.title}
+                    )
+                    results_lines.append(
+                        f"#{idx + 1} 已拼接 {len(src_nodes_cat)} 段音频为新节点 "
+                        f"{al_new_a}「{a_title}」({cat_dur}s，可直接作为单一参考音连入配音节点)"
+                    )
+                    summary_tags.append("拼接音频")
+                    continue
+
                 target = _resolve_node(str(raw_op.get("target") or ""))
                 if target is None or is_group_node(target) or target.node_type != "audio":
                     unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
                     results_lines.append(f"#{idx + 1} audio_clip 失败: 目标音频节点不存在")
                     continue
-
-                ref_ac = str(raw_op.get("ref") or "").strip() or None
-                placement_ac = str(raw_op.get("placement") or "right_of").strip().lower()
 
                 if s_res["mode"] == "extract_subtitles":
                     srt_text = str(s_res["srt_text"])
@@ -10024,6 +10499,10 @@ async def execute_canvas_ops_batch(
                     a_mime = str(s_res["mime_type"])
                     a_dur = float(s_res["duration"])
                     save_new_ac = bool(s_res["save_as_new"])
+                    applied_ops_ac = [str(x) for x in (s_res.get("applied_ops") or []) if str(x)]
+                    applied_suffix_ac = (
+                        f"，已应用：{' / '.join(applied_ops_ac)}" if applied_ops_ac else ""
+                    )
 
                     if not save_new_ac:
                         err = await _check_node_writable(target, deps)
@@ -10122,7 +10601,8 @@ async def execute_canvas_ops_batch(
                         )
                         al_a = deps.aliases.alias_of(target.id)
                         results_lines.append(
-                            f"#{idx + 1} 已完成音频精修 {al_a}「{target.title}」(v{next_ver} · {a_dur}s)"
+                            f"#{idx + 1} 已完成音频精修 {al_a}「{target.title}」"
+                            f"(v{next_ver} · {a_dur}s{applied_suffix_ac})"
                         )
                     else:
                         aw_card, ah_card = get_node_dimensions(target)
@@ -10223,7 +10703,7 @@ async def execute_canvas_ops_batch(
                             {"kind": "create_node", "node_id": aud_nd.id, "title": aud_nd.title}
                         )
                         results_lines.append(
-                            f"#{idx + 1} 已派生音频剪辑节点 {al_new_a}「{a_title}」({a_dur}s)"
+                            f"#{idx + 1} 已派生音频剪辑节点 {al_new_a}「{a_title}」({a_dur}s{applied_suffix_ac})"
                         )
                     summary_tags.append("音频剪辑")
 

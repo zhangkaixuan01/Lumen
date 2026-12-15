@@ -23,7 +23,6 @@ import {
   Music,
   Pause,
   Play,
-  RefreshCw,
   Scissors,
   SlidersHorizontal,
   Upload,
@@ -41,6 +40,7 @@ import {
   NodeRefPickOverlay,
   useNodeRefPickState,
 } from '@/components/canvas/nodes/NodeRefPickOverlay';
+import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
   NodeBranchMenus,
   NodeFlowHandles,
@@ -1854,22 +1854,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
 
           {status === 'failed' && !isBusy && (
-            <div className="nodrag absolute inset-x-2.5 bottom-2.5 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/25 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm">
-              <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
-              {canMutateNode && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleRunGenerate();
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:underline cursor-pointer"
-                >
-                  <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
-                  <span>重试</span>
-                </button>
-              )}
-            </div>
+            <NodeErrorBanner
+              message={runtime?.message || data.output?.error || '生成失败'}
+              canRetry={canMutateNode}
+              onRetry={() => void handleRunGenerate()}
+              className="nodrag absolute inset-x-2.5 bottom-2.5 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/25 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm"
+              retryClassName="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:underline cursor-pointer"
+            />
           )}
         </div>
       </div>

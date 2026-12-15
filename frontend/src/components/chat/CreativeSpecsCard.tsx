@@ -152,6 +152,7 @@ export function CreativeSpecsCard({
   );
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const [submittedRows, setSubmittedRows] = useState<
     { header: string; value: string }[] | null
   >(null);
@@ -195,7 +196,7 @@ export function CreativeSpecsCard({
     setSelectedByQ((prev) => {
       const cur = prev[q.id] ?? [];
       if (!isMulti) {
-        return { ...prev, [q.id]: [label] };
+        return { ...prev, [q.id]: cur.includes(label) ? [] : [label] };
       }
       const next = cur.includes(label)
         ? cur.filter((x) => x !== label)
@@ -321,6 +322,24 @@ export function CreativeSpecsCard({
     );
   }
 
+  if (!isLocked && dismissed) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-[10px] border border-line bg-panel/75 px-3 py-2 text-[12px] text-fg-muted">
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
+          <span className="truncate">已暂不选择（可直接发消息继续）</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => setDismissed(false)}
+          className="shrink-0 rounded-[6px] px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
+        >
+          重新展开
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
       {/* Header */}
@@ -330,14 +349,16 @@ export function CreativeSpecsCard({
             <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
           </span>
           <span className="truncate">{action.label || '确认创作规格'}</span>
-          <span className="shrink-0 text-[11px] font-normal text-fg-faint tabular-nums">
-            {questions.length} 项
-          </span>
+          {questions.length > 1 && (
+            <span className="shrink-0 text-[11px] font-normal text-fg-faint tabular-nums">
+              {questions.length} 项
+            </span>
+          )}
         </div>
 
         {readOnly ? (
           <Badge tone="warn">只读</Badge>
-        ) : (
+        ) : questions.length >= 2 ? (
           <button
             type="button"
             disabled={isRunBusy || submitting}
@@ -351,7 +372,7 @@ export function CreativeSpecsCard({
             )}
             <span>按推荐规格直接开始</span>
           </button>
-        )}
+        ) : null}
       </div>
 
       {/* Questions */}
@@ -434,11 +455,26 @@ export function CreativeSpecsCard({
               handleConfirm();
             }
           }}
-          placeholder={readOnly ? '只读浏览模式下不可填写规格' : '补充说明（可选）...'}
+          placeholder={
+            readOnly ? '只读浏览模式下不可填写规格' : '补充说明，或直接忽略在下方自由回复（可选）...'
+          }
           className="h-8 w-full rounded-[8px] border border-line bg-control px-3 text-[12px] text-fg placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
 
-        <div className="flex items-center justify-end">
+        <div className="flex items-center justify-between gap-2">
+          {!readOnly ? (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setDismissed(true)}
+              className="inline-flex h-8 items-center rounded-full border border-line bg-control px-3 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+            >
+              暂不选
+            </button>
+          ) : (
+            <span />
+          )}
+
           <button
             type="button"
             disabled={readOnly || isRunBusy || submitting || !hasAnySelection}
@@ -451,7 +487,13 @@ export function CreativeSpecsCard({
             ) : (
               <Check className="h-3.5 w-3.5" strokeWidth={2} />
             )}
-            <span>{readOnly ? '等待编辑者确认规格…' : '确认规格并继续'}</span>
+            <span>
+              {readOnly
+                ? '等待编辑者确认规格…'
+                : questions.length > 1
+                  ? '确认规格并继续'
+                  : '确认并继续'}
+            </span>
           </button>
         </div>
       </div>

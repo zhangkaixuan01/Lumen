@@ -158,7 +158,11 @@ SKILL_CARDS: dict[str, str] = {
         "  4. **克制声景与规格头**：移除机械 `【录音约束】`，不硬凑 3–5 音效，无人声不盲目压低配乐；"
         "完整成片声景（非干声/非分轨）可选开头加 `音频规格：采样率约为40.00 kHz，双声道。整体为……风格。`；"
         "中文语速容量约 **3–5 字/秒**（硬超载先提示不偷删字）。\n"
-        "  5. **多模态参考**：`@音频N` 与 `voice_id`(`speaker://`/`file://`) 共计 **≤6**；"
+        "  5. **多模态参考**：`@音频N` 与 `voice_id`(`speaker://`/`file://`) 共计 **≤6**，"
+        "但须与**独立说话人/独立声轨 1 对 1 绑定**（**严禁把同一个人的多段独立录音同时作为多条 `reference` "
+        "连入单次配音**，会触发 `ReferenceAudioBindingMismatch` 400 报错；同一人有多段音色样本想综合参考时，"
+        '先用零成本 `audio_clip(mode:"concat", targets:[...], gap_sec:0.3, ref:"ref_merged")` 拼成 **1 段** '
+        "WAV 再单线连入）；"
         "图片(`reference`)/视频(`video_ref`, ≤1080p) 隐式绑定无需写 `@图片1/@视频1`；"
         "`include_video:true` 时禁传 `speech_rate`。\n"
         "  6. **跨模态 `Seedance → Seed Audio` 3 行转写律**：\n"
@@ -174,8 +178,12 @@ SKILL_CARDS: dict[str, str] = {
         '- **视频翻配 (`purpose:"dubbing"`)**：连 1 源视频、禁传文本 prompt；源语 `zh`/`en` → 30 目标语；'
         "`dubbing_config` 含 `target_language`/`dialogue_enhancement`/`glossaries`(≤20)/"
         "`custom_subtitle`(与 `glossaries` 互斥)；`subtitles:true` 派双语 SRT。\n"
-        "- 通用参数与工坊：`format`(`wav|mp3|pcm|ogg_opus`)、`speed_ratio`/`volume_ratio`/`pitch`、"
-        '`subtitles:true`；`audio_clip(mode:"process"|"extract_subtitles")`；'
+        "- 通用参数与工坊：Seed Audio 生成参数 `format`(`wav|mp3|pcm|ogg_opus`)、"
+        "`speed_ratio`/`volume_ratio`/`pitch`(-12~12)、`subtitles:true`；"
+        '零成本后期 `audio_clip` 支持 `mode:"process"`'
+        "(`start_sec`/`end_sec`/`pitch_semitones`(-12~12 保留共振峰变调)/`speed`(0.5~2.0)/"
+        "`volume_gain_db`/`normalize_loudness`/`fade_in_sec`/`fade_out_sec`/`save_as_new`)、"
+        '`mode:"concat"`(`targets:[...], gap_sec:0.3`) 与 `mode:"extract_subtitles"`；'
         '合成前 `inspect(detail="timeline")` 核查音画对齐。'
     ),
     "storyboard": (

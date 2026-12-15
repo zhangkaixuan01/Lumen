@@ -16,7 +16,6 @@ import {
   Clapperboard,
   Copy,
   Gauge,
-  RefreshCw,
   Sparkles,
   Timer,
   TimerOff,
@@ -32,6 +31,7 @@ import {
   NodeRefPickOverlay,
   useNodeRefPickState,
 } from '@/components/canvas/nodes/NodeRefPickOverlay';
+import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import { RichMarkdownView } from '@/components/canvas/nodes/RichMarkdown';
 import {
   NodeBranchMenus,
@@ -1185,22 +1185,13 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           )}
 
           {status === 'failed' && !isBusy && (
-            <div className="nodrag mt-2 flex items-center justify-between gap-2 border-t border-danger/25 pt-1.5 pr-4 text-[11px] text-danger">
-              <span className="truncate">{runtime?.message || data.output?.error || '生成失败'}</span>
-              {canMutateNode && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleRunGenerate();
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 font-medium hover:underline cursor-pointer"
-                >
-                  <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
-                  <span>重试</span>
-                </button>
-              )}
-            </div>
+            <NodeErrorBanner
+              message={runtime?.message || data.output?.error || '生成失败'}
+              canRetry={canMutateNode}
+              onRetry={() => void handleRunGenerate()}
+              className="nodrag mt-2 flex items-center justify-between gap-2 border-t border-danger/25 pt-1.5 pr-4 text-[11px] text-danger"
+              retryClassName="inline-flex shrink-0 items-center gap-1 font-medium hover:underline cursor-pointer"
+            />
           )}
 
           {/* Inside Bottom-Right Right-Angle Resize Grip */}

@@ -376,7 +376,7 @@ def _translate_volcengine_error_inner(
             "普通全能参考请切换回 reference 或 auto。"
         )
 
-    # 6. Seed Audio 1.5 dialogue intent without explicit spoken lines
+    # 6. Seed Audio 1.5 dialogue intent without explicit spoken lines & reference audio binding mismatch
     if (
         "speechcontentnotspecifiedbyprompt" in low
         or "speech content to be synthesized is not fully specified" in low
@@ -385,6 +385,16 @@ def _translate_volcengine_error_inner(
             "Seed Audio 1.5 模型识别到人声/对白意图但未在提示词中写明具体台词"
             "（SpeechContentNotSpecifiedByPrompt）："
             "如需配音请补全具体台词，如需纯音乐/纯音效请明确写「全程无人声」并描述乐器或环境声。"
+        )
+    if (
+        "referenceaudiobindingmismatch" in low
+        or "does not refer to all of the uploaded reference audio" in low
+    ):
+        return RuntimeError(
+            "Seed Audio 1.5 参考音频绑定不匹配（InvalidParameter.ReferenceAudioBindingMismatch）："
+            "每段传入的参考音频都必须在提示词中与独立角色或声轨一一对应（不能把多段独立录音同时绑给同一个说话人）。"
+            "若需将同一个人的多段录音综合作为单一音色参考，请先调用 `audio_clip(mode=\"concat\", targets=[...])` "
+            "零成本拼成 1 段合并参考音频后再单线接入；或拆为多节点分别生成对照。"
         )
 
     # 7. Unsupported parameters (e.g. service_tier=flex, legacy camera_fixed/seed, 2.5-only params on 2.0)

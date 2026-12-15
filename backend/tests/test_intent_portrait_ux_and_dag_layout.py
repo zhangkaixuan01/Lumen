@@ -37,6 +37,7 @@ from app.models.thread import Message, Thread
 from app.models.user import User
 from app.orchestration.approvals import reject_run_pending_generations
 from app.providers.registry import ModelRegistry
+from app.providers.volcengine.client import translate_volcengine_error
 from app.services.runtime_snapshot import build_canvas_runtime_snapshot
 from app.storage.local import LocalStorageProvider
 
@@ -53,6 +54,9 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
 
     assert "写实人像分场景锁脸合规" in SKILL_INDEX_LINES
     assert "场景 A · 从零原创虚拟角色拟入 Seedance" in SKILL_CARDS["image_edit"]
+    assert "ReferenceAudioBindingMismatch" in SKILL_CARDS["audio_voice"]
+    assert 'audio_clip(mode:"concat"' in SKILL_CARDS["audio_voice"]
+    assert "勿弹重表单 `ask_specs` 逼用户必选" in CANVAS_AGENT_SYSTEM_PROMPT
     assert "场景 B · 用户已上传/选中外部人物或萌娃图要求保样貌" in SKILL_CARDS["image_edit"]
     assert "用户锁定外部写实人像做视频时" in SKILL_CARDS["video_motion"]
 
@@ -1171,5 +1175,361 @@ async def test_group_boundary_portrait_pair_strip_and_cross_modality_model_sourc
             )
             assert "生成前确认" in mixed_auto_ok
             assert deps.suspend_reason == "waiting_approval"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_audio_clip_concat_and_seed_audio_binding_mismatch_translation(
+    tmp_path: Path,
+) -> None:
+    import io
+    import wave
+
+    translated = translate_volcengine_error(
+        RuntimeError(
+            'HTTP 400 InvalidParameter.ReferenceAudioBindingMismatch: '
+            'The prompt does not refer to all of the uploaded reference audio.'
+        ),
+        model_id="doubao-seed-audio-1-5-261128",
+    )
+    assert translated is not None
+    assert "ReferenceAudioBindingMismatch" in str(translated)
+    assert 'audio_clip(mode="concat"' in str(translated)
+
+    def _make_wav_bytes(dur_sec: float = 0.4, sample_rate: int = 16000) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(b"\x00\x00" * int(sample_rate * dur_sec))
+        return buf.getvalue()
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'audio_concat.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
+        s1 = await storage.put_bytes(
+            _make_wav_bytes(0.4, 16000),
+            object_key="canvas/cvs_ac/rec1.wav",
+            content_type="audio/wav",
+        )
+        s2 = await storage.put_bytes(
+            _make_wav_bytes(0.5, 44100),
+            object_key="canvas/cvs_ac/rec2.wav",
+            content_type="audio/wav",
+        )
+        s3 = await storage.put_bytes(
+            _make_wav_bytes(0.4, 24000),
+            object_key="canvas/cvs_ac/rec3.wav",
+            content_type="audio/wav",
+        )
+
+        async with maker() as db:
+            user = User(
+                id="usr_ac",
+                username="ac_user",
+                nickname="AC",
+                email="ac@example.com",
+                password_hash=hash_password("Pass1234!"),
+            )
+            canvas = Canvas(id="cvs_ac", user_id=user.id, title="音频拼接画布", settings={})
+            a1 = CanvasNode(
+                id="nod_rec1",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="新录音1",
+                status="done",
+                execution_mode="manual",
+                position_x=100.0,
+                position_y=120.0,
+                output={"url": s1.public_url, "object_key": s1.object_key, "mime_type": "audio/wav"},
+            )
+            a2 = CanvasNode(
+                id="nod_rec2",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="新录音2",
+                status="done",
+                execution_mode="manual",
+                position_x=100.0,
+                position_y=300.0,
+                output={"url": s2.public_url, "object_key": s2.object_key, "mime_type": "audio/wav"},
+            )
+            a3 = CanvasNode(
+                id="nod_rec3",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="新录音3",
+                status="done",
+                execution_mode="manual",
+                position_x=100.0,
+                position_y=480.0,
+                output={"url": s3.public_url, "object_key": s3.object_key, "mime_type": "audio/wav"},
+            )
+            db.add_all([user, canvas, a1, a2, a3])
+            await db.commit()
+
+            deps = AgentDeps(
+                canvas_id=canvas.id,
+                db=db,
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")),
+                storage=storage,
+                requester_user_id=user.id,
+            )
+            for nd in (a1, a2, a3):
+                deps.aliases.register_node(nd)
+
+            out = await canvas_ops(
+                _fake_ctx(deps, "tc_concat_1"),
+                [
+                    {
+                        "op": "audio_clip",
+                        "mode": "concat",
+                        "targets": [
+                            deps.aliases.alias_of(a1.id),
+                            deps.aliases.alias_of(a2.id),
+                            deps.aliases.alias_of(a3.id),
+                        ],
+                        "gap_sec": 0.25,
+                        "title": "咕咕嘎嘎 · 三段合并参考音",
+                        "ref": "merged_ref",
+                    },
+                    {
+                        "op": "create_node",
+                        "ref": "dub_node",
+                        "node_type": "audio",
+                        "title": "咕咕嘎嘎 · 配音",
+                        "prompt": "咕咕嘎嘎（@音频1）气鼓鼓地说：“可恶”",
+                    },
+                    {
+                        "op": "connect",
+                        "source": "merged_ref",
+                        "target": "dub_node",
+                        "slot": "reference",
+                    },
+                ],
+            )
+            assert "已拼接 3 段音频" in out
+            merged_id = deps.aliases.resolve("merged_ref")
+            dub_id = deps.aliases.resolve("dub_node")
+            assert merged_id and dub_id
+            merged_nd = await db.get(CanvasNode, merged_id)
+            assert merged_nd is not None
+            assert merged_nd.status == "done"
+            assert float((merged_nd.output or {}).get("duration") or 0.0) >= 1.6
+            # Verify single reference edge merged_ref -> dub_node
+            dub_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(CanvasEdge.target_node_id == dub_id)
+                    )
+                ).all()
+            )
+            assert [e.source_node_id for e in dub_edges] == [merged_id]
+    finally:
+        await engine.dispose()
+
+
+def _make_sine_wav(freq_hz: float = 440.0, dur_sec: float = 1.2, sample_rate: int = 44100) -> bytes:
+    import io
+    import math
+    import struct
+    import wave
+
+    n_frames = int(sample_rate * dur_sec)
+    samples = bytearray()
+    for i in range(n_frames):
+        val = int(16000 * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+        samples.extend(struct.pack("<h", val))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(samples))
+    return buf.getvalue()
+
+
+def _estimate_zero_crossing_hz(wav_bytes: bytes) -> float:
+    import io
+    import struct
+    import wave
+
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        rate = wf.getframerate()
+        nch = wf.getnchannels()
+        raw = wf.readframes(wf.getnframes())
+    n_samples = len(raw) // (2 * nch)
+    # Trim edges slightly to avoid filter fade/window transients
+    start = n_samples // 6
+    end = n_samples - n_samples // 6
+    mono = [
+        struct.unpack_from("<h", raw, i * 2 * nch)[0]
+        for i in range(start, max(start + 2, end))
+    ]
+    crossings = sum(
+        1 for a, b in zip(mono, mono[1:], strict=False) if (a <= 0 < b) or (a >= 0 > b)
+    )
+    dur = len(mono) / float(rate)
+    return (crossings / 2.0) / max(dur, 1e-6)
+
+
+@pytest.mark.asyncio
+async def test_audio_clip_process_pitch_shift_speed_and_strict_param_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real FFmpeg pitch-shift/speed DSP, fallback chain, and strict unknown/range validation."""
+    from app.services import audio_clip as audio_clip_svc
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        media_root = tmp_path / "media"
+        storage = LocalStorageProvider(Settings(storage_local_root=str(media_root)))
+        src_wav = _make_sine_wav(freq_hz=440.0, dur_sec=1.2)
+        stored_src = await storage.put_bytes(
+            src_wav,
+            object_key="canvas/cvs_pitch/src_440hz.wav",
+            content_type="audio/wav",
+        )
+
+        async with session_factory() as db:
+            user = User(
+                id="usr_pitch",
+                username="pitch_user",
+                nickname="Pitch",
+                email="pitch@example.com",
+                password_hash=hash_password("Pass1234!"),
+            )
+            canvas = Canvas(id="cvs_pitch", user_id=user.id, title="变调测试画布", settings={})
+            src_node = CanvasNode(
+                id="nod_src_aud",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="原始配音",
+                status="done",
+                execution_mode="manual",
+                position_x=100.0,
+                position_y=120.0,
+                output={
+                    "url": stored_src.public_url,
+                    "object_key": stored_src.object_key,
+                    "mime_type": "audio/wav",
+                    "duration": 1.2,
+                },
+            )
+            db.add_all([user, canvas, src_node])
+            await db.commit()
+
+            deps = AgentDeps(
+                canvas_id=canvas.id,
+                db=db,
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")),
+                storage=storage,
+                requester_user_id=user.id,
+            )
+            src_alias = deps.aliases.register_node(src_node)
+
+            # 1) Real pitch-shift (-4 semitones: 440Hz -> ~349Hz, duration stays ~1.2s)
+            out_pitch = await canvas_ops(
+                _fake_ctx(deps, "tc_pitch_1"),
+                [
+                    {
+                        "op": "audio_clip",
+                        "mode": "process",
+                        "target": src_alias,
+                        "pitch": -4,
+                        "save_as_new": True,
+                        "title": "压低4半音",
+                        "ref": "pitched_ref",
+                    }
+                ],
+            )
+            assert "已派生音频剪辑节点" in out_pitch
+            assert "降调 -4.0 半音" in out_pitch
+            pitched_id = deps.aliases.resolve("pitched_ref")
+            assert pitched_id
+            pitched_nd = await db.get(CanvasNode, pitched_id)
+            assert pitched_nd is not None
+            pitched_dur = float((pitched_nd.output or {}).get("duration") or 0.0)
+            assert 1.0 <= pitched_dur <= 1.4
+            pitched_path = media_root / str((pitched_nd.output or {})["object_key"])
+            pitched_bytes = pitched_path.read_bytes()
+            assert pitched_bytes != src_wav
+            pitched_hz = _estimate_zero_crossing_hz(pitched_bytes)
+            assert 310.0 <= pitched_hz <= 385.0, f"expected ~349Hz after -4 semitones, got {pitched_hz:.1f}Hz"
+
+            # 2) Real tempo change (speed=1.5: duration ~0.8s, pitch stays ~440Hz)
+            out_speed = await canvas_ops(
+                _fake_ctx(deps, "tc_speed_1"),
+                [
+                    {
+                        "op": "audio_clip",
+                        "mode": "process",
+                        "target": src_alias,
+                        "speed": 1.5,
+                        "save_as_new": True,
+                        "title": "1.5倍速",
+                        "ref": "sped_ref",
+                    }
+                ],
+            )
+            assert "变速 1.50x" in out_speed
+            sped_id = deps.aliases.resolve("sped_ref")
+            assert sped_id
+            sped_nd = await db.get(CanvasNode, sped_id)
+            assert sped_nd is not None
+            sped_dur = float((sped_nd.output or {}).get("duration") or 0.0)
+            assert 0.65 <= sped_dur <= 0.95
+
+            # 3) Strict rejection: out-of-range pitch, out-of-range speed, unknown param, pitch_rate, and no-op
+            out_bad = await canvas_ops(
+                _fake_ctx(deps, "tc_bad_params"),
+                [
+                    {"op": "audio_clip", "mode": "process", "target": src_alias, "pitch": -24},
+                    {"op": "audio_clip", "mode": "process", "target": src_alias, "speed": 3.5},
+                    {"op": "audio_clip", "mode": "process", "target": src_alias, "eq": "warm"},
+                    {"op": "audio_clip", "mode": "process", "target": src_alias, "pitch_rate": 0.8},
+                    {"op": "audio_clip", "mode": "process", "target": src_alias},
+                ],
+            )
+            assert "超出有效范围（-12 ~ +12 半音）" in out_bad
+            assert "超出有效范围（0.5 ~ 2.0" in out_bad
+            assert "不支持参数: eq" in out_bad
+            assert "不支持参数: pitch_rate" in out_bad
+            assert "未指定任何有效音频处理参数" in out_bad
+
+            # 4) Fallback asetrate+atempo chain (when rubberband is unavailable on Linux static builds)
+            monkeypatch.setattr(audio_clip_svc, "_ffmpeg_has_rubberband", lambda _exe: False)
+            out_fb = await canvas_ops(
+                _fake_ctx(deps, "tc_pitch_fb"),
+                [
+                    {
+                        "op": "audio_clip",
+                        "mode": "process",
+                        "target": src_alias,
+                        "pitch_semitones": -5,
+                        "save_as_new": True,
+                        "title": "降调回退链路",
+                        "ref": "pitched_fb",
+                    }
+                ],
+            )
+            assert "降调 -5.0 半音" in out_fb
+            fb_id = deps.aliases.resolve("pitched_fb")
+            assert fb_id
+            fb_nd = await db.get(CanvasNode, fb_id)
+            assert fb_nd is not None
+            fb_bytes = (media_root / str((fb_nd.output or {})["object_key"])).read_bytes()
+            fb_hz = _estimate_zero_crossing_hz(fb_bytes)
+            assert 290.0 <= fb_hz <= 365.0, f"expected ~330Hz after -5 semitones fallback, got {fb_hz:.1f}Hz"
     finally:
         await engine.dispose()
