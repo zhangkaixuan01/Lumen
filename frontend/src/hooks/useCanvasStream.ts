@@ -1028,8 +1028,9 @@ export function useCanvasStream(canvasId: string) {
             const latestNodes = useCanvasStore.getState().nodes;
             const firstNode = latestNodes.find((n) => n.id === nodeIds[0]);
             if (firstNode) {
-              cursorX = firstNode.position.x + 16;
-              cursorY = firstNode.position.y - 14;
+              cursorX =
+                firstNode.position.x + Math.max(120, (firstNode.measured?.width ?? 260) - 24);
+              cursorY = firstNode.position.y - 34;
             }
           }
           if (cursorX !== null && cursorY !== null) {

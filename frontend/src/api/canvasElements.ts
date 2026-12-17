@@ -8,7 +8,11 @@ import type {
   NodeVersionItem,
   ThreadItem,
 } from '@/types/canvas';
-import type { RuntimeSnapshotResponse } from './agentRuns';
+import {
+  type RuntimeSnapshotResponse,
+  type TriggerCanvasReceptionRunOptions,
+  triggerReceptionRun,
+} from './agentRuns';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
 async function throwHttpStatusError(res: Response, fallback: string): Promise<never> {
@@ -638,3 +642,6 @@ export async function cancelNodeGenerationApi(
   if (!res.ok) throw new Error(await parseErrorMessage(res, '取消节点生成失败'));
   return res.json();
 }
+
+export type { TriggerCanvasReceptionRunOptions };
+export const triggerCanvasReceptionRun = triggerReceptionRun;

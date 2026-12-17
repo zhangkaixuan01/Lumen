@@ -7,6 +7,7 @@ import {
   isValidElement,
   memo,
   useContext,
+  useInsertionEffect,
   useMemo,
 } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -24,6 +25,47 @@ import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CharacterCardItem, EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
 
 const REMARK_PLUGINS = [remarkGfm];
+
+const STREAMING_CURSOR_STYLE_ID = 'lumen-inline-streaming-cursor-css';
+const STREAMING_CURSOR_CSS = `
+@keyframes lumen-stream-caret-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0.22; }
+}
+[data-lumen-stream-cursor="true"]:empty::after,
+[data-lumen-stream-cursor="true"] > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+[data-lumen-stream-cursor="true"] > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+[data-lumen-stream-cursor="true"] > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, blockquote, div)))::after,
+[data-lumen-stream-cursor="true"] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+[data-lumen-stream-cursor="true"] > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, blockquote, div)))::after,
+[data-lumen-stream-cursor="true"] > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+[data-lumen-stream-cursor="true"] > div:last-child pre:last-of-type > code::after,
+[data-lumen-stream-cursor="true"] > div:last-child table tbody > tr:last-child > :is(td, th):last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: middle;
+  border-radius: 1px;
+  background-color: var(--lm-accent, currentColor);
+  animation: lumen-stream-caret-blink 1s ease-in-out infinite;
+}
+`;
+
+let streamingCursorStyleInjected = false;
+function ensureStreamingCursorStyle(): void {
+  if (streamingCursorStyleInjected || typeof document === 'undefined') return;
+  if (document.getElementById(STREAMING_CURSOR_STYLE_ID)) {
+    streamingCursorStyleInjected = true;
+    return;
+  }
+  const styleEl = document.createElement('style');
+  styleEl.id = STREAMING_CURSOR_STYLE_ID;
+  styleEl.textContent = STREAMING_CURSOR_CSS;
+  document.head.appendChild(styleEl);
+  streamingCursorStyleInjected = true;
+}
 
 const MODALITY_PILL_ICONS: Record<NodeModality, typeof ImageIcon> = {
   text: FileText,
@@ -952,8 +994,15 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
     ],
   );
 
+  useInsertionEffect(() => {
+    if (streamingCursor) {
+      ensureStreamingCursorStyle();
+    }
+  }, [streamingCursor]);
+
   return (
     <div
+      data-lumen-stream-cursor={streamingCursor ? 'true' : undefined}
       className={`space-y-2 break-words text-fg ${
         compact ? 'text-[13px] leading-[1.64]' : 'text-[13px] leading-[1.68]'
       }`}
@@ -976,9 +1025,6 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
           </ReactMarkdown>
         )}
       </AssistantReplyMdContext.Provider>
-      {streamingCursor && (
-        <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse rounded-[1px] bg-accent align-middle" />
-      )}
     </div>
   );
 });

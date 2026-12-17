@@ -583,8 +583,10 @@ export interface ReceptionMessage {
   displayText?: string;
   isOptimistic?: boolean;
   streaming?: boolean;
+  fromLiveStream?: boolean;
   isError?: boolean;
   selectedNodeIds?: string[];
+  focusedNodeIds?: string[];
   characterIds?: string[];
   commentIds?: string[];
   pointAnchor?: { x: number; y: number } | null;

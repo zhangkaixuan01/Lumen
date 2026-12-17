@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -585,6 +585,35 @@ def _run_last_activity_utc(run: AgentRun) -> datetime | None:
     return max(candidates) if candidates else None
 
 
+def _sanitize_focused_node_ids(raw: Any) -> list[str]:
+    """Sanitize ambient canvas `focused_node_ids` (non-empty trimmed strings <= 64 chars, max 24)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = (item if isinstance(item, str) else str(item or "")).strip()[:64]
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+            if len(cleaned) >= 24:
+                break
+    return cleaned
+
+
+class TriggerRunRequest(ReceptionPromptRequest):
+    focused_node_ids: list[str] = Field(
+        default_factory=list,
+        max_length=24,
+        description="Optional ambient canvas selection node IDs (distinct from explicit Message attachment chips).",
+    )
+
+    @field_validator("focused_node_ids")
+    @classmethod
+    def validate_focused_node_ids(cls, v: list[str]) -> list[str]:
+        return _sanitize_focused_node_ids(v)
+
+
 @router.post(
     "/{canvas_id}/runs",
     response_model=ReceptionRunResponse,
@@ -597,7 +626,7 @@ def _run_last_activity_utc(run: AgentRun) -> datetime | None:
 )
 async def start_reception_run(
     canvas_id: str,
-    payload: ReceptionPromptRequest,
+    payload: TriggerRunRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ReceptionRunResponse:
@@ -638,6 +667,9 @@ async def start_reception_run(
             for sid in list(payload.selected_node_ids or [])
             if str(sid or "").strip()
         )
+    )
+    clean_focused_node_ids = _sanitize_focused_node_ids(
+        getattr(payload, "focused_node_ids", None)
     )
     if clean_comment_ids:
         comment_by_id = {
@@ -887,6 +919,8 @@ async def start_reception_run(
             if payload.media_tier:
                 rcfg["media_tier"] = payload.media_tier
             rcfg["selected_node_ids"] = effective_selected_node_ids
+            rcfg["focused_node_ids"] = clean_focused_node_ids
+            st.pop("focused_node_ids", None)
             rcfg["character_ids"] = clean_character_ids
             rcfg["comment_ids"] = clean_comment_ids
             rcfg["attachments"] = clean_attachments
@@ -1064,6 +1098,7 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(effective_selected_node_ids),
+                "focused_node_ids": list(clean_focused_node_ids),
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
@@ -1154,6 +1189,7 @@ async def start_reception_run(
                 "user_id": current_user.id,
                 "content": payload.message,
                 "selected_node_ids": list(effective_selected_node_ids),
+                "focused_node_ids": list(clean_focused_node_ids),
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
@@ -1252,6 +1288,7 @@ async def start_reception_run(
                 or "auto",
                 "budget_cny": user_prefs.get("agent_budget_cny"),
                 "selected_node_ids": effective_selected_node_ids,
+                "focused_node_ids": clean_focused_node_ids,
                 "character_ids": clean_character_ids,
                 "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,

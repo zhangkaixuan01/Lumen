@@ -2900,6 +2900,8 @@ async def build_canvas_blackboard_and_diff(
     learn_from_generations: bool = True,
     cost_summary_line: str = "",
     saved_refs: dict[str, str] | None = None,
+    focused_node_ids: Sequence[str] | None = None,
+    deps: Any = None,
 ) -> tuple[str, list[CanvasNode], AliasRegistry]:
     """Build Zone 4 Dynamic Tail: L0 map + L1 focus (with coordinates!) + change diff + sibling runs."""
     from app.agents.character_cards import (
@@ -2907,6 +2909,7 @@ async def build_canvas_blackboard_and_diff(
         render_character_cards_blackboard,
     )
     from app.orchestration.direct_runner import (
+        _is_derived_provenance_edge,
         compute_node_input_ref_mapping,
         format_node_input_ref_mapping,
         sort_incoming_edges_deterministically,
@@ -3177,6 +3180,34 @@ async def build_canvas_blackboard_and_diff(
     active_set = set(active_node_ids or set())
     lower_focus = (focus_text or "").lower()
 
+    raw_focused_ids = (
+        list(focused_node_ids)
+        if focused_node_ids is not None
+        else list(getattr(deps, "focused_node_ids", None) or [])
+    )
+    unselected_focused_nodes: list[CanvasNode] = []
+    seen_focused_ids: set[str] = set(sel_set)
+    for raw_fid in raw_focused_ids:
+        fid_s = str(raw_fid or "").strip()
+        if not fid_s or fid_s in seen_focused_ids:
+            continue
+        f_nd = by_id.get(fid_s)
+        if f_nd is None:
+            resolved_fid = aliases.resolve(fid_s)
+            if resolved_fid:
+                f_nd = by_id.get(resolved_fid)
+        if f_nd is not None and f_nd.id not in seen_focused_ids:
+            seen_focused_ids.add(f_nd.id)
+            unselected_focused_nodes.append(f_nd)
+    if unselected_focused_nodes:
+        foc_desc = "、".join(
+            f"{aliases.alias_of(fn.id)}「{(fn.title or '未命名').strip() or '未命名'}」"
+            for fn in unselected_focused_nodes[:6]
+        )
+        sections.append(
+            f"当前画布检视焦点（仅当用户使用“这个/该图/这段”等指代词且未显式 @ 时参考）: {foc_desc}"
+        )
+
     # Expand any selected Group node's `member_node_ids` into L1 focus so group contents are visible!
     selected_group_member_ids: set[str] = set()
     for sid in sel_set:
@@ -3190,6 +3221,7 @@ async def build_canvas_blackboard_and_diff(
     seed_ids: set[str] = set(
         sel_set
         | selected_group_member_ids
+        | {fn.id for fn in unselected_focused_nodes if not is_group_node(fn)}
         | touch_set
         | (explicit_char_anchor_node_ids & set(by_id.keys()))
     )
@@ -3537,7 +3569,8 @@ async def build_canvas_blackboard_and_diff(
         if n.node_type in ("image", "video", "audio"):
             in_edges_n = incoming_by_target.get(n.id) or []
             has_mm_in = any(
-                by_id[ie.source_node_id].node_type in ("image", "video", "audio")
+                not _is_derived_provenance_edge(ie)
+                and by_id[ie.source_node_id].node_type in ("image", "video", "audio")
                 for ie in in_edges_n
             )
             has_param_refs = bool(
@@ -3579,6 +3612,8 @@ async def build_canvas_blackboard_and_diff(
                     img_labels_fb: list[str] = []
                     seen_img_fb: set[str] = set()
                     for ie in sort_incoming_edges_deterministically(in_edges_n, by_id):
+                        if _is_derived_provenance_edge(ie):
+                            continue
                         src_n = by_id.get(ie.source_node_id)
                         if src_n is not None and src_n.node_type == "image":
                             skey = str((src_n.output or {}).get("url") or src_n.id).strip()

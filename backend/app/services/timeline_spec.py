@@ -74,6 +74,8 @@ MAX_SUB_CUES = 200
 MAX_TOTAL_SEC = 600.0
 MAX_SPEC_BYTES = 65536
 SPEED: tuple[float, float] = (0.5, 2.0)
+VIDEO_SCALE: tuple[float, float] = (1.0, 2.5)
+VIDEO_PAN: tuple[float, float] = (-1.0, 1.0)
 VOLUME_DB: tuple[float, float] = (-48.0, 12.0)
 FADE: tuple[float, float] = (0.0, 10.0)
 HOLD: tuple[float, float] = (0.0, 10.0)
@@ -226,7 +228,10 @@ class TimelineVideoClip(_TLModel):
     clip_id: str = Field(..., min_length=1, max_length=64)
     node_id: str = Field(..., min_length=1, max_length=128)
     media_type: Literal["video", "image"] = "video"
-    motion: TimelineImageMotion = "ken_burns_in"
+    motion: TimelineImageMotion = "none"
+    scale: float = Field(default=1.0, ge=1.0, le=2.5)
+    pos_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    pos_y: float = Field(default=0.0, ge=-1.0, le=1.0)
     source_version: int | None = None
     source_duration_sec: float | None = None
     title: str = ""
@@ -238,6 +243,22 @@ class TimelineVideoClip(_TLModel):
     muted: bool = False
     transition_in: TimelineTransition = Field(default_factory=TimelineTransition)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _v_clip_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        out = dict(data)
+        if ("scale" not in out or out.get("scale") is None) and out.get("zoom") is not None:
+            out["scale"] = out.get("zoom")
+        raw_mt = str(out.get("media_type") or "video").strip().lower()
+        is_img = raw_mt == "image"
+        if "motion" in out:
+            raw_m = str(out.get("motion") or "").strip().lower()
+            if raw_m not in IMAGE_MOTIONS:
+                out["motion"] = "ken_burns_in" if is_img else "none"
+        return out
+
     @field_validator("media_type", mode="before")
     @classmethod
     def _v_media_type(cls, v: Any) -> str:
@@ -247,8 +268,50 @@ class TimelineVideoClip(_TLModel):
     @field_validator("motion", mode="before")
     @classmethod
     def _v_motion(cls, v: Any) -> str:
-        s = str(v or "ken_burns_in").strip().lower()
-        return s if s in IMAGE_MOTIONS else "ken_burns_in"
+        if v is None:
+            return "none"
+        s = str(v).strip().lower()
+        return s if s in IMAGE_MOTIONS else "none"
+
+    @field_validator("scale", mode="before")
+    @classmethod
+    def _v_scale(cls, v: Any) -> Any:
+        if v is None:
+            return 1.0
+        if isinstance(v, str) and v.strip():
+            try:
+                num = float(v.strip().rstrip("xX"))
+            except ValueError:
+                return v
+            if math.isfinite(num):
+                return _r3(_clamp(num, *VIDEO_SCALE))
+            return v
+        if _is_finite_number(v):
+            return _r3(_clamp(float(v), *VIDEO_SCALE))
+        return v
+
+    @field_validator("pos_x", "pos_y", mode="before")
+    @classmethod
+    def _v_pan_pos(cls, v: Any) -> Any:
+        if v is None:
+            return 0.0
+        if isinstance(v, str) and v.strip():
+            try:
+                num = float(v.strip())
+            except ValueError:
+                return v
+            if math.isfinite(num):
+                return _r3(_clamp(num, *VIDEO_PAN))
+            return v
+        if _is_finite_number(v):
+            return _r3(_clamp(float(v), *VIDEO_PAN))
+        return v
+
+    @model_validator(mode="after")
+    def _v_default_image_motion(self) -> TimelineVideoClip:
+        if self.media_type == "image" and "motion" not in self.model_fields_set:
+            self.motion = "ken_burns_in"
+        return self
 
     @field_validator("transition_in", mode="before")
     @classmethod
@@ -830,6 +893,30 @@ def normalize_timeline_spec(raw: dict | TimelineSpec) -> tuple[TimelineSpec, lis
     if not isinstance(vids, list) or not vids:
         raise ValueError("时间轴至少需要一个视频片段")
     _check_count(vids, MAX_VIDEO_CLIPS, "视频片段")
+    for idx_v, raw_vc in enumerate(vids):
+        if not isinstance(raw_vc, Mapping):
+            continue
+        vc_mut = dict(raw_vc)
+        cid_hint = str(vc_mut.get("clip_id") or f"v_{idx_v + 1:02d}").strip()
+        is_img_hint = str(vc_mut.get("media_type") or "video").strip().lower() == "image"
+        lbl_hint = f"图片片段 {cid_hint}" if is_img_hint else f"视频片段 {cid_hint}"
+        if ("scale" not in vc_mut or vc_mut.get("scale") is None) and vc_mut.get("zoom") is not None:
+            vc_mut["scale"] = vc_mut.get("zoom")
+        for attr_k, (lo_b, hi_b) in (
+            ("scale", VIDEO_SCALE),
+            ("pos_x", VIDEO_PAN),
+            ("pos_y", VIDEO_PAN),
+        ):
+            rv = vc_mut.get(attr_k)
+            if _is_finite_number(rv):
+                fv = float(rv)
+                nv = _clamp(fv, lo_b, hi_b)
+                if abs(nv - fv) > 1e-9:
+                    warnings.append(
+                        f"{lbl_hint} 的 {attr_k}={fv:g} 超出范围 [{lo_b:g}, {hi_b:g}]，已钳制为 {nv:g}"
+                    )
+                vc_mut[attr_k] = _r3(nv)
+        vids[idx_v] = vc_mut
     _check_count(data.get("voice_clips"), MAX_VOICE_CLIPS, "配音片段")
     _check_count(data.get("sfx_clips"), MAX_SFX_CLIPS, "音效片段")
     sub_raw = data.get("subtitle")
@@ -883,6 +970,12 @@ def normalize_timeline_spec(raw: dict | TimelineSpec) -> tuple[TimelineSpec, lis
             clip.speed = 1.0
         else:
             _clamp_field(clip, "speed", *SPEED, label, warnings)
+        _clamp_field(clip, "scale", *VIDEO_SCALE, label, warnings)
+        _clamp_field(clip, "pos_x", *VIDEO_PAN, label, warnings)
+        _clamp_field(clip, "pos_y", *VIDEO_PAN, label, warnings)
+        clip.scale = _r3(clip.scale)
+        clip.pos_x = _r3(clip.pos_x)
+        clip.pos_y = _r3(clip.pos_y)
         _clamp_field(clip, "volume_db", *VOLUME_DB, label, warnings)
         _clamp_field(clip, "hold_sec", *HOLD, label, warnings)
         clip.hold_sec = _r3(clip.hold_sec)
@@ -1069,6 +1162,8 @@ def clamp_to_media(
         if is_image_clip:
             if getattr(item, "media_type", "video") != "image":
                 item.media_type = "image"
+                if item.motion == "none":
+                    item.motion = "ken_burns_in"
             if item.in_sec < 0:
                 item.in_sec = 0.0
             span = float(item.out_sec) - float(item.in_sec)
@@ -1428,6 +1523,44 @@ def _fmt_anchor(anchor: str | None, off: float) -> str:
 # --- video ops -------------------------------------------------------------
 
 
+def _clamp_video_framing_from_op(
+    ctx: _OpCtx,
+    op: Mapping[str, Any],
+    clip_id: str,
+    *,
+    default_scale: float = 1.0,
+    default_pos_x: float = 0.0,
+    default_pos_y: float = 0.0,
+) -> tuple[float, float, float, bool]:
+    raw_scale = _op_num(op, "scale", "zoom")
+    raw_px = _op_num(op, "pos_x")
+    raw_py = _op_num(op, "pos_y")
+    touched = raw_scale is not None or raw_px is not None or raw_py is not None
+    eff_scale = default_scale
+    eff_px = default_pos_x
+    eff_py = default_pos_y
+    if raw_scale is not None:
+        eff_scale = _clamp(raw_scale, *VIDEO_SCALE)
+        if abs(eff_scale - raw_scale) > 1e-9:
+            ctx.warnings.append(
+                f"{clip_id} 的 scale={raw_scale:g} 超出范围 "
+                f"[{VIDEO_SCALE[0]:g}, {VIDEO_SCALE[1]:g}]，已钳制为 {eff_scale:g}"
+            )
+    if raw_px is not None:
+        eff_px = _clamp(raw_px, *VIDEO_PAN)
+        if abs(eff_px - raw_px) > 1e-9:
+            ctx.warnings.append(
+                f"{clip_id} 的 pos_x={raw_px:g} 超出范围 [{VIDEO_PAN[0]:g}, {VIDEO_PAN[1]:g}]，已钳制为 {eff_px:g}"
+            )
+    if raw_py is not None:
+        eff_py = _clamp(raw_py, *VIDEO_PAN)
+        if abs(eff_py - raw_py) > 1e-9:
+            ctx.warnings.append(
+                f"{clip_id} 的 pos_y={raw_py:g} 超出范围 [{VIDEO_PAN[0]:g}, {VIDEO_PAN[1]:g}]，已钳制为 {eff_py:g}"
+            )
+    return _r3(eff_scale), _r3(eff_px), _r3(eff_py), touched
+
+
 def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     ref = _op_str(op, "node_id", "target")
     if not ref:
@@ -1439,12 +1572,13 @@ def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     cid = _new_clip_id(ctx, op, "v")
     idx = _insert_index(ctx, op, len(ctx.spec.video_clips))
     title = _op_str(op, "title") or info.title or f"镜头 {idx + 1}"
+    eff_scale, eff_px, eff_py, _ = _clamp_video_framing_from_op(ctx, op, cid)
+    raw_motion = _op_str(op, "motion")
+    if raw_motion is not None and raw_motion not in IMAGE_MOTIONS:
+        raise ValueError(
+            f"不支持的镜头动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
+        )
     if info.node_type == "image":
-        raw_motion = _op_str(op, "motion")
-        if raw_motion is not None and raw_motion not in IMAGE_MOTIONS:
-            raise ValueError(
-                f"不支持的图片动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
-            )
         motion: TimelineImageMotion = (raw_motion or "ken_burns_in")  # type: ignore[assignment]
         req_dur = _op_num(op, "duration_sec", "out_sec", default=DEFAULT_IMAGE_CLIP_SEC)
         eff_dur = _clamp(
@@ -1462,6 +1596,9 @@ def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
             node_id=info.node_id,
             media_type="image",
             motion=motion,
+            scale=eff_scale,
+            pos_x=eff_px,
+            pos_y=eff_py,
             source_version=info.active_version,
             source_duration_sec=None,
             title=title,
@@ -1479,6 +1616,7 @@ def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         )
         return
 
+    v_motion: TimelineImageMotion = (raw_motion or "none")  # type: ignore[assignment]
     dur = _positive_or_none(info.duration_sec)
     if dur is None:
         ctx.warnings.append(f"视频节点「{info.title or ref}」时长未知，按 4.0s 估算")
@@ -1487,6 +1625,10 @@ def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     clip = TimelineVideoClip(
         clip_id=cid,
         node_id=info.node_id,
+        motion=v_motion,
+        scale=eff_scale,
+        pos_x=eff_px,
+        pos_y=eff_py,
         source_version=info.active_version,
         source_duration_sec=dur,
         title=title,
@@ -1541,20 +1683,41 @@ def _op_reorder_videos(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
 def _op_trim_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     idx = _video_idx(ctx, _op_video_ref(op))
     clip = ctx.spec.video_clips[idx]
-    before = (clip.in_sec, clip.out_sec, clip.hold_sec, clip.motion)
+    before = (clip.in_sec, clip.out_sec, clip.hold_sec, clip.motion, clip.scale, clip.pos_x, clip.pos_y)
     in_s = _op_num(op, "in_sec")
     out_s = _op_num(op, "out_sec")
     dur = _op_num(op, "duration_sec")
     hold = _op_num(op, "hold_sec")
     raw_motion = _op_str(op, "motion")
-    if in_s is None and out_s is None and dur is None and hold is None and raw_motion is None:
-        raise ValueError("trim_video 需要 in_sec / out_sec / duration_sec / hold_sec / motion 之一")
+    eff_scale, eff_px, eff_py, framing_touched = _clamp_video_framing_from_op(
+        ctx,
+        op,
+        clip.clip_id,
+        default_scale=clip.scale,
+        default_pos_x=clip.pos_x,
+        default_pos_y=clip.pos_y,
+    )
+    if (
+        in_s is None
+        and out_s is None
+        and dur is None
+        and hold is None
+        and raw_motion is None
+        and not framing_touched
+    ):
+        raise ValueError(
+            "trim_video 需要 in_sec / out_sec / duration_sec / hold_sec / motion / scale / pos_x / pos_y 之一"
+        )
     if raw_motion is not None:
         if raw_motion not in IMAGE_MOTIONS:
             raise ValueError(
-                f"不支持的图片动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
+                f"不支持的镜头动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
             )
         clip.motion = raw_motion  # type: ignore[assignment]
+    if framing_touched:
+        clip.scale = eff_scale
+        clip.pos_x = eff_px
+        clip.pos_y = eff_py
     if clip.media_type == "image":
         if in_s is not None:
             clip.in_sec = max(0.0, in_s)
@@ -1600,6 +1763,10 @@ def _op_trim_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         parts.append(f"定格 {before[2]:.2f}→{clip.hold_sec:.2f}s")
     if before[3] != clip.motion:
         parts.append(f"动效 {before[3]}→{clip.motion}")
+    if abs(before[4] - clip.scale) > 1e-6:
+        parts.append(f"缩放 {before[4]:g}x→{clip.scale:g}x")
+    if abs(before[5] - clip.pos_x) > 1e-6 or abs(before[6] - clip.pos_y) > 1e-6:
+        parts.append(f"构图偏移 ({clip.pos_x:+.2f}, {clip.pos_y:+.2f})")
     ctx.summary.append(f"裁剪 {clip.clip_id}：" + ("；".join(parts) or "无变化"))
 
 
@@ -1694,8 +1861,27 @@ def _op_split_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     new_spec, warns = split_video_clip(ctx.spec, cid, at, _op_str(op, "new_clip_id"))
     ctx.spec = new_spec
     ctx.warnings.extend(warns)
-    new_id = next((c.clip_id for c in new_spec.video_clips if c.clip_id not in before), "?")
+    new_clip = next((c for c in new_spec.video_clips if c.clip_id not in before), None)
+    new_id = new_clip.clip_id if new_clip is not None else "?"
+    if new_clip is not None:
+        eff_scale, eff_px, eff_py, touched = _clamp_video_framing_from_op(
+            ctx,
+            op,
+            new_id,
+            default_scale=new_clip.scale,
+            default_pos_x=new_clip.pos_x,
+            default_pos_y=new_clip.pos_y,
+        )
+        if touched:
+            new_clip.scale = eff_scale
+            new_clip.pos_x = eff_px
+            new_clip.pos_y = eff_py
     ctx.summary.append(f"在 {at:.2f}s 切分 {cid} → {cid} + {new_id}")
+
+
+_op_add_clip = _op_add_video
+_op_update_clip = _op_trim_video
+_op_split_clip = _op_split_video
 
 
 # --- audio ops -------------------------------------------------------------
@@ -2238,6 +2424,11 @@ def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     layout = compute_timeline_layout(ctx.spec)
     auto_anchor = _op_bool(op, "anchor") is not False
     new_cues: list[TimelineSubtitleCue] | None = None
+    raw_cues_list = (
+        op.get("cues")
+        if ("cues" in op and op.get("cues") is not None)
+        else (op.get("subtitles") if isinstance(op.get("subtitles"), list) else None)
+    )
     if _op_bool(op, "clear"):
         new_cues = []
     elif _op_str(op, "srt", "text"):
@@ -2245,25 +2436,34 @@ def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         new_cues = parse_srt_to_cues(text, layout.total_duration_sec)
         if not new_cues:
             ctx.warnings.append("字幕文本解析结果为空")
-    elif isinstance(op.get("cues"), list):
+    elif isinstance(raw_cues_list, list):
         new_cues = []
         used: set[str] = set()
-        for raw in op["cues"][: MAX_SUB_CUES + 1]:
+        for raw in raw_cues_list[: MAX_SUB_CUES + 1]:
             if not isinstance(raw, Mapping):
                 raise ValueError("cues 中的每一项都必须是对象")
             cid = _op_str(raw, "id") or _next_id("sub", used)
             if cid in used:
                 cid = _next_id("sub", used)
             used.add(cid)
-            start = _op_num(raw, "start_sec")
-            end = _op_num(raw, "end_sec")
+            start = _op_num(raw, "start_sec", "start", "from", "from_sec")
+            end = _op_num(raw, "end_sec", "end", "to", "to_sec")
             if start is None or end is None:
                 raise ValueError("字幕条需要 start_sec 与 end_sec")
+            raw_cue_text = raw.get("text")
+            if raw_cue_text is None or (
+                isinstance(raw_cue_text, str) and not raw_cue_text.strip()
+            ):
+                for alias_key in ("content", "line"):
+                    cand_txt = raw.get(alias_key)
+                    if cand_txt is not None and str(cand_txt).strip():
+                        raw_cue_text = cand_txt
+                        break
             cue = TimelineSubtitleCue(
                 id=cid,
                 start_sec=start,
                 end_sec=end,
-                text=raw.get("text") or "",
+                text=raw_cue_text if raw_cue_text is not None else "",
                 anchor_clip_id=_op_str(raw, "anchor_clip_id"),
                 anchor_offset_sec=_op_num(raw, "anchor_offset_sec", default=0.0) or 0.0,
             )
@@ -2352,6 +2552,15 @@ _OP_HANDLERS: dict[str, Callable[[_OpCtx, Mapping[str, Any]], None]] = {
 TIMELINE_OP_TYPES: frozenset[str] = frozenset(_OP_HANDLERS)
 
 
+_OP_TYPE_ALIASES: dict[str, str] = {
+    "add_clip": "add_video",
+    "update_clip": "trim_video",
+    "update_video": "trim_video",
+    "split_clip": "split_video",
+    "remove_clip": "remove_video",
+}
+
+
 def apply_timeline_ops(
     spec: TimelineSpec,
     ops: list[dict],
@@ -2379,7 +2588,8 @@ def apply_timeline_ops(
     for i, op in enumerate(ops, start=1):
         if not isinstance(op, Mapping):
             raise ValueError(f"第 {i} 个时间轴操作格式无效（需要对象）")
-        op_type = str(op.get("type") or op.get("op") or "").strip()
+        raw_op_type = str(op.get("type") or op.get("op") or "").strip()
+        op_type = _OP_TYPE_ALIASES.get(raw_op_type, raw_op_type)
         handler = _OP_HANDLERS.get(op_type)
         if handler is None:
             raise ValueError(

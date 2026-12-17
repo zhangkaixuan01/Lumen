@@ -11,7 +11,6 @@ from typing import Any
 
 from sqlalchemy import inspect as sa_inspect
 
-from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import _safe_float
 from app.models.canvas import CanvasEdge, CanvasNode
 
@@ -19,6 +18,9 @@ DEFAULT_NODE_W = 280.0
 DEFAULT_NODE_H = 260.0
 GAP_X = 64.0
 GAP_Y = 56.0
+SUBGRID_GAP_X = 48.0
+COMPACT_AUDIO_GAP_Y = 32.0
+MAX_SUBGRID_COL_SPAN_Y = 860.0
 MASONRY_GAP = 36.0
 GROUP_PAD_X = 24.0
 GROUP_PAD_TOP = 44.0
@@ -93,24 +95,49 @@ def _estimate_node_dimensions(
     return ratio_dims.get(ratio, default_dim)
 
 
+def _safe_loaded_attr(n: Any, attr: str, default: Any = None) -> Any:
+    insp = sa_inspect(n, raiseerr=False)
+    if insp is not None and (
+        attr in insp.unloaded or attr in getattr(insp, "expired_attributes", ())
+    ):
+        if attr == "id" and insp.identity:
+            return insp.identity[0]
+        return n.__dict__.get(attr, default)
+    return getattr(n, attr, default)
+
+
+def _safe_node_id(n: Any) -> str:
+    insp = sa_inspect(n, raiseerr=False)
+    if insp is not None and getattr(insp, "identity", None):
+        return str(insp.identity[0] or "")
+    return str(_safe_loaded_attr(n, "id", "") or "")
+
+
+def _safe_edge_attr(e: Any, attr: str) -> str:
+    if attr == "id":
+        insp = sa_inspect(e, raiseerr=False)
+        if insp is not None and getattr(insp, "identity", None):
+            return str(insp.identity[0] or "")
+    return str(_safe_loaded_attr(e, attr, "") or "")
+
+
+def is_group_node(n: CanvasNode) -> bool:
+    return bool(dict(_safe_loaded_attr(n, "config") or {}).get("is_group"))
+
+
 def get_node_dimensions(n: CanvasNode) -> tuple[float, float]:
     """Return real `(width, height)` of `n` when set, falling back to modality/ratio estimate."""
-    raw_w = _safe_float(n.width, 0.0)
-    raw_h = _safe_float(n.height, 0.0)
+    raw_w = _safe_float(_safe_loaded_attr(n, "width"), 0.0)
+    raw_h = _safe_float(_safe_loaded_attr(n, "height"), 0.0)
     if is_group_node(n):
         return (raw_w if raw_w > 0 else 560.0), (raw_h if raw_h > 0 else 340.0)
     if raw_w > 0 and raw_h > 0:
         return raw_w, raw_h
-    cfg = dict(n.config or {})
-    insp = sa_inspect(n, raiseerr=False)
-    out = (
-        {}
-        if (insp is not None and "output" in insp.unloaded)
-        else dict(getattr(n, "output", None) or {})
-    )
+    cfg = dict(_safe_loaded_attr(n, "config") or {})
+    out = dict(_safe_loaded_attr(n, "output") or {})
     params = cfg.get("params") if isinstance(cfg.get("params"), dict) else None
     est_w, est_h = _estimate_node_dimensions(
-        n.node_type or "text",
+        _safe_loaded_attr(n, "node_type") or "text",
         params,
         str(out.get("text") or ""),
         out,
@@ -118,9 +145,36 @@ def get_node_dimensions(n: CanvasNode) -> tuple[float, float]:
     return (raw_w if raw_w > 0 else est_w), (raw_h if raw_h > 0 else est_h)
 
 
+def _is_preprocess_or_derived_node(n: CanvasNode) -> bool:
+    """Return True if `n` is an uploaded asset or derived preprocess slice
+    (`extract_audio`, `extract_video_frame`, `audio_clip`, `video_clip`, `image_process`).
+    """
+    if is_group_node(n):
+        return False
+    cfg = dict(_safe_loaded_attr(n, "config") or {})
+    params = cfg.get("params") if isinstance(cfg.get("params"), dict) else {}
+    out = dict(_safe_loaded_attr(n, "output") or {})
+    src = str(
+        out.get("source") or cfg.get("source") or (params or {}).get("source") or ""
+    ).strip().lower()
+    if bool(cfg.get("is_uploaded") or (params or {}).get("is_uploaded")):
+        return True
+    if src in ("upload", "clip", "extracted"):
+        return True
+    if (
+        str(_safe_loaded_attr(n, "status") or "").lower() == "done"
+        and not str(cfg.get("model") or "").strip()
+        and str(_safe_loaded_attr(n, "node_type") or "").lower() in ("image", "video", "audio")
+    ):
+        return True
+    return False
+
+
 def _node_box(n: CanvasNode) -> tuple[float, float, float, float]:
     w, h = get_node_dimensions(n)
-    return float(n.position_x), float(n.position_y), w, h
+    px = _safe_float(_safe_loaded_attr(n, "position_x", 0.0), 0.0)
+    py = _safe_float(_safe_loaded_attr(n, "position_y", 0.0), 0.0)
+    return px, py, w, h
 
 
 def _build_obstacle_boxes(
@@ -131,9 +185,10 @@ def _build_obstacle_boxes(
     ign = ignore_ids or set()
     boxes: list[tuple[float, float, float, float]] = []
     for nd in others:
-        if nd.id in ign:
+        nd_id = _safe_loaded_attr(nd, "id", "")
+        if nd_id in ign:
             continue
-        if target_group_id and nd.id == target_group_id and is_group_node(nd):
+        if target_group_id and nd_id == target_group_id and is_group_node(nd):
             continue
         boxes.append(_node_box(nd))
     return boxes
@@ -191,12 +246,75 @@ def _find_non_overlapping_pos(
         return x, y
     step_x = w + GAP_X
     step_y = h + GAP_Y
-    # For 1-to-N `right_of`/`left_of` branches, stack in a vertical column before stepping X!
+    # For 1-to-N `right_of`/`left_of` branches, pack into a compact 2-column sub-grid
+    # (using tighter vertical gaps for compact audio cards) instead of a 1,800px+ single tower!
     if prefer_axis == "column":
-        for row_k in range(1, 7):
-            cy = y + row_k * step_y
-            if not _boxes_overlap_tuples(x, cy, w, h, obs_boxes):
-                return round(x, 1), round(cy, 1)
+        ign_set = ignore_ids or set()
+        active_media_nodes = [
+            nd
+            for nd in nodes
+            if _safe_loaded_attr(nd, "id", "") not in ign_set
+            and not (
+                target_group_id
+                and _safe_loaded_attr(nd, "id", "") == target_group_id
+                and is_group_node(nd)
+            )
+            and not is_group_node(nd)
+        ]
+        cx = x
+        for sub_col_idx in range(3):
+            if sub_col_idx > 0 and not _boxes_overlap_tuples(cx, y, w, h, obs_boxes):
+                return round(cx, 1), round(y, 1)
+            col_obs = [
+                b
+                for b in obs_boxes
+                if not (cx + w + 24.0 <= b[0] or b[0] + b[2] + 24.0 <= cx)
+            ]
+            band_items = [
+                b for b in col_obs if b[1] + b[3] > y - 24.0 and b[1] < y + 960.0
+            ]
+            band_preprocess_cnt = 0
+            for nd in active_media_nodes:
+                nd_x, nd_y, nd_w, nd_h = _node_box(nd)
+                if (
+                    not (cx + w + 24.0 <= nd_x or nd_x + nd_w + 24.0 <= cx)
+                    and nd_y + nd_h > y - 24.0
+                    and nd_y < y + 960.0
+                    and _is_preprocess_or_derived_node(nd)
+                ):
+                    band_preprocess_cnt += 1
+            has_preprocess_band = band_preprocess_cnt >= 2
+            cand_ys: list[float] = []
+            for _ox, oy, _ow, oh in col_obs:
+                if oy + oh >= y - 40.0:
+                    if oh <= 260.0 and h <= 260.0:
+                        v_gap = COMPACT_AUDIO_GAP_Y
+                    elif oh <= 260.0 or h <= 260.0 or h > 410.0:
+                        v_gap = 36.0
+                    else:
+                        v_gap = GAP_Y
+                    cand_ys.append(max(y, round(oy + oh + v_gap, 1)))
+            cand_ys.append(round(y + step_y, 1))
+            for cy in sorted(set(cand_ys)):
+                within_two_rows = len(band_items) <= 1 and (cy - y) <= max(
+                    step_y * 1.35, 520.0
+                )
+                within_compact_three = (
+                    len(band_items) == 2 and (cy + h - y) <= MAX_SUBGRID_COL_SPAN_Y
+                )
+                within_generative_three = (
+                    not has_preprocess_band
+                    and len(band_items) == 2
+                    and (cy - y) <= max(step_y * 2.35, 980.0)
+                )
+                if not (
+                    within_two_rows or within_compact_three or within_generative_three
+                ):
+                    continue
+                if not _boxes_overlap_tuples(cx, cy, w, h, obs_boxes):
+                    return round(cx, 1), round(cy, 1)
+            band_max_right = max((b[0] + b[2] for b in band_items), default=cx + w)
+            cx = round(max(cx + w + SUBGRID_GAP_X, band_max_right + SUBGRID_GAP_X), 1)
     elif prefer_axis == "row":
         for col_k in range(1, 7):
             cx = x + col_k * step_x
@@ -360,13 +478,50 @@ def _find_containing_group(
 ) -> CanvasNode | None:
     rem = removed_ids or set()
     for nd in nodes:
-        if nd.id in rem:
+        nd_id = _safe_loaded_attr(nd, "id", "")
+        if nd_id in rem:
             continue
         if is_group_node(nd):
-            members = list(dict(nd.config or {}).get("member_node_ids") or [])
+            members = list(dict(_safe_loaded_attr(nd, "config") or {}).get("member_node_ids") or [])
             if node_id in members:
                 return nd
     return None
+
+
+def compute_downstream_stage_x(
+    up_nodes: list[CanvasNode],
+    all_nodes: list[CanvasNode],
+    *,
+    gap_x: float = GAP_X,
+    target_group_id: str | None = None,
+) -> float:
+    """Compute `+X` downstream stage column to the right of `up_nodes`, clearing any 2-column preprocess sub-grid."""
+    up_media = [u for u in up_nodes if not is_group_node(u)]
+    if not up_media:
+        return 180.0
+    base_rx = max(_node_box(u)[0] + _node_box(u)[2] for u in up_media) + gap_x
+    if not any(_is_preprocess_or_derived_node(u) for u in up_media):
+        return base_rx
+
+    up_ids = {_safe_loaded_attr(u, "id", "") for u in up_media}
+    u_min_x = min(_node_box(u)[0] for u in up_media)
+    u_min_y = min(_node_box(u)[1] for u in up_media)
+    u_max_b = max(_node_box(u)[1] + _node_box(u)[3] for u in up_media)
+    rx = base_rx
+    for nd in all_nodes:
+        nd_id = _safe_loaded_attr(nd, "id", "")
+        if nd_id in up_ids or is_group_node(nd) or not _is_preprocess_or_derived_node(nd):
+            continue
+        nd_grp = _find_containing_group(nd_id, all_nodes)
+        nd_grp_id = _safe_loaded_attr(nd_grp, "id", None) if nd_grp is not None else None
+        if nd_grp_id != target_group_id:
+            continue
+        nx, ny, nw, nh = _node_box(nd)
+        if u_min_x - 24.0 <= nx <= base_rx + 140.0 and not (
+            ny + nh < u_min_y - 160.0 or ny > u_max_b + 520.0
+        ):
+            rx = max(rx, nx + nw + gap_x)
+    return rx
 
 
 def _compute_semantic_position(
@@ -387,12 +542,16 @@ def _compute_semantic_position(
     anchor_grp = (
         anchor_node
         if (anchor_node is not None and is_group_node(anchor_node))
-        else (_find_containing_group(anchor_node.id, nodes) if anchor_node is not None else None)
+        else (
+            _find_containing_group(str(_safe_loaded_attr(anchor_node, "id", "")), nodes)
+            if anchor_node is not None
+            else None
+        )
     )
     tgt_grp_id = (
         None
         if mode == "outside_group"
-        else (anchor_grp.id if anchor_grp is not None else None)
+        else (_safe_loaded_attr(anchor_grp, "id", None) if anchor_grp is not None else None)
     )
 
     if mode == "at_anchor" and point_anchor and "x" in point_anchor and "y" in point_anchor:
@@ -407,19 +566,26 @@ def _compute_semantic_position(
     if anchor_node is None and not mode and upstream_nodes:
         up_media = [u for u in upstream_nodes if not is_group_node(u)]
         if up_media:
-            rx = max(_node_box(u)[0] + _node_box(u)[2] for u in up_media) + GAP_X
-            up_min_y = min(u.position_y for u in up_media)
+            up_min_y = min(_node_box(u)[1] for u in up_media)
             up_max_b = max(_node_box(u)[1] + _node_box(u)[3] for u in up_media)
             center_y = max(up_min_y, (up_min_y + up_max_b) / 2.0 - node_h / 2.0)
-            up_grps = [_find_containing_group(u.id, nodes) for u in up_media]
+            up_grps = [
+                _find_containing_group(str(_safe_loaded_attr(u, "id", "")), nodes) for u in up_media
+            ]
+            first_up_gid = _safe_loaded_attr(up_grps[0], "id", None) if (up_grps and up_grps[0] is not None) else None
             up_tgt_grp = (
-                up_grps[0].id
+                first_up_gid
                 if (
-                    up_grps
-                    and up_grps[0] is not None
-                    and all(g is not None and g.id == up_grps[0].id for g in up_grps)
+                    first_up_gid is not None
+                    and all(
+                        g is not None and _safe_loaded_attr(g, "id", None) == first_up_gid
+                        for g in up_grps
+                    )
                 )
                 else None
+            )
+            rx = compute_downstream_stage_x(
+                up_media, nodes, gap_x=GAP_X, target_group_id=up_tgt_grp
             )
             return _find_non_overlapping_pos(
                 rx,
@@ -475,19 +641,22 @@ def _compute_semantic_position(
                 prefer_axis="row",
             )
         if mode == "in_group" and is_group_node(anchor_node):
-            members = list(dict(anchor_node.config or {}).get("member_node_ids") or [])
-            by_id = {n.id: n for n in nodes}
+            anchor_id = _safe_loaded_attr(anchor_node, "id", None)
+            members = list(
+                dict(_safe_loaded_attr(anchor_node, "config") or {}).get("member_node_ids") or []
+            )
+            by_id = {_safe_loaded_attr(n, "id", ""): n for n in nodes}
             mem_nodes = [by_id[mid] for mid in members if mid in by_id]
             if mem_nodes:
                 rx = max(_node_box(m)[0] + _node_box(m)[2] for m in mem_nodes) + GAP_X
-                ry = min(m.position_y for m in mem_nodes)
+                ry = min(_node_box(m)[1] for m in mem_nodes)
                 return _find_non_overlapping_pos(
                     rx,
                     ry,
                     nodes,
                     w=node_w,
                     h=node_h,
-                    target_group_id=anchor_node.id,
+                    target_group_id=anchor_id,
                     prefer_axis="column",
                 )
             return _find_non_overlapping_pos(
@@ -496,7 +665,7 @@ def _compute_semantic_position(
                 nodes,
                 w=node_w,
                 h=node_h,
-                target_group_id=anchor_node.id,
+                target_group_id=anchor_id,
             )
         return _find_non_overlapping_pos(
             ax + aw + GAP_X,
@@ -509,11 +678,11 @@ def _compute_semantic_position(
         )
 
     if mode == "near_selection" or (not mode and selected_ids):
-        sel_nodes = [n for n in media_nodes if n.id in set(selected_ids)]
+        sel_nodes = [n for n in media_nodes if _safe_loaded_attr(n, "id", "") in set(selected_ids)]
         if sel_nodes:
-            sel_min_x = min(n.position_x for n in sel_nodes)
+            sel_min_x = min(_node_box(n)[0] for n in sel_nodes)
             sel_max_r = max(_node_box(n)[0] + _node_box(n)[2] for n in sel_nodes)
-            sel_min_y = min(n.position_y for n in sel_nodes)
+            sel_min_y = min(_node_box(n)[1] for n in sel_nodes)
             sel_max_b = max(_node_box(n)[1] + _node_box(n)[3] for n in sel_nodes)
             span_w = sel_max_r - sel_min_x
             span_h = max(1.0, sel_max_b - sel_min_y)
@@ -589,7 +758,7 @@ def _compute_semantic_position(
             return vp_hit
 
     if media_nodes:
-        min_x = min(n.position_x for n in media_nodes)
+        min_x = min(_node_box(n)[0] for n in media_nodes)
         max_y = max(_node_box(n)[1] + _node_box(n)[3] for n in media_nodes)
         return _find_non_overlapping_pos(
             min_x, max_y + GAP_Y, nodes, w=node_w, h=node_h, prefer_axis="row"
@@ -682,7 +851,7 @@ def _recompute_group_bounds(
     Returns the deduplicated list of external groups/nodes (and their members) translated by the solver.
     """
     rem = removed_ids or set()
-    cfg = dict(group.config or {})
+    cfg = dict(_safe_loaded_attr(group, "config") or {})
     members = [
         by_id[mid]
         for mid in list(cfg.get("member_node_ids") or [])
@@ -696,14 +865,14 @@ def _recompute_group_bounds(
         was_uninitialized = bool(is_new_group)
     else:
         was_uninitialized = (
-            group.position_x is None
-            or group.position_y is None
-            or group.width is None
-            or group.height is None
+            _safe_loaded_attr(group, "position_x") is None
+            or _safe_loaded_attr(group, "position_y") is None
+            or _safe_loaded_attr(group, "width") is None
+            or _safe_loaded_attr(group, "height") is None
         )
 
-    min_x = min(m.position_x for m in members) - GROUP_PAD_X
-    min_y = min(m.position_y for m in members) - GROUP_PAD_TOP
+    min_x = min(_node_box(m)[0] for m in members) - GROUP_PAD_X
+    min_y = min(_node_box(m)[1] for m in members) - GROUP_PAD_TOP
     max_x = max(_node_box(m)[0] + _node_box(m)[2] for m in members) + GROUP_PAD_X
     max_y = max(_node_box(m)[1] + _node_box(m)[3] for m in members) + GROUP_PAD_BOTTOM
     gx = round(min_x, 1)
@@ -725,55 +894,61 @@ def _recompute_group_bounds(
     exp_t = 0.0 if was_uninitialized else max(0.0, old_gy - gy)
 
     # Build macro-units: external movable groups/nodes + immovable locked obstacles
+    group_id = _safe_loaded_attr(group, "id", "")
     group_members_map: dict[str, list[CanvasNode]] = {}
-    claimed_member_ids: set[str] = {m.id for m in members}
+    claimed_member_ids: set[str] = {_safe_loaded_attr(m, "id", "") for m in members}
     for nd in by_id.values():
-        if nd.id in rem or not is_group_node(nd):
+        nd_id = _safe_loaded_attr(nd, "id", "")
+        if nd_id in rem or not is_group_node(nd):
             continue
         gm_list = [
             by_id[mid]
-            for mid in list(dict(nd.config or {}).get("member_node_ids") or [])
+            for mid in list(dict(_safe_loaded_attr(nd, "config") or {}).get("member_node_ids") or [])
             if mid in by_id and mid not in rem and not is_group_node(by_id[mid])
         ]
-        group_members_map[nd.id] = gm_list
+        group_members_map[nd_id] = gm_list
         for gm in gm_list:
-            claimed_member_ids.add(gm.id)
+            claimed_member_ids.add(_safe_loaded_attr(gm, "id", ""))
 
     macro_units: dict[str, tuple[CanvasNode, list[CanvasNode]]] = {}
     locked_obstacles: list[CanvasNode] = []
     for nd in by_id.values():
-        if nd.id in rem or nd.id == group.id:
+        nd_id = _safe_loaded_attr(nd, "id", "")
+        if nd_id in rem or nd_id == group_id:
             continue
         if is_group_node(nd):
-            gm_list = group_members_map.get(nd.id, [])
-            if dict(nd.config or {}).get("locked") or any(
-                dict(m.config or {}).get("locked") for m in gm_list
+            gm_list = group_members_map.get(nd_id, [])
+            if dict(_safe_loaded_attr(nd, "config") or {}).get("locked") or any(
+                dict(_safe_loaded_attr(m, "config") or {}).get("locked") for m in gm_list
             ):
                 locked_obstacles.append(nd)
                 continue
-            macro_units[nd.id] = (nd, gm_list)
-        elif nd.id not in claimed_member_ids:
-            if dict(nd.config or {}).get("locked"):
+            macro_units[nd_id] = (nd, gm_list)
+        elif nd_id not in claimed_member_ids:
+            if dict(_safe_loaded_attr(nd, "config") or {}).get("locked"):
                 locked_obstacles.append(nd)
                 continue
-            macro_units[nd.id] = (nd, [])
+            macro_units[nd_id] = (nd, [])
 
     pushed_ordered: list[CanvasNode] = []
     pushed_seen: set[str] = set()
 
     def _mark_and_translate(target_nd: CanvasNode, dx: float, dy: float) -> None:
-        if target_nd.id not in pushed_seen:
+        t_id = _safe_loaded_attr(target_nd, "id", "")
+        if t_id not in pushed_seen:
             if on_before_push is not None:
                 on_before_push(target_nd)
-            pushed_seen.add(target_nd.id)
+            pushed_seen.add(t_id)
             pushed_ordered.append(target_nd)
-        target_nd.position_x = round(float(target_nd.position_x) + dx, 1)
-        target_nd.position_y = round(float(target_nd.position_y) + dy, 1)
+        cur_px = _safe_float(_safe_loaded_attr(target_nd, "position_x", 0.0), 0.0)
+        cur_py = _safe_float(_safe_loaded_attr(target_nd, "position_y", 0.0), 0.0)
+        target_nd.position_x = round(cur_px + dx, 1)
+        target_nd.position_y = round(cur_py + dy, 1)
 
     # Phase 1: If the expanding `group` hits any immovable locked obstacle, shift `group` & its
     # members away in the opposite direction (never moving locked nodes!).
-    group_is_movable = not dict(group.config or {}).get("locked") and not any(
-        dict(m.config or {}).get("locked") for m in members
+    group_is_movable = not dict(_safe_loaded_attr(group, "config") or {}).get("locked") and not any(
+        dict(_safe_loaded_attr(m, "config") or {}).get("locked") for m in members
     )
     if group_is_movable and locked_obstacles:
         locked_boxes = [_node_box(lk) for lk in locked_obstacles]
@@ -821,8 +996,12 @@ def _recompute_group_bounds(
             _, shift_dx, shift_dy = min(cand_deltas, key=_score_group_escape)
             if abs(shift_dx) < 0.1 and abs(shift_dy) < 0.1:
                 break
-            group.position_x = round(float(group.position_x) + shift_dx, 1)
-            group.position_y = round(float(group.position_y) + shift_dy, 1)
+            group.position_x = round(
+                _safe_float(_safe_loaded_attr(group, "position_x", 0.0), 0.0) + shift_dx, 1
+            )
+            group.position_y = round(
+                _safe_float(_safe_loaded_attr(group, "position_y", 0.0), 0.0) + shift_dy, 1
+            )
             for mem in members:
                 _mark_and_translate(mem, shift_dx, shift_dy)
             exp_r = max(exp_r, max(0.0, shift_dx))
@@ -923,13 +1102,13 @@ def _recompute_group_bounds(
         uid: _node_box(u_node) for uid, (u_node, _) in macro_units.items()
     }
     queue: deque[tuple[str, float, float, float, float]] = deque(
-        [(group.id, exp_r, exp_b, exp_l, exp_t)]
+        [(group_id, exp_r, exp_b, exp_l, exp_t)]
     )
     steps = 0
     while queue and steps < 96:
         steps += 1
         src_id, sr, sb, sl, st = queue.popleft()
-        sx, sy, sw, sh = group_final_box if src_id == group.id else unit_boxes[src_id]
+        sx, sy, sw, sh = group_final_box if src_id == group_id else unit_boxes[src_id]
 
         for obs_id, (obs_node, obs_members) in macro_units.items():
             if obs_id == src_id:
@@ -954,7 +1133,12 @@ def _recompute_group_bounds(
             if abs(dx) < 0.1 and abs(dy) < 0.1:
                 continue
             _mark_and_translate(obs_node, dx, dy)
-            unit_boxes[obs_id] = (float(obs_node.position_x), float(obs_node.position_y), ow, oh)
+            unit_boxes[obs_id] = (
+                _safe_float(_safe_loaded_attr(obs_node, "position_x", 0.0), 0.0),
+                _safe_float(_safe_loaded_attr(obs_node, "position_y", 0.0), 0.0),
+                ow,
+                oh,
+            )
             for om in obs_members:
                 _mark_and_translate(om, dx, dy)
             queue.append(
@@ -974,22 +1158,26 @@ def _is_subtitle_text_node(
     nd: CanvasNode,
     incoming_sources: list[CanvasNode],
 ) -> bool:
-    if (nd.node_type or "").lower() != "text":
+    if str(_safe_loaded_attr(nd, "node_type") or "").lower() != "text":
         return False
-    title = str(nd.title or "")
-    out_txt = str((nd.output or {}).get("text") or "")
-    mime = str((nd.output or {}).get("mime_type") or "").lower()
+    title = str(_safe_loaded_attr(nd, "title") or "")
+    nd_out = dict(_safe_loaded_attr(nd, "output") or {})
+    out_txt = str(nd_out.get("text") or "")
+    mime = str(nd_out.get("mime_type") or "").lower()
     if mime in ("text/srt", "application/x-subrip") or "-->" in out_txt:
         return True
     if _SUBTITLE_HINT_RE.search(title):
         return True
-    if any((s.node_type or "").lower() in ("audio", "video") for s in incoming_sources):
+    if any(
+        str(_safe_loaded_attr(s, "node_type") or "").lower() in ("audio", "video")
+        for s in incoming_sources
+    ):
         return True
     return False
 
 
 def _extract_shot_hint(nd: CanvasNode) -> int | None:
-    m = _SHOT_NUM_RE.search(str(nd.title or ""))
+    m = _SHOT_NUM_RE.search(str(_safe_loaded_attr(nd, "title") or ""))
     if m:
         try:
             val = int(m.group(1))
@@ -1007,24 +1195,27 @@ def _topological_sort_subset(
     """Sort `subset` by DAG topological order, breaking ties by `(round(y / 80), x, id)`."""
     if len(subset) <= 1:
         return list(subset)
-    sub_ids = {n.id for n in subset}
-    by_id = {n.id: n for n in subset}
-    indeg: dict[str, int] = {n.id: 0 for n in subset}
+    sub_ids = {_safe_node_id(n) for n in subset}
+    by_id = {_safe_node_id(n): n for n in subset}
+    indeg: dict[str, int] = {_safe_node_id(n): 0 for n in subset}
     adj: dict[str, list[str]] = defaultdict(list)
     for e in edges:
-        if e.id in removed_edge_ids:
+        if _safe_edge_attr(e, "id") in removed_edge_ids:
             continue
-        u, v = e.source_node_id, e.target_node_id
+        u = _safe_edge_attr(e, "source_node_id")
+        v = _safe_edge_attr(e, "target_node_id")
         if u in sub_ids and v in sub_ids and u != v:
             if v not in adj[u]:
                 adj[u].append(v)
                 indeg[v] += 1
 
     def _sort_key(n: CanvasNode) -> tuple[int, float, str]:
-        return (round(float(n.position_y) / 80.0), float(n.position_x), n.id)
+        nx = _safe_float(_safe_loaded_attr(n, "position_x", 0.0), 0.0)
+        ny = _safe_float(_safe_loaded_attr(n, "position_y", 0.0), 0.0)
+        return (round(ny / 80.0), nx, _safe_node_id(n))
 
     ready_heap: list[tuple[int, float, str]] = [
-        _sort_key(n) for n in subset if indeg[n.id] == 0
+        _sort_key(n) for n in subset if indeg[_safe_node_id(n)] == 0
     ]
     heapq.heapify(ready_heap)
     ordered: list[CanvasNode] = []
@@ -1042,7 +1233,7 @@ def _topological_sort_subset(
                 heapq.heappush(ready_heap, _sort_key(by_id[nxt_id]))
 
     if len(ordered) < len(subset):
-        rem = [n for n in subset if n.id not in visited]
+        rem = [n for n in subset if _safe_node_id(n) not in visited]
         rem.sort(key=_sort_key)
         ordered.extend(rem)
     return ordered
@@ -1059,17 +1250,19 @@ def _layout_flow_dag(
     layout_obstacles: list[CanvasNode],
     layout_grp_id: str | None,
 ) -> None:
-    m_set = {n.id for n in movable}
-    indeg: dict[str, int] = {n.id: 0 for n in movable}
+    m_set = {_safe_node_id(n) for n in movable}
+    indeg: dict[str, int] = {_safe_node_id(n): 0 for n in movable}
     adj: dict[str, list[str]] = defaultdict(list)
     parents_of: dict[str, list[str]] = defaultdict(list)
     for e in all_edges:
-        if e.id in removed_edge_ids:
+        if _safe_edge_attr(e, "id") in removed_edge_ids:
             continue
-        if e.source_node_id in m_set and e.target_node_id in m_set and e.source_node_id != e.target_node_id:
-            adj[e.source_node_id].append(e.target_node_id)
-            parents_of[e.target_node_id].append(e.source_node_id)
-            indeg[e.target_node_id] += 1
+        src_id = _safe_edge_attr(e, "source_node_id")
+        tgt_id = _safe_edge_attr(e, "target_node_id")
+        if src_id in m_set and tgt_id in m_set and src_id != tgt_id:
+            adj[src_id].append(tgt_id)
+            parents_of[tgt_id].append(src_id)
+            indeg[tgt_id] += 1
     q: deque[str] = deque([nid for nid, d in indeg.items() if d == 0])
     layer: dict[str, int] = {nid: 0 for nid in q}
     visited_order: set[str] = set()
@@ -1083,50 +1276,98 @@ def _layout_flow_dag(
                 q.append(nxt)
     next_cycle_col = (max(layer.values()) + 1) if layer else 0
     for n in movable:
-        if n.id not in visited_order:
-            layer[n.id] = next_cycle_col
+        nid = _safe_node_id(n)
+        if nid not in visited_order:
+            layer[nid] = next_cycle_col
             next_cycle_col += 1
     cols: dict[int, list[CanvasNode]] = defaultdict(list)
     for n in movable:
-        cols[layer[n.id]].append(n)
-    col_heights = {
-        c_idx: sum(_node_box(nd)[3] for nd in c_list) + GAP_Y * max(0, len(c_list) - 1)
-        for c_idx, c_list in cols.items()
-    }
-    max_col_h = max(col_heights.values(), default=0.0)
-    obs_boxes = _build_obstacle_boxes(layout_obstacles, target_group_id=layout_grp_id)
-    cur_x = origin_x
+        cols[layer[_safe_node_id(n)]].append(n)
+
+    def _v_gap(prev_nd: CanvasNode, next_nd: CanvasNode) -> float:
+        ph = _node_box(prev_nd)[3]
+        nh = _node_box(next_nd)[3]
+        if ph <= 230.0 and nh <= 230.0:
+            return COMPACT_AUDIO_GAP_Y
+        if ph <= 230.0 or nh <= 230.0:
+            return 38.0
+        return GAP_Y
+
+    def _subcol_height(c_list: list[CanvasNode]) -> float:
+        if not c_list:
+            return 0.0
+        total = sum(_node_box(nd)[3] for nd in c_list)
+        for idx_c in range(len(c_list) - 1):
+            total += _v_gap(c_list[idx_c], c_list[idx_c + 1])
+        return total
+
+    sorted_cols: dict[int, list[list[CanvasNode]]] = {}
+    col_heights: dict[int, float] = {}
     for col_idx in sorted(cols.keys()):
-        col_nodes = cols[col_idx]
+        col_nodes = list(cols[col_idx])
         if col_idx > 0:
             col_nodes.sort(
                 key=lambda nd: (
-                    sum(by_id[p].position_y for p in parents_of[nd.id] if p in by_id)
-                    / len(parents_of[nd.id])
-                    if parents_of[nd.id]
-                    else nd.position_y
+                    sum(
+                        _safe_float(_safe_loaded_attr(by_id[p], "position_y", 0.0), 0.0)
+                        for p in parents_of[_safe_node_id(nd)]
+                        if p in by_id
+                    )
+                    / len(parents_of[_safe_node_id(nd)])
+                    if parents_of[_safe_node_id(nd)]
+                    else _safe_float(_safe_loaded_attr(nd, "position_y", 0.0), 0.0)
                 )
             )
-        col_w = max(_node_box(nd)[2] for nd in col_nodes)
-        cur_y = origin_y + max(0.0, round((max_col_h - col_heights[col_idx]) / 2.0, 1))
-        for nd in col_nodes:
-            _, _, nw, nh = _node_box(nd)
-            px, py = _find_non_overlapping_pos(
-                cur_x,
-                cur_y,
-                layout_obstacles,
-                w=nw,
-                h=nh,
-                target_group_id=layout_grp_id,
-                prefer_axis="column",
-                precomputed_boxes=obs_boxes,
-            )
-            nd.position_x = px
-            nd.position_y = py
-            cur_y = py + nh + GAP_Y
-            layout_obstacles.append(nd)
-            obs_boxes.append((px, py, nw, nh))
-        cur_x += col_w + GAP_X + 20.0
+        single_h = _subcol_height(col_nodes)
+        should_wrap_subgrid = len(col_nodes) >= 3 and (
+            single_h > MAX_SUBGRID_COL_SPAN_Y
+            or sum(1 for nd in col_nodes if _is_preprocess_or_derived_node(nd)) >= 2
+        )
+        if should_wrap_subgrid:
+            split_k = math.ceil(len(col_nodes) / 2)
+            sub_cols = [col_nodes[:split_k], col_nodes[split_k:]]
+        else:
+            sub_cols = [col_nodes]
+        sorted_cols[col_idx] = sub_cols
+        col_heights[col_idx] = max((_subcol_height(sc) for sc in sub_cols), default=0.0)
+
+    max_col_h = max(col_heights.values(), default=0.0)
+    obs_boxes = _build_obstacle_boxes(layout_obstacles, target_group_id=layout_grp_id)
+    cur_x = origin_x
+    for col_idx in sorted(sorted_cols.keys()):
+        sub_cols = sorted_cols[col_idx]
+        for sc_i, sc_nodes in enumerate(sub_cols):
+            if not sc_nodes:
+                continue
+            sc_w = max(_node_box(nd)[2] for nd in sc_nodes)
+            sc_h = _subcol_height(sc_nodes)
+            cur_y = origin_y + max(0.0, round((max_col_h - sc_h) / 2.0, 1))
+            for nd_i, nd in enumerate(sc_nodes):
+                _, _, nw, nh = _node_box(nd)
+                px, py = _find_non_overlapping_pos(
+                    cur_x,
+                    cur_y,
+                    layout_obstacles,
+                    w=nw,
+                    h=nh,
+                    target_group_id=layout_grp_id,
+                    prefer_axis="column",
+                    precomputed_boxes=obs_boxes,
+                )
+                nd.position_x = px
+                nd.position_y = py
+                next_gap = (
+                    _v_gap(nd, sc_nodes[nd_i + 1])
+                    if nd_i + 1 < len(sc_nodes)
+                    else GAP_Y
+                )
+                cur_y = py + nh + next_gap
+                layout_obstacles.append(nd)
+                obs_boxes.append((px, py, nw, nh))
+            if sc_i + 1 < len(sub_cols):
+                cur_x += sc_w + SUBGRID_GAP_X
+            else:
+                cur_x += sc_w + GAP_X + 20.0
 
 
 def _layout_storyboard_matrix(
@@ -1147,40 +1388,45 @@ def _layout_storyboard_matrix(
     - Row 2: `video` (shot clip)
     - Row 3: `audio` + subtitle `text`
     """
-    m_set = {n.id for n in movable}
-    m_by_id = {n.id: n for n in movable}
+    m_set = {_safe_node_id(n) for n in movable}
+    m_by_id = {_safe_node_id(n): n for n in movable}
     incoming_map: dict[str, list[CanvasNode]] = defaultdict(list)
     outgoing_map: dict[str, list[CanvasNode]] = defaultdict(list)
     for e in all_edges:
-        if e.id in removed_edge_ids:
+        if _safe_edge_attr(e, "id") in removed_edge_ids:
             continue
-        if e.source_node_id in m_set and e.target_node_id in m_set and e.source_node_id != e.target_node_id:
-            s_nd = m_by_id[e.source_node_id]
-            t_nd = m_by_id[e.target_node_id]
-            incoming_map[t_nd.id].append(s_nd)
-            outgoing_map[s_nd.id].append(t_nd)
+        src_id = _safe_edge_attr(e, "source_node_id")
+        tgt_id = _safe_edge_attr(e, "target_node_id")
+        if src_id in m_set and tgt_id in m_set and src_id != tgt_id:
+            s_nd = m_by_id[src_id]
+            t_nd = m_by_id[tgt_id]
+            incoming_map[tgt_id].append(s_nd)
+            outgoing_map[src_id].append(t_nd)
 
     lane_of: dict[str, int] = {}
     lanes: dict[int, list[CanvasNode]] = {0: [], 1: [], 2: [], 3: []}
     for nd in movable:
-        nt = (nd.node_type or "text").strip().lower()
+        nd_id = _safe_node_id(nd)
+        nt = str(_safe_loaded_attr(nd, "node_type") or "text").strip().lower()
         if nt == "image":
             ln = 1
         elif nt == "video":
             ln = 2
-        elif nt == "audio" or _is_subtitle_text_node(nd, incoming_map[nd.id]):
+        elif nt == "audio" or _is_subtitle_text_node(nd, incoming_map[nd_id]):
             ln = 3
         else:
             ln = 0
-        lane_of[nd.id] = ln
+        lane_of[nd_id] = ln
         lanes[ln].append(nd)
 
     for ln in (0, 1, 2, 3):
         lanes[ln] = _topological_sort_subset(lanes[ln], all_edges, removed_edge_ids)
         lanes[ln].sort(
-            key=lambda nd, ordered_idx={n.id: i for i, n in enumerate(lanes[ln])}: (
-                _extract_shot_hint(nd) if _extract_shot_hint(nd) is not None else ordered_idx[nd.id],
-                ordered_idx[nd.id],
+            key=lambda nd, ordered_idx={_safe_node_id(n): i for i, n in enumerate(lanes[ln])}: (
+                _extract_shot_hint(nd)
+                if _extract_shot_hint(nd) is not None
+                else ordered_idx[_safe_node_id(nd)],
+                ordered_idx[_safe_node_id(nd)],
             )
         )
 
@@ -1189,7 +1435,9 @@ def _layout_storyboard_matrix(
     spine_lane = max((1, 2, 0, 3), key=lambda r: len(lanes[r]))
     for idx, nd in enumerate(lanes[spine_lane]):
         hint = _extract_shot_hint(nd)
-        shot_col[nd.id] = hint if (hint is not None and hint < max(len(movable), 24)) else idx
+        shot_col[_safe_node_id(nd)] = (
+            hint if (hint is not None and hint < max(len(movable), 24)) else idx
+        )
 
     # Normalize spine columns to contiguous `0..K-1` while preserving order
     if shot_col:
@@ -1202,37 +1450,46 @@ def _layout_storyboard_matrix(
     for _pass in range(3):
         for ln in (1, 2, 0, 3):
             for seq_idx, nd in enumerate(lanes[ln]):
-                if nd.id in shot_col:
+                nd_id = _safe_node_id(nd)
+                if nd_id in shot_col:
                     continue
                 hint = _extract_shot_hint(nd)
                 if hint is not None and hint <= max(shot_col.values(), default=0) + 2:
-                    shot_col[nd.id] = hint
+                    shot_col[nd_id] = hint
                     continue
                 # Check neighbors in other lanes that are NOT fan-out hubs to multiple items in `ln`
                 candidate_cols: list[int] = []
-                for nb in [*incoming_map[nd.id], *outgoing_map[nd.id]]:
-                    if nb.id in shot_col and lane_of[nb.id] != ln:
+                for nb in [*incoming_map[nd_id], *outgoing_map[nd_id]]:
+                    nb_id = _safe_node_id(nb)
+                    if nb_id in shot_col and lane_of[nb_id] != ln:
                         same_lane_peers = [
-                            p for p in [*outgoing_map[nb.id], *incoming_map[nb.id]] if lane_of.get(p.id) == ln
+                            p
+                            for p in [*outgoing_map[nb_id], *incoming_map[nb_id]]
+                            if lane_of.get(_safe_node_id(p)) == ln
                         ]
                         if len(same_lane_peers) <= 1 or ln == 3:
-                            candidate_cols.append(shot_col[nb.id])
+                            candidate_cols.append(shot_col[nb_id])
                 if candidate_cols:
-                    shot_col[nd.id] = candidate_cols[0]
+                    shot_col[nd_id] = candidate_cols[0]
                 elif _pass == 2:
-                    shot_col[nd.id] = seq_idx
+                    shot_col[nd_id] = seq_idx
 
-    all_cols = sorted({shot_col.get(nd.id, 0) for nd in movable})
+    all_cols = sorted({shot_col.get(_safe_node_id(nd), 0) for nd in movable})
     col_remap = {c: i for i, c in enumerate(all_cols)}
     cells: dict[tuple[int, int], list[CanvasNode]] = defaultdict(list)
     for ln in (0, 1, 2, 3):
         for nd in lanes[ln]:
-            c_idx = col_remap[shot_col.get(nd.id, 0)]
+            c_idx = col_remap[shot_col.get(_safe_node_id(nd), 0)]
             cells[(c_idx, ln)].append(nd)
         # In Row 3, ensure audio precedes subtitle text within the same shot cell
         if ln == 3:
             for c_idx in range(len(all_cols)):
-                cells[(c_idx, 3)].sort(key=lambda n: (0 if n.node_type == "audio" else 1, n.id))
+                cells[(c_idx, 3)].sort(
+                    key=lambda n: (
+                        0 if _safe_loaded_attr(n, "node_type") == "audio" else 1,
+                        _safe_node_id(n),
+                    )
+                )
 
     num_cols = max(1, len(all_cols))
     col_widths: list[float] = []
@@ -1301,25 +1558,35 @@ def _layout_ab_compare(
     layout_grp_id: str | None,
 ) -> None:
     """Place shared upstream source/prompt node(s) on the left and candidates in 2x2 or row on the right."""
-    m_set = {n.id for n in movable}
-    indeg: dict[str, int] = {n.id: 0 for n in movable}
-    outdeg: dict[str, int] = {n.id: 0 for n in movable}
+    m_set = {_safe_node_id(n) for n in movable}
+    indeg: dict[str, int] = {_safe_node_id(n): 0 for n in movable}
+    outdeg: dict[str, int] = {_safe_node_id(n): 0 for n in movable}
     for e in all_edges:
-        if e.id in removed_edge_ids:
+        if _safe_edge_attr(e, "id") in removed_edge_ids:
             continue
-        if e.source_node_id in m_set and e.target_node_id in m_set and e.source_node_id != e.target_node_id:
-            outdeg[e.source_node_id] += 1
-            indeg[e.target_node_id] += 1
+        src_id = _safe_edge_attr(e, "source_node_id")
+        tgt_id = _safe_edge_attr(e, "target_node_id")
+        if src_id in m_set and tgt_id in m_set and src_id != tgt_id:
+            outdeg[src_id] += 1
+            indeg[tgt_id] += 1
 
-    sources = [n for n in movable if indeg[n.id] == 0 and outdeg[n.id] > 0]
+    sources = [
+        n
+        for n in movable
+        if indeg[_safe_node_id(n)] == 0 and outdeg[_safe_node_id(n)] > 0
+    ]
     if not sources and len(movable) >= 3:
-        text_nodes = [n for n in movable if (n.node_type or "").lower() == "text"]
-        non_text = [n for n in movable if (n.node_type or "").lower() != "text"]
+        text_nodes = [
+            n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() == "text"
+        ]
+        non_text = [
+            n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() != "text"
+        ]
         if len(text_nodes) == 1 and len(non_text) >= 2:
             sources = text_nodes
 
-    src_ids = {s.id for s in sources}
-    candidates = [n for n in movable if n.id not in src_ids]
+    src_ids = {_safe_node_id(s) for s in sources}
+    candidates = [n for n in movable if _safe_node_id(n) not in src_ids]
     if not candidates:
         candidates = list(movable)
         sources = []
@@ -1431,58 +1698,62 @@ def _layout_scenes_macro(
     2) Arrange groups + standalone ungrouped nodes as macro-boxes with `+120px` inter-group gutters,
        translating each group's members by `(dx, dy)` so groups are NEVER shattered!
     """
-    m_set = {n.id for n in movable}
+    m_set = {_safe_node_id(n) for n in movable}
     active_groups: list[CanvasNode] = []
     grouped_member_ids: set[str] = set()
     group_all_members: dict[str, list[CanvasNode]] = {}
 
     for g in groups_in_scope:
+        g_cfg = dict(_safe_loaded_attr(g, "config") or {})
         mids = [
             mid
-            for mid in list(dict(g.config or {}).get("member_node_ids") or [])
+            for mid in list(g_cfg.get("member_node_ids") or [])
             if mid in by_id and not is_group_node(by_id[mid])
         ]
         all_m = [by_id[mid] for mid in mids]
-        movable_m = [m for m in all_m if m.id in m_set]
+        movable_m = [m for m in all_m if _safe_node_id(m) in m_set]
         if not all_m:
             continue
-        grouped_member_ids.update(m.id for m in all_m)
-        if any(m.id not in m_set for m in all_m) or dict(g.config or {}).get("locked"):
+        grouped_member_ids.update(_safe_node_id(m) for m in all_m)
+        if any(_safe_node_id(m) not in m_set for m in all_m) or g_cfg.get("locked"):
             # Group has locked member(s): tidy unlocked members inside if safe, but treat group as fixed obstacle
             external_obstacles.append(g)
             continue
         if on_before_group_mutate is not None:
             on_before_group_mutate(g)
         active_groups.append(g)
-        group_all_members[g.id] = all_m
+        g_id = _safe_node_id(g)
+        group_all_members[g_id] = all_m
 
         if movable_m:
-            locked_m = [m for m in all_m if m.id not in m_set]
+            locked_m = [m for m in all_m if _safe_node_id(m) not in m_set]
             _layout_flow_dag(
                 movable=movable_m,
                 all_edges=all_edges,
                 removed_edge_ids=removed_edge_ids,
                 by_id=by_id,
-                origin_x=float(g.position_x) + GROUP_PAD_X,
-                origin_y=float(g.position_y) + GROUP_PAD_TOP,
+                origin_x=_safe_float(_safe_loaded_attr(g, "position_x", 0.0), 0.0) + GROUP_PAD_X,
+                origin_y=_safe_float(_safe_loaded_attr(g, "position_y", 0.0), 0.0) + GROUP_PAD_TOP,
                 layout_obstacles=list(locked_m),
-                layout_grp_id=g.id,
+                layout_grp_id=g_id,
             )
             _recompute_group_bounds(g, by_id, push_apart=False)
 
-    standalone = [n for n in movable if n.id not in grouped_member_ids]
+    standalone = [n for n in movable if _safe_node_id(n) not in grouped_member_ids]
 
     # Build macro items: `(macro_id, node_or_group, members_list, orig_x, orig_y, w, h)`
     macro_items: list[tuple[str, CanvasNode, list[CanvasNode]]] = []
     node_to_macro: dict[str, str] = {}
     for g in active_groups:
-        macro_items.append((g.id, g, group_all_members[g.id]))
-        node_to_macro[g.id] = g.id
-        for m in group_all_members[g.id]:
-            node_to_macro[m.id] = g.id
+        g_id = _safe_node_id(g)
+        macro_items.append((g_id, g, group_all_members[g_id]))
+        node_to_macro[g_id] = g_id
+        for m in group_all_members[g_id]:
+            node_to_macro[_safe_node_id(m)] = g_id
     for sn in standalone:
-        macro_items.append((sn.id, sn, []))
-        node_to_macro[sn.id] = sn.id
+        sn_id = _safe_node_id(sn)
+        macro_items.append((sn_id, sn, []))
+        node_to_macro[sn_id] = sn_id
 
     if not macro_items:
         return
@@ -1492,10 +1763,10 @@ def _layout_scenes_macro(
     adj: dict[str, set[str]] = defaultdict(set)
     has_macro_edges = False
     for e in all_edges:
-        if e.id in removed_edge_ids:
+        if _safe_edge_attr(e, "id") in removed_edge_ids:
             continue
-        mu = node_to_macro.get(e.source_node_id)
-        mv = node_to_macro.get(e.target_node_id)
+        mu = node_to_macro.get(_safe_edge_attr(e, "source_node_id"))
+        mv = node_to_macro.get(_safe_edge_attr(e, "target_node_id"))
         if mu and mv and mu != mv and mu in macro_ids and mv in macro_ids:
             if mv not in adj[mu]:
                 adj[mu].add(mv)
@@ -1510,13 +1781,13 @@ def _layout_scenes_macro(
             sorted(
                 [mid for mid, d in indeg.items() if d == 0],
                 key=lambda mid: (
-                    round(float(macro_by_id[mid][0].position_y) / 160.0),
-                    float(macro_by_id[mid][0].position_x),
+                    round(_node_box(macro_by_id[mid][0])[1] / 160.0),
+                    _node_box(macro_by_id[mid][0])[0],
                     mid,
                 ),
             )
         )
-        layer: dict[str, int] = {mid: 0 for mid in q}
+        layer: dict[str, int] = {mid: 0 for nid_m in q for mid in (nid_m,)}
         visited: set[str] = set()
         while q:
             cur = q.popleft()
@@ -1539,7 +1810,7 @@ def _layout_scenes_macro(
         cur_x = origin_x
         for c_idx in sorted(cols.keys()):
             col_mids = cols[c_idx]
-            col_mids.sort(key=lambda mid: (float(macro_by_id[mid][0].position_y), mid))
+            col_mids.sort(key=lambda mid: (_node_box(macro_by_id[mid][0])[1], mid))
             col_w = max(_node_box(macro_by_id[mid][0])[2] for mid in col_mids)
             cur_y = origin_y
             for mid in col_mids:
@@ -1558,8 +1829,10 @@ def _layout_scenes_macro(
                 m_nd.position_x = round(px, 1)
                 m_nd.position_y = round(py, 1)
                 for mem in m_members:
-                    mem.position_x = round(float(mem.position_x) + dx, 1)
-                    mem.position_y = round(float(mem.position_y) + dy, 1)
+                    mem_px = _safe_float(_safe_loaded_attr(mem, "position_x", 0.0), 0.0)
+                    mem_py = _safe_float(_safe_loaded_attr(mem, "position_y", 0.0), 0.0)
+                    mem.position_x = round(mem_px + dx, 1)
+                    mem.position_y = round(mem_py + dy, 1)
                 obstacles_accum.append(m_nd)
                 cur_y = py + mh + GROUP_GUTTER
             cur_x += col_w + GROUP_GUTTER
@@ -1569,8 +1842,8 @@ def _layout_scenes_macro(
             macro_items,
             key=lambda item: (
                 0 if is_group_node(item[1]) else 1,
-                round(float(item[1].position_y) / 160.0),
-                float(item[1].position_x),
+                round(_node_box(item[1])[1] / 160.0),
+                _node_box(item[1])[0],
                 item[0],
             ),
         )
@@ -1597,8 +1870,10 @@ def _layout_scenes_macro(
                 m_nd.position_x = round(px, 1)
                 m_nd.position_y = round(py, 1)
                 for mem in m_members:
-                    mem.position_x = round(float(mem.position_x) + dx, 1)
-                    mem.position_y = round(float(mem.position_y) + dy, 1)
+                    mem_px = _safe_float(_safe_loaded_attr(mem, "position_x", 0.0), 0.0)
+                    mem_py = _safe_float(_safe_loaded_attr(mem, "position_y", 0.0), 0.0)
+                    mem.position_x = round(mem_px + dx, 1)
+                    mem.position_y = round(mem_py + dy, 1)
                 obstacles_accum.append(m_nd)
                 cur_x = px + mw + GROUP_GUTTER
                 row_max_h = max(row_max_h, mh)
@@ -1633,7 +1908,12 @@ def apply_auto_layout(
     """
     eff_mode = (style or mode or "flow").strip().lower()
     before_positions: list[dict[str, Any]] = [
-        {"node_id": n.id, "x": float(n.position_x), "y": float(n.position_y)} for n in movable
+        {
+            "node_id": _safe_node_id(n),
+            "x": _safe_float(_safe_loaded_attr(n, "position_x", 0.0), 0.0),
+            "y": _safe_float(_safe_loaded_attr(n, "position_y", 0.0), 0.0),
+        }
+        for n in movable
     ]
     if not movable:
         return before_positions

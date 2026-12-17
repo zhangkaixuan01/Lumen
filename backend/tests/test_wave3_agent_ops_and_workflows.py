@@ -2812,3 +2812,733 @@ async def test_multimodal_batch_voice_dispatch_counting_pricing_and_refund_on_sk
             assert deps.turn_audio_voice_dispatches == 2
     finally:
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Track B2: Character Card Voice Closure, Audio Concat Purpose/Derived,
+# One-Shot Rough-Cut Subtitles, Audio Inspect + Parallel SAUC ASR, & Sub-Grid Layout
+# ---------------------------------------------------------------------------
+
+
+def _synth_wav_bytes(duration_sec: float = 1.6, freq_hz: int = 440) -> bytes:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "sample.wav"
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={freq_hz}:sample_rate=16000:duration={duration_sec}",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(out_p),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return out_p.read_bytes()
+
+
+def _synth_portrait_mp4_bytes(duration_sec: float = 2.2) -> bytes:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "portrait.mp4"
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x1E3A5F:s=180x320:d={duration_sec}:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=520:duration={duration_sec}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            str(out_p),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return out_p.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_track_b2_character_card_voice_closure_and_tts_safety(tmp_path: Path) -> None:
+    from app.models.voice_clone import UserVoiceClone
+
+    engine, maker = await _init_db(tmp_path, "b2_char_voice.db")
+    storage = LocalStorageProvider(
+        Settings(
+            storage_local_root=str(tmp_path / "storage"),
+            storage_public_base_url="http://testserver/static/storage",
+        )
+    )
+    try:
+        stored_img = await storage.put_bytes(
+            _synth_png_bytes(160, 240),
+            object_key="canvas/cvs_b2_vc/hero.png",
+            content_type="image/png",
+        )
+        stored_raw_wav = await storage.put_bytes(
+            _synth_wav_bytes(1.5),
+            object_key="canvas/cvs_b2_vc/raw_sample_9s.wav",
+            content_type="audio/wav",
+        )
+        stored_tts_wav = await storage.put_bytes(
+            _synth_wav_bytes(1.8, freq_hz=660),
+            object_key="canvas/cvs_b2_vc/synth_tts_line.wav",
+            content_type="audio/wav",
+        )
+
+        async with maker() as db:
+            user = User(
+                id="usr_b2_vc",
+                username="b2vc",
+                nickname="B2VC",
+                email="b2vc@test.com",
+                password_hash="x",
+            )
+            canvas = Canvas(id="cvs_b2_vc", user_id=user.id, title="Voice Closure", settings={})
+            img_nd = CanvasNode(
+                id="nod_b2_img",
+                canvas_id=canvas.id,
+                node_type="image",
+                title="咕咕嘎嘎原帧",
+                status="done",
+                output={"url": stored_img.public_url, "mime_type": "image/png"},
+            )
+            raw_aud_nd = CanvasNode(
+                id="nod_b2_raw_aud",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="咕咕嘎嘎_原声样本_合并9s",
+                status="done",
+                config={"model": None, "params": {"purpose": "voice", "is_uploaded": True}},
+                output={
+                    "url": stored_raw_wav.public_url,
+                    "mime_type": "audio/wav",
+                    "source": "upload",
+                    "purpose": "voice",
+                },
+            )
+            tts_with_vcl = CanvasNode(
+                id="nod_b2_tts_vcl",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="合成台词_带克隆ID",
+                status="done",
+                config={
+                    "model": "dashscope:cosyvoice-v3-flash",
+                    "params": {"purpose": "voice", "voice_clone_id": "vcl_ready_1"},
+                },
+                output={
+                    "url": stored_tts_wav.public_url,
+                    "mime_type": "audio/wav",
+                    "source": "generated",
+                    "voice_clone_id": "vcl_ready_1",
+                },
+            )
+            tts_no_vcl = CanvasNode(
+                id="nod_b2_tts_edge",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="合成台词_无克隆ID连上游干声",
+                status="done",
+                config={"model": "volcengine:seed-audio-1.0", "params": {"purpose": "voice"}},
+                output={
+                    "url": stored_tts_wav.public_url,
+                    "mime_type": "audio/wav",
+                    "source": "generated",
+                },
+            )
+            ref_edge = CanvasEdge(
+                id="edg_b2_ref_aud",
+                canvas_id=canvas.id,
+                source_node_id=raw_aud_nd.id,
+                target_node_id=tts_no_vcl.id,
+                edge_meta={"slot": "reference"},
+            )
+            vcl_row = UserVoiceClone(
+                id="vcl_ready_1",
+                user_id=user.id,
+                provider="dashscope",
+                target_model="cosyvoice-v3-flash",
+                vendor_voice_id="cosy_v_001",
+                name="咕咕嘎嘎奶音",
+                source_audio_sha256="a" * 64,
+                source_audio_url=stored_raw_wav.public_url,
+                status="ready",
+            )
+            db.add_all(
+                [user, canvas, img_nd, raw_aud_nd, tts_with_vcl, tts_no_vcl, ref_edge, vcl_row]
+            )
+            await db.commit()
+
+            deps = AgentDeps(
+                canvas_id=canvas.id,
+                db=db,
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds")),
+                storage=storage,
+                requester_user_id=user.id,
+            )
+            for nd in (img_nd, raw_aud_nd, tts_with_vcl, tts_no_vcl):
+                deps.aliases.register_node(nd)
+
+            # 1) Passing raw `audio` node inside `source_nodes` auto-binds `voice_node` (plus cached clone!)
+            #    without emitting "（audio 非视觉节点）"!
+            r1 = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "upsert_character_card",
+                        "name": "咕咕嘎嘎",
+                        "source_nodes": [
+                            deps.aliases.alias_of(img_nd.id),
+                            deps.aliases.alias_of(raw_aud_nd.id),
+                        ],
+                    }
+                ],
+            )
+            assert r1["ok"] is True
+            assert "非视觉节点" not in r1["results_text"]
+            await db.refresh(canvas)
+            c1 = canvas.settings["character_cards"][0]
+            assert c1["voice_reference_audio_url"] == stored_raw_wav.public_url
+            assert c1["voice_clone_id"] == "vcl_ready_1"
+            assert c1["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
+
+            # 2) Passing a synthesized TTS node WITH `voice_clone_id` resolves from `UserVoiceClone`
+            #    and NEVER binds the synthesized TTS `output.url`!
+            r2 = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "upsert_character_card",
+                        "name": "萌宝二号",
+                        "source_nodes": [deps.aliases.alias_of(img_nd.id)],
+                        "voice_node": deps.aliases.alias_of(tts_with_vcl.id),
+                    }
+                ],
+            )
+            assert r2["ok"] is True
+            await db.refresh(canvas)
+            c2 = next(c for c in canvas.settings["character_cards"] if c["name"] == "萌宝二号")
+            assert c2["voice_clone_id"] == "vcl_ready_1"
+            assert c2["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
+            assert c2["voice_reference_audio_url"] == stored_raw_wav.public_url
+            assert c2["voice_reference_audio_url"] != stored_tts_wav.public_url
+
+            # 3) Passing a synthesized TTS node WITHOUT `voice_clone_id` traverses its incoming
+            #    non-derived reference audio edge and NEVER binds `stored_tts_wav.public_url`!
+            r3 = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "upsert_character_card",
+                        "name": "萌宝三号",
+                        "voice_node": deps.aliases.alias_of(tts_no_vcl.id),
+                    }
+                ],
+            )
+            assert r3["ok"] is True
+            await db.refresh(canvas)
+            c3 = next(c for c in canvas.settings["character_cards"] if c["name"] == "萌宝三号")
+            assert c3["voice_reference_audio_url"] == stored_raw_wav.public_url
+            assert c3["voice_reference_audio_url"] != stored_tts_wav.public_url
+
+            # 4) Unowned/non-existent `voice_clone_id` fails closed; owned `voice_clone_id` +
+            #    authorized `voice_reference_audio_url` fields are preserved
+            r4_bad = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "upsert_character_card",
+                        "name": "越权音色角色",
+                        "voice_clone_id": "vcl_nonexistent_999",
+                        "voice_reference_audio_url": stored_raw_wav.public_url,
+                    }
+                ],
+            )
+            assert r4_bad["ok"] is False
+
+            db.add(
+                UserVoiceClone(
+                    id="vcl_explicit_9",
+                    user_id=user.id,
+                    provider="volcengine",
+                    target_model="seed-icl-2.0",
+                    vendor_voice_id="S_icl_009",
+                    name="显式音色",
+                    source_audio_sha256="b" * 64,
+                    source_audio_url=stored_raw_wav.public_url,
+                    status="ready",
+                )
+            )
+            await db.commit()
+
+            r4 = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "upsert_character_card",
+                        "name": "显式音色角色",
+                        "voice_clone_id": "vcl_explicit_9",
+                        "voice_model_spec": "volcengine:seed-icl-2.0",
+                        "voice_reference_audio_url": stored_raw_wav.public_url,
+                    }
+                ],
+            )
+            assert r4["ok"] is True
+            await db.refresh(canvas)
+            c4 = next(c for c in canvas.settings["character_cards"] if c["name"] == "显式音色角色")
+            assert c4["voice_clone_id"] == "vcl_explicit_9"
+            assert c4["voice_model_spec"] == "volcengine:seed-icl-2.0"
+            assert c4["voice_reference_audio_url"] == stored_raw_wav.public_url
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_track_b2_audio_concat_purpose_derived_edges_and_oneshot_rough_cut_subtitles(
+    tmp_path: Path,
+) -> None:
+    from app.agents.ops.batch_executor import _short_step_title
+
+    assert _short_step_title("短标题") == "短标题"
+    assert _short_step_title("咕咕嘎嘎_原声样本_合并9s_超长尾缀", max_chars=14) == "咕咕嘎嘎_原声样本_合并9s…"
+
+    engine, maker = await _init_db(tmp_path, "b2_concat_rc.db")
+    storage = LocalStorageProvider(
+        Settings(
+            storage_local_root=str(tmp_path / "storage"),
+            storage_public_base_url="http://testserver/static/storage",
+        )
+    )
+    try:
+        vid_bytes = _synth_portrait_mp4_bytes(2.4)
+        wav_bytes = _synth_wav_bytes(1.6)
+        stored_vid = await storage.put_bytes(
+            vid_bytes, object_key="canvas/cvs_b2_rc/src_9x16.mp4", content_type="video/mp4"
+        )
+        stored_vo = await storage.put_bytes(
+            wav_bytes, object_key="canvas/cvs_b2_rc/vo.wav", content_type="audio/wav"
+        )
+
+        async with maker() as db:
+            user = User(
+                id="usr_b2_rc",
+                username="b2rc",
+                nickname="B2RC",
+                email="b2rc@test.com",
+                password_hash="x",
+            )
+            canvas = Canvas(id="cvs_b2_rc", user_id=user.id, title="B2 Rough Cut", settings={})
+            src_vid = CanvasNode(
+                id="nod_b2_src_vid",
+                canvas_id=canvas.id,
+                node_type="video",
+                title="萌娃竖屏原片",
+                status="done",
+                position_x=100.0,
+                position_y=120.0,
+                config={"params": {"is_uploaded": True, "source": "upload", "ratio": "9:16"}},
+                output={
+                    "url": stored_vid.public_url,
+                    "object_key": stored_vid.object_key,
+                    "mime_type": "video/mp4",
+                    "source": "upload",
+                    "duration": 2.4,
+                    "ratio": "9:16",
+                    "width": 180,
+                    "height": 320,
+                },
+            )
+            vo_nd = CanvasNode(
+                id="nod_b2_vo",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="克隆配音",
+                status="done",
+                position_x=520.0,
+                position_y=120.0,
+                config={"prompt": "我宣布取消上班！谁赞成？", "params": {"purpose": "voice"}},
+                output={
+                    "url": stored_vo.public_url,
+                    "object_key": stored_vo.object_key,
+                    "mime_type": "audio/wav",
+                    "duration": 1.6,
+                    "purpose": "voice",
+                    "transcript": "我宣布取消上班！谁赞成？",
+                },
+            )
+            db.add_all([user, canvas, src_vid, vo_nd])
+            await db.commit()
+
+            deps = AgentDeps(
+                canvas_id=canvas.id,
+                db=db,
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds", dashscope_api_key="ds-ok")),
+                storage=storage,
+                requester_user_id=user.id,
+            )
+            for nd in (src_vid, vo_nd):
+                deps.aliases.register_node(nd)
+            vid_al = deps.aliases.alias_of(src_vid.id)
+            vo_al = deps.aliases.alias_of(vo_nd.id)
+
+            res = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "audio_clip",
+                        "mode": "extract_audio",
+                        "target": vid_al,
+                        "start_sec": 0.0,
+                        "end_sec": 1.0,
+                        "output_format": "wav",
+                        "ref": "seg1",
+                        "title": "干声段1",
+                    },
+                    {
+                        "op": "audio_clip",
+                        "mode": "extract_audio",
+                        "target": vid_al,
+                        "start_sec": 1.0,
+                        "end_sec": 2.0,
+                        "output_format": "wav",
+                        "ref": "seg2",
+                        "title": "干声段2",
+                    },
+                    {
+                        "op": "audio_clip",
+                        "mode": "concat",
+                        "targets": ["seg1", "seg2"],
+                        "gap_sec": 0.2,
+                        "ref": "merged_ref",
+                        "title": "咕咕嘎嘎_原声样本_合并9s",
+                    },
+                    {
+                        "op": "audio_clip",
+                        "mode": "process",
+                        "target": "merged_ref",
+                        "normalize_loudness": True,
+                        "save_as_new": True,
+                        "ref": "proc_ref",
+                        "title": "响度均衡干声",
+                    },
+                    {
+                        "op": "extract_video_frame",
+                        "target": vid_al,
+                        "which": "first",
+                        "ref": "f1",
+                        "title": "参考帧1",
+                    },
+                    {
+                        "op": "export_rough_cut",
+                        "video_targets": [vid_al],
+                        "audio_target": vo_al,
+                        "subtitles": [
+                            {"start": 0.1, "end": 2.1, "text": "我宣布**取消上班**！"}
+                        ],
+                        "ref": "rc_oneshot",
+                        "title": "一步花字成片",
+                    },
+                ],
+            )
+            assert res["ok"] is True, res
+
+            merged_nd = await db.get(CanvasNode, deps.aliases.resolve("merged_ref"))
+            proc_nd = await db.get(CanvasNode, deps.aliases.resolve("proc_ref"))
+            frame_nd = await db.get(CanvasNode, deps.aliases.resolve("f1"))
+            rc_nd = await db.get(CanvasNode, deps.aliases.resolve("rc_oneshot"))
+            assert merged_nd and proc_nd and frame_nd and rc_nd
+
+            # 1) `audio_clip(concat)` and `audio_clip(process, save_as_new=True)` inherit `purpose="voice"`
+            assert (merged_nd.config.get("params") or {}).get("purpose") == "voice"
+            assert merged_nd.output.get("purpose") == "voice"
+            assert (proc_nd.config.get("params") or {}).get("purpose") == "voice"
+            assert proc_nd.output.get("purpose") == "voice"
+
+            # 2) Edges for `audio_clip(concat)`, `audio_clip(process, save_as_new=True)`, and `extract_video_frame`
+            #    all carry `edge_meta={"relation": "derived"}`!
+            edges_all = list(
+                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all()
+            )
+            concat_edges = [e for e in edges_all if e.target_node_id == merged_nd.id]
+            proc_edges = [e for e in edges_all if e.target_node_id == proc_nd.id]
+            frame_edges = [e for e in edges_all if e.target_node_id == frame_nd.id]
+            assert len(concat_edges) == 2
+            assert all((e.edge_meta or {}).get("relation") == "derived" for e in concat_edges)
+            assert len(proc_edges) == 1
+            assert (proc_edges[0].edge_meta or {}).get("relation") == "derived"
+            assert len(frame_edges) == 1
+            assert (frame_edges[0].edge_meta or {}).get("relation") == "derived"
+
+            # 3) `export_rough_cut` one-shot `subtitles=[...]` rendered via `TimelineSpec` in 1 pass
+            #    with portrait `9:16` defaulting to `bold_short_white`!
+            tl_spec_d = (rc_nd.config or {}).get("timeline_spec") or {}
+            assert tl_spec_d.get("revision") == 1
+            sub_d = tl_spec_d.get("subtitle") or {}
+            assert sub_d.get("enabled") is True
+            assert sub_d.get("style_preset") == "bold_short_white"
+            cues_d = sub_d.get("cues") or []
+            assert len(cues_d) == 1
+            assert "**取消上班**" in cues_d[0]["text"]
+            assert rc_nd.output.get("url")
+            assert "bold_short_white" in res["results_text"]
+
+            # 4) Context blackboard filters derived edges from `frame_nd` input mapping
+            #    and renders `focused_node_ids` hint
+            deps.focused_node_ids = [frame_nd.id, src_vid.id]  # type: ignore[attr-defined]
+            bb_str, _, _ = await build_canvas_blackboard_and_diff(
+                db=db,
+                canvas=canvas,
+                canvas_id=canvas.id,
+                thread_id=None,
+                selected_node_ids=[src_vid.id],
+                focus_text="看看这张图",
+                deps=deps,
+            )
+            assert "当前画布检视焦点" in bb_str
+            assert "参考帧1" in bb_str
+            frame_line = next(ln for ln in bb_str.splitlines() if "「参考帧1」" in ln)
+            assert "输入映射:" not in frame_line
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_track_b2_audio_inspect_parallel_sauc_asr_and_subgrid_layout(
+    tmp_path: Path,
+) -> None:
+    from app.agents.perception import AUDIO_PERCEPTION_PROMPT, perceive_media_nodes_for_agent
+
+    assert "人类幼崽" in AUDIO_PERCEPTION_PROMPT or "萌宝奶音" in AUDIO_PERCEPTION_PROMPT
+    assert "没有清晰的人类说话内容" in AUDIO_PERCEPTION_PROMPT
+
+    engine, maker = await _init_db(tmp_path, "b2_inspect_layout.db")
+    storage = LocalStorageProvider(
+        Settings(
+            storage_local_root=str(tmp_path / "storage"),
+            storage_public_base_url="http://testserver/static/storage",
+        )
+    )
+    try:
+        wav_b = _synth_wav_bytes(1.5)
+        vid_b = _synth_portrait_mp4_bytes(2.0)
+        stored_wav = await storage.put_bytes(
+            wav_b, object_key="canvas/cvs_b2_il/toddler.wav", content_type="audio/wav"
+        )
+        stored_vid = await storage.put_bytes(
+            vid_b, object_key="canvas/cvs_b2_il/src.mp4", content_type="video/mp4"
+        )
+
+        class _FakeSaucAudioProvider:
+            async def stream_transcribe(
+                self,
+                audio_stream: AsyncIterator[bytes],
+                *,
+                audio_format: str = "pcm",
+                sample_rate: int = 16000,
+            ) -> AsyncIterator[ASRTranscriptChunk]:
+                async for _ in audio_stream:
+                    pass
+                yield ASRTranscriptChunk(
+                    text="可恶明天又要上班我宣布取消上班",
+                    is_final=True,
+                    utterances=[
+                        {"text": "可恶明天又要上班", "start_time": 120, "end_time": 1100},
+                        {"text": "我宣布取消上班", "start_time": 1150, "end_time": 2150},
+                    ],
+                )
+
+        async with maker() as db:
+            user = User(
+                id="usr_b2_il",
+                username="b2il",
+                nickname="B2IL",
+                email="b2il@test.com",
+                password_hash="x",
+            )
+            canvas = Canvas(id="cvs_b2_il", user_id=user.id, title="Inspect & Layout", settings={})
+            aud_nd = CanvasNode(
+                id="nod_b2_aud_ins",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="幼崽高潮干声",
+                status="done",
+                position_x=100.0,
+                position_y=120.0,
+                config={"params": {"purpose": "voice", "is_uploaded": True}},
+                output={
+                    "url": stored_wav.public_url,
+                    "object_key": stored_wav.object_key,
+                    "mime_type": "audio/wav",
+                    "source": "upload",
+                    "duration": 1.5,
+                },
+            )
+            src_vid = CanvasNode(
+                id="nod_b2_vid_lay",
+                canvas_id=canvas.id,
+                node_type="video",
+                title="竖屏母片",
+                status="done",
+                position_x=100.0,
+                position_y=120.0,
+                width=216.0,
+                height=396.0,
+                config={"params": {"is_uploaded": True, "source": "upload", "ratio": "9:16"}},
+                output={
+                    "url": stored_vid.public_url,
+                    "object_key": stored_vid.object_key,
+                    "mime_type": "video/mp4",
+                    "source": "upload",
+                    "duration": 2.0,
+                    "ratio": "9:16",
+                },
+            )
+            db.add_all([user, canvas, aud_nd, src_vid])
+            await db.commit()
+
+            reg = ModelRegistry(
+                Settings(
+                    deepseek_api_key="sk-ds",
+                    volcengine_speech_api_key="speech-key-ok",
+                )
+            )
+            fake_sauc = _FakeSaucAudioProvider()
+            reg.resolve_audio = lambda _spec=None: (fake_sauc, "seed-audio-1.0")  # type: ignore[method-assign]
+
+            deps = AgentDeps(
+                canvas_id=canvas.id,
+                db=db,
+                models=reg,
+                storage=storage,
+                requester_user_id=user.id,
+            )
+            deps.aliases.register_node(aud_nd)
+            deps.aliases.register_node(src_vid)
+
+            # 1) `inspect(detail="video_audio")` natively accepts an `audio` node and emits "审听 1 个音频节点"!
+            ins_out = await inspect_tool(
+                _fake_ctx(deps, "tc_ins_aud"),
+                targets=[deps.aliases.alias_of(aud_nd.id)],
+                detail="video_audio",
+            )
+            ins_txt = ins_out.return_value if hasattr(ins_out, "return_value") else str(ins_out)
+            assert "不是视频节点" not in ins_txt
+            assert "未配置火山方舟多模态 Key" not in ins_txt
+            assert "原生音频审听" in ins_txt
+            assert "我宣布取消上班" in ins_txt
+            assert any(st.get("summary") == "审听 1 个音频节点" for st in deps.steps)
+
+            # 2) Parallel SAUC 2.0 ASR in `perceive_media_nodes_for_agent` during post-gen critique (`question=...`)
+            bundle = await perceive_media_nodes_for_agent(
+                db=db,
+                nodes=[src_vid],
+                models=reg,
+                storage=storage,
+                agent_model_spec="deepseek-flash",
+                requester_user_id=user.id,
+                aliases=deps.aliases,
+                question="请审片核查口型与台词时间戳",
+            )
+            assert (
+                "ASR 逐句台词时间戳（可直接用于 export_rough_cut subtitles 打轴，无需再调 inspect）"
+                in bundle.context_block
+            )
+            assert "我宣布取消上班" in bundle.context_block
+
+            # 3) Compact 2-column preprocess sub-grid + horizontal `+X` downstream generative pipeline
+            vid_al = deps.aliases.alias_of(src_vid.id)
+            lay_res = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "audio_clip",
+                        "mode": "extract_audio",
+                        "target": vid_al,
+                        "start_sec": 0.0,
+                        "end_sec": 0.9,
+                        "ref": "s_a1",
+                        "title": "干声1",
+                    },
+                    {
+                        "op": "audio_clip",
+                        "mode": "extract_audio",
+                        "target": vid_al,
+                        "start_sec": 0.9,
+                        "end_sec": 1.8,
+                        "ref": "s_a2",
+                        "title": "干声2",
+                    },
+                    {
+                        "op": "extract_video_frame",
+                        "target": vid_al,
+                        "which": "first",
+                        "ref": "s_f1",
+                        "title": "原帧1",
+                    },
+                    {
+                        "op": "extract_video_frame",
+                        "target": vid_al,
+                        "which": "last",
+                        "ref": "s_f2",
+                        "title": "原帧2",
+                    },
+                    {
+                        "op": "create_node",
+                        "node_type": "audio",
+                        "ref": "gen_vo",
+                        "title": "复刻新台词",
+                        "prompt": "明天不上班",
+                    },
+                    {"op": "connect", "source": "s_a1", "target": "gen_vo", "slot": "reference"},
+                    {
+                        "op": "create_node",
+                        "node_type": "video",
+                        "ref": "gen_vid",
+                        "title": "HappyWan成片",
+                        "params": {"ratio": "9:16"},
+                    },
+                    {"op": "connect", "source": "s_f1", "target": "gen_vid", "slot": "reference"},
+                    {"op": "connect", "source": "gen_vo", "target": "gen_vid", "slot": "audio_drive"},
+                ],
+            )
+            assert lay_res["ok"] is True
+            slice_nodes = [
+                await db.get(CanvasNode, deps.aliases.resolve(r))
+                for r in ("s_a1", "s_a2", "s_f1", "s_f2")
+            ]
+            gen_vo_nd = await db.get(CanvasNode, deps.aliases.resolve("gen_vo"))
+            gen_vid_nd = await db.get(CanvasNode, deps.aliases.resolve("gen_vid"))
+            assert all(s is not None for s in slice_nodes) and gen_vo_nd and gen_vid_nd
+
+            slice_xs = {round(float(s.position_x), 0) for s in slice_nodes if s is not None}
+            # 4 slices wrapped into a 2-column preprocess sub-grid (2 distinct X columns, compact total height < 980px!)
+            assert len(slice_xs) == 2
+            min_y = min(float(s.position_y) for s in slice_nodes if s is not None)
+            max_b = max(float(s.position_y) + float(s.height or 260.0) for s in slice_nodes if s is not None)
+            assert (max_b - min_y) < 980.0
+
+            # Downstream generative nodes advance strictly `+X` to the right of BOTH preprocess sub-columns!
+            max_slice_right = max(
+                float(s.position_x) + float(s.width or 260.0) for s in slice_nodes if s is not None
+            )
+            assert float(gen_vo_nd.position_x) > max_slice_right
+            assert float(gen_vid_nd.position_x) > float(gen_vo_nd.position_x) + float(gen_vo_nd.width or 260.0)
+    finally:
+        await engine.dispose()

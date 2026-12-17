@@ -1492,6 +1492,13 @@ async def execute_node_audio_clip(
                 )
                 dur_round = round(actual_dur, 2)
                 carried_text = str(aout.get("text") or "").strip()
+                src_purpose = str(
+                    ((node.config or {}).get("params") or {}).get("purpose")
+                    or (node.output or {}).get("purpose")
+                    or aparams.get("purpose")
+                    or aout.get("purpose")
+                    or ""
+                ).strip().lower()
                 base_entry: dict[str, Any] = {
                     "url": stored.public_url,
                     "thumbnail_url": stored.public_url,
@@ -1500,11 +1507,7 @@ async def execute_node_audio_clip(
                     "size_bytes": stored.size,
                     "asset_id": asset.id,
                     "duration": dur_round,
-                    "purpose": str(
-                        aout.get("purpose")
-                        or (node_cfg.get("params") or {}).get("purpose")
-                        or "voice"
-                    ),
+                    "purpose": src_purpose or "voice",
                     **({"text": carried_text} if carried_text else {}),
                     **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }
@@ -1530,6 +1533,7 @@ async def execute_node_audio_clip(
                         "params": {
                             "format": payload.output_format,
                             "duration": max(1, round(actual_dur)),
+                            **({"purpose": src_purpose} if src_purpose else {}),
                             **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                         },
                     },
@@ -1549,6 +1553,7 @@ async def execute_node_audio_clip(
                         canvas_id=canvas_id,
                         source_node_id=live_node.id,
                         target_node_id=new_nid,
+                        edge_meta={"relation": "derived"},
                     )
                     db.add(new_edge)
                 await db.flush()
@@ -1778,3 +1783,415 @@ async def execute_node_audio_clip(
         "duration_seconds": round(eff_probed_dur, 2),
         "size_bytes": len(srt_md.encode("utf-8")),
     }
+
+
+_SCRIPT_HIGHLIGHT_RE = re.compile(r"\*\*([^\*\r\n]{1,200}?)\*\*")
+_SENTENCE_BEAT_RE = re.compile(r"[^。！？!?；;…]+(?:[。！？!?；;…]+(?:\*\*|[”’」』）\)])*)?")
+_ALIGN_COMMA_RE = re.compile(r"[，,、]+")
+_ALIGN_SIL_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
+_ALIGN_SIL_END_RE = re.compile(r"silence_end:\s*(-?[\d.]+)")
+_ALIGN_PUNCT_CHARS = frozenset("，,、。！？!?；;…：:“”‘’\"'（）()「」『』【】[]—-~·")
+_TRAILING_COMMA_STRIP_CHARS = "，,、；;"
+_TRAILING_CLAUSE_STRIP_CHARS = "，,、。；;"
+
+
+def _visible_script_text(text: str) -> str:
+    return _SCRIPT_HIGHLIGHT_RE.sub(r"\1", text) if "**" in text else text
+
+
+def _strip_trailing_clause_punct(
+    text: str,
+    punct_chars: str = _TRAILING_CLAUSE_STRIP_CHARS,
+) -> str:
+    """Strip trailing clause punctuation (both `**重点词**，` and `**重点词，**`) and remove empty `****`."""
+    s = (text or "").replace("****", "").strip()
+    if not s:
+        return ""
+    for _ in range(8):
+        prev = s
+        s = s.rstrip(punct_chars).rstrip()
+        if s.endswith("**") and len(s) >= 4 and s.count("**") % 2 == 0:
+            inner_trimmed = s[:-2].rstrip(punct_chars).rstrip()
+            if len(inner_trimmed) != len(s) - 2:
+                s = f"{inner_trimmed}**"
+        if "****" in s:
+            s = s.replace("****", "").strip()
+        if s == prev:
+            break
+    return s
+
+
+def _index_highlight_spans(text: str) -> tuple[set[int], set[int]]:
+    """Pre-locate genuine `**...**` spans on `text`, returning `(delim_idxs, hi_char_idxs)`."""
+    delim_idxs: set[int] = set()
+    hi_char_idxs: set[int] = set()
+    if "**" in text:
+        for m in _SCRIPT_HIGHLIGHT_RE.finditer(text):
+            ms, me = m.start(), m.end()
+            delim_idxs.update((ms, ms + 1, me - 2, me - 1))
+            hi_char_idxs.update(range(ms + 2, me - 2))
+    return delim_idxs, hi_char_idxs
+
+
+def _reconstruct_range_with_highlights(
+    text: str,
+    seg_s: int,
+    seg_e: int,
+    delim_idxs: set[int],
+    hi_char_idxs: set[int],
+) -> str:
+    """Project genuine highlight spans onto `text[seg_s:seg_e]` so split clauses always have balanced `**...**`."""
+    while seg_s < seg_e and (seg_s in delim_idxs or text[seg_s].isspace()):
+        seg_s += 1
+    while seg_e > seg_s and ((seg_e - 1) in delim_idxs or text[seg_e - 1].isspace()):
+        seg_e -= 1
+    if seg_s >= seg_e:
+        return ""
+    out_chars: list[str] = []
+    in_hi = False
+    for idx in range(seg_s, seg_e):
+        if idx in delim_idxs:
+            continue
+        is_hi = idx in hi_char_idxs
+        if is_hi and not in_hi:
+            out_chars.append("**")
+            in_hi = True
+        elif not is_hi and in_hi:
+            out_chars.append("**")
+            in_hi = False
+        out_chars.append(text[idx])
+    if in_hi:
+        out_chars.append("**")
+    return "".join(out_chars).replace("****", "").strip()
+
+
+def _split_range_at_middle_comma(
+    text: str,
+    seg_s: int,
+    seg_e: int,
+    delim_idxs: set[int],
+    max_clause_chars: int,
+    *,
+    _depth: int = 0,
+) -> list[tuple[int, int]]:
+    while seg_s < seg_e and (seg_s in delim_idxs or text[seg_s].isspace()):
+        seg_s += 1
+    while seg_e > seg_s and ((seg_e - 1) in delim_idxs or text[seg_e - 1].isspace()):
+        seg_e -= 1
+    if seg_s >= seg_e:
+        return []
+    vis_len = sum(1 for idx in range(seg_s, seg_e) if idx not in delim_idxs)
+    if vis_len <= max_clause_chars or _depth >= 3:
+        return [(seg_s, seg_e)]
+
+    candidates: list[tuple[float, int]] = []
+    half_target = vis_len * 0.5
+    for m in _ALIGN_COMMA_RE.finditer(text, seg_s, seg_e):
+        split_at = m.end()
+        left_vis = sum(
+            1
+            for idx in range(seg_s, split_at)
+            if idx not in delim_idxs and not text[idx].isspace()
+        )
+        right_vis = sum(
+            1
+            for idx in range(split_at, seg_e)
+            if idx not in delim_idxs and not text[idx].isspace()
+        )
+        if left_vis < 2 or right_vis < 2:
+            continue
+        candidates.append((abs(left_vis - half_target), split_at))
+    if not candidates:
+        return [(seg_s, seg_e)]
+    _, best_split = min(candidates, key=lambda it: it[0])
+    return [
+        *_split_range_at_middle_comma(
+            text, seg_s, best_split, delim_idxs, max_clause_chars, _depth=_depth + 1
+        ),
+        *_split_range_at_middle_comma(
+            text, best_split, seg_e, delim_idxs, max_clause_chars, _depth=_depth + 1
+        ),
+    ]
+
+
+def _split_long_clause_at_middle_comma(
+    clause: str,
+    max_clause_chars: int,
+    *,
+    _depth: int = 0,
+) -> list[str]:
+    cleaned = (clause or "").replace("****", "").strip()
+    if not cleaned:
+        return []
+    delim_idxs, hi_char_idxs = _index_highlight_spans(cleaned)
+    ranges = _split_range_at_middle_comma(
+        cleaned, 0, len(cleaned), delim_idxs, max_clause_chars, _depth=_depth
+    )
+    if len(ranges) <= 1:
+        reconstructed = _reconstruct_range_with_highlights(
+            cleaned, 0, len(cleaned), delim_idxs, hi_char_idxs
+        )
+        return [reconstructed] if reconstructed else []
+    out: list[str] = []
+    for r_idx, (rs, re_idx) in enumerate(ranges):
+        sub = _reconstruct_range_with_highlights(
+            cleaned, rs, re_idx, delim_idxs, hi_char_idxs
+        )
+        if r_idx < len(ranges) - 1:
+            sub = _strip_trailing_clause_punct(sub, _TRAILING_COMMA_STRIP_CHARS)
+        if sub:
+            out.append(sub)
+    return out
+
+
+def _split_script_into_punchy_clauses(script_text: str, max_clause_chars: int) -> list[str]:
+    raw = (script_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return []
+    eff_max = max(4, int(max_clause_chars))
+    clauses: list[str] = []
+    for line in raw.split("\n"):
+        cleaned_ln = line.replace("****", "").strip()
+        if not cleaned_ln:
+            continue
+        delim_idxs, hi_char_idxs = _index_highlight_spans(cleaned_ln)
+        beat_ranges = [
+            (m.start(), m.end())
+            for m in _SENTENCE_BEAT_RE.finditer(cleaned_ln)
+            if m.group(0).strip()
+        ]
+        if not beat_ranges:
+            beat_ranges = [(0, len(cleaned_ln))]
+        for bs, be in beat_ranges:
+            sub_ranges = _split_range_at_middle_comma(
+                cleaned_ln, bs, be, delim_idxs, eff_max
+            )
+            for s_idx, (rs, re_idx) in enumerate(sub_ranges):
+                piece = _reconstruct_range_with_highlights(
+                    cleaned_ln, rs, re_idx, delim_idxs, hi_char_idxs
+                )
+                if not piece:
+                    continue
+                if s_idx < len(sub_ranges) - 1:
+                    piece = _strip_trailing_clause_punct(
+                        piece, _TRAILING_COMMA_STRIP_CHARS
+                    )
+                if piece:
+                    clauses.append(piece)
+    return [c for c in clauses if c]
+
+
+def _probe_silences_and_duration_sync(
+    media_source: bytes | str | Path,
+    fallback_duration_sec: float,
+) -> tuple[float, list[tuple[float, float]]]:
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    tmp_file: Path | None = None
+    try:
+        if isinstance(media_source, bytes | bytearray | memoryview):
+            with tempfile.NamedTemporaryFile(
+                prefix="lumen_align_", suffix=".wav", delete=False
+            ) as tf:
+                tf.write(bytes(media_source))
+                tmp_file = Path(tf.name)
+            src_path = tmp_file
+        else:
+            src_path = Path(media_source)
+
+        if not src_path.is_file():
+            return max(0.4, float(fallback_duration_sec or 5.0)), []
+
+        proc = run_ffmpeg_killable(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-nostats",
+                "-vn",
+                "-threads",
+                "2",
+                "-i",
+                str(src_path),
+                "-af",
+                "silencedetect=noise=-32dB:d=0.10",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=15,
+        )
+        stderr = proc.stderr or ""
+        dur = 0.0
+        m_dur = _DURATION_RE.search(stderr)
+        if m_dur:
+            dur = (
+                int(m_dur.group(1)) * 3600
+                + int(m_dur.group(2)) * 60
+                + float(m_dur.group(3))
+            )
+        if dur <= 0 and src_path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(src_path), "rb") as wf:
+                    rate = wf.getframerate()
+                    if rate > 0:
+                        dur = wf.getnframes() / float(rate)
+            except Exception:
+                pass
+        if dur <= 0:
+            dur = max(0.4, float(fallback_duration_sec or 5.0))
+
+        silences: list[tuple[float, float]] = []
+        cur_start: float | None = None
+        for ln in stderr.splitlines():
+            ms = _ALIGN_SIL_START_RE.search(ln)
+            if ms:
+                cur_start = max(0.0, float(ms.group(1)))
+            me = _ALIGN_SIL_END_RE.search(ln)
+            if me:
+                s_end = min(dur, max(0.0, float(me.group(1))))
+                s_st = cur_start if cur_start is not None else 0.0
+                if s_end > s_st + 1e-4:
+                    silences.append((s_st, s_end))
+                cur_start = None
+        if cur_start is not None and dur > cur_start + 1e-4:
+            silences.append((cur_start, dur))
+        silences.sort(key=lambda pair: (pair[0], pair[1]))
+        return dur, silences
+    except Exception:
+        return max(0.4, float(fallback_duration_sec or 5.0)), []
+    finally:
+        if tmp_file is not None:
+            tmp_file.unlink(missing_ok=True)
+
+
+def align_script_to_audio_pauses_sync(
+    media_source: bytes | str | Path,
+    script_text: str,
+    *,
+    fallback_duration_sec: float = 5.0,
+    max_clause_chars: int = 15,
+) -> list[dict[str, Any]]:
+    """Deterministically (<200ms, zero-LLM) split `script_text` into punchy clauses and snap cues
+    to real acoustic pauses detected via FFmpeg `silencedetect=noise=-32dB:d=0.10`."""
+    raw_clauses = _split_script_into_punchy_clauses(script_text, max_clause_chars)
+    clause_pairs = [
+        (rc, _strip_trailing_clause_punct(rc))
+        for rc in raw_clauses
+    ]
+    clause_pairs = [(rc, dc) for rc, dc in clause_pairs if dc]
+    if not clause_pairs:
+        return []
+    clauses = [rc for rc, _ in clause_pairs]
+    display_clauses = [dc for _, dc in clause_pairs]
+
+    dur, silences = _probe_silences_and_duration_sync(media_source, fallback_duration_sec)
+
+    # Identify leading silence (`speech_start`), trailing silence (`speech_end`), & internal pauses
+    max_lead = min(0.8, dur * 0.2)
+    raw_lead = silences[0][1] if (silences and silences[0][0] <= 0.05) else 0.0
+    speech_start = max(0.0, min(max_lead, raw_lead))
+
+    min_trail = min(dur, max(speech_start + 0.3, dur * 0.75))
+    raw_trail = silences[-1][0] if (silences and silences[-1][1] >= dur - 0.05) else dur
+    speech_end = max(min_trail, min(dur, raw_trail))
+    if speech_end <= speech_start + 0.05:
+        speech_end = max(speech_start + 0.1, dur)
+
+    if len(clauses) == 1:
+        s0 = round(speech_start, 2)
+        e0 = round(max(s0 + 0.1, speech_end), 2)
+        return [{"start_sec": s0, "end_sec": e0, "text": display_clauses[0]}]
+
+    win_lo = speech_start + 0.15
+    win_hi = speech_end - 0.15
+    internal_pauses: list[tuple[float, float, float]] = []
+    if win_hi > win_lo:
+        for s0, e0 in silences:
+            if e0 <= win_lo or s0 >= win_hi:
+                continue
+            ps = max(win_lo, s0)
+            pe = min(win_hi, e0)
+            if pe <= ps + 1e-4:
+                continue
+            raw_mid = 0.5 * (s0 + e0)
+            mid = raw_mid if (win_lo < raw_mid < win_hi) else (0.5 * (ps + pe))
+            internal_pauses.append((ps, pe, mid))
+
+    # Spoken character weights (`**...**` stripped, `+1.5` pause weight for `。！？!?`)
+    weights: list[float] = []
+    for clause in clauses:
+        plain = _visible_script_text(clause).replace("*", "")
+        spoken_chars = sum(
+            1 for ch in plain if (not ch.isspace()) and (ch not in _ALIGN_PUNCT_CHARS)
+        )
+        w = float(max(1, spoken_chars))
+        if any(ch in "。！？!?" for ch in plain):
+            w += 1.5
+        weights.append(w)
+
+    total_w = sum(weights)
+    n_cues = len(clauses)
+    span = speech_end - speech_start
+    min_seg = (
+        0.35
+        if span >= (0.35 * n_cues + 0.04 * (n_cues - 1))
+        else max(0.06, (span - 0.04 * (n_cues - 1)) / n_cues)
+    )
+
+    cues: list[dict[str, Any]] = []
+    cur_start = round(speech_start, 2)
+    cum_w = 0.0
+    min_pause_idx = 0
+
+    for i in range(1, n_cues):
+        cum_w += weights[i - 1]
+        prop_target = speech_start + span * (cum_w / total_w)
+        rem_n = n_cues - i
+
+        lo_mid = cur_start + min_seg + 0.02
+        hi_mid = speech_end - rem_n * min_seg - (rem_n - 1) * 0.04 - 0.02
+
+        best_choice: tuple[float, int, float] | None = None
+        if hi_mid >= lo_mid - 1e-6:
+            for p_idx in range(min_pause_idx, len(internal_pauses)):
+                _, _, p_mid = internal_pauses[p_idx]
+                dist = abs(p_mid - prop_target)
+                if dist > 0.45 + 1e-6:
+                    continue
+                mid_r = round(p_mid, 2)
+                if lo_mid - 1e-6 <= mid_r <= hi_mid + 1e-6:
+                    if best_choice is None or dist < best_choice[0]:
+                        best_choice = (dist, p_idx, mid_r)
+
+        if best_choice is not None:
+            _, chosen_idx, mid_r = best_choice
+            min_pause_idx = chosen_idx + 1
+            seg_end = round(mid_r - 0.02, 2)
+            next_start = round(mid_r + 0.02, 2)
+        else:
+            lo_b = cur_start + min_seg
+            hi_b = speech_end - rem_n * min_seg - (rem_n - 1) * 0.04
+            b_r = round(max(lo_b, min(max(lo_b, hi_b), prop_target)), 2)
+            seg_end = b_r
+            next_start = b_r
+
+        seg_end = max(round(cur_start + 0.05, 2), seg_end)
+        cues.append(
+            {
+                "start_sec": round(cur_start, 2),
+                "end_sec": seg_end,
+                "text": display_clauses[i - 1],
+            }
+        )
+        cur_start = max(next_start, seg_end)
+
+    final_end = round(max(cur_start + max(0.05, min_seg), speech_end), 2)
+    if dur > 0:
+        final_end = round(max(cur_start + 0.05, min(dur, final_end)), 2)
+    cues.append(
+        {
+            "start_sec": round(cur_start, 2),
+            "end_sec": final_end,
+            "text": display_clauses[-1],
+        }
+    )
+    return cues

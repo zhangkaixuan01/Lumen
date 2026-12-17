@@ -396,9 +396,38 @@ function coerceTransitionType(raw: unknown): TimelineTransitionType {
 }
 
 function coerceImageMotion(raw: unknown): TimelineImageMotion {
-  return IMAGE_MOTIONS.includes(raw as TimelineImageMotion)
-    ? (raw as TimelineImageMotion)
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return IMAGE_MOTIONS.includes(s as TimelineImageMotion)
+    ? (s as TimelineImageMotion)
     : 'ken_burns_in';
+}
+
+function coerceVideoMotion(raw: unknown): TimelineImageMotion {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return IMAGE_MOTIONS.includes(s as TimelineImageMotion)
+    ? (s as TimelineImageMotion)
+    : 'none';
+}
+
+function coerceClipScale(raw: unknown): number {
+  if (raw === null || raw === '') return 1;
+  const cleaned = typeof raw === 'string' ? raw.trim().replace(/[xX]$/, '') : raw;
+  if (cleaned === '') return 1;
+  return round3(
+    clamp(num(cleaned, 1), TIMELINE_LIMITS.VIDEO_SCALE[0], TIMELINE_LIMITS.VIDEO_SCALE[1]),
+  );
+}
+
+function coerceClipPanOffset(raw: unknown): number {
+  if (raw === null || raw === '') return 0;
+  if (typeof raw === 'string' && raw.trim() === '') return 0;
+  return round3(
+    clamp(
+      num(raw, 0),
+      TIMELINE_LIMITS.VIDEO_POS_OFFSET[0],
+      TIMELINE_LIMITS.VIDEO_POS_OFFSET[1],
+    ),
+  );
 }
 
 function coerceSubtitlePreset(raw: unknown): TimelineSubtitlePreset {
@@ -438,6 +467,13 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
     const o = asObj(v);
     const tr = asObj(o.transition_in);
     const mediaType: 'video' | 'image' = o.media_type === 'image' ? 'image' : 'video';
+    const framingPatch: Pick<TimelineVideoClip, 'scale' | 'pos_x' | 'pos_y'> = {
+      ...(o.scale !== undefined || o.zoom !== undefined
+        ? { scale: coerceClipScale(o.scale ?? o.zoom) }
+        : {}),
+      ...(o.pos_x !== undefined ? { pos_x: coerceClipPanOffset(o.pos_x) } : {}),
+      ...(o.pos_y !== undefined ? { pos_y: coerceClipPanOffset(o.pos_y) } : {}),
+    };
     if (mediaType === 'image') {
       const rawIn = Math.max(0, num(o.in_sec, 0));
       const rawOut = num(o.out_sec, TIMELINE_LIMITS.IMAGE_DEFAULT_SEC);
@@ -452,6 +488,7 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
         node_id: str(o.node_id),
         media_type: 'image',
         motion: coerceImageMotion(o.motion),
+        ...framingPatch,
         source_version: optNum(o.source_version),
         source_duration_sec: null,
         title: str(o.title),
@@ -469,7 +506,8 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
       clip_id: str(o.clip_id) || `v_${i + 1}`,
       node_id: str(o.node_id),
       media_type: 'video',
-      ...(o.motion !== undefined ? { motion: coerceImageMotion(o.motion) } : {}),
+      ...(o.motion !== undefined ? { motion: coerceVideoMotion(o.motion) } : {}),
+      ...framingPatch,
       source_version: optNum(o.source_version),
       source_duration_sec: optNum(o.source_duration_sec),
       title: str(o.title),
@@ -581,6 +619,17 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
   const volC = (v: number) => clamp(v, L.VOLUME_DB[0], L.VOLUME_DB[1]);
   const video_clips = spec.video_clips.slice(0, L.MAX_VIDEO_CLIPS).map((c, idx) => {
     const trType = idx === 0 ? 'none' : c.transition_in.type;
+    const normFraming: Pick<TimelineVideoClip, 'scale' | 'pos_x' | 'pos_y'> = {
+      ...(c.scale !== undefined
+        ? { scale: round3(clamp(num(c.scale, 1), L.VIDEO_SCALE[0], L.VIDEO_SCALE[1])) }
+        : {}),
+      ...(c.pos_x !== undefined
+        ? { pos_x: round3(clamp(num(c.pos_x, 0), L.VIDEO_POS_OFFSET[0], L.VIDEO_POS_OFFSET[1])) }
+        : {}),
+      ...(c.pos_y !== undefined
+        ? { pos_y: round3(clamp(num(c.pos_y, 0), L.VIDEO_POS_OFFSET[0], L.VIDEO_POS_OFFSET[1])) }
+        : {}),
+    };
     if (c.media_type === 'image') {
       const rawIn = Math.max(0, Number.isFinite(c.in_sec) ? c.in_sec : 0);
       const rawOut = Number.isFinite(c.out_sec) ? c.out_sec : L.IMAGE_DEFAULT_SEC;
@@ -592,6 +641,7 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
       );
       return {
         ...c,
+        ...normFraming,
         media_type: 'image' as const,
         motion: coerceImageMotion(c.motion),
         source_duration_sec: null,
@@ -616,6 +666,8 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
     }
     return {
       ...c,
+      ...normFraming,
+      ...(c.motion !== undefined ? { motion: coerceVideoMotion(c.motion) } : {}),
       in_sec: round3(inSec),
       out_sec: round3(outSec),
       speed: round3(clamp(c.speed, L.SPEED[0], L.SPEED[1])),

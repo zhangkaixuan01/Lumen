@@ -35,6 +35,7 @@ import {
   getShortNodeModelLabel,
   IMAGE_MODELS,
   isFlashNodeModel,
+  isHappyWanVideoModel,
   isSeedAudio15Model,
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
@@ -49,7 +50,7 @@ import {
   isDerivedEdge,
   type VideoRefCounts,
 } from '@/lib/connectionValidator';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { type ProviderRuntimeStatus, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
@@ -64,6 +65,18 @@ export interface SelectiveApproveOptions {
   approvedTaskIds?: string[];
   skippedTaskIds?: string[];
   taskModels?: Record<string, string>;
+}
+
+function focusAndSelectApprovalNode(nid: string): void {
+  const rt = useRuntimeStore.getState();
+  rt.pulseHighlightNode(nid);
+  runWithoutTemporalHistory(() => {
+    useCanvasStore.setState((s) => ({
+      nodes: s.nodes.map((n) => ({ ...n, selected: n.id === nid })),
+      graphMetaVersion: s.graphMetaVersion + 1,
+    }));
+  });
+  rt.requestViewportFocus({ nodeIds: [nid], highlight: true, ts: Date.now() });
 }
 
 function canonicalizeParamValue(v: unknown): unknown {
@@ -797,18 +810,37 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     metaHints.push(pLabel[audioCompat.effPurpose]);
   }
 
+  const hasHappyWanAudioOrMultiRef =
+    resolvedModality === 'video' &&
+    isHappyWanVideoModel(effectiveModelSpec) &&
+    (videoRefCounts.audios > 0 ||
+      audioInputEdgeCount > 0 ||
+      videoRefCounts.videos > 0 ||
+      hasVideoInputEdge ||
+      videoRefCounts.images + videoRefCounts.videos + videoRefCounts.audios > 1 ||
+      countParamMediaUrls(mergedParams.audio_url) > 0 ||
+      countParamMediaUrls(mergedParams.driving_audio_url) > 0);
+
+  const targetThumbUrl = (() => {
+    if (!task.targetNodeId) return '';
+    const nd = useCanvasStore
+      .getState()
+      .nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode');
+    if (!nd || nd.type !== 'mediaNode') return '';
+    if (nd.data.modality !== 'image' && nd.data.modality !== 'video') return '';
+    return nd.data.output?.thumbnail_url || nd.data.output?.url || '';
+  })();
+  const canFocusTarget = Boolean(task.targetNodeId && onFocusNode);
+
   return (
     <div
-      onClick={() => {
-        if (!checkboxDisabled) onToggleTask(task.id);
-      }}
       className={`rounded-[8px] border px-2.5 py-2 transition-colors ${
         isChecked
           ? 'border-line bg-panel text-fg hover:border-line-strong'
           : 'border-line/70 bg-control/60 text-fg-muted'
-      } ${checkboxDisabled ? 'cursor-default' : 'cursor-pointer'}`}
+      }`}
     >
-      {/* Line 1: [checkbox] [modality icon] full node title (never squashed to 1 char) */}
+      {/* Line 1: [checkbox] [thumbnail/modality icon + clickable node title] */}
       <div className="flex items-start gap-2">
         <button
           type="button"
@@ -828,18 +860,50 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           <Check className="h-3 w-3" strokeWidth={2.5} />
         </button>
 
-        <span className="mt-0.2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-control">
-          <ModIcon className="h-3 w-3 text-fg-muted" strokeWidth={1.75} />
-        </span>
+        {canFocusTarget ? (
+          <button
+            type="button"
+            title={`定位并检视节点：${task.title}`}
+            onClick={() => onFocusNode!(task.targetNodeId!)}
+            className="group/apfocus flex min-w-0 flex-1 items-start gap-2 text-left cursor-pointer"
+          >
+            <span className="mt-0.2 flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-control ring-line transition-shadow group-hover/apfocus:ring-1">
+              {targetThumbUrl &&
+              /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(targetThumbUrl) ? (
+                <img
+                  src={targetThumbUrl}
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <ModIcon className="h-3 w-3 text-fg-muted group-hover/apfocus:text-accent" strokeWidth={1.75} />
+              )}
+            </span>
 
-        <span
-          title={task.title}
-          className={`min-w-0 flex-1 line-clamp-2 break-words text-[12.5px] leading-snug ${
-            isChecked ? 'font-medium text-fg' : 'line-through opacity-75'
-          }`}
-        >
-          {task.title}
-        </span>
+            <span
+              className={`min-w-0 flex-1 line-clamp-2 break-words text-[12.5px] leading-snug transition-colors group-hover/apfocus:text-accent ${
+                isChecked ? 'font-medium text-fg' : 'line-through opacity-75'
+              }`}
+            >
+              {task.title}
+            </span>
+          </button>
+        ) : (
+          <>
+            <span className="mt-0.2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-control">
+              <ModIcon className="h-3 w-3 text-fg-muted" strokeWidth={1.75} />
+            </span>
+
+            <span
+              title={task.title}
+              className={`min-w-0 flex-1 line-clamp-2 break-words text-[12.5px] leading-snug ${
+                isChecked ? 'font-medium text-fg' : 'line-through opacity-75'
+              }`}
+            >
+              {task.title}
+            </span>
+          </>
+        )}
       </div>
 
       {/* Line 2: [model selector/cycle pill] [ref-voice / ICL warning tag] [cost] [gear] [focus] */}
@@ -911,6 +975,16 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             <span className="inline-flex items-center gap-1 rounded-[5px] border border-accent/25 bg-accent/8 px-1.5 py-0.5 text-[10px] font-medium text-accent">
               <Mic className="h-2.5 w-2.5 shrink-0" strokeWidth={1.85} />
               <span>{subtleAudioTag}</span>
+            </span>
+          )}
+
+          {hasHappyWanAudioOrMultiRef && (
+            <span
+              title="HappyWan 音频驱动/多参考视频合成通常需 3~5 分钟"
+              className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-control/80 px-1.5 py-0.5 text-[10px] text-fg-faint"
+            >
+              <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
+              <span>预计 3~5 分钟</span>
             </span>
           )}
 
@@ -1739,7 +1813,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               onToggleSettings={(tid) =>
                 setOpenSettingsTaskId((cur) => (cur === tid ? null : tid))
               }
-              onFocusNode={onFocusNode}
+              onFocusNode={onFocusNode ?? focusAndSelectApprovalNode}
             />
           );
         })}
@@ -2941,11 +3015,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                 onToggleSettings={(tid) =>
                   setFloatingSettingsTaskId((cur) => (cur === tid ? null : tid))
                 }
-                onFocusNode={(nid) =>
-                  useRuntimeStore
-                    .getState()
-                    .requestViewportFocus({ nodeIds: [nid], highlight: true, ts: Date.now() })
-                }
+                onFocusNode={focusAndSelectApprovalNode}
               />
             );
           })}

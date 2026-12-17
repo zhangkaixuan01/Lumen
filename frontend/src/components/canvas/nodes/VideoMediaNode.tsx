@@ -192,7 +192,7 @@ function HoverPreviewVideo({
     <video
       ref={videoRef}
       poster={poster}
-      preload="auto"
+      preload="metadata"
       autoPlay
       muted
       loop
@@ -556,13 +556,30 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     };
   }, [id]);
 
-  // Poster-first lazy snapshot extraction & hover-only <video> mount (`FE-C-P0-4`)
+  // Poster-first lazy snapshot extraction & 180ms hover-intent <video> mount (`FE-C-P0-4` + `P1-6`)
   const [extractedPosterUrl, setExtractedPosterUrl] = useState<string | null>(() =>
     !hasRealPoster && isRealVideo && videoUrl
       ? (getCachedVideoPosterSnapshot(videoUrl) ?? null)
       : null,
   );
   const [hoverPreviewVideo, setHoverPreviewVideo] = useState(false);
+  const hoverIntentTimerRef = useRef<number | null>(null);
+
+  const clearHoverIntentTimer = () => {
+    if (hoverIntentTimerRef.current !== null) {
+      window.clearTimeout(hoverIntentTimerRef.current);
+      hoverIntentTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverIntentTimerRef.current !== null) {
+        window.clearTimeout(hoverIntentTimerRef.current);
+        hoverIntentTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (hasRealPoster || !isRealVideo || !videoUrl) {
@@ -587,6 +604,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   useEffect(() => {
     if (dragging || isLowDetail) {
+      clearHoverIntentTimer();
       setHoverPreviewVideo(false);
     }
   }, [dragging, isLowDetail]);
@@ -690,6 +708,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [isDragOver, setIsDragOver] = useState(false);
 
   useEffect(() => {
+    clearHoverIntentTimer();
     setVideoDuration(0);
     setProbedResolution('');
     setHoverPreviewVideo(false);
@@ -2344,8 +2363,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           const frameFile = await captureVideoFrameToFile(
             videoUrl,
             'last',
-            null,
             `${id}_last_frame.png`,
+            null,
+            { canvasId: originCanvasId, nodeId: id },
           );
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
           const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
@@ -2888,11 +2908,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         <div
           style={{ width: displayCardSize.w, height: displayCardSize.h }}
           onMouseEnter={(e) => {
-            if (isRealVideo && hasVideo && e.buttons === 0 && !dragging) {
-              setHoverPreviewVideo(true);
+            clearHoverIntentTimer();
+            if (isRealVideo && hasVideo && e.buttons === 0 && !dragging && !isLowDetail) {
+              hoverIntentTimerRef.current = window.setTimeout(() => {
+                hoverIntentTimerRef.current = null;
+                setHoverPreviewVideo(true);
+              }, 180);
             }
           }}
           onMouseLeave={() => {
+            clearHoverIntentTimer();
             if (hoverPreviewVideo) {
               setHoverPreviewVideo(false);
             }
@@ -2939,6 +2964,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           onDoubleClick={(e) => {
             if (refPick.active) return;
             e.stopPropagation();
+            clearHoverIntentTimer();
+            if (hoverPreviewVideo) {
+              setHoverPreviewVideo(false);
+            }
             if (hasVideo) {
               openFullscreenNode(id, false);
             } else if (hasTimelineSpec) {

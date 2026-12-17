@@ -8,6 +8,7 @@ import {
   type MediaQualityTier,
 } from '@/config/agentPreferences';
 import { safeStorageGet } from '@/lib/safeStorage';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import type {
   AccessRole,
   AgentChangesetSummary,
@@ -34,6 +35,7 @@ export interface AgentRunDefaults {
   agentThinkingEffort: DeepSeekThinkingEffort;
   agentWebSearch: boolean;
   mediaQualityTier: MediaQualityTier;
+  autoAttachSelectedNodes?: boolean;
 }
 
 type AgentRunDefaultsProvider = () => AgentRunDefaults;
@@ -250,26 +252,29 @@ export async function fetchThreadMessagesApi(
   return res.json();
 }
 
+export interface TriggerCanvasReceptionRunOptions {
+  threadId?: string | null;
+  selectedNodeIds?: string[];
+  focusedNodeIds?: string[];
+  attachments?: Record<string, unknown>[];
+  model?: string;
+  thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
+  webSearch?: boolean;
+  generationMode?: GenerationAutonomy;
+  mediaTier?: MediaQualityTier;
+  pointAnchor?: { x: number; y: number } | null;
+  annotations?: Record<string, unknown>[];
+  commentIds?: string[];
+  viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
+  characterIds?: string[];
+  clientId?: string;
+}
+
 export async function triggerReceptionRun(
   canvasId: string,
   message: string,
-  options?: {
-    threadId?: string | null;
-    selectedNodeIds?: string[];
-    attachments?: Record<string, unknown>[];
-    model?: string;
-    thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
-    webSearch?: boolean;
-    generationMode?: GenerationAutonomy;
-    mediaTier?: MediaQualityTier;
-    pointAnchor?: { x: number; y: number } | null;
-    annotations?: Record<string, unknown>[];
-    commentIds?: string[];
-    viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
-    characterIds?: string[];
-    clientId?: string;
-  },
-  ): Promise<{
+  options?: TriggerCanvasReceptionRunOptions,
+): Promise<{
   run_id: string;
   canvas_id: string;
   thread_id: string;
@@ -279,13 +284,33 @@ export async function triggerReceptionRun(
 }> {
   await awaitPendingMcpToggles();
   const prefs = getAgentRunDefaults();
+  const selectedIds = options?.selectedNodeIds ?? [];
+  const selectedIdSet = new Set(selectedIds);
+  const rawFocusedIds =
+    options?.focusedNodeIds !== undefined
+      ? options.focusedNodeIds
+      : !prefs.autoAttachSelectedNodes
+        ? (getCanvasStoreState()?.nodes ?? [])
+            .filter(
+              (n) =>
+                !n.hidden &&
+                Boolean(n.selected) &&
+                n.type !== 'groupNode' &&
+                !selectedIdSet.has(n.id),
+            )
+            .map((n) => n.id)
+        : [];
+  const focusedIds = Array.from(
+    new Set(rawFocusedIds.map((id) => id.trim()).filter(Boolean)),
+  ).slice(0, 24);
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       message,
       thread_id: options?.threadId ?? null,
-      selected_node_ids: options?.selectedNodeIds ?? [],
+      selected_node_ids: selectedIds,
+      ...(focusedIds.length > 0 ? { focused_node_ids: focusedIds } : {}),
       attachments: options?.attachments ?? [],
       model: options?.model ?? prefs.agentModel,
       thinking_effort: options?.thinkingEffort ?? prefs.agentThinkingEffort,

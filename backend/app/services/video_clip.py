@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import math
 import mimetypes
 import re
 import subprocess
@@ -13,6 +15,7 @@ from typing import Any, Literal
 
 import imageio_ffmpeg
 from fastapi import HTTPException
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +32,7 @@ from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.services.image_studio import (
+    MAX_STUDIO_IMAGE_PIXELS,
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
     reset_subprocess_cancel_token,
@@ -39,6 +43,7 @@ from app.storage.auth import normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
 
 VIDEO_CLIP_MAX_BYTES = 150 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
 UNGENERATED_CLIP_VIDEO_DETAIL = (
     "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再执行剪辑或压制字幕"
 )
@@ -1130,3 +1135,246 @@ async def execute_node_video_clip(
             pass
 
     return {"items": response_items}
+
+
+def _score_gray_thumbnail_sharpness(mv: memoryview, width: int, height: int) -> float:
+    """Compute edge gradient sharpness with center-luma sanity penalty against black/flash frames."""
+    gx = 0
+    gy = 0
+    nx = 0
+    ny = 0
+    for r in range(0, height, 2):
+        row_off = r * width
+        for c in range(0, width - 1, 2):
+            idx = row_off + c
+            gx += abs(mv[idx + 1] - mv[idx])
+            nx += 1
+    for r in range(0, height - 1, 2):
+        row_off = r * width
+        next_off = (r + 1) * width
+        for c in range(0, width, 2):
+            gy += abs(mv[next_off + c] - mv[row_off + c])
+            ny += 1
+    mean_grad = 0.5 * ((gx / max(1, nx)) + (gy / max(1, ny)))
+
+    r0, r1 = height // 4, (3 * height) // 4
+    c0, c1 = width // 4, (3 * width) // 4
+    c_sum = 0
+    c_cnt = 0
+    for r in range(r0, r1, 2):
+        row_off = r * width
+        for c in range(c0, c1, 2):
+            c_sum += mv[row_off + c]
+            c_cnt += 1
+    center_luma = c_sum / max(1, c_cnt)
+
+    if center_luma < 10.0 or center_luma > 245.0:
+        return mean_grad * 0.05 - 50.0
+    if center_luma < 22.0 or center_luma > 234.0:
+        return mean_grad * 0.55
+    return mean_grad
+
+
+def select_sharpest_frame_timestamp_sync(
+    video_path: str | Path,
+    target_sec: float,
+    *,
+    duration_sec: float | None = None,
+    window_sec: float = 0.8,
+    samples: int = 5,
+) -> float:
+    """Sample `samples` 160px-wide grayscale thumbnails around `target_sec` via a single fast FFmpeg
+    `rawvideo` `gray` pipe and return the sharpest non-black/non-flash timestamp."""
+    raw_t = float(target_sec if target_sec is not None else 0.0)
+    safe_target = max(0.0, raw_t if math.isfinite(raw_t) else 0.0)
+    try:
+        vpath = Path(video_path)
+        if not vpath.is_file():
+            return safe_target
+        n_samples = int(samples) if samples is not None else 5
+        win = float(window_sec) if window_sec is not None else 0.8
+        if n_samples <= 1 or not math.isfinite(win) or win <= 0.02:
+            return safe_target
+        n_samples = min(16, max(2, n_samples))
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if duration_sec is not None and math.isfinite(float(duration_sec)) and float(duration_sec) > 0:
+            dur = float(duration_sec)
+        else:
+            _, dur = probe_video_stream_sync(ffmpeg_exe, vpath)
+
+        half = win * 0.5
+        lo = max(0.0, safe_target - half)
+        if dur > 0.05:
+            hi = min(max(0.0, dur - 0.05), safe_target + half)
+        else:
+            hi = safe_target + half
+        if hi <= lo + 0.015:
+            return round(max(0.0, min(hi, safe_target)) if hi >= 0 else safe_target, 3)
+
+        cands = [lo + (hi - lo) * i / (n_samples - 1) for i in range(n_samples)]
+        step = (hi - lo) / (n_samples - 1)
+        eff_fps = 1.0 / step
+        thumb_w, thumb_h = 160, 90
+        frame_bytes = thumb_w * thumb_h
+        vf = (
+            f"fps={eff_fps:.6f}:start_time={-0.5 * step:.6f}:round=near,"
+            f"scale={thumb_w}:{thumb_h}:flags=fast_bilinear,format=gray"
+        )
+        proc = run_ffmpeg_killable(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-nostats",
+                "-an",
+                "-threads",
+                "2",
+                "-ss",
+                f"{lo:.4f}",
+                "-t",
+                f"{(hi - lo) + step * 0.65:.4f}",
+                "-i",
+                str(vpath),
+                "-vf",
+                vf,
+                "-frames:v",
+                str(n_samples),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            text=False,
+            timeout=15,
+        )
+        raw_out = proc.stdout if isinstance(proc.stdout, bytes | bytearray) else b""
+        got = min(n_samples, len(raw_out) // frame_bytes)
+        if got <= 0:
+            return safe_target
+
+        best_ts = safe_target
+        best_score = float("-inf")
+        mv_all = memoryview(raw_out)
+        for idx in range(got):
+            frame_mv = mv_all[idx * frame_bytes : (idx + 1) * frame_bytes]
+            cand_ts = cands[idx]
+            score = _score_gray_thumbnail_sharpness(frame_mv, thumb_w, thumb_h) - (
+                0.02 * abs(cand_ts - safe_target)
+            )
+            if score > best_score:
+                best_score = score
+                best_ts = cand_ts
+        return round(best_ts, 3)
+    except Exception:
+        return safe_target
+
+
+def extract_video_frame_sync(
+    video_path: str | Path,
+    *,
+    which: Literal["first", "last", "timestamp"] = "last",
+    timestamp_sec: float | None = None,
+    smart_sharp: bool = True,
+    exact: bool = False,
+    window_sec: float = 0.8,
+    samples: int = 5,
+) -> tuple[bytes, int, int]:
+    """Extract a crisp native-resolution PNG frame (`first`, `last`, or `timestamp`) via FFmpeg,
+    optionally refining the timestamp via `select_sharpest_frame_timestamp_sync` when `smart_sharp`
+    is enabled and `exact` is False."""
+    vpath = Path(video_path)
+    if not vpath.is_file():
+        raise ValueError("视频源文件不存在，无法抽帧")
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    _, duration = probe_video_stream_sync(ffmpeg_exe, vpath)
+    use_smart = bool(smart_sharp) and (not bool(exact))
+
+    attempts: list[list[str]] = []
+    resolved = str(vpath.resolve())
+    if which == "first":
+        base_ts = 0.0
+        if use_smart and duration > 0.15:
+            best_ts = select_sharpest_frame_timestamp_sync(
+                vpath,
+                base_ts,
+                duration_sec=duration,
+                window_sec=window_sec,
+                samples=samples,
+            )
+            attempts.append(["-ss", f"{best_ts:.3f}", "-i", resolved])
+        if not attempts or abs(best_ts) > 1e-4:
+            attempts.append(["-ss", "0.000", "-i", resolved])
+    elif which == "timestamp" or (timestamp_sec is not None and which != "last"):
+        raw_ts = float(timestamp_sec) if (timestamp_sec is not None and math.isfinite(float(timestamp_sec))) else 0.0
+        ts = max(0.0, raw_ts)
+        if duration > 0.0:
+            ts = min(ts, max(0.0, duration - 0.05))
+        eff_ts = (
+            select_sharpest_frame_timestamp_sync(
+                vpath,
+                ts,
+                duration_sec=duration,
+                window_sec=window_sec,
+                samples=samples,
+            )
+            if (use_smart and duration > 0.15)
+            else ts
+        )
+        attempts.append(["-ss", f"{eff_ts:.3f}", "-i", resolved])
+        if abs(eff_ts - ts) > 1e-3:
+            attempts.append(["-ss", f"{ts:.3f}", "-i", resolved])
+        attempts.append(["-sseof", "-0.1", "-i", resolved])
+    else:
+        if duration > 0.0:
+            seek_last = max(0.0, duration - 0.08)
+            eff_last = (
+                select_sharpest_frame_timestamp_sync(
+                    vpath,
+                    seek_last,
+                    duration_sec=duration,
+                    window_sec=window_sec,
+                    samples=samples,
+                )
+                if (use_smart and duration > 0.15)
+                else seek_last
+            )
+            attempts.append(["-ss", f"{eff_last:.3f}", "-i", resolved])
+            if abs(eff_last - seek_last) > 1e-3:
+                attempts.append(["-ss", f"{seek_last:.3f}", "-i", resolved])
+        attempts.append(["-sseof", "-0.1", "-i", resolved])
+        if duration > 0.25:
+            attempts.append(["-ss", f"{max(0.0, duration - 0.25):.3f}", "-i", resolved])
+        attempts.append(["-ss", "0.000", "-i", resolved])
+
+    last_err = ""
+    with tempfile.TemporaryDirectory(prefix="lumen_vframe_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        for a_idx, input_args in enumerate(attempts):
+            out_png = tmp_dir / f"frame_{a_idx}.png"
+            proc = run_ffmpeg_killable(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    *input_args,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2",
+                    "-vcodec",
+                    "png",
+                    str(out_png.resolve()),
+                ],
+                timeout=45,
+            )
+            if proc.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
+                png_bytes = out_png.read_bytes()
+                Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
+                with Image.open(io.BytesIO(png_bytes)) as im:
+                    w, h = im.width, im.height
+                return png_bytes, w, h
+            last_err = (proc.stderr or "").strip()[-280:]
+
+    raise RuntimeError(f"FFmpeg 视频抽帧失败 ({which})：{last_err or '未生成有效图像帧'}")

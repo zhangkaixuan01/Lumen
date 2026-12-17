@@ -48,7 +48,9 @@ SKILL_CARDS: dict[str, str] = {
         "I2I/局部重绘/`multi_angle`/`relight`/`split_grid`。\n"
         "  - **场景 B · 用户已上传/选中外部人物或萌娃图要求保样貌**：Seedream 生图正常支持外部人像 "
         '`connect(slot:"reference")` I2I 锁脸出新动作关键帧'
-        "（**严禁偷偷丢掉用户参考图去盲抽陌生人 T2I**！用角色卡时画布仍须保持可见 `reference` 连线）；"
+        "（**严禁偷偷丢掉用户参考图去盲抽陌生人 T2I**！用角色卡时画布仍须保持可见 `reference` 连线；"
+        "原图为中远景时先 `image_process(mode:\"crop\")` 裁紧脸部特写做 `图1`，"
+        "并显式锁死穿戴状态如 `连帽垂在脑后不戴帽`）；"
         "但外部人像及其 I2I 派生写实图入 Seedance 均会触发 `PrivacyInformation`（见 `video_motion` ④ 分流）。\n"
         '- `generate` 单项支持 `character_ids:[card_id,...]` 显式锁角；修图用 `connect(slot:"reference")`。\n'
         "- 图像工坊 `canvas_ops`：\n"
@@ -133,11 +135,17 @@ SKILL_CARDS: dict[str, str] = {
         "③ 已实名认证真人 `asset://`（提示词禁写 `asset-` 原 ID，统一写 `图片N`）。\n"
         "- **🔒 锁脸硬红线（绝不私自用纯 T2I 换脸）**：当用户要求「样貌不变 / 同一个人 / 形象一致 / 锁脸」时，"
         "**严禁推荐或擅自改走纯零图 Seedream T2I 换脸**（纯 T2I 仅适用于原创虚拟角色或用户明确同意换新面孔的场景）。\n"
-        "- **用户锁定外部写实人像做视频时（严格路由优先级）**：\n"
-        "  1. **首选百炼 `HappyWan`（若黑板已配置百炼 Key+Endpoint）**："
-        "用 Seedream I2I 显式连 `reference` 锁脸出关键帧 → `dashscope:happywan` 走 "
-        "`video_mode=\"reference\"` + 关键帧 `reference` + 专业复刻音轨 `audio_drive`"
-        "（**严禁把 `first_frame` 与 `audio_drive` 混用**），100% 原脸真开口；\n"
+        "- **用户锁定外部写实人像做视频时（严格路由优先级与「原帧直驱 vs Seedream 重绘决策树」）**：\n"
+        "  1. **首选百炼 `HappyWan`（若黑板已配置百炼 Key+Endpoint）**：\n"
+        "     - **原帧直驱（形象/场景不变首选快车道）**：当原视频帧**干净无烧录旧字幕/贴纸/水印**、"
+        "**同画幅**且**无需大改姿态/场景**时，"
+        "直接抽最清晰有表现力的原帧 + 克隆配音 → `dashscope:happywan`"
+        "（`video_mode=\"reference\"` + 原帧 `reference` + 音轨 `audio_drive`，"
+        "100% 原脸/肤质/连帽保真，省 1 次生图且支持 `[vo, happywan(depends_on=[vo])]` 单卡片 DAG 一键审批）；\n"
+        "     - **Seedream 5.5 重绘首帧**：仅当原视频有**烧录旧字幕/贴纸**、**改画幅**或**大改姿态/场景**时，"
+        "才用 `Seedream 5.5` I2I 显式连 `reference` 出首帧"
+        "（中远景先裁脸部特写做 `图1`，显式锁死服饰穿戴如 `连帽垂在脑后不戴帽`）→ `HappyWan`"
+        "（**严禁把 `first_frame` 与 `audio_drive` 混用**）；\n"
         "  2. **次选方舟已授权 `asset://`**：若角色卡已绑实名 `asset://`，走 Seedance 2.5；\n"
         "  3. **均未配置时的坦诚兜底（绝不偷丢参考图盲抽假人、绝不建无 Key 模型节点）**："
         "如实说明方舟真人肖像限制，提供立即可落地的 **100% 保原脸方案**："
@@ -147,15 +155,20 @@ SKILL_CARDS: dict[str, str] = {
         '**任务失败后的补救建议一律用轻量 `ui_action("suggest_replies", options=[...])`，'
         "严禁失败后弹 `ask_specs` 重表单**。\n"
         "- **🚀 参考视频二创 2 轮快车道（压缩至 ~2 轮 / 5 分钟）**：\n"
-        "  - **Turn 1（零成本预处理 + 低成本试妆试音，约 ¥0.30）**："
+        "  - **Turn 1（8~12s 高潮干声 + 角色卡 `voice_node` 必绑 + 同节点 `v2` 原地迭代）**："
         '先 `inspect(detail="video_audio")`（内置并联 SAUC 2.0 ASR 逐句时间戳，勿盲猜台词）→ '
-        '挑最清晰 8~15s 说话段零成本 `audio_clip(mode="extract_audio", output_format="wav")` 抽纯 WAV → '
-        "`extract_video_frame` 一次精准抽 2 张清晰参考帧 → `upsert_character_card` 固化角色与参考音 → "
-        "首轮**仅审批 1 张锁脸 Hero 首帧（Seedream I2I）+ 1 条高保真克隆配音**；\n"
-        "  - **Turn 2（前置直达路由 + 成片出炉）**：确认首帧与音色满意后，"
-        "若已配百炼直接走 `HappyWan`（`reference` + Hero 首帧 + 克隆音驱）→ "
-        "`export_rough_cut` / `edit_timeline` 加清爽字幕"
-        "（白字黑边选 `bold_short_white`，黄字黑边为 `bold_short`）交付成片。"
+        '挑情绪最有表现力的 **8~12s 干净高潮人声段**（单段过短则前置 `audio_clip(mode:"concat")` 拼 2 段干净干声）'
+        '`audio_clip(mode="extract_audio", output_format="wav")` 抽纯 WAV → '
+        "`extract_video_frame` 抽清晰参考帧 → "
+        "`upsert_character_card(..., voice_node=干声节点)` **必绑 `voice_node`** 闭环 → "
+        "按上文决策树走「原帧直驱 `[vo, happywan(depends_on=[vo])]`」或「1 张 Hero 首帧 + 1 条克隆配音」"
+        "（若单节点需返工重抽，一律 `update_node`/改线后在**同节点原地重生成 `v2`**，严禁另建 `_v2` 孤儿节点）；\n"
+        "  - **Turn 2 / 出片一步收尾 + 梗片跳切花字**："
+        "`generation_done` 唤醒已自带关键帧、音画审片与 `[ASR 逐句台词时间戳]`，"
+        "**无需重复调 `inspect`**；直接 1 步调用 "
+        '`export_rough_cut(..., subtitles=[{start, end, text}, ...], subtitle_style="bold_short_white")` '
+        "（台词用 `**重点词**` 花字高亮，高潮梗点可配 `edit_timeline` 画面放大跳切 `scale: 1.22`；"
+        "黄字黑边为 `bold_short`）一步出片。"
     ),
     "audio_voice": (
         "【Skill · audio_voice 专业声音复刻、Seed Audio 1.5/1.0 脚本、逐字保真与分轨翻配】\n"
@@ -245,8 +258,9 @@ SKILL_CARDS: dict[str, str] = {
         "请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n"
         '  - 创建/更新：`{op:"upsert_character_card", card_id?, name?, '
         'aliases?:["小雨","Rain"], scope?:"project"|"canvas", '
-        'source_nodes?:[定妆图别名], attachment_index?, asset_id?, ark_asset_id?:"asset://...", '
-        "role_tag?, description?, negative_prompt?, voice_id?}`；\n"
+        'source_nodes?:[定妆图别名], voice_node?:参考干声别名, '
+        'attachment_index?, asset_id?, ark_asset_id?:"asset://...", '
+        "role_tag?, description?, negative_prompt?, voice_id?}`（有参考干声时**必传 `voice_node`** 闭环音色锚点）；\n"
         '  - 精确改名/改别名：传黑板或 `search_workspace(scope="characters")` 返回的 `card_id` + '
         "新 `name`/`aliases`（避免重复建卡）；\n"
         "  - 增量增删参考图：`add_source_nodes` / `remove_source_nodes` / "
@@ -268,7 +282,8 @@ SKILL_CARDS: dict[str, str] = {
         "（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
         '    `{op:"export_rough_cut", ref?, video_targets:[...]'
         "(支持视频或图片节点入轨，图片自动配 Ken Burns 动效), group?, audio_target?, bgm_target?, "
-        'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, '
+        'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, subtitle_srt?, '
+        'subtitles?:[{start:0.1, end:2.5, text:"我宣布**取消上班**！"}], auto_align_subtitles?:false, '
         'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"(黄字黑边)|'
         '"bold_short_white"(白字黑边)|"top_caption", '
         'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", '
@@ -298,9 +313,11 @@ SKILL_CARDS: dict[str, str] = {
         '② 调用 `search_workspace(scope="sfx", query=..., category=...)` '
         "检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n"
         "  - `timeline_ops` 算子速查：\n"
-        "    - 视频/图片(V1)：`add_video`(图片片段支持 `motion`: `none|ken_burns_in|ken_burns_out|pan_left|pan_right|shake` "
+        "    - 视频/图片(V1)：`add_video`(图片片段支持 `motion`: "
+        "`none|ken_burns_in|ken_burns_out|pan_left|pan_right|shake` "
         "与 `duration_sec`: `0.5~30s`) / `remove_video` / `reorder_videos`(`order:[...]`) / "
-        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，图片支持调 `duration_sec` 0.5~30s 与 `motion`) / "
+        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，"
+        "视频支持 `scale` 1.0~2.5 梗片跳切放大，图片支持调 `duration_sec` 0.5~30s 与 `motion`) / "
         "`set_video_speed`(`speed` 0.5~2.0) / "
         "`set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / "
         "`set_transition`(`transition`,`duration_sec`,`clip_id`|`clip_ids`|`all:true`) / "
@@ -313,7 +330,8 @@ SKILL_CARDS: dict[str, str] = {
         '`fit_video_to_voice`(`mode:"hold"|"speed"`) / '
         "`snap_to_anchors`(`clip_id`|`clip_ids`,`max_shift_sec?:0.5`,`kinds?`)\n"
         "    - 全局：`set_bgm`(`node_id`|`sfx_id`,`volume_db`,`in_sec`,`ducking`,`loop`) / "
-        "`clear_bgm` / `set_subtitle`(`style_preset`,`srt`|`cues`|`enabled`) / "
+        "`clear_bgm` / `set_subtitle`(`style_preset`,"
+        "`srt`|`cues:[{start_sec,end_sec,text}]` 支持 `**重点词**`|`enabled`) / "
         "`set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
         "- **导演声音审美克制五铁律**：\n"
         "  1. 默认**每个切镜点最多放 1 个转场音效**，绝不密集堆砌廉价音效；\n"

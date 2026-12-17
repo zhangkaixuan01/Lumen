@@ -124,6 +124,22 @@ from app.storage import StorageProvider
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_focused_node_ids(raw: Any) -> list[str]:
+    """Sanitize ambient canvas `focused_node_ids` (non-empty trimmed strings <= 64 chars, max 24)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = (item if isinstance(item, str) else str(item or "")).strip()[:64]
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+            if len(cleaned) >= 24:
+                break
+    return cleaned
+
+
 async def _persist_run_state(
     run_id: str,
     deps: AgentDeps,
@@ -135,6 +151,9 @@ async def _persist_run_state(
     )
     merged_extra["approval_user_locked_models"] = dict(
         getattr(deps, "approval_user_locked_models", None) or {}
+    )
+    merged_extra["focused_node_ids"] = _sanitize_focused_node_ids(
+        getattr(deps, "focused_node_ids", None)
     )
     kwargs["extra_state"] = merged_extra
     return await _lease_mod._persist_run_state(run_id, deps, **kwargs)
@@ -1658,6 +1677,8 @@ async def _conclude_run(
                     steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
                     steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
                     leftover_sel: list[str] = []
+                    has_leftover_focused = False
+                    leftover_focused: list[str] = []
                     leftover_atts: list[dict[str, Any]] = []
                     leftover_chars: list[str] = []
                     leftover_anns: list[dict[str, Any]] = []
@@ -1668,6 +1689,11 @@ async def _conclude_run(
                         for sid in list(x.get("selected_node_ids") or []):
                             if sid and str(sid) not in leftover_sel:
                                 leftover_sel.append(str(sid))
+                        if "focused_node_ids" in x:
+                            has_leftover_focused = True
+                            leftover_focused = _sanitize_focused_node_ids(
+                                x.get("focused_node_ids")
+                            )
                         for cid_item in list(x.get("character_ids") or []):
                             if cid_item and str(cid_item) not in leftover_chars:
                                 leftover_chars.append(str(cid_item))
@@ -1718,6 +1744,11 @@ async def _conclude_run(
                             ),
                             "steered_message_ids": steer_mids,
                             "selected_node_ids": leftover_sel or cfg.get("selected_node_ids") or [],
+                            "focused_node_ids": (
+                                leftover_focused
+                                if has_leftover_focused
+                                else _sanitize_focused_node_ids(cfg.get("focused_node_ids"))
+                            ),
                             "character_ids": leftover_chars or cfg.get("character_ids") or [],
                             "comment_ids": leftover_comment_ids,
                             "attachments": leftover_atts,
@@ -1963,6 +1994,17 @@ async def run_canvas_agent_session(
                 err_gen_ssot, err_res_ssot = await _recompute_task_costs_ssot(db, run_id)
                 err_cost.generation_cny = err_gen_ssot
                 err_cost.reserved_cny = err_res_ssot
+                err_raw_focused: Any = (
+                    state.get("focused_node_ids")
+                    if ("focused_node_ids" in state and resume_reason != "approval_replaced")
+                    else run_cfg.get("focused_node_ids")
+                )
+                for _es in [
+                    *list(state.get("in_flight_steers") or []),
+                    *list(state.get("queued_steers") or []),
+                ]:
+                    if isinstance(_es, dict) and "focused_node_ids" in _es:
+                        err_raw_focused = _es.get("focused_node_ids")
                 err_deps = AgentDeps(
                     canvas_id=locked_canvas_id,
                     db=db,
@@ -1975,6 +2017,7 @@ async def run_canvas_agent_session(
                     goal=locked_goal,
                     latest_user_text=str(state.get("latest_user_text") or locked_goal or ""),
                     selected_node_ids=list(state.get("selected_node_ids") or []),
+                    focused_node_ids=_sanitize_focused_node_ids(err_raw_focused),
                     explicit_character_ids=list(state.get("explicit_character_ids") or []),
                     spatial_annotations=[
                         dict(a)
@@ -2187,6 +2230,11 @@ async def run_canvas_agent_session(
                     if str(sid or "").strip()
                 )
             )
+        if "focused_node_ids" in state and resume_reason != "approval_replaced":
+            raw_focused_ids = state.get("focused_node_ids")
+        else:
+            raw_focused_ids = run_cfg.get("focused_node_ids")
+        focused_node_ids = _sanitize_focused_node_ids(raw_focused_ids)
         explicit_character_ids = list(
             dict.fromkeys(
                 str(cid).strip()
@@ -2307,6 +2355,7 @@ async def run_canvas_agent_session(
             latest_user_text=latest_user_text,
             goal=run.goal,
             selected_node_ids=selected_node_ids,
+            focused_node_ids=focused_node_ids,
             explicit_character_ids=explicit_character_ids,
             point_anchor=point_anchor,
             spatial_annotations=spatial_annotations,
@@ -2518,6 +2567,11 @@ async def run_canvas_agent_session(
                     scid_s = str(scid or "").strip()
                     if scid_s and scid_s not in deps.explicit_character_ids:
                         deps.explicit_character_ids.append(scid_s)
+                if "focused_node_ids" in qs_item:
+                    focused_node_ids = _sanitize_focused_node_ids(
+                        qs_item.get("focused_node_ids")
+                    )
+                    deps.focused_node_ids = focused_node_ids
                 if "mcp_connector_ids" in qs_item:
                     raw_qs_mcp = qs_item.get("mcp_connector_ids")
                     mcp_connector_ids = (
@@ -2648,6 +2702,10 @@ async def run_canvas_agent_session(
             bb_kwargs["production_bible"] = (
                 {} if omit_unchanged_guidance else merged_production_bible
             )
+        if "focused_node_ids" in bb_sig.parameters:
+            bb_kwargs["focused_node_ids"] = deps.focused_node_ids
+        if "deps" in bb_sig.parameters:
+            bb_kwargs["deps"] = deps
         blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(
             **bb_kwargs
         )
@@ -2966,11 +3024,20 @@ async def run_canvas_agent_session(
                         step_id=perc_step_id,
                     )
                 has_media_context = bool(perception.binary_images or perception.context_block)
+                if has_media_context:
+                    for _pgn in perceive_gd:
+                        if _pgn.id:
+                            perceived_node_ids_in_turn.add(_pgn.id)
                 wake_parts.append(blackboard_str)
-                wake_parts.append(
-                    f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】\n"
-                    + "\n".join(rep_lines)
+                gd_wake_header = (
+                    "【本轮生成任务已完成，下方已自动附上生成结果的多模态审片报告（含画面关键帧/原生音画审听/逐句台词时间戳）；"
+                    "若报告显示质量与台词无异常，请直接推进下一步（如合成字幕或交付），"
+                    "严禁对同一节点重复调用 inspect(keyframes/video_audio) 浪费耗时】"
+                    f"（当前花费约 ¥{deps.cost.spent_cny:.2f}）"
+                    if has_media_context
+                    else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】"
                 )
+                wake_parts.append(f"{gd_wake_header}\n" + "\n".join(rep_lines))
                 if perception.context_block:
                     wake_parts.append(perception.context_block)
                 steer_cmt_set_gd = set(steer_comment_ids_now)
@@ -5514,6 +5581,7 @@ async def run_canvas_agent_session(
                         wa_rcfg["media_tier"] = str(fs_mtier).strip()
                     for _list_key in (
                         "selected_node_ids",
+                        "focused_node_ids",
                         "character_ids",
                         "comment_ids",
                         "attachments",
@@ -5521,6 +5589,8 @@ async def run_canvas_agent_session(
                     ):
                         if _list_key in first_steer and isinstance(first_steer.get(_list_key), list):
                             wa_rcfg[_list_key] = list(first_steer[_list_key])
+                    if "focused_node_ids" in first_steer:
+                        wa_st.pop("focused_node_ids", None)
                     if "point_anchor" in first_steer:
                         wa_rcfg["point_anchor"] = first_steer.get("point_anchor")
                     if first_steer.get("viewport_rect") is not None:

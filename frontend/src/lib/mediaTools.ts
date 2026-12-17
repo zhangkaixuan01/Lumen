@@ -4,6 +4,8 @@
  * Brush Mask Composite, and Video Frame Capture even in offline/local sandbox mode.
  */
 
+import { API_BASE, authHeaders } from '@/api/client';
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import type { LumenMediaNode, LumenNode, NodeModality } from '@/types/canvas';
 
@@ -442,23 +444,35 @@ export async function exportRegionBinaryMaskFile(
   return { maskFile, bboxPct };
 }
 
+export interface CaptureVideoFrameOptions {
+  canvasId?: string | null;
+  nodeId?: string | null;
+}
+
 /**
- * Capture a frame ('current' | 'first' | 'last') from a Video URL (or sandbox SVG fallback) into a PNG File.
+ * Capture a frame ('first' | 'last' | 'current') from a Video URL (or sandbox SVG fallback) into a PNG File.
  */
 export async function captureVideoFrameToFile(
   url: string,
-  mode: 'current' | 'first' | 'last',
+  mode: 'first' | 'last' | 'current' = 'last',
+  filenamePrefix = 'video_frame',
   liveVideoEl?: HTMLVideoElement | null,
-  filename = 'frame.png',
+  options?: CaptureVideoFrameOptions,
 ): Promise<File> {
-  const isRealVideo =
-    Boolean(liveVideoEl) ||
-    /^blob:/i.test(url) ||
-    /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url);
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) {
+    throw new Error('缺少可提取帧的视频地址');
+  }
+  const rawName = (filenamePrefix || 'video_frame').trim() || 'video_frame';
+  const filename = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName}.png`;
 
-  if (!isRealVideo) {
+  const isStaticImageFallback =
+    !liveVideoEl &&
+    (/^data:image\//i.test(cleanUrl) || /\.(svg|png|jpe?g|webp|gif)(\?|#|$)/i.test(cleanUrl));
+
+  if (isStaticImageFallback) {
     // Sandbox SVG or static preview fallback — render crisp frame onto <canvas>
-    const img = await loadImageElement(url);
+    const img = await loadImageElement(cleanUrl);
     const w = img.naturalWidth || img.width || 1280;
     const h = img.naturalHeight || img.height || 720;
     const cvs = document.createElement('canvas');
@@ -470,6 +484,16 @@ export async function captureVideoFrameToFile(
     return canvasToPngFile(cvs, filename);
   }
 
+  const capturedLiveTime =
+    liveVideoEl && Number.isFinite(liveVideoEl.currentTime) && liveVideoEl.currentTime >= 0
+      ? liveVideoEl.currentTime
+      : null;
+  const capturedLiveDuration =
+    liveVideoEl && Number.isFinite(liveVideoEl.duration) && liveVideoEl.duration > 0
+      ? liveVideoEl.duration
+      : null;
+
+  // Step 1: Fast synchronous drawImage from liveVideoEl when untainted
   if (mode === 'current' && liveVideoEl && liveVideoEl.videoWidth > 0) {
     try {
       const cvs = document.createElement('canvas');
@@ -480,100 +504,196 @@ export async function captureVideoFrameToFile(
       ctx.drawImage(liveVideoEl, 0, 0, cvs.width, cvs.height);
       return await canvasToPngFile(cvs, filename);
     } catch {
-      // Live video element may lack crossOrigin and taint the canvas; fall through to anonymous offscreen video
+      // Live video element may lack crossOrigin and taint the canvas; fall through to offscreen pipeline
     }
   }
 
   const atEnd = mode === 'last';
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const vid = document.createElement('video');
-    vid.crossOrigin = 'anonymous';
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = 'auto';
-
-    const cleanup = () => {
-      window.clearTimeout(timer);
-      vid.onloadedmetadata = null;
-      vid.onseeked = null;
-      vid.onerror = null;
-      try {
-        vid.pause();
-        vid.removeAttribute('src');
-        vid.load();
-      } catch {
-        // ignore decoder teardown errors
+  const decodeVideoFrameFromSrc = (srcUrl: string, useAnonymousCors: boolean): Promise<File> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      const vid = document.createElement('video');
+      if (useAnonymousCors) {
+        vid.crossOrigin = 'anonymous';
       }
-    };
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
 
-    const timer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error('读取视频帧超时'));
-    }, 8000);
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        vid.onloadedmetadata = null;
+        vid.onloadeddata = null;
+        vid.onseeked = null;
+        vid.onerror = null;
+        try {
+          vid.pause();
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // ignore decoder teardown errors
+        }
+      };
 
-    vid.onloadedmetadata = () => {
-      if (settled) return;
-      const liveDur = liveVideoEl?.duration;
-      const dur =
-        Number.isFinite(vid.duration) && vid.duration > 0
-          ? vid.duration
-          : typeof liveDur === 'number' && Number.isFinite(liveDur) && liveDur > 0
-            ? liveDur
-            : 1;
-      const hasValidLiveTime =
-        !atEnd &&
-        mode === 'current' &&
-        Boolean(liveVideoEl) &&
-        Number.isFinite(liveVideoEl!.currentTime) &&
-        liveVideoEl!.currentTime >= 0;
-      const targetSec = atEnd
-        ? Math.max(0, dur - 0.08)
-        : mode === 'first'
-          ? Math.min(0.05, dur)
-          : hasValidLiveTime
-            ? Math.min(dur, liveVideoEl!.currentTime)
-            : dur * 0.5;
-      try {
-        vid.currentTime = Math.max(0.001, Math.min(dur, targetSec));
-      } catch (err) {
+      const exportCurrentFrame = async () => {
+        if (settled) return;
+        settled = true;
+        try {
+          const cvs = document.createElement('canvas');
+          cvs.width = vid.videoWidth || 1280;
+          cvs.height = vid.videoHeight || 720;
+          const ctx = cvs.getContext('2d');
+          if (!ctx) throw new Error('浏览器不支持 2D Canvas');
+          ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
+          const file = await canvasToPngFile(cvs, filename);
+          cleanup();
+          resolve(file);
+        } catch (err) {
+          cleanup();
+          reject(err instanceof Error ? err : new Error('导出视频帧失败'));
+        }
+      };
+
+      const timer = window.setTimeout(() => {
+        if (settled) return;
         settled = true;
         cleanup();
-        reject(err instanceof Error ? err : new Error('定位视频帧失败'));
-      }
-    };
+        reject(new Error('读取视频帧超时'));
+      }, 10000);
 
-    vid.onseeked = async () => {
-      if (settled) return;
-      settled = true;
+      let waitingForDataAtZero = false;
+
+      vid.onloadedmetadata = () => {
+        if (settled) return;
+        const dur =
+          Number.isFinite(vid.duration) && vid.duration > 0
+            ? vid.duration
+            : capturedLiveDuration !== null
+              ? capturedLiveDuration
+              : 1;
+        const targetSec = atEnd
+          ? Math.max(0, dur - 0.08)
+          : mode === 'first'
+            ? Math.min(0.05, dur)
+            : capturedLiveTime !== null
+              ? Math.min(dur, capturedLiveTime)
+              : dur * 0.5;
+        const clampedTarget = Math.max(0.001, Math.min(dur, targetSec));
+        try {
+          if (Math.abs(vid.currentTime - clampedTarget) < 0.0005) {
+            if (vid.readyState >= 2) {
+              void exportCurrentFrame();
+            } else {
+              waitingForDataAtZero = true;
+            }
+            return;
+          }
+          vid.currentTime = clampedTarget;
+        } catch (err) {
+          settled = true;
+          cleanup();
+          reject(err instanceof Error ? err : new Error('定位视频帧失败'));
+        }
+      };
+
+      vid.onloadeddata = () => {
+        if (waitingForDataAtZero && !settled) {
+          void exportCurrentFrame();
+        }
+      };
+
+      vid.onseeked = () => {
+        void exportCurrentFrame();
+      };
+
+      vid.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('读取视频帧失败'));
+      };
+
+      vid.src = srcUrl;
+    });
+
+  let lastErr: unknown = null;
+
+  // Step 2: Direct offscreen <video> decode
+  try {
+    return await decodeVideoFrameFromSrc(
+      cleanUrl,
+      !cleanUrl.startsWith('blob:') && !cleanUrl.startsWith('data:'),
+    );
+  } catch (err) {
+    lastErr = err;
+  }
+
+  const isHttpUrl = /^https?:\/\//i.test(cleanUrl);
+
+  // Step 3: Bypass Chromium non-CORS HTTP cache poisoning on presigned TOS/S3 URLs without mutating query string
+  if (isHttpUrl) {
+    try {
+      const res = await fetch(cleanUrl, {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'reload',
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || ct.includes('text/html')) {
+        throw new Error(`CORS reload fetch failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size <= 0) {
+        throw new Error('视频流为空');
+      }
+      const objUrl = URL.createObjectURL(blob);
       try {
-        const cvs = document.createElement('canvas');
-        cvs.width = vid.videoWidth || 1280;
-        cvs.height = vid.videoHeight || 720;
-        const ctx = cvs.getContext('2d');
-        if (!ctx) throw new Error('浏览器不支持 2D Canvas');
-        ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
-        const file = await canvasToPngFile(cvs, filename);
-        cleanup();
-        resolve(file);
-      } catch (err) {
-        cleanup();
-        reject(err);
+        return await decodeVideoFrameFromSrc(objUrl, false);
+      } finally {
+        URL.revokeObjectURL(objUrl);
       }
-    };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
 
-    vid.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error('读取视频帧失败'));
-    };
+  // Step 4: Authenticated backend `/assets/download-proxy` fallback when vendor CDN / TOS bucket lacks CORS headers
+  if (isHttpUrl) {
+    try {
+      const qs = new URLSearchParams({ url: cleanUrl });
+      const effCanvasId = (options?.canvasId || getCanvasStoreState()?.activeCanvasId || '').trim();
+      if (effCanvasId) {
+        qs.set('canvas_id', effCanvasId);
+      }
+      const effNodeId = (options?.nodeId || '').trim();
+      if (effNodeId) {
+        qs.set('node_id', effNodeId);
+      }
+      const proxyRes = await fetch(`${API_BASE}/assets/download-proxy?${qs.toString()}`, {
+        credentials: 'include',
+        headers: authHeaders(),
+      });
+      const ct = (proxyRes.headers.get('content-type') || '').toLowerCase();
+      if (!proxyRes.ok || ct.includes('text/html')) {
+        throw new Error(`代理读取视频失败 (${proxyRes.status})`);
+      }
+      const blob = await proxyRes.blob();
+      if (!blob || blob.size <= 0) {
+        throw new Error('代理视频流为空');
+      }
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        return await decodeVideoFrameFromSrc(objUrl, false);
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
 
-    vid.src = url;
-  });
+  throw lastErr instanceof Error ? lastErr : new Error('读取视频帧失败');
 }
 
 const VIDEO_FILE_URL_RE = /\.(mp4|mov|webm|m4v)(\?|#|$)/i;

@@ -6,11 +6,11 @@ import type {
   TimelineBgmSpec,
   TimelineImageMotion,
   TimelineSfxClip,
-  TimelineSpec,
+  TimelineSpec as ApiTimelineSpec,
   TimelineSubtitleCue,
   TimelineSubtitlePreset,
   TimelineTransitionType,
-  TimelineVideoClip,
+  TimelineVideoClip as ApiTimelineVideoClip,
   TimelineVoiceClip,
 } from '@/api/timeline';
 
@@ -24,15 +24,23 @@ export type {
   TimelineResolution,
   TimelineSaveMode,
   TimelineSfxClip,
-  TimelineSpec,
   TimelineSubtitleCue,
   TimelineSubtitlePreset,
   TimelineSubtitleSpec,
   TimelineTransition,
   TimelineTransitionType,
-  TimelineVideoClip,
   TimelineVoiceClip,
 } from '@/api/timeline';
+
+export interface TimelineVideoClip extends ApiTimelineVideoClip {
+  scale?: number;
+  pos_x?: number;
+  pos_y?: number;
+}
+
+export interface TimelineSpec extends Omit<ApiTimelineSpec, 'video_clips'> {
+  video_clips: TimelineVideoClip[];
+}
 
 export const XFADE_TRANSITIONS: ReadonlySet<TimelineTransitionType> = new Set<TimelineTransitionType>([
   'dissolve',
@@ -59,6 +67,8 @@ export const TIMELINE_LIMITS = {
   MIN_SOURCE_SPAN: 0.1,
   IMAGE_DURATION: [0.4, 30] as const,
   IMAGE_DEFAULT_SEC: 3.0,
+  VIDEO_SCALE: [1.0, 2.5] as const,
+  VIDEO_POS_OFFSET: [-1.0, 1.0] as const,
   XFADE_MAX_SEC: 1.5,
   XFADE_MAX_RATIO: 0.35,
 } as const;

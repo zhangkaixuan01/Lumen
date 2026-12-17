@@ -117,6 +117,7 @@ class AgentDeps:
 
     # Live context inputs
     selected_node_ids: list[str] = field(default_factory=list)
+    focused_node_ids: list[str] = field(default_factory=list)
     explicit_character_ids: list[str] = field(default_factory=list)
     character_cards: list[dict[str, Any]] = field(default_factory=list)
     point_anchor: dict[str, float] | None = None

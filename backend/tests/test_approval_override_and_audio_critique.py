@@ -1117,3 +1117,639 @@ async def test_approve_seed_audio_1_0_music_and_sfx_preserves_prompt_untouched(
                 )
     finally:
         await engine.dispose()
+
+
+def _make_test_sine_wav(duration_sec: float = 4.0, sample_rate: int = 24000) -> bytes:
+    import io
+    import math
+    import struct
+    import wave
+
+    nframes = int(round(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        for i in range(nframes):
+            val = int(12000 * math.sin(2.0 * math.pi * 440.0 * (i / sample_rate)))
+            frames.extend(struct.pack("<h", val))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_direct_runner_cosyvoice_auto_backfills_character_card_voice_clone_and_sse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Track B3 (2): Voice-clone synthesis auto-backfills `voice_clone_id`, `voice_model_spec`,
+    and `voice_reference_audio_url` onto `@咕咕嘎嘎宝宝` in `canvas.settings["character_cards"]`
+    (and only backfills when unambiguous).
+    """
+    from app.agents.character_cards import sanitize_character_cards
+    from app.models.canvas import CanvasEdge
+    from app.models.user import User
+    from app.orchestration.direct_runner import execute_node_directly
+    from app.providers.base import AudioGenerationRequest, MediaGenerationResult
+    from app.providers.dashscope.audio import COSYVOICE_V3_FLASH_MODEL_ID, DashScopeAudioProvider
+    from app.providers.registry import ModelRegistry
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'vc_backfill.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    set_audit_session_factory(maker)
+
+    published_events: list[CanvasEvent] = []
+
+    async def _fake_lock(*_a: Any, **_kw: Any) -> str:
+        return "lock-tok"
+
+    async def _fake_unlock(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    async def _fake_pub(_cid: str, ev: CanvasEvent) -> str:
+        published_events.append(ev)
+        return "1-0"
+
+    monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _fake_lock)
+    monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _fake_unlock)
+    monkeypatch.setattr("app.orchestration.direct_runner.publish_canvas_event", _fake_pub)
+
+    sample_wav = _make_test_sine_wav(4.0)
+    synth_wav = _make_test_sine_wav(1.6)
+
+    async def _fake_enroll_cosyvoice(
+        self: DashScopeAudioProvider,
+        wav_bytes: bytes,
+        prefix: str,
+        *,
+        target_model: str = COSYVOICE_V3_FLASH_MODEL_ID,
+        audio_url: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "voice_id": "cosyvoice-v3-flash-baby-001",
+            "request_id": "req_cv_enroll_1",
+            "target_model": target_model,
+        }
+
+    async def _fake_ds_generate(
+        self: DashScopeAudioProvider,
+        req: AudioGenerationRequest,
+        *,
+        on_progress: Any = None,
+    ) -> MediaGenerationResult:
+        return MediaGenerationResult(
+            provider="dashscope",
+            model_id=req.model_id,
+            media_bytes=synth_wav,
+            mime_type="audio/wav",
+            metadata={"duration": 1.6, "usage": {"characters": len(req.text)}},
+        )
+
+    monkeypatch.setattr(DashScopeAudioProvider, "enroll_cosyvoice", _fake_enroll_cosyvoice)
+    monkeypatch.setattr(DashScopeAudioProvider, "generate_audio", _fake_ds_generate)
+
+    storage = LocalStorageProvider(
+        Settings(
+            storage_local_root=str(tmp_path / "store"),
+            storage_public_base_url="http://testserver/static/storage",
+        )
+    )
+    reg = ModelRegistry(Settings(dashscope_api_key="sk-ds-baby"))
+
+    try:
+        async with maker() as db:
+            user = User(id="usr_b3_vc", username="b3vc", nickname="B3", password_hash="x")
+            db.add(user)
+            await db.flush()
+
+            ref_key = storage.build_object_key(
+                category="canvas/cvs_b3_baby",
+                filename="baby_ref.wav",
+                content_type="audio/wav",
+            )
+            stored_ref = await storage.put_bytes(
+                sample_wav, object_key=ref_key, content_type="audio/wav"
+            )
+
+            cvs = Canvas(
+                id="cvs_b3_baby",
+                user_id=user.id,
+                title="咕咕嘎嘎宝宝配音画布",
+                settings={
+                    "character_cards": sanitize_character_cards(
+                        [
+                            {
+                                "id": "chr_gugubaby",
+                                "name": "咕咕嘎嘎宝宝",
+                                "description": "圆脸大眼萌宝",
+                                "voice_clone_id": None,
+                            }
+                        ]
+                    )
+                },
+            )
+            ref_node = CanvasNode(
+                id="nod_baby_ref",
+                canvas_id=cvs.id,
+                node_type="audio",
+                title="宝宝原声采样",
+                status="done",
+                config={},
+                output={"url": stored_ref.public_url, "object_key": stored_ref.object_key},
+            )
+            aud_node = CanvasNode(
+                id="nod_baby_tts",
+                canvas_id=cvs.id,
+                node_type="audio",
+                title="宝宝新台词配音",
+                status="idle",
+                config={"model": "dashscope:cosyvoice-v3-flash", "params": {}},
+                output={},
+            )
+            edge = CanvasEdge(
+                id="edg_baby_ref_tts",
+                canvas_id=cvs.id,
+                source_node_id=ref_node.id,
+                target_node_id=aud_node.id,
+            )
+            db.add_all([cvs, ref_node, aud_node, edge])
+            await db.commit()
+
+            # Verbatim TTS prompt does not even need `@咕咕嘎嘎宝宝` when sole character card has voice_clone_id=None!
+            out = await execute_node_directly(
+                db=db,
+                node=aud_node,
+                prompt="可恶，明天又要上班！",
+                models=reg,
+                storage=storage,
+                model_spec="dashscope:cosyvoice-v3-flash",
+                params={},
+                requester_user_id=user.id,
+            )
+            vcl_id = str(out.get("voice_clone_id") or "")
+            assert vcl_id.startswith("vcl_")
+
+            await db.refresh(cvs)
+            cards_after = list((cvs.settings or {}).get("character_cards") or [])
+            assert len(cards_after) == 1
+            baby_card = cards_after[0]
+            assert baby_card["name"] == "咕咕嘎嘎宝宝"
+            assert baby_card["voice_clone_id"] == vcl_id
+            assert baby_card["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
+            assert baby_card["voice_reference_audio_url"] == stored_ref.public_url
+
+            card_sse_events = [
+                e for e in published_events if e.type == "canvas.character_cards.updated"
+            ]
+            assert len(card_sse_events) == 1
+            assert card_sse_events[0].data["scope"] == "canvas"
+            assert card_sse_events[0].data["items"][0]["voice_clone_id"] == vcl_id
+            assert (
+                card_sse_events[0].data["items"][0]["voice_model_spec"]
+                == "dashscope:cosyvoice-v3-flash"
+            )
+            assert (
+                card_sse_events[0].data["items"][0]["voice_reference_audio_url"]
+                == stored_ref.public_url
+            )
+
+            # Ambiguity check: 2 cards without `voice_clone_id` on a canvas -> unattributed synthesis skips backfill,
+            # while explicit `@角色乙` mention backfills ONLY `@角色乙`.
+            published_events.clear()
+            cvs_multi = Canvas(
+                id="cvs_b3_multi",
+                user_id=user.id,
+                title="双角色歧义防护画布",
+                settings={
+                    "character_cards": sanitize_character_cards(
+                        [
+                            {"id": "chr_a", "name": "角色甲", "voice_clone_id": None},
+                            {"id": "chr_b", "name": "角色乙", "voice_clone_id": None},
+                        ]
+                    )
+                },
+            )
+            ref_key_2 = storage.build_object_key(
+                category="canvas/cvs_b3_multi",
+                filename="multi_ref.wav",
+                content_type="audio/wav",
+            )
+            stored_ref_2 = await storage.put_bytes(
+                _make_test_sine_wav(4.5), object_key=ref_key_2, content_type="audio/wav"
+            )
+            nd_multi = CanvasNode(
+                id="nod_multi_tts",
+                canvas_id=cvs_multi.id,
+                node_type="audio",
+                title="未指定角色配音",
+                status="idle",
+                config={"model": "dashscope:cosyvoice-v3-flash", "params": {}},
+                output={},
+            )
+            db.add_all([cvs_multi, nd_multi])
+            await db.commit()
+
+            out_multi_1 = await execute_node_directly(
+                db=db,
+                node=nd_multi,
+                prompt="大家好呀！",
+                models=reg,
+                storage=storage,
+                model_spec="dashscope:cosyvoice-v3-flash",
+                params={"reference_audios": [stored_ref_2.public_url]},
+                requester_user_id=user.id,
+            )
+            vcl_id_2 = str(out_multi_1.get("voice_clone_id") or "")
+            assert vcl_id_2.startswith("vcl_") and vcl_id_2 != vcl_id
+            await db.refresh(cvs_multi)
+            multi_cards_1 = list((cvs_multi.settings or {}).get("character_cards") or [])
+            assert multi_cards_1[0]["voice_clone_id"] is None
+            assert multi_cards_1[1]["voice_clone_id"] is None
+            assert not [
+                e for e in published_events if e.type == "canvas.character_cards.updated"
+            ]
+
+            await execute_node_directly(
+                db=db,
+                node=nd_multi,
+                prompt="@角色乙 大家好呀！",
+                models=reg,
+                storage=storage,
+                model_spec="dashscope:cosyvoice-v3-flash",
+                params={"reference_audios": [stored_ref_2.public_url]},
+                requester_user_id=user.id,
+            )
+            await db.refresh(cvs_multi)
+            multi_cards_2 = list((cvs_multi.settings or {}).get("character_cards") or [])
+            assert multi_cards_2[0]["voice_clone_id"] is None
+            assert multi_cards_2[1]["voice_clone_id"] == vcl_id_2
+            assert multi_cards_2[1]["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
+            assert multi_cards_2[1]["voice_reference_audio_url"] == stored_ref_2.public_url
+    finally:
+        set_audit_session_factory(None)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_focused_node_ids_plumbing_separate_from_selected_node_ids_and_hydrated_on_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Track B3 (1): `TriggerRunRequest` accepts `focused_node_ids` separately from `selected_node_ids`
+    without polluting `Message` explicit `selected_node_ids`, and `session_runner` hydrates
+    `deps.focused_node_ids` (and `err_deps.focused_node_ids`).
+    """
+    import app.orchestration.lease as lease_mod
+    from app.agents.deps import AgentDeps
+    from app.api.v1.runs import TriggerRunRequest, start_reception_run
+    from app.core.user_credentials import apply_user_credentials_patch
+    from app.models.user import User
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'focused_ids.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    _patch_orchestration_runtime(monkeypatch, maker)
+
+    class _FakeArqRuns:
+        async def enqueue_job(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(job_id="job-runs")
+
+    async def _fake_arq_runs() -> _FakeArqRuns:
+        return _FakeArqRuns()
+
+    async def _noop_clear_cancel(_rid: str) -> None:
+        return None
+
+    async def _noop_pub_runs(*_a: Any, **_k: Any) -> str:
+        return "1-0"
+
+    async def _false_lease(*_a: Any, **_kw: Any) -> bool:
+        return False
+
+    monkeypatch.setattr("app.api.v1.runs.get_arq_pool", _fake_arq_runs)
+    monkeypatch.setattr("app.api.v1.runs.clear_run_cancelled", _noop_clear_cancel)
+    monkeypatch.setattr("app.api.v1.runs.publish_canvas_event", _noop_pub_runs)
+    monkeypatch.setattr("app.api.v1.runs.is_run_lease_held", _false_lease)
+    monkeypatch.setattr("app.api.v1.runs.schedule_auto_title_generation", lambda **_k: None)
+
+    captured_deps_snapshots: list[tuple[list[str], list[str]]] = []
+    orig_persist = lease_mod._persist_run_state
+
+    async def _spy_persist(run_id: str, deps: AgentDeps, **kwargs: Any) -> tuple[bool, dict[str, Any]]:
+        captured_deps_snapshots.append(
+            (list(deps.selected_node_ids), list(deps.focused_node_ids))
+        )
+        return await orig_persist(run_id, deps, **kwargs)
+
+    monkeypatch.setattr(lease_mod, "_persist_run_state", _spy_persist)
+
+    def _model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="已读取焦点与显式附件上下文。")])
+
+    storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
+    models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="ark-test")
+
+    try:
+        # Schema sanitization check (trim, drop empty, cap 64 chars, dedup)
+        long_id = "nod_" + ("x" * 80)
+        req_parsed = TriggerRunRequest(
+            message="测试焦点入参",
+            selected_node_ids=["nod_explicit_chip"],
+            focused_node_ids=["  nod_focus_1  ", "", "   ", "nod_focus_2", "nod_focus_1", long_id],
+        )
+        assert req_parsed.selected_node_ids == ["nod_explicit_chip"]
+        assert req_parsed.focused_node_ids == ["nod_focus_1", "nod_focus_2", long_id[:64]]
+
+        async with maker() as db:
+            user = User(
+                id="usr_focus",
+                username="focus01",
+                nickname="Focus",
+                password_hash="x",
+            )
+            apply_user_credentials_patch(user, {"deepseek_api_key": "sk-user-ds"})
+            cvs = Canvas(id="cvs_focus", user_id=user.id, title="焦点隔离测试画布", settings={})
+            n_exp = CanvasNode(
+                id="nod_explicit_chip",
+                canvas_id=cvs.id,
+                node_type="text",
+                title="显式引用文本",
+                status="done",
+                output={"text": "显式内容"},
+            )
+            n_foc1 = CanvasNode(
+                id="nod_focus_1",
+                canvas_id=cvs.id,
+                node_type="image",
+                title="画布焦点图1",
+                status="done",
+            )
+            n_foc2 = CanvasNode(
+                id="nod_focus_2",
+                canvas_id=cvs.id,
+                node_type="video",
+                title="画布焦点视频2",
+                status="done",
+            )
+            db.add_all([user, cvs, n_exp, n_foc1, n_foc2])
+            await db.commit()
+
+            # 1) Trigger initial run via `start_reception_run`
+            run_resp = await start_reception_run(
+                canvas_id=cvs.id,
+                payload=req_parsed,
+                current_user=user,
+                db=db,
+            )
+            assert run_resp.message_id is not None
+            msg_row = await db.get(Message, run_resp.message_id)
+            assert msg_row is not None
+            # Message explicit attachment chips MUST NOT contain `focused_node_ids`!
+            assert (msg_row.metadata_json or {}).get("selected_node_ids") == ["nod_explicit_chip"]
+            assert "focused_node_ids" not in (msg_row.metadata_json or {})
+
+            run_row = await db.get(AgentRun, run_resp.run_id)
+            assert run_row is not None
+            rcfg = ((run_row.state or {}).get("run_config") or {})
+            assert rcfg["selected_node_ids"] == ["nod_explicit_chip"]
+            assert rcfg["focused_node_ids"] == ["nod_focus_1", "nod_focus_2", long_id[:64]]
+
+            # Hydrate `deps.focused_node_ids` in `run_canvas_agent_session`
+            captured_deps_snapshots.clear()
+            res1 = await run_canvas_agent_session(
+                db=db,
+                run=run_row,
+                models=models,
+                storage=storage,
+                override_model=FunctionModel(_model_fn),
+                resume_reason=None,
+            )
+            assert res1["status"] == "completed"
+            assert captured_deps_snapshots
+            sel_snap, foc_snap = captured_deps_snapshots[-1]
+            assert sel_snap == ["nod_explicit_chip"]
+            assert foc_snap == ["nod_focus_1", "nod_focus_2", long_id[:64]]
+
+            # 2) Steer while `waiting_generation`: updates `deps.focused_node_ids` from latest steer
+            #    metadata WITHOUT polluting steer `Message.metadata_json["selected_node_ids"]`!
+            await db.refresh(run_row)
+            prior_msgs_json = ModelMessagesTypeAdapter.dump_json(
+                [
+                    ModelRequest(parts=[UserPromptPart(content="测试焦点入参")]),
+                    ModelResponse(parts=[TextPart(content="生成中")]),
+                ]
+            ).decode("utf-8")
+            run_row.status = "waiting_generation"
+            run_row.state = {
+                **dict(run_row.state or {}),
+                "messages_json": prior_msgs_json,
+            }
+            await db.commit()
+
+            steer_resp = await start_reception_run(
+                canvas_id=cvs.id,
+                payload=TriggerRunRequest(
+                    message="看看我现在点选的新节点",
+                    thread_id=run_resp.thread_id,
+                    selected_node_ids=[],
+                    focused_node_ids=["nod_focus_2"],
+                ),
+                current_user=user,
+                db=db,
+            )
+            assert steer_resp.run_id == run_row.id
+            steer_msg = await db.get(Message, steer_resp.message_id)
+            assert steer_msg is not None
+            assert (steer_msg.metadata_json or {}).get("selected_node_ids") == []
+
+            await db.refresh(run_row)
+            queued = list((run_row.state or {}).get("queued_steers") or [])
+            assert len(queued) == 1
+            assert queued[0]["selected_node_ids"] == []
+            assert queued[0]["focused_node_ids"] == ["nod_focus_2"]
+
+            captured_deps_snapshots.clear()
+            res_steer = await run_canvas_agent_session(
+                db=db,
+                run=run_row,
+                models=models,
+                storage=storage,
+                override_model=FunctionModel(_model_fn),
+                resume_reason="user_steer",
+            )
+            assert res_steer["status"] == "completed"
+            assert captured_deps_snapshots
+            sel_steer, foc_steer = captured_deps_snapshots[-1]
+            assert "nod_focus_2" not in sel_steer
+            assert foc_steer == ["nod_focus_2"]
+
+            # 3) Missing-credentials preflight error path ALSO hydrates `err_deps.focused_node_ids`
+            empty_models = get_registry_for_credentials()
+            err_run = AgentRun(
+                id="run_err_focus",
+                canvas_id=cvs.id,
+                thread_id=run_resp.thread_id,
+                goal="无密钥预检焦点透传",
+                status="planning",
+                state={
+                    "run_config": {
+                        "requester_user_id": user.id,
+                        "model": "deepseek-flash",
+                        "focused_node_ids": ["nod_focus_1"],
+                    },
+                    "queued_steers": [{"content": "追问", "focused_node_ids": ["nod_focus_2"]}],
+                },
+            )
+            db.add(err_run)
+            await db.commit()
+
+            captured_deps_snapshots.clear()
+            res_err = await run_canvas_agent_session(
+                db=db,
+                run=err_run,
+                models=empty_models,
+                storage=storage,
+                override_model=None,
+                allow_sandbox=False,
+                resume_reason=None,
+            )
+            assert res_err["status"] == "failed"
+            assert captured_deps_snapshots
+            _, err_foc = captured_deps_snapshots[-1]
+            assert err_foc == ["nod_focus_2"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Track B3 (3): `generation_done` wake message includes anti-redundant-`inspect` guidance
+    when multimodal perception results are attached, and omits it when no perception results exist.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'wake_dedup.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    _patch_orchestration_runtime(monkeypatch, maker)
+
+    attach_perception = True
+
+    async def _fake_perceive(**_kwargs: Any) -> Any:
+        if attach_perception:
+            return SimpleNamespace(
+                context_block="[多模态审片报告：画面关键帧清晰、原生音画同步、台词逐句匹配]",
+                binary_images=[],
+            )
+        return SimpleNamespace(context_block="", binary_images=[])
+
+    monkeypatch.setattr(
+        "app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive
+    )
+
+    seen_wake_prompts: list[str] = []
+
+    def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        joined = "\n".join(
+            str(getattr(p, "content", ""))
+            for p in getattr(last, "parts", [])
+            if hasattr(p, "content")
+        )
+        seen_wake_prompts.append(joined)
+        return ModelResponse(parts=[TextPart(content="审片无异常，直接交付成片。")])
+
+    storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
+    models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="ark-test")
+
+    expected_anti_inspect_notice = (
+        "【本轮生成任务已完成，下方已自动附上生成结果的多模态审片报告（含画面关键帧/原生音画审听/逐句台词时间戳）；"
+        "若报告显示质量与台词无异常，请直接推进下一步（如合成字幕或交付），"
+        "严禁对同一节点重复调用 inspect(keyframes/video_audio) 浪费耗时】"
+    )
+
+    try:
+        async with maker() as db:
+            cvs = Canvas(id="cvs_dedup", title="唤醒去重提示测试", settings={})
+            thd = Thread(id="thd_dedup", canvas_id=cvs.id, role="reception_desk", title="主对话")
+            vid_done = CanvasNode(
+                id="nod_vid_dedup",
+                canvas_id=cvs.id,
+                node_type="video",
+                title="萌宝说话镜头",
+                status="done",
+                version=1,
+                config={"model": "volcengine:doubao-seedance-2-5-260128", "prompt": "萌宝说话"},
+                output={"url": "http://testserver/static/v.mp4", "duration": 5.0},
+            )
+            t_vid = TaskItem(
+                id="tsk_vid_dedup",
+                canvas_id=cvs.id,
+                run_id="run_dedup_1",
+                title="萌宝说话镜头",
+                instruction="萌宝说话",
+                assigned_agent="video_agent",
+                target_node_id=vid_done.id,
+                status="completed",
+                result_payload={"model_spec": "volcengine:doubao-seedance-2-5-260128"},
+            )
+            prior_msgs = ModelMessagesTypeAdapter.dump_json(
+                [
+                    ModelRequest(parts=[UserPromptPart(content="生成萌宝说话视频")]),
+                    ModelResponse(parts=[TextPart(content="正在生成视频。")]),
+                ]
+            ).decode("utf-8")
+            run = AgentRun(
+                id="run_dedup_1",
+                canvas_id=cvs.id,
+                thread_id=thd.id,
+                goal="生成萌宝说话视频",
+                status="running",
+                state={
+                    "run_config": {"model": "deepseek-flash", "thinking_effort": "none"},
+                    "messages_json": prior_msgs,
+                    "active_generation_task_ids": [t_vid.id],
+                },
+            )
+            db.add_all([cvs, thd, vid_done, t_vid, run])
+            await db.commit()
+
+            # 1) With perception report attached -> includes exact anti-redundant-inspect instruction!
+            res1 = await run_canvas_agent_session(
+                db=db,
+                run=run,
+                models=models,
+                storage=storage,
+                override_model=FunctionModel(_model_fn),
+                resume_reason="generation_done",
+            )
+            assert res1["status"] == "completed"
+            assert expected_anti_inspect_notice in seen_wake_prompts[-1]
+
+            # 2) Without perception report attached -> uses fallback header without false report claim
+            attach_perception = False
+            run.status = "running"
+            run.state = {
+                **dict(run.state or {}),
+                "messages_json": prior_msgs,
+                "active_generation_task_ids": [t_vid.id],
+            }
+            await db.commit()
+
+            res2 = await run_canvas_agent_session(
+                db=db,
+                run=run,
+                models=models,
+                storage=storage,
+                override_model=FunctionModel(_model_fn),
+                resume_reason="generation_done",
+            )
+            assert res2["status"] == "completed"
+            assert expected_anti_inspect_notice not in seen_wake_prompts[-1]
+            assert "【本轮生成任务已完成（当前花费约" in seen_wake_prompts[-1]
+    finally:
+        await engine.dispose()

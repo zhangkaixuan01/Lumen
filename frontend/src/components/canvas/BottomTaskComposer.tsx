@@ -42,7 +42,7 @@ import {
   rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
-  triggerReceptionRun,
+  triggerCanvasReceptionRun as triggerReceptionRun,
   updateUserPreferencesApi,
   uploadAssetApi,
 } from '@/api';
@@ -362,6 +362,7 @@ function RefThumbCard({
 interface RetryPromptPayload {
   text: string;
   selectedNodeIds?: string[];
+  focusedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
   commentIds?: string[];
@@ -892,7 +893,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     };
   }, [composerRootRef, hasOutsideClickWatcher]);
 
-  const { nodesById, nodesByTitle, allMentionableNodes, selectedCanvasIds, refItems } = useMemo(() => {
+  const {
+    nodesById,
+    nodesByTitle,
+    allMentionableNodes,
+    selectedCanvasIds,
+    ambientSelectedIds,
+    refItems,
+  } = useMemo(() => {
     void nodeCatalogSig;
     const allNodes = useCanvasStore.getState().nodes;
     const byId = new Map<string, LumenNode>();
@@ -911,8 +919,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
 
     const excludedSet = new Set(excludedSelectedIds);
-    const activeSelectedIds = selectedIds.filter((id) => !excludedSet.has(id));
-    const orderedIds = Array.from(new Set([...composerRefNodeIds, ...activeSelectedIds]));
+    const explicitSet = new Set(composerRefNodeIds);
+    const ambientIds = selectedIds.filter((id) => !excludedSet.has(id) && !explicitSet.has(id));
+    const orderedIds = Array.from(new Set(composerRefNodeIds));
     const items: ComposerRefItem[] = [];
     for (const nid of orderedIds) {
       const nd = byId.get(nid);
@@ -951,6 +960,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       nodesByTitle: byTitle,
       allMentionableNodes: mentionable,
       selectedCanvasIds: selectedIds,
+      ambientSelectedIds: ambientIds,
       refItems: items,
     };
   }, [nodeCatalogSig, composerRefNodeIds, excludedSelectedIds]);
@@ -1096,6 +1106,31 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       onApplyValue: applyPromptHistoryValue,
       getTextarea: getComposerTextarea,
     });
+
+  const firstAmbientTitle = useMemo(() => {
+    if (ambientSelectedIds.length === 0) return '';
+    const nd = nodesById.get(ambientSelectedIds[0]);
+    return nd?.data.title?.trim() || '画布节点';
+  }, [ambientSelectedIds, nodesById]);
+
+  const handlePromoteAmbientToRefs = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (ambientSelectedIds.length === 0) return;
+      setComposerRefNodes(Array.from(new Set([...composerRefNodeIds, ...ambientSelectedIds])));
+    },
+    [ambientSelectedIds, composerRefNodeIds, setComposerRefNodes],
+  );
+
+  const handleDismissAmbientSelection = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      for (const id of ambientSelectedIds) {
+        excludeSelectedNodeId(id);
+      }
+    },
+    [ambientSelectedIds, excludeSelectedNodeId],
+  );
 
   const hasComposerClearable =
     composerDraft.length > 0 || refItems.length > 0 || Boolean(pointAnchor);
@@ -1437,6 +1472,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       opts?: {
         bypassByok?: boolean;
         explicitNodeIds?: string[];
+        explicitFocusedNodeIds?: string[];
         explicitAnchor?: { x: number; y: number } | null;
         explicitCharacterIds?: string[];
         explicitCommentIds?: string[];
@@ -1452,6 +1488,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     opts?: {
       bypassByok?: boolean;
       explicitNodeIds?: string[];
+      explicitFocusedNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
       explicitCommentIds?: string[];
@@ -1466,6 +1503,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       return false;
     }
     const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
+    const selIdSet = new Set(selIds);
+    const focusedIds = (
+      opts?.explicitFocusedNodeIds !== undefined
+        ? opts.explicitFocusedNodeIds
+        : opts?.explicitNodeIds !== undefined
+          ? []
+          : ambientSelectedIds
+    ).filter((id) => !selIdSet.has(id));
     const trimmedRaw = rawMessage.trim();
     const clean =
       trimmedRaw ||
@@ -1581,6 +1626,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         submitTaskToReceptionRef.current(clean, {
           bypassByok: true,
           explicitNodeIds: selIds,
+          explicitFocusedNodeIds: focusedIds,
           explicitAnchor: anchor,
           explicitCharacterIds: referencedCharacterIds,
           explicitCommentIds,
@@ -1705,6 +1751,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         content: clean,
         isOptimistic: true,
         selectedNodeIds: selIds,
+        focusedNodeIds: focusedIds.length > 0 ? focusedIds : undefined,
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
         characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
@@ -1726,13 +1773,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
     placeAgentCursorForSend({
       pointAnchor: anchor,
-      nodeIds: selIds,
+      nodeIds: selIds.length > 0 ? selIds : focusedIds,
       fallbackPos: getViewportCenter(),
     });
 
     setLastSubmittedPrompt({
       text: clean,
       selectedNodeIds: selIds,
+      ...(focusedIds.length > 0 ? { focusedNodeIds: focusedIds } : {}),
       pointAnchor: anchor ?? undefined,
       characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
       ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
@@ -1783,6 +1831,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       const res = await triggerReceptionRun(originCanvasId, clean, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: selIds,
+        focusedNodeIds: focusedIds,
         generationMode: effectiveGenMode,
         ...(wireAttachments.length > 0
           ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }
@@ -2401,7 +2450,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
   const handleRetryFromBanner = useCallback((info: RetryPromptPayload) => {
     void submitTaskToReceptionRef.current(info.text, {
-      explicitNodeIds: info.selectedNodeIds,
+      explicitNodeIds: info.selectedNodeIds ?? [],
+      explicitFocusedNodeIds: info.focusedNodeIds ?? [],
       explicitAnchor: info.pointAnchor,
       explicitCharacterIds: info.characterIds,
       explicitCommentIds: info.commentIds,
@@ -2513,13 +2563,31 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     openFullscreenNode(nodeId);
                   }
                 }}
-                onSendPrompt={async (promptText, explicitNodeIds) => {
+                onSendPrompt={async (promptText, explicitNodeIds, sendOpts) => {
                   if (!useCanvasStore.getState().canEditActiveCanvas) {
                     showToast('当前画布为只读浏览模式', 'warning');
                     return false;
                   }
                   const ok = await submitTaskToReception(promptText, {
-                    ...(explicitNodeIds ? { explicitNodeIds } : {}),
+                    ...(explicitNodeIds !== undefined ? { explicitNodeIds } : {}),
+                    ...(sendOpts?.focusedNodeIds !== undefined
+                      ? { explicitFocusedNodeIds: sendOpts.focusedNodeIds }
+                      : {}),
+                    ...(sendOpts?.pointAnchor !== undefined
+                      ? { explicitAnchor: sendOpts.pointAnchor }
+                      : {}),
+                    ...(sendOpts?.characterIds !== undefined
+                      ? { explicitCharacterIds: sendOpts.characterIds }
+                      : {}),
+                    ...(sendOpts?.commentIds !== undefined
+                      ? { explicitCommentIds: sendOpts.commentIds }
+                      : {}),
+                    ...(sendOpts?.rawAnnotations !== undefined
+                      ? { explicitAnnotations: sendOpts.rawAnnotations }
+                      : {}),
+                    ...(sendOpts?.attachments !== undefined
+                      ? { explicitAttachments: sendOpts.attachments }
+                      : {}),
                     ...(floatingAgentCard.threadId
                       ? { explicitThreadId: floatingAgentCard.threadId }
                       : {}),
@@ -2678,6 +2746,45 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   <Sparkles className="h-4 w-4 shrink-0 text-accent" />
                 )}
 
+                {ambientSelectedIds.length > 0 && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line bg-control/85 px-2 text-[11px] text-fg-muted"
+                  >
+                    <button
+                      type="button"
+                      title="定位到当前画布已选节点（可直接用「这个画面」指代）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onFocusNode(ambientSelectedIds[0]);
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-fg cursor-pointer"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                      <span className="max-w-[110px] truncate">
+                        已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      title="显式引用到本条消息"
+                      onClick={handlePromoteAmbientToRefs}
+                      className="shrink-0 rounded-[4px] px-1 font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
+                    >
+                      + 引用
+                    </button>
+                    <button
+                      type="button"
+                      title="忽略当前画布选中项"
+                      aria-label="忽略当前画布选中项"
+                      onClick={handleDismissAmbientSelection}
+                      className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                    >
+                      <X className="h-2.5 w-2.5" strokeWidth={2} />
+                    </button>
+                  </div>
+                )}
+
                 <span
                   className={`min-w-0 flex-1 truncate text-[13px] select-none ${
                     composerDraft.trim() ? 'text-fg' : 'text-fg-faint'
@@ -2765,6 +2872,47 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     className="absolute bottom-full left-2 mb-2 max-w-[calc(100%-16px)]"
                   />
                 ) : null}
+
+                {ambientSelectedIds.length > 0 && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="pointer-events-none absolute -top-2.5 right-9 left-4 z-10 flex items-center"
+                  >
+                    <div className="pointer-events-auto inline-flex h-5 max-w-full items-center gap-1 rounded-full border border-line-strong bg-elevated px-2 text-[11px] text-fg-muted shadow-2xs">
+                      <button
+                        type="button"
+                        title="定位到当前画布已选节点（可直接用「这个画面」指代）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onFocusNode(ambientSelectedIds[0]);
+                        }}
+                        className="inline-flex min-w-0 items-center gap-1 hover:text-fg cursor-pointer"
+                      >
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                        <span className="max-w-[200px] truncate">
+                          已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title="显式引用到本条消息"
+                        onClick={handlePromoteAmbientToRefs}
+                        className="shrink-0 rounded-[4px] px-1 font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
+                      >
+                        + 引用
+                      </button>
+                      <button
+                        type="button"
+                        title="忽略当前画布选中项"
+                        aria-label="忽略当前画布选中项"
+                        onClick={handleDismissAmbientSelection}
+                        className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                      >
+                        <X className="h-2.5 w-2.5" strokeWidth={2} />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {hasComposerClearable && (
                   <div
@@ -3369,6 +3517,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       );
 
       const selIds = info.selectedNodeIds ?? [];
+      const focusedIds = info.focusedNodeIds ?? [];
       const anchor = info.pointAnchor ?? null;
       const wireAttachments = info.attachments ? info.attachments.map((att) => ({ ...att })) : [];
       const rawAnnotations =
@@ -3391,6 +3540,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           content: clean,
           isOptimistic: true,
           selectedNodeIds: selIds,
+          focusedNodeIds: focusedIds.length > 0 ? focusedIds : undefined,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
           pointAnchor: anchor ?? undefined,
           characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
@@ -3407,7 +3557,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
       placeAgentCursorForSend({
         pointAnchor: anchor,
-        nodeIds: selIds,
+        nodeIds: selIds.length > 0 ? selIds : focusedIds,
         fallbackPos: getViewportCenter(),
       });
       setLastFailedText(null);
@@ -3434,6 +3584,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         const res = await triggerReceptionRun(originCanvasId, clean, {
           threadId: targetThreadId || undefined,
           selectedNodeIds: selIds,
+          focusedNodeIds: focusedIds,
           generationMode: effectiveGenMode,
           ...(wireAttachments.length > 0
             ? { attachments: wireAttachments as unknown as Record<string, unknown>[] }

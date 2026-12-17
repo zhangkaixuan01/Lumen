@@ -1035,12 +1035,12 @@ export function useTimelinePlayback({
       const total = layoutRef.current.total_duration_sec;
       const t = clamp(tRaw, 0, Math.max(0, total));
       timeRef.current = t;
-      notify(t);
       if (playingRef.current) {
         startPerfRef.current = performance.now();
         startTimeRef.current = t;
         scheduleAudio(t);
         syncVideo(t, true, true);
+        notify(t);
         return;
       }
       if (!opts?.scrub) {
@@ -1050,6 +1050,7 @@ export function useTimelinePlayback({
         }
         syncVideo(t, false, true);
         lastScrubSyncRef.current = performance.now();
+        notify(t);
         return;
       }
       const now = performance.now();
@@ -1057,12 +1058,17 @@ export function useTimelinePlayback({
       if (since >= SCRUB_THROTTLE_MS) {
         lastScrubSyncRef.current = now;
         syncVideo(t, false, true);
-      } else if (scrubTimerRef.current === null) {
-        scrubTimerRef.current = window.setTimeout(() => {
-          scrubTimerRef.current = null;
-          lastScrubSyncRef.current = performance.now();
-          syncVideo(timeRef.current, false, true);
-        }, SCRUB_THROTTLE_MS - since);
+        notify(t);
+      } else {
+        notify(t);
+        if (scrubTimerRef.current === null) {
+          scrubTimerRef.current = window.setTimeout(() => {
+            scrubTimerRef.current = null;
+            lastScrubSyncRef.current = performance.now();
+            syncVideo(timeRef.current, false, true);
+            notify(timeRef.current);
+          }, SCRUB_THROTTLE_MS - since);
+        }
       }
     },
     [notify, scheduleAudio, syncVideo],
@@ -1111,6 +1117,7 @@ export function useTimelinePlayback({
     }
     if (!playingRef.current) {
       syncVideo(timeRef.current, false, true);
+      notify(timeRef.current);
     }
   }, [spec, layout, enabled, notify, syncVideo]);
 

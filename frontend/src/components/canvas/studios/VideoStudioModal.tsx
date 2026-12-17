@@ -45,6 +45,7 @@ import {
   analyzeVideoBreakdownApi,
   applyVideoBreakdownApi,
   clipVideoNodeApi,
+  createCanvasEdgeApi,
   executeNodeDirect,
   fetchCanvasDetail,
   type NodeVideoClipResponse,
@@ -55,8 +56,10 @@ import {
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
+  enqueueNodeMutation,
   flushPendingNodeMutations,
   runWithoutTemporalHistory,
   useCanvasStore,
@@ -365,6 +368,7 @@ export function VideoStudioModal() {
   // Capture current, first, or last frame into a connected canvas image node
   const handleCaptureFrame = async (mode: 'current' | 'first' | 'last') => {
     if (!guardWritable() || busy) return;
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setBusy(true);
     setBusyMessage('正在提取高清视频帧...');
     try {
@@ -372,37 +376,104 @@ export function VideoStudioModal() {
       const file = await captureVideoFrameToFile(
         activeVideoUrl,
         mode,
-        videoRef.current,
         `${activeNode.id}_${mode}.png`,
+        videoRef.current,
+        { canvasId: originCanvasId, nodeId: activeNode.id },
       );
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      const nid = addNode(
-        'image',
-        { x: activeNode.position.x + 320, y: activeNode.position.y + 40 },
-        {
-          title: `${activeNode.data.title} · ${label}`,
-          executionMode: 'manual',
-          prompt: `来自视频「${activeNode.data.title}」的${label}`,
-          output: {
-            url: uploaded.url,
-            thumbnail_url: uploaded.thumbnail_url,
-            active_version: 1,
-            versions: [
-              {
-                version: 1,
-                prompt: label,
-                created_at: new Date().toISOString(),
-                url: uploaded.url,
-                thumbnail_url: uploaded.thumbnail_url,
-              },
-            ],
-          },
-        },
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const curNodes = useCanvasStore.getState().nodes;
+      const srcW = activeNode.measured?.width ?? activeNode.data.cardWidth ?? 336;
+      const pos = findNonOverlappingPosition(
+        { x: activeNode.position.x + srcW + 64, y: activeNode.position.y },
+        curNodes,
       );
+      const nid = addNode('image', pos, {
+        title: `${activeNode.data.title} · ${label}`,
+        executionMode: 'manual',
+        prompt: `来自视频「${activeNode.data.title}」的${label}`,
+        output: {
+          asset_id: uploaded.id,
+          url: uploaded.url,
+          thumbnail_url: uploaded.thumbnail_url,
+          mime_type: file.type || 'image/png',
+          active_version: 1,
+          versions: [
+            {
+              version: 1,
+              prompt: label,
+              created_at: new Date().toISOString(),
+              url: uploaded.url,
+              thumbnail_url: uploaded.thumbnail_url,
+              mime_type: file.type || 'image/png',
+            },
+          ],
+        },
+      });
       if (nid) {
         setNodeRuntime(nid, { status: 'done', progress: 100 });
+        const edgeId = `edg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const createdAtIso = new Date().toISOString();
+        useCanvasStore.setState((s) => ({
+          edges: [
+            ...s.edges,
+            {
+              id: edgeId,
+              type: 'scissorEdge',
+              source: activeNode.id,
+              target: nid,
+              animated: false,
+              data: { relation: 'derived', created_at: createdAtIso },
+            },
+          ],
+        }));
+        if (originCanvasId) {
+          void enqueueNodeMutation(
+            nid,
+            async () => {
+              await flushPendingNodeMutations([activeNode.id]);
+              const createdEdge = await createCanvasEdgeApi(originCanvasId, {
+                id: edgeId,
+                source_node_id: activeNode.id,
+                target_node_id: nid,
+                source_handle: null,
+                target_handle: null,
+                edge_meta: { relation: 'derived' },
+              });
+              if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
+                if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+                runWithoutTemporalHistory(() => {
+                  useCanvasStore.setState((s) => {
+                    if (s.activeCanvasId !== originCanvasId) return s;
+                    return {
+                      edges: s.edges.map((e) =>
+                        e.id === edgeId
+                          ? {
+                              ...e,
+                              id: createdEdge.id || edgeId,
+                              data: {
+                                ...(e.data ?? {}),
+                                ...(createdEdge.created_at
+                                  ? { created_at: createdEdge.created_at }
+                                  : {}),
+                              },
+                            }
+                          : e,
+                      ),
+                    };
+                  });
+                });
+              }
+            },
+            { canvasId: originCanvasId },
+          );
+        }
+        pulseFlashingNodes([nid]);
+        pulseHighlightNode(nid);
       }
       openVideoStudio(null);
+      showToast('已抓拍当前帧到画布', 'success');
       setComposerBanner({ kind: 'delivered', agentText: `已提取「${label}」为右侧新图片节点` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '截取视频帧失败';

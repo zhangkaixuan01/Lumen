@@ -52,7 +52,7 @@ import {
   rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
-  triggerReceptionRun,
+  triggerCanvasReceptionRun as triggerReceptionRun,
   updateUserPreferencesApi,
   uploadAssetApi,
 } from '@/api';
@@ -377,6 +377,7 @@ interface DrawerComposerBridge {
   getAttachedFiles: () => AttachedComposerFile[];
   getComposerCharacterIds: () => string[];
   getEffectiveRefIds: () => string[];
+  getAmbientSelectedIds: () => string[];
   getAwaitingSendUploads: () => boolean;
   setAwaitingSendUploads: (v: boolean) => void;
   startSingleFileUpload: (itemId: string, file: File) => Promise<UploadedAssetPayload | null>;
@@ -459,10 +460,20 @@ const LiveStreamSection = memo(function LiveStreamSection({
     receptionOpen && effectiveRunId ? s.runCostByRunId[effectiveRunId] : undefined,
   );
   const [liveThinkingOpen, setLiveThinkingOpen] = useState(true);
+  const runStreamKey = activeStream
+    ? `${currentThreadId}:${effectiveRunId ?? 'pending'}:${activeStream.startedAt}`
+    : '';
+  const prevRunStreamKeyRef = useRef('');
+  const manualThinkingToggledKeyRef = useRef<string | null>(null);
+  const autoCollapsedThinkingKeyRef = useRef<string | null>(null);
+  const pendingAutoCollapseScrollRef = useRef(false);
 
   const toggleLiveThinking = useCallback(() => {
+    if (runStreamKey) {
+      manualThinkingToggledKeyRef.current = runStreamKey;
+    }
     setLiveThinkingOpen((v) => !v);
-  }, []);
+  }, [runStreamKey]);
 
   const renderLiveClientActions = useCallback(
     () => (
@@ -477,11 +488,41 @@ const LiveStreamSection = memo(function LiveStreamSection({
     [activeStream?.clientActions, downloadingActionKey, onClientAction, readOnly],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!runStreamKey) {
+      prevRunStreamKeyRef.current = '';
+      manualThinkingToggledKeyRef.current = null;
+      autoCollapsedThinkingKeyRef.current = null;
+      pendingAutoCollapseScrollRef.current = false;
+      return;
+    }
+    if (prevRunStreamKeyRef.current !== runStreamKey) {
+      prevRunStreamKeyRef.current = runStreamKey;
+      pendingAutoCollapseScrollRef.current = false;
+      setLiveThinkingOpen(true);
+    }
+  }, [runStreamKey]);
+
+  useLayoutEffect(() => {
     if (!receptionOpen || !activeStream) return;
+    if (
+      runStreamKey &&
+      activeStream.thinking &&
+      activeStream.text &&
+      activeStream.text.trim().length > 0 &&
+      manualThinkingToggledKeyRef.current !== runStreamKey &&
+      autoCollapsedThinkingKeyRef.current !== runStreamKey
+    ) {
+      autoCollapsedThinkingKeyRef.current = runStreamKey;
+      pendingAutoCollapseScrollRef.current = true;
+      setLiveThinkingOpen(false);
+      return;
+    }
     onStreamContentChange();
   }, [
     receptionOpen,
+    runStreamKey,
+    activeStream,
     activeStream?.text,
     activeStream?.thinking,
     activeStream?.steps.length,
@@ -489,6 +530,15 @@ const LiveStreamSection = memo(function LiveStreamSection({
     activeStream?.suggestions?.length,
     onStreamContentChange,
   ]);
+
+  useLayoutEffect(() => {
+    if (pendingAutoCollapseScrollRef.current && !liveThinkingOpen) {
+      pendingAutoCollapseScrollRef.current = false;
+      if (receptionOpen) {
+        onStreamContentChange();
+      }
+    }
+  }, [liveThinkingOpen, receptionOpen, onStreamContentChange]);
 
   if (!receptionOpen || (!activeStream && !isRunBusy)) {
     return null;
@@ -735,10 +785,22 @@ const DrawerComposer = memo(function DrawerComposer({
     pruneExcludedSelectedIds(selectedCanvasIds);
   }, [pruneExcludedSelectedIds, receptionOpen, selectedCanvasIds]);
 
-  const effectiveComposerRefIds = useMemo(() => {
+  const effectiveComposerRefIds = useMemo(
+    () =>
+      composerRefNodeIds.length > 0
+        ? Array.from(new Set(composerRefNodeIds))
+        : EMPTY_STR_ARR,
+    [composerRefNodeIds],
+  );
+
+  const ambientSelectedIds = useMemo(() => {
+    if (selectedCanvasIds.length === 0) return EMPTY_STR_ARR;
     const excludedSet = new Set(excludedSelectedIds);
-    const activeSelected = selectedCanvasIds.filter((id) => !excludedSet.has(id));
-    return Array.from(new Set([...composerRefNodeIds, ...activeSelected]));
+    const explicitSet = new Set(composerRefNodeIds);
+    const list = selectedCanvasIds.filter(
+      (id) => !excludedSet.has(id) && !explicitSet.has(id),
+    );
+    return list.length > 0 ? list : EMPTY_STR_ARR;
   }, [composerRefNodeIds, excludedSelectedIds, selectedCanvasIds]);
 
   const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
@@ -792,6 +854,8 @@ const DrawerComposer = memo(function DrawerComposer({
   composerCharacterIdsRef.current = composerCharacterIds;
   const effectiveComposerRefIdsRef = useRef(effectiveComposerRefIds);
   effectiveComposerRefIdsRef.current = effectiveComposerRefIds;
+  const ambientSelectedIdsRef = useRef(ambientSelectedIds);
+  ambientSelectedIdsRef.current = ambientSelectedIds;
   const awaitingSendUploadsRef = useRef(awaitingSendUploads);
   awaitingSendUploadsRef.current = awaitingSendUploads;
 
@@ -1203,6 +1267,23 @@ const DrawerComposer = memo(function DrawerComposer({
     ],
   );
 
+  const handlePromoteAmbientToRefs = useCallback(() => {
+    if (ambientSelectedIds.length === 0) return;
+    setComposerRefNodes(Array.from(new Set([...composerRefNodeIds, ...ambientSelectedIds])));
+  }, [ambientSelectedIds, composerRefNodeIds, setComposerRefNodes]);
+
+  const handleDismissAmbientSelection = useCallback(() => {
+    for (const id of ambientSelectedIds) {
+      excludeSelectedNodeId(id);
+    }
+  }, [ambientSelectedIds, excludeSelectedNodeId]);
+
+  const firstAmbientTitle = useMemo(() => {
+    if (ambientSelectedIds.length === 0) return '';
+    const nd = nodesById.get(ambientSelectedIds[0]);
+    return nd?.data.title?.trim() || '画布节点';
+  }, [ambientSelectedIds, nodesById]);
+
   const hasComposerClearable =
     input.length > 0 ||
     attachedFiles.length > 0 ||
@@ -1445,6 +1526,7 @@ const DrawerComposer = memo(function DrawerComposer({
     getAttachedFiles: () => attachedFilesRef.current,
     getComposerCharacterIds: () => composerCharacterIdsRef.current,
     getEffectiveRefIds: () => effectiveComposerRefIdsRef.current,
+    getAmbientSelectedIds: () => ambientSelectedIdsRef.current,
     getAwaitingSendUploads: () => awaitingSendUploadsRef.current,
     setAwaitingSendUploads,
     startSingleFileUpload,
@@ -1516,7 +1598,7 @@ const DrawerComposer = memo(function DrawerComposer({
     (Boolean(input.trim()) || attachedFiles.some((f) => f.status !== 'error'));
 
   return (
-    <div className="shrink-0 px-3 pt-1.5 pb-3">
+    <div className="shrink-0 px-3 pt-2.5 pb-3">
       <input
         ref={fileUploadRef}
         type="file"
@@ -1643,6 +1725,41 @@ const DrawerComposer = memo(function DrawerComposer({
               className="absolute bottom-full left-0 mb-2 max-w-full"
             />
           ) : null}
+
+          {ambientSelectedIds.length > 0 && (
+            <div className="pointer-events-none absolute -top-2.5 right-9 left-3.5 z-10 flex items-center">
+              <div className="pointer-events-auto inline-flex h-5 max-w-full items-center gap-1 rounded-full border border-line-strong bg-elevated px-2 text-[11px] text-fg-muted shadow-2xs">
+                <button
+                  type="button"
+                  title="定位到当前画布已选节点（可直接用「这个画面」指代）"
+                  onClick={() => onFocusNode(ambientSelectedIds[0])}
+                  className="inline-flex min-w-0 items-center gap-1 hover:text-fg cursor-pointer"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                  <span className="max-w-[165px] truncate">
+                    已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  title="显式引用到本条消息"
+                  onClick={handlePromoteAmbientToRefs}
+                  className="shrink-0 rounded-[4px] px-1 font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
+                >
+                  + 引用
+                </button>
+                <button
+                  type="button"
+                  title="忽略当前画布选中项"
+                  aria-label="忽略当前画布选中项"
+                  onClick={handleDismissAmbientSelection}
+                  className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+          )}
 
           {hasComposerClearable && (
             <div className="absolute top-2.5 right-2.5 z-10">
@@ -3104,18 +3221,13 @@ export function MainChatDrawer({
         return;
       }
 
-      pendingAutoScrollRafRef.current = window.requestAnimationFrame(() => {
-        pendingAutoScrollRafRef.current = null;
-        const cur = scrollContainerRef.current;
-        if (!cur || !autoFollowRef.current) return;
-        const token = beginProgrammaticScroll();
-        cur.scrollTop = cur.scrollHeight;
-        lastScrollTopRef.current = cur.scrollTop;
-        lastMaxScrollTopRef.current = Math.max(0, cur.scrollHeight - cur.clientHeight);
-        syncActiveTurnFromScroll();
-        window.requestAnimationFrame(() => {
-          endProgrammaticScroll(token);
-        });
+      const token = beginProgrammaticScroll();
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      lastMaxScrollTopRef.current = Math.max(0, el.scrollHeight - el.clientHeight);
+      syncActiveTurnFromScroll();
+      window.requestAnimationFrame(() => {
+        endProgrammaticScroll(token);
       });
     },
     [
@@ -3569,7 +3681,7 @@ export function MainChatDrawer({
   }, [cancelPendingAutoScroll, clearJumpScrollEndListener, clearSmoothScrollGuard]);
 
   // Reset scroll follow when switching canvas/thread or re-opening the panel
-  useEffect(() => {
+  useLayoutEffect(() => {
     rowVirtualizer.cancelScroll();
     if (!receptionOpen) {
       cancelPendingAutoScroll();
@@ -3592,7 +3704,7 @@ export function MainChatDrawer({
   ]);
 
   // Auto-follow non-stream feed updates ONLY while drawer is open and autoFollowRef is engaged
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!receptionOpen) return;
     handleAutoFollowContentGrowth();
   }, [
@@ -3606,7 +3718,7 @@ export function MainChatDrawer({
   ]);
 
   const virtualTotalSize = isVirtualized ? rowVirtualizer.getTotalSize() : 0;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (
       !receptionOpen ||
       !isVirtualized ||
@@ -3684,6 +3796,7 @@ export function MainChatDrawer({
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
           nodes: s.nodes.map((n) => ({ ...n, selected: n.id === nodeId })),
+          graphMetaVersion: s.graphMetaVersion + 1,
         }));
       });
       requestViewportFocus({ nodeIds: [nodeId], highlight: true, ts: Date.now() });
@@ -4191,22 +4304,31 @@ export function MainChatDrawer({
     const baseNodeIds =
       explicitNodeIds ??
       bridge?.getEffectiveRefIds() ??
-      (() => {
-        const rt = useRuntimeStore.getState();
-        const excludedSet = new Set(rt.excludedSelectedIds);
-        const sel: string[] = [];
-        for (const n of useCanvasStore.getState().nodes) {
-          if (
-            !n.hidden &&
-            n.selected &&
-            (n.type === 'mediaNode' || n.type === 'groupNode') &&
-            !excludedSet.has(n.id)
-          ) {
-            sel.push(n.id);
-          }
-        }
-        return Array.from(new Set([...rt.composerRefNodeIds, ...sel]));
-      })();
+      Array.from(new Set(useRuntimeStore.getState().composerRefNodeIds));
+    const rawAmbientSelectedIds =
+      retryOpts?.focusedNodeIds !== undefined
+        ? retryOpts.focusedNodeIds
+        : explicitNodeIds !== undefined
+          ? EMPTY_STR_ARR
+          : (bridge?.getAmbientSelectedIds() ??
+            (() => {
+              const rt = useRuntimeStore.getState();
+              const excludedSet = new Set(rt.excludedSelectedIds);
+              const explicitSet = new Set(rt.composerRefNodeIds);
+              const sel: string[] = [];
+              for (const n of useCanvasStore.getState().nodes) {
+                if (
+                  !n.hidden &&
+                  n.selected &&
+                  n.type === 'mediaNode' &&
+                  !excludedSet.has(n.id) &&
+                  !explicitSet.has(n.id)
+                ) {
+                  sel.push(n.id);
+                }
+              }
+              return sel;
+            })());
     const submittedAnchor =
       retryOpts?.pointAnchor !== undefined
         ? retryOpts.pointAnchor
@@ -4364,6 +4486,8 @@ export function MainChatDrawer({
     }
 
     const boundNodeIds = Array.from(new Set([...baseNodeIds, ...uploadedNodeIds]));
+    const boundSet = new Set(boundNodeIds);
+    const ambientFocusedIds = rawAmbientSelectedIds.filter((id) => !boundSet.has(id));
 
     if (fromComposer) {
       bridge?.resetAfterComposerSend();
@@ -4379,6 +4503,7 @@ export function MainChatDrawer({
     useRuntimeStore.getState().setLastSubmittedPrompt({
       text,
       selectedNodeIds: boundNodeIds,
+      ...(ambientFocusedIds.length > 0 ? { focusedNodeIds: ambientFocusedIds } : {}),
       pointAnchor: submittedAnchor ?? undefined,
       characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
       ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
@@ -4484,6 +4609,7 @@ export function MainChatDrawer({
         content: text,
         isOptimistic: true,
         selectedNodeIds: boundNodeIds,
+        focusedNodeIds: ambientFocusedIds.length > 0 ? ambientFocusedIds : undefined,
         attachments:
           wireAttachments.length > 0
             ? (wireAttachments as unknown as MessageAttachmentItem[])
@@ -4518,7 +4644,7 @@ export function MainChatDrawer({
 
     placeAgentCursorForSend({
       pointAnchor: submittedAnchor,
-      nodeIds: boundNodeIds,
+      nodeIds: boundNodeIds.length > 0 ? boundNodeIds : ambientFocusedIds,
       fallbackPos: resolveViewportFlowCenter(),
     });
 
@@ -4549,6 +4675,7 @@ export function MainChatDrawer({
       const res = await triggerReceptionRun(originCanvasId, text, {
         threadId: targetThreadId || undefined,
         selectedNodeIds: boundNodeIds,
+        focusedNodeIds: ambientFocusedIds,
         attachments: wireAttachments,
         generationMode: effectiveGenMode,
         pointAnchor: submittedAnchor,

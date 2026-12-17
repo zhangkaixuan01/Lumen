@@ -2213,3 +2213,496 @@ async def test_r2_p1_7_image_clip_omitted_media_type_reconciled_on_render_export
     finally:
         app.dependency_overrides.pop(get_db, None)
         await engine.dispose()
+
+
+def test_track_b1_video_crop_zoom_and_set_subtitle_forgiving_aliases() -> None:
+    from app.services.timeline_spec import (
+        MediaRefInfo,
+        TimelineSpec,
+        TimelineVideoClip,
+        apply_timeline_ops,
+        normalize_timeline_spec,
+        split_video_clip,
+    )
+
+    # 1) Direct constructor + zoom alias + clamping
+    c_zoom = TimelineVideoClip(
+        clip_id="v_01",
+        node_id="nod_v1",
+        in_sec=0.0,
+        out_sec=2.0,
+        zoom=1.22,
+        pos_x=1.8,
+        pos_y=-0.12,
+    )
+    assert c_zoom.motion == "none"
+    assert c_zoom.scale == pytest.approx(1.22)
+    assert c_zoom.pos_x == pytest.approx(1.0)
+    assert c_zoom.pos_y == pytest.approx(-0.12)
+
+    # Image clip still defaults motion="ken_burns_in"
+    c_img = TimelineVideoClip(
+        clip_id="v_img",
+        node_id="nod_img",
+        media_type="image",
+        in_sec=0.0,
+        out_sec=3.0,
+    )
+    assert c_img.motion == "ken_burns_in"
+
+    # 2) normalize_timeline_spec clamps out-of-range scale/pos_x/pos_y with warnings
+    norm_spec, norm_warns = normalize_timeline_spec(
+        {
+            "video_clips": [
+                {
+                    "clip_id": "v_01",
+                    "node_id": "nod_v1",
+                    "in_sec": 0.0,
+                    "out_sec": 2.0,
+                    "scale": 3.5,
+                    "pos_x": -1.5,
+                    "pos_y": 0.25,
+                }
+            ]
+        }
+    )
+    assert norm_spec.video_clips[0].scale == pytest.approx(2.5)
+    assert norm_spec.video_clips[0].pos_x == pytest.approx(-1.0)
+    assert norm_spec.video_clips[0].pos_y == pytest.approx(0.25)
+    assert any("scale" in w for w in norm_warns)
+    assert any("pos_x" in w for w in norm_warns)
+
+    # 3) split_video_clip & ops (`add_clip`, `update_clip`, `split_clip`, `set_subtitle` aliases)
+    split_spec, _ = split_video_clip(
+        TimelineSpec(video_clips=[c_zoom]),
+        "v_01",
+        1.0,
+        new_clip_id="v_02",
+    )
+    assert split_spec.video_clips[0].scale == pytest.approx(1.22)
+    assert split_spec.video_clips[1].scale == pytest.approx(1.22)
+    assert split_spec.video_clips[1].pos_y == pytest.approx(-0.12)
+
+    refs = {
+        "nod_v1": MediaRefInfo(
+            node_id="nod_v1",
+            node_type="video",
+            active_version=1,
+            duration_sec=4.0,
+            has_media=True,
+            title="主镜头",
+        ),
+        "nod_v2": MediaRefInfo(
+            node_id="nod_v2",
+            node_type="video",
+            active_version=1,
+            duration_sec=3.0,
+            has_media=True,
+            title="副镜头",
+        ),
+    }
+    ops_res = apply_timeline_ops(
+        TimelineSpec(
+            video_clips=[
+                TimelineVideoClip(clip_id="v_01", node_id="nod_v1", in_sec=0.0, out_sec=3.0)
+            ]
+        ),
+        [
+            {
+                "op": "add_clip",
+                "node_id": "nod_v2",
+                "in_sec": 0.0,
+                "out_sec": 2.0,
+                "zoom": 1.35,
+                "pos_y": -0.15,
+                "motion": "ken_burns_in",
+            },
+            {
+                "op": "update_clip",
+                "clip_id": "v_01",
+                "scale": 1.18,
+                "pos_x": 0.1,
+                "pos_y": -0.12,
+            },
+            {
+                "op": "split_clip",
+                "clip_id": "v_01",
+                "at_sec": 1.5,
+                "new_clip_id": "v_01b",
+                "zoom": 1.28,
+                "pos_y": -0.14,
+            },
+            {
+                "op": "set_subtitle",
+                "style_preset": "bold_short_white",
+                "subtitles": [
+                    {"start": 0.0, "end": 1.4, "content": "可恶，明天又要上班！"},
+                    {"from": 1.45, "to": 2.9, "line": "我宣布**取消上班**！"},
+                    {"from_sec": 3.0, "to_sec": 4.2, "text": "谁同意？谁反对？"},
+                ],
+            },
+        ],
+        node_resolver=lambda k: refs.get(k),
+        sfx_resolver=lambda _k: None,
+    )
+    by_cid = {c.clip_id: c for c in ops_res.spec.video_clips}
+    assert by_cid["v_01"].scale == pytest.approx(1.18)
+    assert by_cid["v_01"].pos_y == pytest.approx(-0.12)
+    assert by_cid["v_01b"].scale == pytest.approx(1.28)
+    assert by_cid["v_01b"].pos_y == pytest.approx(-0.14)
+    assert by_cid["v_02"].scale == pytest.approx(1.35)
+    assert by_cid["v_02"].motion == "ken_burns_in"
+
+    assert ops_res.spec.subtitle is not None
+    assert ops_res.spec.subtitle.style_preset == "bold_short_white"
+    assert len(ops_res.spec.subtitle.cues) == 3
+    assert ops_res.spec.subtitle.cues[0].start_sec == pytest.approx(0.0)
+    assert ops_res.spec.subtitle.cues[0].end_sec == pytest.approx(1.4)
+    assert ops_res.spec.subtitle.cues[0].text == "可恶，明天又要上班！"
+    assert ops_res.spec.subtitle.cues[1].text == "我宣布**取消上班**！"
+
+
+def test_track_b1_ass_keyword_highlight_and_injection_escape() -> None:
+    from app.services.timeline_renderer import (
+        _build_ass_subtitle_file,
+        _format_ass_text_with_highlights,
+    )
+    from app.services.timeline_spec import TimelineSubtitleCue
+
+    ass_clean = _build_ass_subtitle_file(
+        [
+            TimelineSubtitleCue(
+                id="sub_01",
+                start_sec=0.0,
+                end_sec=1.5,
+                text="我宣布**取消上班**！{\\fs999}危险{注入}",
+            )
+        ],
+        preset="cinema_clean",
+        target_w=1280,
+        target_h=720,
+    )
+    assert r"{\1c&H004DE1FF&}取消上班{\1c&H00FFFFFF&}" in ass_clean
+    assert "\\{\\" in ass_clean and r"\}" in ass_clean
+    assert "{\\fs999}" not in ass_clean
+
+    # bold_short base color is already yellow -> highlighted keyword uses crisp white &H00FFFFFF&
+    hi_bold = _format_ass_text_with_highlights(
+        "全体注意**带薪放假{\\b0}**立刻执行",
+        "bold_short",
+    )
+    assert r"{\1c&H00FFFFFF&}带薪放假\{" in hi_bold
+    assert r"{\1c&H0038F0FF&}" in hi_bold
+
+
+def test_track_b1_physical_ffmpeg_video_motions_crop_zoom_and_highlighted_ass(
+    tmp_path: Path,
+) -> None:
+    from app.services.timeline_renderer import (
+        _build_video_clip_visual_filter,
+        render_timeline_media_sync,
+    )
+    from app.services.timeline_spec import (
+        TimelineSpec,
+        TimelineSubtitleCue,
+        TimelineSubtitleSpec,
+        TimelineVideoClip,
+    )
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    src_mp4 = tmp_path / "talking_head.mp4"
+    subprocess.run(
+        [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:d=1.2:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-shortest",
+            str(src_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    # Verify filter helper Case A, Case B, Case C
+    c_plain = TimelineVideoClip(clip_id="v_a", node_id="n1", in_sec=0.0, out_sec=0.6)
+    vf_a = _build_video_clip_visual_filter(c_plain, 640, 360, 0.6)
+    assert "crop=" not in vf_a
+
+    c_punch = TimelineVideoClip(
+        clip_id="v_b", node_id="n1", in_sec=0.0, out_sec=0.6, scale=1.22, pos_y=-0.12
+    )
+    vf_b = _build_video_clip_visual_filter(c_punch, 640, 360, 0.6)
+    assert ",scale=780:438,crop=640:360:70:34" in vf_b
+
+    # Render an all-in-one timeline testing static 1.22x punch-in + EVERY video motion preset + **重点词** ASS burn!
+    motions = ("ken_burns_in", "ken_burns_out", "pan_left", "pan_right", "shake")
+    clips = [
+        TimelineVideoClip(
+            clip_id="v_punch",
+            node_id="nod_src",
+            media_type="video",
+            motion="none",
+            scale=1.22,
+            pos_y=-0.12,
+            in_sec=0.0,
+            out_sec=0.5,
+        ),
+        *[
+            TimelineVideoClip(
+                clip_id=f"v_{m}",
+                node_id="nod_src",
+                media_type="video",
+                motion=m,  # type: ignore[arg-type]
+                scale=1.08 if m == "ken_burns_in" else 1.0,
+                pos_y=-0.10 if m == "ken_burns_in" else 0.0,
+                in_sec=0.0,
+                out_sec=0.5,
+            )
+            for m in motions
+        ],
+    ]
+    spec = TimelineSpec(
+        canvas_ratio="16:9",
+        resolution="720p",
+        fps=24,
+        video_clips=clips,
+        subtitle=TimelineSubtitleSpec(
+            enabled=True,
+            style_preset="cinema_clean",
+            cues=[
+                TimelineSubtitleCue(
+                    id="sub_01",
+                    start_sec=0.05,
+                    end_sec=1.4,
+                    text="我宣布**取消上班**！",
+                )
+            ],
+        ),
+    )
+    res = render_timeline_media_sync(
+        spec=spec,
+        media_paths={"nod_src": src_mp4},
+        work_dir=tmp_path / "work_b1",
+        quality="proxy",
+    )
+    assert res.path.is_file() and res.path.stat().st_size > 1024
+    assert res.duration_sec == pytest.approx(3.0, abs=0.2)
+
+
+def test_track_b1_pause_aware_script_aligner_and_sharpest_frame_selector(
+    tmp_path: Path,
+) -> None:
+    from app.services.audio_clip import align_script_to_audio_pauses_sync
+    from app.services.video_clip import (
+        extract_video_frame_sync,
+        select_sharpest_frame_timestamp_sync,
+    )
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+    # 1) Synthesize speech-like 4-beat WAV with real acoustic silence pauses at ~1.0-1.24s, ~2.14-2.38s, ~2.88-3.12s
+    fc_audio = (
+        "sine=f=420:d=1.00[b1];anullsrc=r=24000:cl=mono:d=0.24[s1];"
+        "sine=f=500:d=0.90[b2];anullsrc=r=24000:cl=mono:d=0.24[s2];"
+        "sine=f=580:d=0.50[b3];anullsrc=r=24000:cl=mono:d=0.24[s3];"
+        "sine=f=460:d=0.55[b4];"
+        "[b1][s1][b2][s2][b3][s3][b4]concat=n=7:v=0:a=1[a]"
+    )
+    wav_path = tmp_path / "four_beats.wav"
+    subprocess.run(
+        [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-filter_complex",
+            fc_audio,
+            "-map",
+            "[a]",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            str(wav_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    script = "可恶，明天又要上班！我宣布取消上班！谁同意？谁反对？"
+    cues = align_script_to_audio_pauses_sync(wav_path.read_bytes(), script)
+    assert [c["text"] for c in cues] == [
+        "可恶，明天又要上班！",
+        "我宣布取消上班！",
+        "谁同意？",
+        "谁反对？",
+    ]
+    # Verify cues snapped cleanly into the 3 synthesized pause windows with ~0.04s breathing gaps!
+    pause_windows = [(0.98, 1.26), (2.12, 2.40), (2.86, 3.14)]
+    for i, (pw_lo, pw_hi) in enumerate(pause_windows):
+        prev_end = cues[i]["end_sec"]
+        next_start = cues[i + 1]["start_sec"]
+        assert pw_lo <= prev_end <= pw_hi
+        assert pw_lo <= next_start <= pw_hi
+        assert round(next_start - prev_end, 2) == pytest.approx(0.04, abs=0.01)
+        assert cues[i]["end_sec"] - cues[i]["start_sec"] >= 0.35
+
+    # 2) Synthesize video with black (0-0.85s) -> blurry (0.85-1.10s) -> SHARP (1.10-1.35s) -> white flash (1.35-1.70s)
+    vid_path = tmp_path / "focus_sweep.mp4"
+    fc_vid = (
+        "color=c=black:s=320x180:d=0.85:r=24[v0];"
+        "testsrc2=s=320x180:d=0.25:r=24,boxblur=10:2[v1];"
+        "testsrc2=s=320x180:d=0.25:r=24[v2];"
+        "color=c=white:s=320x180:d=0.35:r=24[v3];"
+        "[v0][v1][v2][v3]concat=n=4:v=1:a=0[v]"
+    )
+    subprocess.run(
+        [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-filter_complex",
+            fc_vid,
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(vid_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    sharp_ts = select_sharpest_frame_timestamp_sync(
+        vid_path,
+        1.0,
+        window_sec=0.8,
+        samples=5,
+    )
+    assert 1.10 <= sharp_ts <= 1.35
+
+    png_smart, w_s, h_s = extract_video_frame_sync(
+        vid_path,
+        which="timestamp",
+        timestamp_sec=0.75,  # black region, window [0.35, 1.15] reaches sharp frame!
+        smart_sharp=True,
+        window_sec=0.9,
+        samples=5,
+    )
+    assert (w_s, h_s) == (320, 180) and len(png_smart) > 200
+    png_exact, _, _ = extract_video_frame_sync(
+        vid_path,
+        which="timestamp",
+        timestamp_sec=0.20,
+        exact=True,
+    )
+    # Smart-sharp frame (colorful testsrc2) compresses larger than solid-black exact frame
+    assert len(png_smart) > len(png_exact)
+
+
+@pytest.mark.asyncio
+async def test_track_b1_audio_clip_save_to_canvas_inherits_purpose_and_derived_edge(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+
+    from app.models.canvas import Canvas, CanvasEdge
+    from app.models.user import User
+    from app.services.audio_clip import NodeAudioClipRequest, execute_node_audio_clip
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'b1_audio.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    local_storage = _make_local_storage(tmp_path)
+    wav_bytes = _synth_wav_bytes(tmp_path, "src_bgm.wav", duration=1.6, freq=520)
+
+    try:
+        async with session_factory() as db:
+            user = User(username="b1auduser", nickname="音频测试", password_hash="x")
+            db.add(user)
+            await db.flush()
+            cvs = Canvas(title="音频派生测试", user_id=user.id)
+            db.add(cvs)
+            await db.flush()
+
+            stored = await local_storage.put_bytes(
+                wav_bytes,
+                object_key=f"canvas/{cvs.id}/bgm_src.wav",
+                content_type="audio/wav",
+            )
+            src_node = CanvasNode(
+                canvas_id=cvs.id,
+                node_type="audio",
+                title="氛围配乐",
+                status="done",
+                config={"prompt": "氛围配乐", "params": {"purpose": "BGM"}},
+                output={
+                    "url": stored.public_url,
+                    "object_key": stored.object_key,
+                    "mime_type": "audio/wav",
+                    "duration": 1.6,
+                    "purpose": "BGM",
+                },
+            )
+            db.add(src_node)
+            await db.commit()
+            await db.refresh(src_node)
+
+            res = await execute_node_audio_clip(
+                db=db,
+                node=src_node,
+                payload=NodeAudioClipRequest(
+                    mode="process",
+                    start_sec=0.1,
+                    end_sec=1.2,
+                    output_format="wav",
+                    save_to_canvas=True,
+                ),
+                requester_user_id=user.id,
+                storage=local_storage,
+                commit=True,
+            )
+            new_nid = res["node_id"]
+            assert new_nid is not None
+            new_node = await db.get(CanvasNode, new_nid)
+            assert new_node is not None
+            assert new_node.config["params"]["purpose"] == "bgm"
+            assert new_node.output["purpose"] == "bgm"
+
+            edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge).where(
+                            CanvasEdge.canvas_id == cvs.id,
+                            CanvasEdge.source_node_id == src_node.id,
+                            CanvasEdge.target_node_id == new_nid,
+                        )
+                    )
+                ).all()
+            )
+            assert len(edges) == 1
+            assert edges[0].edge_meta == {"relation": "derived"}
+    finally:
+        await engine.dispose()

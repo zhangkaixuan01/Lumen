@@ -22,15 +22,20 @@ from app.agents.character_cards import (
     sanitize_character_cards,
 )
 from app.agents.deps import AgentDeps
-from app.agents.ops.serializers import _as_str_list, _is_asset_authorized
+from app.agents.ops.serializers import (
+    _as_str_list,
+    _is_asset_authorized,
+    _is_derived_provenance_edge,
+)
 from app.api.deps import has_canvas_access, has_folder_access, resolve_folder_access
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
-from app.models.canvas import Canvas, CanvasNode
+from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.collaboration import EditPermissionGrant
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
+from app.models.voice_clone import UserVoiceClone
 from app.services.library_ops import (
     can_modify_template,
     delete_user_asset_folder,
@@ -93,6 +98,22 @@ _NON_IMAGE_MEDIA_EXTENSIONS = (
     ".flac",
     ".aac",
     ".opus",
+)
+_PURE_IMAGE_MEDIA_EXTENSIONS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".svg",
+    ".svgz",
+    ".ico",
+    ".avif",
+    ".heic",
+    ".heif",
+    ".tif",
+    ".tiff",
 )
 
 
@@ -166,6 +187,18 @@ def _is_non_image_media_url(raw_url: str | None) -> bool:
         return True
     path_only = low.split("#", 1)[0].split("?", 1)[0]
     return path_only.endswith(_NON_IMAGE_MEDIA_EXTENSIONS)
+
+
+def _is_pure_image_media_url(raw_url: str | None) -> bool:
+    """Return True if `raw_url` is an inline image data URI or has a static image file extension."""
+    clean = str(raw_url or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low.startswith("data:image/"):
+        return True
+    path_only = low.split("#", 1)[0].split("?", 1)[0]
+    return path_only.endswith(_PURE_IMAGE_MEDIA_EXTENSIONS)
 
 
 def dedupe_deferred_sse_events(
@@ -427,7 +460,7 @@ async def handle_save_to_assets(
     has_att_idx = "attachment_index" in raw_op and raw_op.get("attachment_index") is not None
     raw_target_tok = str(raw_op.get("target") or raw_op.get("node_id") or "").strip()
 
-    # ---------------- Mode 1: Chat Attachment (prefer promote-in-place even when `target` is also passed) ----------------
+    # -------- Mode 1: Chat Attachment (prefer promote-in-place even when `target` is also passed) --------
     if has_att_idx:
         att_idx, idx_err = _parse_attachment_index(raw_op.get("attachment_index"), deps.attachments)
         if idx_err is not None or att_idx is None:
@@ -1358,7 +1391,8 @@ async def handle_manage_asset_folder(
         data={"action": "folder_delete", "folder": folder_name, "space_type": eff_space},
     )
     results_lines.append(
-        f"#{idx + 1} 已删除素材目录「{folder_name}」（{space_label}，已移出 {len(affected_ids)} 项素材目录标签并保留素材）"
+        f"#{idx + 1} 已删除素材目录「{folder_name}」"
+        f"（{space_label}，已移出 {len(affected_ids)} 项素材目录标签并保留素材）"
     )
     summary_tags.append("管理素材目录")
 
@@ -1398,8 +1432,9 @@ async def handle_delete_assets(
     del_scope = str(raw_op.get("scope") or "library").strip().lower()
     if del_scope in ("personal", "team"):
         results_lines.append(
-            f"#{idx + 1} delete_assets 失败: 参数 scope 表示删除范围（仅支持 \"library\" 素材库 或 \"history\" 生成历史），"
-            f"而非空间类型（\"{del_scope}\"）；请省略 scope 或传 \"library\" / \"history\""
+            f"#{idx + 1} delete_assets 失败: 参数 scope 表示删除范围"
+            '（仅支持 "library" 素材库 或 "history" 生成历史），'
+            f'而非空间类型（"{del_scope}"）；请省略 scope 或传 "library" / "history"'
         )
         return
     if del_scope not in ("library", "history"):
@@ -1687,7 +1722,8 @@ async def handle_delete_character_card(
             if ambig:
                 amb_desc = _format_ambiguous_cards([(c, "项目") for c in ambig])
                 results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 别名 {label} 匹配到多张项目角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
+                    f"#{idx + 1} delete_character_card 失败: "
+                    f"别名 {label} 匹配到多张项目角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
                 )
                 continue
             if hit is None:
@@ -1704,7 +1740,8 @@ async def handle_delete_character_card(
             if ambig:
                 amb_desc = _format_ambiguous_cards([(c, "画布") for c in ambig])
                 results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 别名 {label} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
+                    f"#{idx + 1} delete_character_card 失败: "
+                    f"别名 {label} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
                 )
                 continue
             if hit is None:
@@ -1734,13 +1771,16 @@ async def handle_delete_character_card(
                     amb_pairs.append((f_hit, "项目"))
                 amb_desc = _format_ambiguous_cards(amb_pairs)
                 results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 别名 {label} 匹配到多张角色卡（{amb_desc}），请改传精确 card_id"
+                    f"#{idx + 1} delete_character_card 失败: "
+                    f"别名 {label} 匹配到多张角色卡（{amb_desc}），请改传精确 card_id"
                 )
                 continue
             if c_hit is not None and f_hit is not None and not (c_by_id or f_by_id):
                 both_desc = _format_ambiguous_cards([(c_hit, "画布"), (f_hit, "项目")])
                 results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 目标 {label} 同时匹配到画布与项目角色卡（{both_desc}），请明确指定 scope=\"canvas\" 或 scope=\"project\"（或传 card_id）"
+                    f"#{idx + 1} delete_character_card 失败: "
+                    f"目标 {label} 同时匹配到画布与项目角色卡（{both_desc}），"
+                    '请明确指定 scope="canvas" 或 scope="project"（或传 card_id）'
                 )
                 continue
             if c_hit is not None:
@@ -1820,7 +1860,8 @@ async def handle_delete_character_card(
         }
         new_confirmations.append(confirm_item)
         results_lines.append(
-            f"#{idx + 1} 已向用户弹出删除角色卡确认卡片（{len(grp_cards)} 张{scope_noun}角色卡：{joined_titles}），用户点击确认后会自动删除。"
+            f"#{idx + 1} 已向用户弹出删除角色卡确认卡片"
+            f"（{len(grp_cards)} 张{scope_noun}角色卡：{joined_titles}），用户点击确认后会自动删除。"
             f"{HITL_PENDING_DELETE_GUARDRAIL}"
         )
         summary_tags.append("发起删除角色卡确认")
@@ -2348,9 +2389,54 @@ async def handle_upsert_character_card(
         copied_base["source_node_ids"] = []
         copied_base["reference_image_urls"] = auth_copied_urls
         copied_base["avatar_url"] = copied_avatar
+        # Authorize copied `voice_reference_audio_url` across source canvas candidates; strip if unauthorized
+        raw_copied_vref = str(copied_base.get("voice_reference_audio_url") or "").strip()
+        if raw_copied_vref:
+            copied_vref_ok = False
+            if not _is_forbidden_active_media_url(raw_copied_vref) and not _is_pure_image_media_url(
+                raw_copied_vref
+            ):
+                for cand_cid in auth_cids_to_try:
+                    ok_cvr, _ = await _authorize_media_url(
+                        raw_copied_vref,
+                        deps=deps,
+                        db=db,
+                        allow_unauthenticated_same_canvas=(
+                            allow_unauth_same_canvas and cand_cid == deps.canvas_id
+                        ),
+                        canvas_id_override=cand_cid,
+                    )
+                    if ok_cvr:
+                        copied_vref_ok = True
+                        break
+            if copied_vref_ok:
+                copied_base["voice_reference_audio_url"] = raw_copied_vref
+            else:
+                copied_base.pop("voice_reference_audio_url", None)
+
         # Strip personal Volcengine Ark Asset ID whenever copying from a different owner!
         if not uid or not src_owner_id or str(src_owner_id) != uid:
             copied_base["ark_asset_id"] = None
+
+        # Verify `uid` strictly owns `copied_base["voice_clone_id"]` (`status == "ready"`), otherwise strip it
+        raw_copied_vcl = str(copied_base.get("voice_clone_id") or "").strip()
+        if raw_copied_vcl:
+            owned_copied_vcl = (
+                await db.scalar(
+                    select(UserVoiceClone).where(
+                        UserVoiceClone.id == raw_copied_vcl,
+                        UserVoiceClone.user_id == uid,
+                        UserVoiceClone.status == "ready",
+                    )
+                )
+                if uid
+                else None
+            )
+            if owned_copied_vcl is None:
+                copied_base.pop("voice_clone_id", None)
+                copied_base.pop("voice_model_spec", None)
+            else:
+                copied_base["voice_clone_id"] = owned_copied_vcl.id
 
     # 2) Load current canvas cards & optional folder (locked in canonical PG order after Canvas)
     canvas_cards = copy.deepcopy(
@@ -2468,7 +2554,8 @@ async def handle_upsert_character_card(
         if f_ambig:
             amb_desc = _format_ambiguous_cards([(c, "项目") for c in f_ambig])
             results_lines.append(
-                f"#{idx + 1} upsert_character_card 失败: 别名 @{lookup_name} 匹配到多张项目角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
+                f"#{idx + 1} upsert_character_card 失败: "
+                f"别名 @{lookup_name} 匹配到多张项目角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
             )
             return False
         if can_edit_fld:
@@ -2489,7 +2576,8 @@ async def handle_upsert_character_card(
             if c_ambig:
                 amb_desc = _format_ambiguous_cards([(c, "画布") for c in c_ambig])
                 results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 别名 @{lookup_name} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
+                    f"#{idx + 1} upsert_character_card 失败: "
+                    f"别名 @{lookup_name} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
                 )
                 return False
             existing_card = c_hit
@@ -2499,7 +2587,8 @@ async def handle_upsert_character_card(
             if c_ambig:
                 amb_desc = _format_ambiguous_cards([(c, "画布") for c in c_ambig])
                 results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 别名 @{lookup_name} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
+                    f"#{idx + 1} upsert_character_card 失败: "
+                    f"别名 @{lookup_name} 匹配到多张画布角色卡（{amb_desc}），请改传精确 card_id 或角色主名"
                 )
                 return False
             existing_card = c_hit
@@ -2523,14 +2612,16 @@ async def handle_upsert_character_card(
                     amb_pairs.append((f_hit, "项目"))
                 amb_desc = _format_ambiguous_cards(amb_pairs)
                 results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 别名 @{lookup_name} 匹配到多张角色卡（{amb_desc}），请改传精确 card_id"
+                    f"#{idx + 1} upsert_character_card 失败: "
+                    f"别名 @{lookup_name} 匹配到多张角色卡（{amb_desc}），请改传精确 card_id"
                 )
                 return False
             if c_hit is not None and f_hit is not None:
                 if _normalize_card_name(c_hit.get("name")) != _normalize_card_name(f_hit.get("name")):
                     amb_desc = _format_ambiguous_cards([(c_hit, "画布"), (f_hit, "项目")])
                     results_lines.append(
-                        f"#{idx + 1} upsert_character_card 失败: 别名 @{lookup_name} 同时匹配到画布与项目中的不同角色卡（{amb_desc}），请改传精确 card_id"
+                        f"#{idx + 1} upsert_character_card 失败: "
+                        f"别名 @{lookup_name} 同时匹配到画布与项目中的不同角色卡（{amb_desc}），请改传精确 card_id"
                     )
                     return False
                 existing_card = c_hit
@@ -2543,7 +2634,8 @@ async def handle_upsert_character_card(
                 if not can_edit_fld:
                     f_nm = str(f_hit.get("name") or lookup_name).strip().lstrip("@").strip()
                     results_lines.append(
-                        f"#{idx + 1} upsert_character_card 拒绝: 角色 @{f_nm} 属于项目角色库，当前用户无权编辑项目角色库（如需在当前画布创建独立副本，请显式指定 scope=\"canvas\"）"
+                        f"#{idx + 1} upsert_character_card 拒绝: 角色 @{f_nm} 属于项目角色库，"
+                        "当前用户无权编辑项目角色库（如需在当前画布创建独立副本，请显式指定 scope=\"canvas\"）"
                     )
                     return False
                 is_folder = True
@@ -2551,6 +2643,88 @@ async def handle_upsert_character_card(
                 existing_card = f_hit
 
     prev_cards = folder_cards if (is_folder and target_folder is not None) else canvas_cards
+    if is_folder and target_folder is not None:
+        is_shared_target_scope = bool(
+            target_folder.space_type == "team"
+            or (target_folder.user_id and uid and str(target_folder.user_id) != uid)
+        )
+    else:
+        is_shared_target_scope = bool(
+            canvas.space_type == "team"
+            or (canvas.user_id and uid and str(canvas.user_id) != uid)
+        )
+
+    shared_scope_cids: list[str] | None = None
+
+    async def _is_voice_url_shared_safe(cand_url: str) -> bool:
+        nonlocal shared_scope_cids
+        clean_u = str(cand_url or "").strip()
+        if (
+            not clean_u
+            or _is_forbidden_active_media_url(clean_u)
+            or _is_pure_image_media_url(clean_u)
+        ):
+            return False
+        if not is_internal_storage_url(clean_u, deps.storage):
+            return bool(_is_public_http_url(clean_u))
+        obj_key = extract_storage_object_key(clean_u, storage=deps.storage)
+        if not obj_key or _is_forbidden_active_media_url(obj_key):
+            return False
+        if shared_scope_cids is None:
+            if is_folder and target_folder is not None:
+                sib_ids = list(
+                    (
+                        await db.scalars(
+                            select(Canvas.id).where(Canvas.folder_id == target_folder.id)
+                        )
+                    ).all()
+                )
+                shared_scope_cids = list(dict.fromkeys([deps.canvas_id, *sib_ids]))
+            else:
+                shared_scope_cids = [deps.canvas_id]
+        for scid in shared_scope_cids:
+            if not await is_storage_object_key_authorized(
+                obj_key,
+                db=db,
+                requester_user_id=None,
+                canvas_id=scid,
+                allow_unauthenticated_same_canvas=True,
+            ):
+                return False
+        return True
+
+    async def _authorize_voice_ref_audio_url(
+        cand_url: str, *, require_shared: bool
+    ) -> tuple[bool, bool]:
+        """Return `(is_authorized_for_requester, is_shared_safe_if_required)`."""
+        clean_u = str(cand_url or "").strip()
+        if (
+            not clean_u
+            or _is_forbidden_active_media_url(clean_u)
+            or _is_pure_image_media_url(clean_u)
+        ):
+            return False, False
+        ok_u, _ = await _authorize_media_url(
+            clean_u,
+            deps=deps,
+            db=db,
+            allow_unauthenticated_same_canvas=allow_unauth_same_canvas,
+        )
+        if not ok_u:
+            return False, False
+        if require_shared and not await _is_voice_url_shared_safe(clean_u):
+            return True, False
+        return True, True
+
+    # If copying into a shared/team target scope, strip any personal/non-shared voice reference or clone
+    if copied_base is not None and is_shared_target_scope:
+        cp_vref = str(copied_base.get("voice_reference_audio_url") or "").strip()
+        if cp_vref and not await _is_voice_url_shared_safe(cp_vref):
+            copied_base.pop("voice_reference_audio_url", None)
+            cp_vref = ""
+        if copied_base.get("voice_clone_id") and not cp_vref:
+            copied_base.pop("voice_clone_id", None)
+            copied_base.pop("voice_model_spec", None)
 
     # 4) Resolve final `clean_name` and check rename collisions (preserve primary name on alias lookup!)
     matched_by_alias = bool(
@@ -2598,8 +2772,9 @@ async def handle_upsert_character_card(
         if len(base_cards) >= MAX_CHARACTER_CARDS:
             scope_label_lim = "项目角色库" if is_folder else "当前画布角色库"
             results_lines.append(
-                f"#{idx + 1} upsert_character_card 失败: {scope_label_lim}已达上限（最多 {MAX_CHARACTER_CARDS} 张角色卡），"
-                f"请先使用 delete_character_card 删除不再使用的角色卡后再新建"
+                f"#{idx + 1} upsert_character_card 失败: "
+                f"{scope_label_lim}已达上限（最多 {MAX_CHARACTER_CARDS} 张角色卡），"
+                "请先使用 delete_character_card 删除不再使用的角色卡后再新建"
             )
             return False
 
@@ -2732,13 +2907,15 @@ async def handle_upsert_character_card(
                     or "x-oss-process=" in cand_thumb.lower()
                 ):
                     results_lines.append(
-                        f"#{idx + 1} upsert_character_card 失败: 视频素材 ({aid}) 缺少可用的静态图片缩略图，无法绑定为角色参考图"
+                        f"#{idx + 1} upsert_character_card 失败: "
+                        f"视频素材 ({aid}) 缺少可用的静态图片缩略图，无法绑定为角色参考图"
                     )
                     return False
                 cand_u = cand_thumb
             else:
                 results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 角色参考图仅支持图片或含封面的视频素材，不支持 {ast_mt or '非图片'} 素材 ({aid})"
+                    f"#{idx + 1} upsert_character_card 失败: "
+                    f"角色参考图仅支持图片或含封面的视频素材，不支持 {ast_mt or '非图片'} 素材 ({aid})"
                 )
                 return False
             u_ok, _ = await _authorize_media_url(
@@ -2830,9 +3007,75 @@ async def handle_upsert_character_card(
         merged_card = {}
 
     merged_card["name"] = clean_name
-    for field_key in ("role_tag", "description", "negative_prompt", "voice_id"):
+    for field_key in (
+        "role_tag",
+        "description",
+        "negative_prompt",
+        "voice_id",
+        "voice_model_spec",
+    ):
         if raw_op.get(field_key) is not None:
             merged_card[field_key] = raw_op.get(field_key)
+
+    has_explicit_vref = "voice_reference_audio_url" in raw_op
+    if has_explicit_vref:
+        raw_vref_val = raw_op.get("voice_reference_audio_url")
+        cand_vref = "" if raw_vref_val is None else str(raw_vref_val).strip()
+        if not cand_vref:
+            merged_card["voice_reference_audio_url"] = None
+        else:
+            ok_vr, shared_vr_ok = await _authorize_voice_ref_audio_url(
+                cand_vref, require_shared=is_shared_target_scope
+            )
+            if not ok_vr:
+                results_lines.append(
+                    f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的参考音频链接"
+                )
+                return False
+            if not shared_vr_ok:
+                results_lines.append(
+                    f"#{idx + 1} upsert_character_card 拒绝: 团队或共享角色卡不能绑定个人私有存储参考音频链接"
+                )
+                return False
+            merged_card["voice_reference_audio_url"] = cand_vref
+
+    explicit_vcl_row: UserVoiceClone | None = None
+    if "voice_clone_id" in raw_op:
+        raw_vcl_val = raw_op.get("voice_clone_id")
+        cand_vcl = "" if raw_vcl_val is None else str(raw_vcl_val).strip()
+        if not cand_vcl:
+            merged_card["voice_clone_id"] = None
+        else:
+            vcl_row_explicit = (
+                await db.scalar(
+                    select(UserVoiceClone).where(
+                        UserVoiceClone.id == cand_vcl,
+                        UserVoiceClone.user_id == uid,
+                        UserVoiceClone.status == "ready",
+                    )
+                )
+                if uid
+                else None
+            )
+            if vcl_row_explicit is None:
+                results_lines.append(
+                    f"#{idx + 1} upsert_character_card 拒绝: 指定的音色复刻资产不存在、未就绪或无访问权限"
+                )
+                return False
+            explicit_vcl_row = vcl_row_explicit
+            merged_card["voice_clone_id"] = vcl_row_explicit.id
+            if not str(raw_op.get("voice_model_spec") or "").strip():
+                merged_card["voice_model_spec"] = (
+                    f"{vcl_row_explicit.provider}:{vcl_row_explicit.target_model}"
+                )
+            vcl_src_cand = str(vcl_row_explicit.source_audio_url or "").strip()
+            if not has_explicit_vref and vcl_src_cand:
+                ok_vsrc, shared_vsrc_ok = await _authorize_voice_ref_audio_url(
+                    vcl_src_cand, require_shared=is_shared_target_scope
+                )
+                if ok_vsrc and shared_vsrc_ok:
+                    merged_card["voice_reference_audio_url"] = vcl_src_cand
+
     if "ark_asset_id" in raw_op:
         merged_card["ark_asset_id"] = raw_op.get("ark_asset_id")
 
@@ -2940,11 +3183,23 @@ async def handle_upsert_character_card(
                         found.add(u_val)
         return found
 
+    explicit_voice_tok = str(
+        raw_op.get("voice_node")
+        or raw_op.get("voice_reference_node")
+        or raw_op.get("audio_node")
+        or ""
+    ).strip()
+    auto_voice_node: CanvasNode | None = None
+
     resolved_replace_sids: list[str] = []
     replace_src_urls: list[str] = []
     for stok in src_node_tokens:
         snd = resolve_node(stok)
         if snd is not None and not is_group_node(snd):
+            if snd.node_type == "audio" and not explicit_voice_tok and auto_voice_node is None:
+                auto_voice_node = snd
+                touch_node(snd.id)
+                continue
             if snd.node_type not in ("image", "video"):
                 skipped_non_image_notes.append(
                     f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）"
@@ -2978,6 +3233,10 @@ async def handle_upsert_character_card(
     for stok in add_src_tokens:
         snd = resolve_node(stok)
         if snd is not None and not is_group_node(snd):
+            if snd.node_type == "audio" and not explicit_voice_tok and auto_voice_node is None:
+                auto_voice_node = snd
+                touch_node(snd.id)
+                continue
             if snd.node_type not in ("image", "video"):
                 skipped_non_image_notes.append(
                     f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）"
@@ -2989,6 +3248,141 @@ async def handle_upsert_character_card(
                 if su not in add_src_urls:
                     add_src_urls.append(su)
             touch_node(snd.id)
+
+    voice_target_nd: CanvasNode | None = None
+    if explicit_voice_tok:
+        cand_vnd = resolve_node(explicit_voice_tok)
+        if cand_vnd is None:
+            db_vnd = await db.get(CanvasNode, explicit_voice_tok)
+            if db_vnd is not None and db_vnd.canvas_id == deps.canvas_id:
+                cand_vnd = db_vnd
+        if cand_vnd is None or is_group_node(cand_vnd) or cand_vnd.node_type != "audio":
+            results_lines.append(
+                f"#{idx + 1} upsert_character_card 失败: 未找到有效的参考音频节点 ({explicit_voice_tok})"
+            )
+            return False
+        voice_target_nd = cand_vnd
+        touch_node(cand_vnd.id)
+    elif auto_voice_node is not None:
+        voice_target_nd = auto_voice_node
+
+    async def _bind_voice_from_audio_node(
+        aud_nd: CanvasNode, *, _visited: set[str] | None = None
+    ) -> None:
+        seen = _visited or set()
+        if aud_nd.id in seen or len(seen) >= 3:
+            return
+        seen.add(aud_nd.id)
+        aud_out = dict(aud_nd.output or {})
+        aud_cfg = dict(aud_nd.config or {})
+        aud_params = dict(aud_cfg.get("params") or {})
+        vcl_id = str(
+            aud_out.get("voice_clone_id") or aud_params.get("voice_clone_id") or ""
+        ).strip()
+        aud_src_tag = (
+            str(aud_out.get("source") or "").strip().lower()
+        )
+        is_synthesized_tts = bool(vcl_id) or (
+            bool(aud_cfg.get("model"))
+            and aud_src_tag not in ("upload", "clip", "extracted")
+        )
+        if is_synthesized_tts:
+            # CRITICAL SAFETY: NEVER bind a synthesized TTS node's `output.url` (spoken target lines)
+            # as `voice_reference_audio_url`!
+            if vcl_id and uid:
+                vcl_row = await db.scalar(
+                    select(UserVoiceClone).where(
+                        UserVoiceClone.id == vcl_id,
+                        UserVoiceClone.user_id == uid,
+                        UserVoiceClone.status == "ready",
+                    )
+                )
+                if vcl_row is not None:
+                    cand_vsrc = str(vcl_row.source_audio_url or "").strip()
+                    ok_vsrc, shared_vsrc_ok = (
+                        await _authorize_voice_ref_audio_url(
+                            cand_vsrc, require_shared=is_shared_target_scope
+                        )
+                        if cand_vsrc
+                        else (False, False)
+                    )
+                    if not is_shared_target_scope:
+                        merged_card["voice_clone_id"] = vcl_row.id
+                        merged_card["voice_model_spec"] = (
+                            f"{vcl_row.provider}:{vcl_row.target_model}"
+                        )
+                        if ok_vsrc:
+                            merged_card["voice_reference_audio_url"] = cand_vsrc
+                        return
+                    if ok_vsrc and shared_vsrc_ok:
+                        merged_card["voice_clone_id"] = vcl_row.id
+                        merged_card["voice_model_spec"] = (
+                            f"{vcl_row.provider}:{vcl_row.target_model}"
+                        )
+                        merged_card["voice_reference_audio_url"] = cand_vsrc
+                        return
+            in_edges = list(
+                (
+                    await db.scalars(
+                        select(CanvasEdge)
+                        .where(
+                            CanvasEdge.canvas_id == deps.canvas_id,
+                            CanvasEdge.target_node_id == aud_nd.id,
+                        )
+                        .order_by(CanvasEdge.created_at.asc(), CanvasEdge.id.asc())
+                    )
+                ).all()
+            )
+            for ie in in_edges:
+                if _is_derived_provenance_edge(ie):
+                    continue
+                up_nd = resolve_node(ie.source_node_id)
+                if up_nd is None:
+                    cand_up = await db.get(CanvasNode, ie.source_node_id)
+                    if cand_up is not None and cand_up.canvas_id == deps.canvas_id:
+                        up_nd = cand_up
+                if up_nd is not None and not is_group_node(up_nd) and up_nd.node_type == "audio":
+                    touch_node(up_nd.id)
+                    await _bind_voice_from_audio_node(up_nd, _visited=seen)
+                    return
+            return
+
+        ref_url = str(aud_out.get("url") or "").strip()
+        if ref_url:
+            ok_ref, shared_ref_ok = await _authorize_voice_ref_audio_url(
+                ref_url, require_shared=is_shared_target_scope
+            )
+            if ok_ref and shared_ref_ok:
+                merged_card["voice_reference_audio_url"] = ref_url
+                if uid:
+                    cached_vcl = await db.scalar(
+                        select(UserVoiceClone)
+                        .where(
+                            UserVoiceClone.user_id == uid,
+                            UserVoiceClone.source_audio_url == ref_url,
+                            UserVoiceClone.status == "ready",
+                        )
+                        .order_by(UserVoiceClone.updated_at.desc())
+                    )
+                    if cached_vcl is not None:
+                        merged_card["voice_clone_id"] = cached_vcl.id
+                        merged_card["voice_model_spec"] = (
+                            f"{cached_vcl.provider}:{cached_vcl.target_model}"
+                        )
+
+    if voice_target_nd is not None:
+        await _bind_voice_from_audio_node(voice_target_nd)
+
+    # On shared/team cards, never leave an explicitly bound personal `voice_clone_id`
+    # without a shared-safe reference audio URL.
+    if explicit_vcl_row is not None and is_shared_target_scope:
+        final_shared_vref = str(merged_card.get("voice_reference_audio_url") or "").strip()
+        if not final_shared_vref or not await _is_voice_url_shared_safe(final_shared_vref):
+            results_lines.append(
+                f"#{idx + 1} upsert_character_card 拒绝: "
+                "团队或共享角色卡绑定个人音色复刻时，必须同时提供团队共享可访问的参考音频"
+            )
+            return False
 
     removed_src_nids: set[str] = set()
     removed_node_urls: set[str] = set()
@@ -3181,6 +3575,11 @@ async def handle_upsert_character_card(
     scope_label = "项目角色库" if is_folder else "当前画布角色库"
     dyn_note = f"，绑定源节点 {src_cnt} 个" if src_cnt and not ref_cnt else ""
     ark_note = "，已绑定方舟人像资产" if saved_entry.get("ark_asset_id") else ""
+    voice_note = (
+        "，已绑定复刻音色"
+        if saved_entry.get("voice_clone_id")
+        else ("，已绑定参考音色" if saved_entry.get("voice_reference_audio_url") else "")
+    )
     trunc_note = (
         f"；注意：角色参考图上限为 {MAX_CARD_REF_IMAGES} 张，超出部分未写入"
         if truncated_refs
@@ -3192,7 +3591,9 @@ async def handle_upsert_character_card(
         else ""
     )
     results_lines.append(
-        f"#{idx + 1} 已保存角色卡 @{clean_name} 至{scope_label}（参考图 {ref_cnt} 张{dyn_note}{ark_note}） [card_id={card_id_val}]{trunc_note}{skip_note}"
+        f"#{idx + 1} 已保存角色卡 @{clean_name} 至{scope_label}"
+        f"（参考图 {ref_cnt} 张{dyn_note}{ark_note}{voice_note}） "
+        f"[card_id={card_id_val}]{trunc_note}{skip_note}"
     )
     summary_tags.append("保存角色卡")
     return True

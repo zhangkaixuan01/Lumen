@@ -3,6 +3,7 @@ import '@/styles/canvas-flow.css';
 import {
   Check,
   ChevronDown,
+  ChevronUp,
   Eye,
   PanelLeftOpen,
   Plus,
@@ -77,6 +78,37 @@ function extractTimelineReferencedNodeIds(spec: Record<string, unknown>): string
   return refs;
 }
 
+function normalizeDraftBaseTitle(rawTitle?: string): string {
+  let clean = (rawTitle || '').trim();
+  if (!clean || clean === '未命名节点') return '';
+  for (let i = 0; i < 4; i += 1) {
+    const next = clean
+      .replace(/(?:[_\s·-]+)?(?:_副本|\(副本\)|（副本）)$/i, '')
+      .replace(/(?:[_\s·-]+)?(?:\(\d+\)|（\d+）)$/i, '')
+      .replace(/(?:_v\d+|\s*·\s*v\d+|\s+v\d+|v\d+)$/i, '')
+      .trim();
+    if (next === clean) break;
+    clean = next;
+  }
+  return clean.toLowerCase();
+}
+
+function setRuntimeHoveredDraftNodeIds(ids: string[]): void {
+  const rt = useRuntimeStore.getState() as unknown as {
+    hoveredDraftNodeIds?: string[];
+    setHoveredDraftNodeIds?: (next: string[]) => void;
+  };
+  if (typeof rt.setHoveredDraftNodeIds === 'function') {
+    rt.setHoveredDraftNodeIds(ids);
+  } else {
+    const prev = rt.hoveredDraftNodeIds;
+    if (Array.isArray(prev) && prev.length === 0 && ids.length === 0) return;
+    useRuntimeStore.setState(
+      { hoveredDraftNodeIds: ids } as unknown as Partial<ReturnType<typeof useRuntimeStore.getState>>,
+    );
+  }
+}
+
 function DraftCleanupToolbarButton() {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
@@ -86,6 +118,7 @@ function DraftCleanupToolbarButton() {
   const nodeRuntime = useRuntimeStore((s) => s.nodeRuntime);
   const awaitingApprovalNodeIds = useRuntimeStore((s) => s.awaitingApprovalNodeIds);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const [open, setOpen] = useState(false);
@@ -152,6 +185,12 @@ function DraftCleanupToolbarButton() {
     }
 
     const hasDeliverableGraph = timelineNodeIds.size > 0;
+    const baseTitleById = new Map<string, string>();
+    if (hasDeliverableGraph) {
+      for (const mn of mediaNodes) {
+        baseTitleById.set(mn.id, normalizeDraftBaseTitle(mn.data.title));
+      }
+    }
     const found: DraftCandidateItem[] = [];
 
     for (const n of mediaNodes) {
@@ -207,13 +246,36 @@ function DraftCleanupToolbarButton() {
         continue;
       }
 
-      const inDeg = incomingMap.get(n.id)?.length ?? 0;
+      const incomingSources = incomingMap.get(n.id) ?? [];
+      const inDeg = incomingSources.length;
       const outDeg = outgoingCount.get(n.id) ?? 0;
+
+      let isSupersededSibling = false;
+      if (hasDeliverableGraph && outDeg === 0 && !protectedIds.has(n.id) && !hasPins && !isUploaded) {
+        const incomingSet = inDeg > 0 ? new Set(incomingSources) : null;
+        const myBaseTitle = baseTitleById.get(n.id) || '';
+        isSupersededSibling = mediaNodes.some((other) => {
+          if (other.id === n.id || other.data.modality !== n.data.modality) return false;
+          const otherActive =
+            protectedIds.has(other.id) || (outgoingCount.get(other.id) ?? 0) > 0;
+          if (!otherActive) return false;
+          const sharesIncomingSource =
+            incomingSet !== null &&
+            (incomingMap.get(other.id) ?? []).some((srcId) => incomingSet.has(srcId));
+          const sharesNormalizedTitle =
+            Boolean(myBaseTitle) && (baseTitleById.get(other.id) || '') === myBaseTitle;
+          return sharesIncomingSource || sharesNormalizedTitle;
+        });
+      }
+
       const isOrphanScratch =
         !protectedIds.has(n.id) &&
         !hasPins &&
         !isUploaded &&
-        (hasDeliverableGraph ? outDeg === 0 : inDeg === 0 && outDeg === 0 && mediaNodes.length > 1);
+        outDeg === 0 &&
+        (hasDeliverableGraph
+          ? (inDeg === 0 && mediaNodes.length > 1) || isSupersededSibling
+          : inDeg === 0 && mediaNodes.length > 1);
 
       if (isOrphanScratch) {
         found.push({
@@ -221,7 +283,7 @@ function DraftCleanupToolbarButton() {
           title: n.data.title || '未命名节点',
           modality: n.data.modality,
           reason: 'orphan',
-          reasonLabel: '未引用',
+          reasonLabel: isSupersededSibling ? '可清理旧版' : '未引用',
         });
       }
     }
@@ -236,6 +298,7 @@ function DraftCleanupToolbarButton() {
     open,
     () => {
       setOpen(false);
+      setRuntimeHoveredDraftNodeIds([]);
       return true;
     },
     LAYERS.INLINE_POPOVER,
@@ -247,6 +310,7 @@ function DraftCleanupToolbarButton() {
       const target = e.target as Node | null;
       if (popoverRef.current && target && !popoverRef.current.contains(target)) {
         setOpen(false);
+        setRuntimeHoveredDraftNodeIds([]);
       }
     };
     window.addEventListener('pointerdown', onDown, true);
@@ -255,13 +319,22 @@ function DraftCleanupToolbarButton() {
 
   useEffect(() => {
     setOpen(false);
+    setRuntimeHoveredDraftNodeIds([]);
   }, [activeCanvasId]);
+
+  useEffect(() => {
+    return () => {
+      setRuntimeHoveredDraftNodeIds([]);
+    };
+  }, []);
 
   const handleToggleOpen = () => {
     if (open) {
       setOpen(false);
+      setRuntimeHoveredDraftNodeIds([]);
       return;
     }
+    setRuntimeHoveredDraftNodeIds([]);
     const primary = candidates
       .filter((c) => c.reason === 'failed' || c.reason === 'empty')
       .map((c) => c.id);
@@ -286,6 +359,7 @@ function DraftCleanupToolbarButton() {
   const handleConfirmDelete = () => {
     if (validSelectedIds.length === 0) return;
     const count = validSelectedIds.length;
+    setRuntimeHoveredDraftNodeIds([]);
     removeNodes(validSelectedIds);
     setOpen(false);
     setSelectedIds([]);
@@ -301,7 +375,17 @@ function DraftCleanupToolbarButton() {
       <button
         type="button"
         onClick={handleToggleOpen}
-        title="扫描并清理失败、空壳或未被引用的废弃草稿节点（支持 Ctrl+Z 撤销）"
+        onMouseEnter={() => {
+          if (!open && candidates.length > 0) {
+            setRuntimeHoveredDraftNodeIds(candidates.map((c) => c.id));
+          }
+        }}
+        onMouseLeave={() => {
+          if (!open) {
+            setRuntimeHoveredDraftNodeIds([]);
+          }
+        }}
+        title="展开查看并勾选可清理的失败、空壳或旧版草稿节点（不会直接删除，支持 Ctrl+Z 撤销）"
         className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium shadow-lm-md backdrop-blur-xl transition-colors cursor-pointer ${
           open
             ? 'border-accent/45 bg-elevated text-fg'
@@ -311,12 +395,18 @@ function DraftCleanupToolbarButton() {
         }`}
       >
         <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-        <span>清理废弃草稿</span>
+        <span>可清理草稿</span>
         {candidates.length > 0 && (
           <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-warn/18 px-1 text-[10px] font-semibold tabular-nums text-amber-800 dark:text-warn">
             {candidates.length}
           </span>
         )}
+        <ChevronUp
+          className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+            open ? 'rotate-180' : ''
+          }`}
+          strokeWidth={1.75}
+        />
       </button>
 
       {open && (
@@ -327,7 +417,7 @@ function DraftCleanupToolbarButton() {
           <div className="flex items-center justify-between gap-2 pb-2">
             <div className="flex items-center gap-1.5 font-semibold text-fg">
               <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
-              <span>清理废弃草稿</span>
+              <span>可清理草稿</span>
               <span className="text-[11px] font-normal text-fg-faint tabular-nums">
                 ({candidates.length})
               </span>
@@ -346,7 +436,10 @@ function DraftCleanupToolbarButton() {
               )}
               <button
                 type="button"
-                onClick={() => setOpen(false)}
+                onClick={() => {
+                  setOpen(false);
+                  setRuntimeHoveredDraftNodeIds([]);
+                }}
                 aria-label="关闭清理草稿面板"
                 className="flex h-6 w-6 items-center justify-center rounded-[6px] text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
               >
@@ -357,11 +450,14 @@ function DraftCleanupToolbarButton() {
 
           {candidates.length === 0 ? (
             <div className="rounded-[8px] border border-line bg-panel/70 px-3 py-5 text-center text-[12px] text-fg-faint">
-              画布很整洁，暂未发现失败、空壳或未引用的草稿节点
+              画布很整洁，暂未发现失败、空壳或旧版草稿节点
             </div>
           ) : (
             <>
-              <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+              <div
+                onMouseLeave={() => setRuntimeHoveredDraftNodeIds([])}
+                className="max-h-56 space-y-1 overflow-y-auto pr-0.5"
+              >
                 {candidates.map((item) => {
                   const checked = validSelectedIds.includes(item.id);
                   const ModIcon = getModalityIcon(item.modality);
@@ -374,6 +470,11 @@ function DraftCleanupToolbarButton() {
                   return (
                     <div
                       key={item.id}
+                      onMouseEnter={() => {
+                        setRuntimeHoveredDraftNodeIds([item.id]);
+                        pulseHighlightNode(item.id);
+                      }}
+                      onMouseLeave={() => setRuntimeHoveredDraftNodeIds([])}
                       className={`flex items-center gap-2 rounded-[8px] border px-2 py-1.5 transition-colors ${
                         checked
                           ? 'border-accent/35 bg-accent-soft/35'

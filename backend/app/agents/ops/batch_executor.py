@@ -6,6 +6,7 @@ import asyncio
 import copy
 import difflib
 import heapq
+import inspect as py_inspect
 import io
 import math
 import mimetypes
@@ -103,6 +104,7 @@ from app.agents.ops.spatial import (
     _infer_ratio_bucket,
     _recompute_group_bounds,
     apply_auto_layout,
+    compute_downstream_stage_x,
     get_node_dimensions,
 )
 from app.core.database import release_readonly_tx
@@ -288,6 +290,281 @@ def _stamp_upload_provenance(
             v_item["source"] = "upload"
             v_item.pop("generation_provider", None)
             v_item.pop("vendor_task_id", None)
+
+
+_STEP_TITLE_STRIP_TRAILING = " _-·—:：、，,（(["
+
+
+def _short_step_title(raw_title: str, max_chars: int = 14) -> str:
+    """Cleanly truncate a node title for step summary tags without ugly trailing punctuation."""
+    clean = str(raw_title or "").strip()
+    if len(clean) <= max_chars:
+        return clean
+    clipped = clean[:max_chars].rstrip(_STEP_TITLE_STRIP_TRAILING)
+    return f"{clipped}…" if clipped else f"{clean[:max_chars]}…"
+
+
+def _extract_audio_purpose_from_spec(sp: dict[str, Any] | None) -> str:
+    if not isinstance(sp, dict):
+        return ""
+    cfg_p = ((sp.get("config") or {}).get("params") or {}) if isinstance(sp.get("config"), dict) else {}
+    out_d = sp.get("output") if isinstance(sp.get("output"), dict) else {}
+    return str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+
+
+def _extract_audio_purpose_from_node(nd: CanvasNode | None) -> str:
+    if nd is None:
+        return ""
+    cfg_d = nd.config if isinstance(nd.config, dict) else {}
+    cfg_p = cfg_d.get("params") if isinstance(cfg_d.get("params"), dict) else {}
+    out_d = nd.output if isinstance(nd.output, dict) else {}
+    return str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+
+
+def _normalize_rough_cut_explicit_cues(
+    raw_cues: Any,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Validate & normalize `subtitles` / `cues` list on `export_rough_cut`."""
+    if raw_cues is None:
+        return None, None
+    if not isinstance(raw_cues, list):
+        return None, "subtitles/cues 必须是字幕对象列表（如 [{\"start\": 0.1, \"end\": 2.5, \"text\": \"台词\"}]）"
+    normalized: list[dict[str, Any]] = []
+    for idx_c, item in enumerate(raw_cues):
+        if not isinstance(item, dict):
+            return None, f"subtitles 第 {idx_c + 1} 项必须是对象"
+        raw_txt = item.get("text") if item.get("text") is not None else item.get("content")
+        txt = str(raw_txt or "").strip()
+        if not txt:
+            continue
+        raw_st = item.get("start_sec") if item.get("start_sec") is not None else item.get("start")
+        raw_ed = item.get("end_sec") if item.get("end_sec") is not None else item.get("end")
+        if raw_st is None or raw_ed is None or isinstance(raw_st, bool) or isinstance(raw_ed, bool):
+            return None, f"subtitles 第 {idx_c + 1} 项缺少 start_sec/start 或 end_sec/end 时间戳"
+        try:
+            st_f = float(str(raw_st).strip().rstrip("sS")) if isinstance(raw_st, str) else float(raw_st)
+            ed_f = float(str(raw_ed).strip().rstrip("sS")) if isinstance(raw_ed, str) else float(raw_ed)
+        except (TypeError, ValueError):
+            return None, f"subtitles 第 {idx_c + 1} 项时间戳必须是数字"
+        if not (math.isfinite(st_f) and math.isfinite(ed_f)) or st_f < 0.0 or ed_f < st_f:
+            return None, f"subtitles 第 {idx_c + 1} 项时间区间无效 ({raw_st} ~ {raw_ed})"
+        if ed_f < st_f + 0.05:
+            ed_f = st_f + 0.2
+        cue_d: dict[str, Any] = {
+            "start_sec": round(st_f, 3),
+            "end_sec": round(ed_f, 3),
+            "text": txt,
+        }
+        if item.get("id"):
+            cue_d["id"] = str(item["id"]).strip()[:64]
+        if item.get("anchor_clip_id"):
+            cue_d["anchor_clip_id"] = str(item["anchor_clip_id"]).strip()
+        if item.get("anchor_offset_sec") is not None and not isinstance(item.get("anchor_offset_sec"), bool):
+            try:
+                off_f = float(item["anchor_offset_sec"])
+                if math.isfinite(off_f):
+                    cue_d["anchor_offset_sec"] = round(off_f, 3)
+            except (TypeError, ValueError):
+                pass
+        normalized.append(cue_d)
+    return normalized, None
+
+
+def _infer_rough_cut_default_sub_style(
+    ratio_req: str,
+    ratio_hints: Sequence[str],
+    dim_hints: Sequence[tuple[int, int]],
+) -> str:
+    r_clean = str(ratio_req or "auto").strip()
+    if r_clean == "9:16":
+        return "bold_short_white"
+    if r_clean in ("", "auto"):
+        if ratio_hints and str(ratio_hints[0]).strip() == "9:16":
+            return "bold_short_white"
+        if not ratio_hints and dim_hints:
+            w0, h0 = dim_hints[0]
+            if h0 > w0 > 0:
+                return "bold_short_white"
+    return "cinema_clean"
+
+
+def _extract_script_from_media_spec(
+    sp: dict[str, Any] | None, *, is_video: bool = False
+) -> str:
+    if not isinstance(sp, dict):
+        return ""
+    out_d = sp.get("output") if isinstance(sp.get("output"), dict) else {}
+    cfg_d = sp.get("config") if isinstance(sp.get("config"), dict) else {}
+    for key in ("transcript", "text", "subtitle_srt"):
+        val = str((out_d or {}).get(key) or sp.get(key) or "").strip()
+        if val:
+            return val
+    prompt_v = str((cfg_d or {}).get("prompt") or sp.get("prompt") or "").strip()
+    if not prompt_v or prompt_v.startswith(("本地上传", "上传素材", "Uploaded", "uploaded:")):
+        return ""
+    if prompt_v == str(sp.get("title") or "").strip():
+        return ""
+    if is_video:
+        braced = [m.strip() for m in re.findall(r"\{([^{}\r\n]{1,200})\}", prompt_v) if m.strip()]
+        if braced:
+            return "\n".join(braced)
+        quoted = [m.strip() for m in re.findall(r"[“\"]([^”\"\r\n]{2,200})[”\"]", prompt_v) if m.strip()]
+        return "\n".join(quoted) if quoted else ""
+    try:
+        from app.orchestration.direct_runner import _extract_dialogue_for_subtitle_fallback
+
+        extracted = str(_extract_dialogue_for_subtitle_fallback(prompt_v) or "").strip()
+        if extracted:
+            return extracted
+    except Exception:
+        pass
+    return prompt_v
+
+
+def _align_script_cues_sync(
+    script_text: str,
+    media_path: Path | None,
+    total_duration_sec: float,
+    ffmpeg_exe: str,
+) -> list[dict[str, Any]]:
+    """Align plain script text against actual audio/video pauses (`<200ms`), falling back to `parse_srt_to_cues`."""
+    from app.services.timeline_spec import parse_srt_to_cues
+
+    clean_script = (script_text or "").strip()
+    if not clean_script:
+        return []
+    eff_total = max(0.4, float(total_duration_sec or 0.0))
+
+    if media_path is not None and media_path.is_file():
+        try:
+            from app.services.audio_clip import (  # type: ignore[attr-defined]
+                align_script_to_audio_pauses_sync,
+            )
+
+            sig = py_inspect.signature(align_script_to_audio_pauses_sync)
+            accepts_varkw = any(
+                p.kind == py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if "media_source" in sig.parameters and "script_text" in sig.parameters:
+                direct_kw: dict[str, Any] = {}
+                if "fallback_duration_sec" in sig.parameters or accepts_varkw:
+                    direct_kw["fallback_duration_sec"] = eff_total
+                aligned_raw = align_script_to_audio_pauses_sync(
+                    media_path, clean_script, **direct_kw
+                )
+            else:
+                pos_args: list[Any] = []
+                kw_args: dict[str, Any] = {}
+                for pname, param in sig.parameters.items():
+                    plow = pname.lower()
+                    val: Any = None
+                    matched = False
+                    if plow in (
+                        "media_source",
+                        "audio_path",
+                        "media_path",
+                        "path",
+                        "in_path",
+                        "file_path",
+                    ):
+                        val, matched = media_path, True
+                    elif plow.endswith("_bytes"):
+                        val, matched = media_path.read_bytes(), True
+                    elif plow in (
+                        "script_text",
+                        "script",
+                        "text",
+                        "dialogue",
+                        "transcript",
+                        "raw_text",
+                    ):
+                        val, matched = clean_script, True
+                    elif plow in (
+                        "fallback_duration_sec",
+                        "total_duration_sec",
+                        "duration_sec",
+                        "total_sec",
+                        "duration",
+                    ):
+                        val, matched = eff_total, True
+                    elif plow == "ffmpeg_exe":
+                        val, matched = ffmpeg_exe, True
+                    if not matched:
+                        continue
+                    if param.kind == py_inspect.Parameter.POSITIONAL_ONLY:
+                        pos_args.append(val)
+                    elif param.kind in (
+                        py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        py_inspect.Parameter.KEYWORD_ONLY,
+                    ):
+                        kw_args[pname] = val
+                if not pos_args and not kw_args:
+                    if accepts_varkw:
+                        aligned_raw = align_script_to_audio_pauses_sync(
+                            media_path, clean_script, fallback_duration_sec=eff_total
+                        )
+                    else:
+                        aligned_raw = align_script_to_audio_pauses_sync(media_path, clean_script)
+                else:
+                    aligned_raw = align_script_to_audio_pauses_sync(*pos_args, **kw_args)
+
+            if isinstance(aligned_raw, str) and aligned_raw.strip():
+                parsed_s = parse_srt_to_cues(aligned_raw, eff_total)
+                if parsed_s:
+                    return [
+                        {"start_sec": c.start_sec, "end_sec": c.end_sec, "text": c.text}
+                        for c in parsed_s
+                    ]
+            elif isinstance(aligned_raw, list) and aligned_raw:
+                out_aligned: list[dict[str, Any]] = []
+                for item in aligned_raw:
+                    if isinstance(item, dict):
+                        txt_i = str(
+                            item.get("text")
+                            if item.get("text") is not None
+                            else (item.get("content") or "")
+                        ).strip()
+                        st_i = item.get("start_sec") if item.get("start_sec") is not None else item.get("start")
+                        ed_i = item.get("end_sec") if item.get("end_sec") is not None else item.get("end")
+                        if txt_i and st_i is not None and ed_i is not None:
+                            out_aligned.append(
+                                {
+                                    "start_sec": round(max(0.0, float(st_i)), 3),
+                                    "end_sec": round(max(float(st_i) + 0.05, float(ed_i)), 3),
+                                    "text": txt_i,
+                                }
+                            )
+                    elif hasattr(item, "start_sec") and hasattr(item, "end_sec") and hasattr(item, "text"):
+                        txt_o = str(getattr(item, "text", "") or "").strip()
+                        if txt_o:
+                            out_aligned.append(
+                                {
+                                    "start_sec": round(max(0.0, float(item.start_sec)), 3),
+                                    "end_sec": round(max(float(item.start_sec) + 0.05, float(item.end_sec)), 3),
+                                    "text": txt_o,
+                                }
+                            )
+                    elif isinstance(item, (tuple, list)) and len(item) >= 3:
+                        txt_t = str(item[2] or "").strip()
+                        if txt_t:
+                            st_t, ed_t = float(item[0]), float(item[1])
+                            out_aligned.append(
+                                {
+                                    "start_sec": round(max(0.0, st_t), 3),
+                                    "end_sec": round(max(st_t + 0.05, ed_t), 3),
+                                    "text": txt_t,
+                                }
+                            )
+                if out_aligned:
+                    return out_aligned
+        except Exception:
+            pass
+
+    fallback_cues = parse_srt_to_cues(clean_script, eff_total)
+    return [
+        {"start_sec": c.start_sec, "end_sec": c.end_sec, "text": c.text}
+        for c in fallback_cues
+    ]
 
 
 def _build_header_aware_obstacle_boxes(
@@ -1664,7 +1941,6 @@ async def _stage_a_and_b_prepare_media(
         MAX_STUDIO_IMAGE_PIXELS,
         SubprocessCancelToken,
         activate_subprocess_cancel_token,
-        extract_video_frame_sync,
         load_studio_media_bytes_sync,
         load_studio_media_to_path_sync,
         parse_grid_spec,
@@ -1674,6 +1950,7 @@ async def _stage_a_and_b_prepare_media(
     from app.services.rough_cut import _is_svg_output, render_rough_cut_media_sync
     from app.services.video_clip import (
         _run_video_clips_pipeline_sync,
+        extract_video_frame_sync,
         is_svg_video_output,
         probe_video_stream_sync,
     )
@@ -2957,8 +3234,13 @@ async def _stage_a_and_b_prepare_media(
                 if which_raw == "first"
                 else ("timestamp" if which_raw == "timestamp" else "last")
             )
+            exact = bool(raw_op.get("exact", False))
+            smart_sharp = False if exact else bool(raw_op.get("smart_sharp", True))
             auth_err = await _verify_stage_a_spec_authorized(
-                tspec, check_last_frame=(which == "last" and ts_sec is None)
+                tspec,
+                check_last_frame=(
+                    which == "last" and ts_sec is None and (exact or not smart_sharp)
+                ),
             )
             if auth_err:
                 staged_media[idx] = {"ok": False, "error": auth_err, "refused": True}
@@ -2969,6 +3251,8 @@ async def _stage_a_and_b_prepare_media(
                 "target_spec": _clone_vspec(tspec),
                 "which": which,
                 "timestamp_sec": ts_sec,
+                "exact": exact,
+                "smart_sharp": smart_sharp,
                 "ref": ref,
             }
             if ref:
@@ -3333,6 +3617,14 @@ async def _stage_a_and_b_prepare_media(
                         **({"refused": True} if concat_refused else {}),
                     }
                     continue
+                inherited_cat_purpose = next(
+                    (
+                        p
+                        for cs in concat_specs
+                        if (p := _extract_audio_purpose_from_spec(cs))
+                    ),
+                    "",
+                )
                 stage_a_jobs[idx] = {
                     "op": "audio_clip",
                     "mode": "concat",
@@ -3347,6 +3639,7 @@ async def _stage_a_and_b_prepare_media(
                     ),
                     "normalize_loudness": bool(raw_op.get("normalize_loudness", False)),
                     "output_format": out_fmt,
+                    "inherited_purpose": inherited_cat_purpose,
                     "ref": ref,
                 }
                 if ref:
@@ -3373,8 +3666,16 @@ async def _stage_a_and_b_prepare_media(
                         "text": "",
                         "transcript": "",
                         "prompt": "",
-                        "output": {},
-                        "config": {},
+                        "output": (
+                            {"purpose": inherited_cat_purpose}
+                            if inherited_cat_purpose
+                            else {}
+                        ),
+                        "config": (
+                            {"params": {"purpose": inherited_cat_purpose}}
+                            if inherited_cat_purpose
+                            else {}
+                        ),
                         "orm_node": None,
                         "auth_orm_node": None,
                     }
@@ -3547,6 +3848,9 @@ async def _stage_a_and_b_prepare_media(
                     sim_aliases.bind_ref(ref, str(upd_ac["id"]))
                     virtual_nodes[ref] = upd_ac
             elif ref:
+                inherited_proc_purpose = (
+                    _extract_audio_purpose_from_spec(tspec) if mode == "process" else ""
+                )
                 v_aud = {
                     "id": f"virt_{idx}_{ref}",
                     "ref": ref,
@@ -3566,8 +3870,16 @@ async def _stage_a_and_b_prepare_media(
                     "text": "",
                     "transcript": "",
                     "prompt": "",
-                    "output": {},
-                    "config": {},
+                    "output": (
+                        {"purpose": inherited_proc_purpose}
+                        if inherited_proc_purpose
+                        else {}
+                    ),
+                    "config": (
+                        {"params": {"purpose": inherited_proc_purpose}}
+                        if inherited_proc_purpose
+                        else {}
+                    ),
                     "orm_node": None,
                     "auth_orm_node": None,
                 }
@@ -3925,7 +4237,8 @@ async def _stage_a_and_b_prepare_media(
                 )
             if len(clip_specs) > 24:
                 rc_warnings.append(
-                    f"共解析到 {len(clip_specs)} 个镜头，已按单次粗剪上限截断为前 24 项（已忽略后 {len(clip_specs) - 24} 项）"
+                    f"共解析到 {len(clip_specs)} 个镜头，已按单次粗剪上限截断为前 24 项"
+                    f"（已忽略后 {len(clip_specs) - 24} 项）"
                 )
 
             clip_auth_err: str | None = None
@@ -4075,6 +4388,19 @@ async def _stage_a_and_b_prepare_media(
                 }
                 continue
 
+            raw_explicit_cues = (
+                raw_op.get("subtitles")
+                if raw_op.get("subtitles") is not None
+                else raw_op.get("cues")
+            )
+            explicit_cues_rc, explicit_cues_err = _normalize_rough_cut_explicit_cues(
+                raw_explicit_cues
+            )
+            if explicit_cues_err:
+                staged_media[idx] = {"ok": False, "error": explicit_cues_err}
+                continue
+            auto_align_subs_rc = bool(raw_op.get("auto_align_subtitles", False))
+
             raw_sub_style = str(
                 raw_op.get("subtitle_style") or raw_op.get("style_preset") or ""
             ).strip()
@@ -4084,6 +4410,22 @@ async def _stage_a_and_b_prepare_media(
                     "error": f"不支持的字幕样式「{raw_sub_style}」（可选：{'/'.join(sorted(SUBTITLE_PRESETS))}）",
                 }
                 continue
+
+            stage_a_ratio_hints: list[str] = []
+            stage_a_dim_hints: list[tuple[int, int]] = []
+            for cs_a in clip_specs[:24]:
+                cs_a_out = dict(cs_a.get("output") or {})
+                cs_a_params = dict(((cs_a.get("config") or {}).get("params")) or {})
+                r_a = str(cs_a_out.get("ratio") or cs_a_params.get("ratio") or "").strip()
+                if r_a:
+                    stage_a_ratio_hints.append(r_a)
+                ow_a = _safe_float(cs_a_out.get("width"), 0.0)
+                oh_a = _safe_float(cs_a_out.get("height"), 0.0)
+                if ow_a > 0 and oh_a > 0:
+                    stage_a_dim_hints.append((int(round(ow_a)), int(round(oh_a))))
+            eff_sub_style_a = raw_sub_style or _infer_rough_cut_default_sub_style(
+                cut_ratio_req, stage_a_ratio_hints, stage_a_dim_hints
+            )
 
             raw_sfx_items = raw_op.get("sfx_items")
             sfx_ops_rc: list[dict[str, Any]] = []
@@ -4116,8 +4458,19 @@ async def _stage_a_and_b_prepare_media(
                         "duration_sec": trans_dur_req,
                     }
                 )
-            if raw_sub_style:
-                post_init_ops_rc.append({"type": "set_subtitle", "style_preset": raw_sub_style})
+            if explicit_cues_rc is not None:
+                post_init_ops_rc.append(
+                    {
+                        "op": "set_subtitle",
+                        "enabled": True,
+                        "style_preset": eff_sub_style_a,
+                        "cues": explicit_cues_rc,
+                    }
+                )
+            elif raw_sub_style or sub_text:
+                post_init_ops_rc.append(
+                    {"op": "set_subtitle", "style_preset": eff_sub_style_a}
+                )
             post_init_ops_rc.extend(sfx_ops_rc)
 
             def _rc_sim_node_resolver(ref_tok: str) -> Any:
@@ -4141,7 +4494,7 @@ async def _stage_a_and_b_prepare_media(
                     global_voice=_vspec_to_media_ref_info(aud_spec) if aud_spec else None,
                     bgm=_vspec_to_media_ref_info(bgm_spec) if bgm_spec else None,
                     bgm_volume_db=bgm_vol_req,
-                    subtitle_text=sub_text,
+                    subtitle_text="" if explicit_cues_rc is not None else sub_text,
                     subtitle_node_id=str(sub_spec["id"]) if sub_spec else None,
                     transition=norm_trans,
                     resolution=cut_res,
@@ -4221,6 +4574,9 @@ async def _stage_a_and_b_prepare_media(
                 "bgm_volume_db": bgm_vol_req,
                 "sub_spec": sub_spec,
                 "sub_text": sub_text,
+                "explicit_cues": explicit_cues_rc,
+                "auto_align_subtitles": auto_align_subs_rc,
+                "raw_sub_style": raw_sub_style,
                 "resolution": cut_res,
                 "ratio": cut_ratio_req,
                 "transition": "fade" if norm_trans == "fade_black" else "cut",
@@ -4857,9 +5213,19 @@ async def _stage_a_and_b_prepare_media(
                         tspec = _hydrate_from_staged_ref(job["target_spec"])
                         which = "last" if op_type == "extend_video" else job["which"]
                         ts_sec = None if op_type == "extend_video" else job["timestamp_sec"]
+                        if op_type == "extend_video":
+                            job_exact = True
+                            job_smart_sharp = False
+                        else:
+                            job_exact = bool(job.get("exact", False))
+                            job_smart_sharp = bool(job.get("smart_sharp", not job_exact))
                         fast_last_url = (
                             tspec.get("last_frame_url") or ""
-                            if (which == "last" and ts_sec is None)
+                            if (
+                                which == "last"
+                                and ts_sec is None
+                                and (op_type == "extend_video" or job_exact or not job_smart_sharp)
+                            )
                             else ""
                         )
 
@@ -4869,6 +5235,8 @@ async def _stage_a_and_b_prepare_media(
                             tmp_dir: Path = tmp_dir,
                             which: str = which,
                             ts_sec: float | None = ts_sec,
+                            job_exact: bool = job_exact,
+                            job_smart_sharp: bool = job_smart_sharp,
                         ) -> tuple[bytes, int, int, str]:
                             if fast_last_url:
                                 try:
@@ -4903,6 +5271,8 @@ async def _stage_a_and_b_prepare_media(
                                 src_path,
                                 which=which,
                                 timestamp_sec=ts_sec,
+                                exact=job_exact,
+                                smart_sharp=job_smart_sharp,
                             )
                             return png_bytes, w, h, "image/png"
 
@@ -5348,6 +5718,7 @@ async def _stage_a_and_b_prepare_media(
                             apply_timeline_ops,
                             build_initial_timeline_spec,
                             collect_timeline_media_refs,
+                            compute_timeline_layout,
                             spec_to_storage_dict,
                         )
 
@@ -5558,13 +5929,26 @@ async def _stage_a_and_b_prepare_media(
                                 if sn_sp.get("ref") and sn_id in info_by_key:
                                     info_by_key[str(sn_sp["ref"])] = info_by_key[sn_id]
 
+                            has_explicit_cues_b = job.get("explicit_cues") is not None
+                            auto_align_req_b = bool(job.get("auto_align_subtitles", False))
+                            is_srt_sub_txt = bool(sub_txt_rc and "-->" in sub_txt_rc)
+                            eff_sub_style_b = str(job.get("raw_sub_style") or "").strip() or (
+                                _infer_rough_cut_default_sub_style(
+                                    job["ratio"], rc_ratio_hints, rc_dim_hints
+                                )
+                            )
+
                             built_spec = build_initial_timeline_spec(
                                 video=clip_infos_b,
                                 per_clip_voice=per_vo_infos_b,
                                 global_voice=aud_info_b,
                                 bgm=bgm_info_b,
                                 bgm_volume_db=job["bgm_volume_db"],
-                                subtitle_text=sub_txt_rc,
+                                subtitle_text=(
+                                    sub_txt_rc
+                                    if (not has_explicit_cues_b and is_srt_sub_txt)
+                                    else ""
+                                ),
                                 subtitle_node_id=(
                                     str(job["sub_spec"]["id"]) if job["sub_spec"] else None
                                 ),
@@ -5573,10 +5957,104 @@ async def _stage_a_and_b_prepare_media(
                                 ratio=job["ratio"],
                                 clip_audio_mode=job.get("clip_audio_mode", "duck"),
                             )
-                            if job.get("post_init_ops"):
+
+                            eff_post_ops_b: list[dict[str, Any]] = [
+                                dict(op_it) for op_it in list(job.get("post_init_ops") or [])
+                            ]
+                            if has_explicit_cues_b:
+                                for op_it in eff_post_ops_b:
+                                    if (
+                                        str(op_it.get("op") or op_it.get("type") or "")
+                                        == "set_subtitle"
+                                    ):
+                                        op_it["style_preset"] = eff_sub_style_b
+                            elif (sub_txt_rc and not is_srt_sub_txt) or (
+                                auto_align_req_b and not is_srt_sub_txt
+                            ):
+                                script_for_align = sub_txt_rc.strip()
+                                if not script_for_align and auto_align_req_b:
+                                    script_for_align = _extract_script_from_media_spec(
+                                        hydrated_aud, is_video=False
+                                    )
+                                    if (
+                                        not script_for_align
+                                        and len(hydrated_per_vo) == 1
+                                        and hydrated_per_vo[0]
+                                    ):
+                                        script_for_align = _extract_script_from_media_spec(
+                                            hydrated_per_vo[0], is_video=False
+                                        )
+                                    if not script_for_align and len(hydrated_clips) == 1:
+                                        script_for_align = _extract_script_from_media_spec(
+                                            hydrated_clips[0],
+                                            is_video=(
+                                                hydrated_clips[0].get("node_type") == "video"
+                                            ),
+                                        )
+                                if script_for_align:
+                                    tl_total_dur_b = compute_timeline_layout(
+                                        built_spec
+                                    ).total_duration_sec
+                                    align_media_p: Path | None = a_path
+                                    if align_media_p is None and len(vo_paths) == 1:
+                                        align_media_p = vo_paths[0]
+                                    if (
+                                        align_media_p is None
+                                        and c_paths
+                                        and hydrated_clips[0].get("node_type") == "video"
+                                    ):
+                                        align_media_p = c_paths[0]
+                                    aligned_cues_b = _align_script_cues_sync(
+                                        script_for_align,
+                                        align_media_p,
+                                        tl_total_dur_b,
+                                        ffmpeg_exe_rc,
+                                    )
+                                    if aligned_cues_b:
+                                        eff_post_ops_b = [
+                                            op_it
+                                            for op_it in eff_post_ops_b
+                                            if str(op_it.get("op") or op_it.get("type") or "")
+                                            != "set_subtitle"
+                                        ]
+                                        eff_post_ops_b.insert(
+                                            0,
+                                            {
+                                                "op": "set_subtitle",
+                                                "enabled": True,
+                                                "style_preset": eff_sub_style_b,
+                                                "cues": aligned_cues_b,
+                                                **(
+                                                    {"source_node_id": str(job["sub_spec"]["id"])}
+                                                    if job.get("sub_spec")
+                                                    else {}
+                                                ),
+                                            },
+                                        )
+                            elif is_srt_sub_txt:
+                                has_sub_op = False
+                                for op_it in eff_post_ops_b:
+                                    if (
+                                        str(op_it.get("op") or op_it.get("type") or "")
+                                        == "set_subtitle"
+                                    ):
+                                        op_it["style_preset"] = eff_sub_style_b
+                                        op_it.setdefault("enabled", True)
+                                        has_sub_op = True
+                                if not has_sub_op:
+                                    eff_post_ops_b.insert(
+                                        0,
+                                        {
+                                            "op": "set_subtitle",
+                                            "enabled": True,
+                                            "style_preset": eff_sub_style_b,
+                                        },
+                                    )
+
+                            if eff_post_ops_b:
                                 post_res = apply_timeline_ops(
                                     built_spec,
-                                    job["post_init_ops"],
+                                    eff_post_ops_b,
                                     node_resolver=lambda tok: (
                                         info_by_key.get(str(tok).strip())
                                         or info_by_key.get(str(tok).strip().lstrip("@").strip())
@@ -5590,9 +6068,20 @@ async def _stage_a_and_b_prepare_media(
                             has_image_clips = any(
                                 cs.get("node_type") == "image" for cs in hydrated_clips
                             )
+                            has_any_subtitles = bool(
+                                sub_txt_rc
+                                or has_explicit_cues_b
+                                or auto_align_req_b
+                                or (
+                                    built_spec.subtitle is not None
+                                    and built_spec.subtitle.enabled
+                                    and bool(built_spec.subtitle.cues)
+                                )
+                            )
                             needs_tl_renderer = bool(
                                 has_image_clips
-                                or job.get("post_init_ops")
+                                or has_any_subtitles
+                                or eff_post_ops_b
                                 or job["norm_transition"] in XFADE_TRANSITIONS
                             )
                             if needs_tl_renderer:
@@ -7070,13 +7559,6 @@ async def execute_canvas_ops_batch(
                 if inferred_upstreams and not placement and anchor_nd is None:
                     up_media_c = [u for u in inferred_upstreams if not is_group_node(u)]
                     if up_media_c:
-                        rx_c = (
-                            max(
-                                float(u.position_x) + get_node_dimensions(u)[0]
-                                for u in up_media_c
-                            )
-                            + _DAG_COL_GAP_X
-                        )
                         up_min_y_c = min(float(u.position_y) for u in up_media_c)
                         up_max_b_c = max(
                             float(u.position_y) + get_node_dimensions(u)[1]
@@ -7099,6 +7581,12 @@ async def execute_canvas_ops_batch(
                                 )
                             )
                             else None
+                        )
+                        rx_c = compute_downstream_stage_x(
+                            up_media_c,
+                            active_nodes_now,
+                            gap_x=_DAG_COL_GAP_X,
+                            target_group_id=up_tgt_grp_c,
                         )
                         hdr_obs_c = _build_header_aware_obstacle_boxes(
                             active_nodes_now, target_group_id=up_tgt_grp_c
@@ -7451,7 +7939,7 @@ async def execute_canvas_ops_batch(
                     f"#{idx + 1} 已创建 {modality} 节点 {alias}「{title}」"
                     f"@({int(px)},{int(py)}){model_note}{key_warn_note}"
                 )
-                summary_tags.append(f"新建{title[:10]}")
+                summary_tags.append(f"新建{_short_step_title(title)}")
 
             elif op_name == "update_node":
                 target = _resolve_node(str(raw_op.get("target") or ""))
@@ -8863,30 +9351,33 @@ async def execute_canvas_ops_batch(
                         )
                         if align_ups:
                             dw, dh = get_node_dimensions(dst)
-                            max_up_right = max(
-                                u.position_x + get_node_dimensions(u)[0] for u in align_ups
+                            other_nodes_dst = [
+                                n
+                                for n in all_nodes
+                                if n.id not in removed_node_ids and n.id != dst.id
+                            ]
+                            dst_grp_id_c = dst_grp.id if dst_grp is not None else None
+                            desired_stage_x = compute_downstream_stage_x(
+                                align_ups,
+                                other_nodes_dst,
+                                gap_x=_DAG_COL_GAP_X,
+                                target_group_id=dst_grp_id_c,
                             )
                             up_min_y = min(u.position_y for u in align_ups)
                             up_max_b = max(
                                 u.position_y + get_node_dimensions(u)[1] for u in align_ups
                             )
                             target_y = max(up_min_y, (up_min_y + up_max_b) / 2.0 - dh / 2.0)
-                            if dst.position_x < max_up_right + _DAG_COL_GAP_X - 8.0 or (
+                            if dst.position_x < desired_stage_x - 8.0 or (
                                 dst.id in batch_created_nids
                                 and len(align_ups) >= 2
                                 and abs(dst.position_y - target_y) > 24.0
                             ):
-                                other_nodes_dst = [
-                                    n
-                                    for n in all_nodes
-                                    if n.id not in removed_node_ids and n.id != dst.id
-                                ]
-                                dst_grp_id_c = dst_grp.id if dst_grp is not None else None
                                 hdr_obs_dst = _build_header_aware_obstacle_boxes(
                                     other_nodes_dst, target_group_id=dst_grp_id_c
                                 )
                                 nx_dst, ny_dst = _find_header_aware_pos(
-                                    max(dst.position_x, max_up_right + _DAG_COL_GAP_X),
+                                    max(dst.position_x, desired_stage_x),
                                     target_y,
                                     other_nodes_dst,
                                     w=dw,
@@ -11778,7 +12269,9 @@ async def execute_canvas_ops_batch(
                     deps.aliases.bind_ref(ref_f, frame_nd.id)
                 upserted_nodes[frame_nd.id] = frame_nd
                 _touch(frame_nd.id)
-                _create_edge_internal(target.id, frame_nd.id)
+                _create_edge_internal(
+                    target.id, frame_nd.id, edge_meta={"relation": "derived"}
+                )
                 _auto_enroll_derived_node(target, frame_nd, placement_f)
                 new_changeset_entries.append(
                     {
@@ -12353,6 +12846,14 @@ async def execute_canvas_ops_batch(
                     )
                     db.add(ast)
                     now_iso = datetime.now(UTC).isoformat()
+                    inherited_cat_purpose_c = next(
+                        (
+                            p
+                            for s_nd in src_nodes_cat
+                            if (p := _extract_audio_purpose_from_node(s_nd))
+                        ),
+                        "",
+                    )
                     base_out = {
                         "url": stored_cat.public_url,
                         "object_key": stored_cat.object_key,
@@ -12360,6 +12861,11 @@ async def execute_canvas_ops_batch(
                         "mime_type": cat_mime,
                         "size_bytes": stored_cat.size,
                         "duration": cat_dur,
+                        **(
+                            {"purpose": inherited_cat_purpose_c}
+                            if inherited_cat_purpose_c
+                            else {}
+                        ),
                     }
                     badge_aud = MODALITY_BADGES["audio"]
                     aud_nd = CanvasNode(
@@ -12375,7 +12881,11 @@ async def execute_canvas_ops_batch(
                         height=ah_card,
                         config={
                             "prompt": a_title,
-                            "params": {},
+                            "params": (
+                                {"purpose": inherited_cat_purpose_c}
+                                if inherited_cat_purpose_c
+                                else {}
+                            ),
                             "model": None,
                             "locked": False,
                             "agent_name": badge_aud["name"],
@@ -12412,7 +12922,9 @@ async def execute_canvas_ops_batch(
                     for src_c in src_nodes_cat:
                         if src_c.id not in seen_src_cat_ids:
                             seen_src_cat_ids.add(src_c.id)
-                            _create_edge_internal(src_c.id, aud_nd.id)
+                            _create_edge_internal(
+                                src_c.id, aud_nd.id, edge_meta={"relation": "derived"}
+                            )
                     src_cat_grps = [
                         _find_containing_group(u.id, all_nodes, removed_node_ids)
                         for u in src_nodes_cat
@@ -12815,6 +13327,7 @@ async def execute_canvas_ops_batch(
                         )
                         db.add(ast)
                         now_iso = datetime.now(UTC).isoformat()
+                        inherited_proc_purpose_c = _extract_audio_purpose_from_node(target)
                         base_out = {
                             "url": stored_a.public_url,
                             "object_key": stored_a.object_key,
@@ -12822,12 +13335,21 @@ async def execute_canvas_ops_batch(
                             "mime_type": a_mime,
                             "size_bytes": stored_a.size,
                             "duration": a_dur,
+                            **(
+                                {"purpose": inherited_proc_purpose_c}
+                                if inherited_proc_purpose_c
+                                else {}
+                            ),
                         }
                         aud_cfg_new: dict[str, Any] = {
                             **copy.deepcopy(dict(target.config or {})),
                             "prompt": a_title,
                             "locked": False,
                         }
+                        new_cfg_params = dict(aud_cfg_new.get("params") or {})
+                        if inherited_proc_purpose_c and not new_cfg_params.get("purpose"):
+                            new_cfg_params["purpose"] = inherited_proc_purpose_c
+                        aud_cfg_new["params"] = new_cfg_params
                         aud_ver_new: dict[str, Any] = {
                             "version": 1,
                             "prompt": a_title,
@@ -12870,7 +13392,9 @@ async def execute_canvas_ops_batch(
                             deps.aliases.bind_ref(ref_ac, aud_nd.id)
                         upserted_nodes[aud_nd.id] = aud_nd
                         _touch(aud_nd.id)
-                        _create_edge_internal(target.id, aud_nd.id)
+                        _create_edge_internal(
+                            target.id, aud_nd.id, edge_meta={"relation": "derived"}
+                        )
                         _auto_enroll_derived_node(target, aud_nd, placement_ac)
                         new_changeset_entries.append(
                             {

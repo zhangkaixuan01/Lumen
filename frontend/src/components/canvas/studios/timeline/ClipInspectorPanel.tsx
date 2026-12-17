@@ -908,6 +908,207 @@ export function ClipInspectorPanel({
               </div>
             </div>
 
+            {/* Video Motion & Jump-Cut Zoom (`Canvas-5`: scale / pos_x / pos_y) */}
+            {(() => {
+              const curVideoMotion: TimelineImageMotion = clip.motion ?? 'none';
+              const curScale = clamp(
+                typeof clip.scale === 'number' && Number.isFinite(clip.scale) ? clip.scale : 1,
+                TIMELINE_LIMITS.VIDEO_SCALE[0],
+                TIMELINE_LIMITS.VIDEO_SCALE[1],
+              );
+              const curPosX = clamp(
+                typeof clip.pos_x === 'number' && Number.isFinite(clip.pos_x) ? clip.pos_x : 0,
+                TIMELINE_LIMITS.VIDEO_POS_OFFSET[0],
+                TIMELINE_LIMITS.VIDEO_POS_OFFSET[1],
+              );
+              const curPosY = clamp(
+                typeof clip.pos_y === 'number' && Number.isFinite(clip.pos_y) ? clip.pos_y : 0,
+                TIMELINE_LIMITS.VIDEO_POS_OFFSET[0],
+                TIMELINE_LIMITS.VIDEO_POS_OFFSET[1],
+              );
+              const showFramingOffsets = curScale > 1.01;
+
+              return (
+                <div className="space-y-2.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+                  <div>
+                    <FieldLabel label="镜头画面动效" hint="FFmpeg 实时同步" />
+                    <select
+                      value={curVideoMotion}
+                      onChange={(e) =>
+                        runAction((s) => ({
+                          spec: updateVideoClip(s, clip.clip_id, {
+                            motion: e.target.value as TimelineImageMotion,
+                          }),
+                        }))
+                      }
+                      aria-label="镜头画面动效"
+                      className="h-7 w-full rounded-[8px] border border-line bg-control/65 px-2 text-[12px] text-fg outline-none focus:border-accent/65"
+                    >
+                      <option value="none">静止 · 保持原视频运镜</option>
+                      {IMAGE_MOTION_OPTIONS.filter((opt) => opt.value !== 'none').map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label} · {opt.hint}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5 border-t border-line/70 pt-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-medium text-fg-muted">画面缩放 / 跳切推近</span>
+                      <span className="font-mono text-fg tabular-nums">
+                        {curScale.toFixed(2)}x
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-[1fr_76px] items-center gap-2">
+                      <Slider
+                        min={TIMELINE_LIMITS.VIDEO_SCALE[0]}
+                        max={TIMELINE_LIMITS.VIDEO_SCALE[1]}
+                        step={0.01}
+                        value={curScale}
+                        ariaLabel="镜头画面缩放倍数"
+                        onChange={(v) => {
+                          const nextScale = round2(
+                            clamp(v, TIMELINE_LIMITS.VIDEO_SCALE[0], TIMELINE_LIMITS.VIDEO_SCALE[1]),
+                          );
+                          runAction(
+                            (s) => ({
+                              spec: updateVideoClip(s, clip.clip_id, {
+                                scale: nextScale,
+                                ...(nextScale <= 1.01 ? { pos_x: 0, pos_y: 0 } : {}),
+                              }),
+                            }),
+                            { coalesceKey: `vscale:${clip.clip_id}` },
+                          );
+                        }}
+                      />
+                      <NumericField
+                        value={curScale}
+                        min={TIMELINE_LIMITS.VIDEO_SCALE[0]}
+                        max={TIMELINE_LIMITS.VIDEO_SCALE[1]}
+                        step={0.05}
+                        decimals={2}
+                        unit="x"
+                        ariaLabel="画面缩放数值"
+                        onCommit={(v) => {
+                          const nextScale = round2(
+                            clamp(v, TIMELINE_LIMITS.VIDEO_SCALE[0], TIMELINE_LIMITS.VIDEO_SCALE[1]),
+                          );
+                          runAction((s) => ({
+                            spec: updateVideoClip(s, clip.clip_id, {
+                              scale: nextScale,
+                              ...(nextScale <= 1.01 ? { pos_x: 0, pos_y: 0 } : {}),
+                            }),
+                          }));
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {(
+                        [
+                          { scale: 1.0, label: '1.0x 原画' },
+                          { scale: 1.22, label: '1.22x 跳切推近' },
+                          { scale: 1.35, label: '1.35x 特写' },
+                        ] as const
+                      ).map((preset) => {
+                        const active = Math.abs(curScale - preset.scale) < 0.015;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              runAction((s) => ({
+                                spec: updateVideoClip(s, clip.clip_id, {
+                                  scale: preset.scale,
+                                  ...(preset.scale <= 1.01 ? { pos_x: 0, pos_y: 0 } : {}),
+                                }),
+                              }))
+                            }
+                            className={`rounded-[6px] border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                              active
+                                ? 'border-accent/45 bg-accent-soft text-accent'
+                                : 'border-line bg-panel text-fg-muted hover:text-fg'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {showFramingOffsets && (
+                    <div className="space-y-2 border-t border-line/70 pt-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-fg-muted">构图偏移 (防裁脸/防跑偏)</span>
+                        {(Math.abs(curPosX) > 0.01 || Math.abs(curPosY) > 0.01) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runAction((s) => ({
+                                spec: updateVideoClip(s, clip.clip_id, { pos_x: 0, pos_y: 0 }),
+                              }))
+                            }
+                            className="text-[10px] font-medium text-accent hover:underline cursor-pointer"
+                          >
+                            重置居中
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-fg-faint">
+                          <span>垂直偏移 pos_y（负值偏上 · 正值偏下）</span>
+                          <span className="font-mono text-fg tabular-nums">
+                            {curPosY >= 0 ? `+${curPosY.toFixed(2)}` : curPosY.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={TIMELINE_LIMITS.VIDEO_POS_OFFSET[0]}
+                          max={TIMELINE_LIMITS.VIDEO_POS_OFFSET[1]}
+                          step={0.05}
+                          value={curPosY}
+                          ariaLabel="垂直构图偏移 pos_y"
+                          onChange={(v) =>
+                            runAction(
+                              (s) => ({
+                                spec: updateVideoClip(s, clip.clip_id, { pos_y: round2(v) }),
+                              }),
+                              { coalesceKey: `vposy:${clip.clip_id}` },
+                            )
+                          }
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-fg-faint">
+                          <span>水平偏移 pos_x（负值偏左 · 正值偏右）</span>
+                          <span className="font-mono text-fg tabular-nums">
+                            {curPosX >= 0 ? `+${curPosX.toFixed(2)}` : curPosX.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={TIMELINE_LIMITS.VIDEO_POS_OFFSET[0]}
+                          max={TIMELINE_LIMITS.VIDEO_POS_OFFSET[1]}
+                          step={0.05}
+                          value={curPosX}
+                          ariaLabel="水平构图偏移 pos_x"
+                          onChange={(v) =>
+                            runAction(
+                              (s) => ({
+                                spec: updateVideoClip(s, clip.clip_id, { pos_x: round2(v) }),
+                              }),
+                              { coalesceKey: `vposx:${clip.clip_id}` },
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Original Clip Audio */}
             <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
               <div className="flex items-center justify-between">

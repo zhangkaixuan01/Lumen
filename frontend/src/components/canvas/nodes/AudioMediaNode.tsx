@@ -4,11 +4,13 @@ import {
   type PointerEvent as ReactPointerEvent,
   memo,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
+import { createPortal } from 'react-dom';
+import { NodeToolbar, Position, useStore, useStoreApi, type NodeProps } from '@xyflow/react';
 import {
   Activity,
   AlertTriangle,
@@ -29,6 +31,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Upload,
+  UserRound,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -113,9 +116,56 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { useAuthStore } from '@/store/useAuthStore';
+import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenEdge, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import type {
+  CharacterCardItem,
+  LumenEdge,
+  LumenMediaNode,
+  NodeModality,
+  PinColor,
+} from '@/types/canvas';
+
+let sharedVoiceClonesCache: { userId: string; at: number; items: VoiceCloneRecord[] } | null = null;
+let sharedVoiceClonesInflight: { userId: string; promise: Promise<VoiceCloneRecord[]> } | null =
+  null;
+
+function fetchVoiceClonesShared(force = false): Promise<VoiceCloneRecord[]> {
+  const { token, user } = useAuthStore.getState();
+  const userId = user?.id ?? '';
+  if (!token || !userId) {
+    return Promise.resolve([]);
+  }
+  const now = Date.now();
+  if (
+    !force &&
+    sharedVoiceClonesCache &&
+    sharedVoiceClonesCache.userId === userId &&
+    now - sharedVoiceClonesCache.at < 10_000
+  ) {
+    return Promise.resolve(sharedVoiceClonesCache.items);
+  }
+  if (!force && sharedVoiceClonesInflight && sharedVoiceClonesInflight.userId === userId) {
+    return sharedVoiceClonesInflight.promise;
+  }
+  const req = listVoiceClonesApi()
+    .then((list) => {
+      const clean = list.filter((r) => r.status !== 'deleted');
+      const latestAuth = useAuthStore.getState();
+      if (latestAuth.token && (latestAuth.user?.id ?? '') === userId) {
+        sharedVoiceClonesCache = { userId, at: Date.now(), items: clean };
+      }
+      return clean;
+    })
+    .finally(() => {
+      if (sharedVoiceClonesInflight?.promise === req) {
+        sharedVoiceClonesInflight = null;
+      }
+    });
+  sharedVoiceClonesInflight = { userId, promise: req };
+  return req;
+}
 
 export type { AudioFormat, AudioPurpose };
 
@@ -565,8 +615,11 @@ const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
 });
 
 function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
+  const rfStore = useStoreApi();
   const isLowDetail = useStore(isLowDetailSelector);
   const isSingleSelected = useIsSingleSelected(selected);
+  const authUserId = useAuthStore((s) => (s.token && s.user?.id ? s.user.id : ''));
+  const canvasInteractiveLocked = useRuntimeStore((s) => s.canvasInteractiveLocked);
 
   const [leftBranchOpen, setLeftBranchOpen] = useState(false);
   const [rightBranchOpen, setRightBranchOpen] = useState(false);
@@ -592,6 +645,12 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
 
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
+  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const activeCharacterCards = useMemo(
+    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
+    [folderCharacterCards, canvasCharacterCards],
+  );
   const { t } = useI18n();
 
   // Composer state
@@ -669,6 +728,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [voiceClones, setVoiceClones] = useState<VoiceCloneRecord[]>([]);
   const [voiceClonesLoading, setVoiceClonesLoading] = useState(false);
   const voiceClonesLoadedRef = useRef(false);
+  const fetchedMissingCloneIdsRef = useRef<Set<string>>(new Set());
   const [iclOverwritePending, setIclOverwritePending] = useState<{
     slotId: string;
     existingName: string;
@@ -690,9 +750,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [savedFlag, setSavedFlag] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [bindCharMenuOpen, setBindCharMenuOpen] = useState(false);
+  const [bindCharMenuPos, setBindCharMenuPos] = useState<{ top: number; left: number } | null>(
+    null,
+  );
+  const [bindingCharId, setBindingCharId] = useState<string | null>(null);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const bindCharBtnRef = useRef<HTMLButtonElement | null>(null);
+  const bindCharMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const preservedDubbingCfgRef = useRef<Record<string, unknown> | null>(
@@ -761,14 +828,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     onTranscript: setUserPrompt,
     focusElement: () => promptInputRef.current?.focus(),
   });
-
-  // Stop hoisted playback for this node whenever its audioUrl diverges from the active track
-  useEffect(() => {
-    const st = useAudioPlaybackStore.getState();
-    if (st.activeNodeId === id && st.activeUrl !== audioUrl) {
-      st.stopIfNode(id);
-    }
-  }, [audioUrl, id]);
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
@@ -858,6 +917,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     Boolean(atMatch && mentionCandidates.length > 0) ||
     pinMenuOpen ||
     versionMenuOpen ||
+    bindCharMenuOpen ||
     leftBranchOpen ||
     rightBranchOpen ||
     Boolean(ctxMenuPos);
@@ -873,6 +933,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setAtMatch(null);
       setPinMenuOpen(false);
       setVersionMenuOpen(false);
+      setBindCharMenuOpen(false);
       setLeftBranchOpen(false);
       setRightBranchOpen(false);
       setCtxMenuPos(null);
@@ -886,6 +947,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
+      if (bindCharMenuRef.current?.contains(target) || bindCharBtnRef.current?.contains(target)) {
+        return;
+      }
       const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
       const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
       const popNode = popEl?.getAttribute('data-lumen-popover-node');
@@ -898,6 +962,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (insideKey !== 'at-ref') setAtMatch(null);
       if (insideKey !== 'pin') setPinMenuOpen(false);
       if (insideKey !== 'version') setVersionMenuOpen(false);
+      if (insideKey !== 'bind-char') setBindCharMenuOpen(false);
       if (insideKey !== 'left-branch' || !sameNodeBranch) setLeftBranchOpen(false);
       if (insideKey !== 'right-branch' || !sameNodeBranch) setRightBranchOpen(false);
       setCtxMenuPos(null);
@@ -962,12 +1027,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
   }, [canEditAudioDictation, isLowDetail, stopDictation]);
 
+  const rawOutRec = (data.output ?? {}) as Record<string, unknown>;
+  const outputVoiceCloneId =
+    typeof rawOutRec.voice_clone_id === 'string' ? rawOutRec.voice_clone_id.trim() : '';
+
   const refreshVoiceClones = () => {
     setVoiceClonesLoading(true);
-    void listVoiceClonesApi()
+    void fetchVoiceClonesShared(true)
       .then((list) => {
         voiceClonesLoadedRef.current = true;
-        setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+        setVoiceClones(list);
       })
       .catch(() => {
         // Silent degrade if user hasn't enrolled any clones or backend endpoint unavailable
@@ -977,19 +1046,38 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
   };
 
+  const effectiveLookupCloneId = outputVoiceCloneId || voiceCloneId;
+  const needsVoiceCloneMetadata = Boolean(
+    isVoiceClone || outputVoiceCloneId || voiceCloneId,
+  );
+
   useEffect(() => {
-    if (!isVoiceClone) return;
-    if (!bottomComposerPresence.mounted && !voiceMenuOpen) return;
-    if (voiceClonesLoadedRef.current && !voiceMenuOpen) return;
+    if (!authUserId || !needsVoiceCloneMetadata) return;
+    const cardNeedsLookup = hasAudio && !isLowDetail;
+    if (!bottomComposerPresence.mounted && !voiceMenuOpen && !cardNeedsLookup) return;
+    const missingCloneIdToFetch =
+      voiceClonesLoadedRef.current &&
+      effectiveLookupCloneId &&
+      !voiceClones.some((vc) => vc.id === effectiveLookupCloneId) &&
+      !fetchedMissingCloneIdsRef.current.has(effectiveLookupCloneId)
+        ? effectiveLookupCloneId
+        : '';
+    if (voiceClonesLoadedRef.current && !voiceMenuOpen && !missingCloneIdToFetch) return;
     let cancelled = false;
+    let settled = false;
+    if (missingCloneIdToFetch) {
+      fetchedMissingCloneIdsRef.current.add(missingCloneIdToFetch);
+    }
     setVoiceClonesLoading(true);
-    void listVoiceClonesApi()
+    void fetchVoiceClonesShared(voiceMenuOpen || Boolean(missingCloneIdToFetch))
       .then((list) => {
+        settled = true;
         if (cancelled) return;
         voiceClonesLoadedRef.current = true;
-        setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+        setVoiceClones(list);
       })
       .catch(() => {
+        settled = true;
         // Ignore transient fetch errors
       })
       .finally(() => {
@@ -997,8 +1085,20 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
     return () => {
       cancelled = true;
+      if (!settled && missingCloneIdToFetch) {
+        fetchedMissingCloneIdsRef.current.delete(missingCloneIdToFetch);
+      }
     };
-  }, [isVoiceClone, bottomComposerPresence.mounted, voiceMenuOpen]);
+  }, [
+    authUserId,
+    needsVoiceCloneMetadata,
+    hasAudio,
+    isLowDetail,
+    bottomComposerPresence.mounted,
+    voiceMenuOpen,
+    effectiveLookupCloneId,
+    voiceClones,
+  ]);
 
   const activeModelMeta =
     AUDIO_MODELS.find((m) => m.id === selectedModel) ??
@@ -1015,15 +1115,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     AUDIO_DUBBING_LANGUAGES.find((l) => l.code === targetLanguage) ?? AUDIO_DUBBING_LANGUAGES[0];
 
   const activeCloneRecord = useMemo(() => {
-    if (!voiceCloneId && !voiceId) return null;
+    if (!effectiveLookupCloneId && !voiceId) return null;
     return (
       voiceClones.find(
         (vc) =>
-          (voiceCloneId && vc.id === voiceCloneId) ||
+          (effectiveLookupCloneId && vc.id === effectiveLookupCloneId) ||
           (voiceId && (vc.id === voiceId || vc.vendor_voice_id === voiceId)),
       ) ?? null
     );
-  }, [voiceClones, voiceCloneId, voiceId]);
+  }, [voiceClones, effectiveLookupCloneId, voiceId]);
 
   const activeVoiceMeta = AUDIO_VOICE_OPTIONS.find((v) => v.id === voiceId);
   const hasCustomVcVoice = Boolean(
@@ -1045,7 +1145,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         : activeVoiceMeta.label
       : voiceId;
 
-  const rawOutRec = (data.output ?? {}) as Record<string, unknown>;
   const activeTrackType = String(
     activeVerItem?.track_type ?? data.output?.track_type ?? rawOutRec.track_type ?? '',
   )
@@ -1071,6 +1170,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     hasUpstreamImageRef,
     hasUpstreamVideoRef,
     hasUpstreamAudioRef,
+    upstreamAudioRefCount,
     upstreamAudioMaxDurationSec,
     upstreamAudioInfo,
   } = useMemo(() => {
@@ -1081,6 +1181,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         hasUpstreamImageRef: false,
         hasUpstreamVideoRef: false,
         hasUpstreamAudioRef: false,
+        upstreamAudioRefCount: 0,
         upstreamAudioMaxDurationSec: 0,
         upstreamAudioInfo: null as {
           nodeId: string;
@@ -1096,6 +1197,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     let hasImg = false;
     let hasVid = false;
     let hasAud = false;
+    let audCount = 0;
     let maxDur = 0;
     let firstAudInfo: {
       nodeId: string;
@@ -1114,6 +1216,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         else if (n.data.modality === 'video') hasVid = true;
         else if (n.data.modality === 'audio') {
           hasAud = true;
+          audCount += 1;
           const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
           if (Number.isFinite(d) && d > maxDur) maxDur = d;
           if (!firstAudInfo) {
@@ -1133,6 +1236,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       hasUpstreamImageRef: hasImg,
       hasUpstreamVideoRef: hasVid,
       hasUpstreamAudioRef: hasAud,
+      upstreamAudioRefCount: audCount,
       upstreamAudioMaxDurationSec: isSeparateMode ? maxDur : 0,
       upstreamAudioInfo: firstAudInfo,
     };
@@ -1856,8 +1960,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (isVolcIcl && liveHasAudioRef && !runOpts?.confirmOverwrite) {
       let clonesPool = voiceClones;
       try {
-        const fetched = await listVoiceClonesApi();
-        clonesPool = fetched.filter((r) => r.status !== 'deleted');
+        clonesPool = await fetchVoiceClonesShared(true);
         voiceClonesLoadedRef.current = true;
         setVoiceClones(clonesPool);
       } catch {
@@ -1990,6 +2093,219 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !leftBranchOpen &&
     !rightBranchOpen;
 
+  // Canvas-6: Resolve voice-clone reference audio (NEVER synthesized TTS data.output.url!) & character binding
+  // Hoisted above `shouldRenderLowDetail` early return so hook count stays invariant across zoom LOD transitions.
+  const paramVoiceCloneId = String(data.params?.voice_clone_id ?? '').trim();
+  const effectiveBindVoiceCloneId =
+    outputVoiceCloneId ||
+    voiceCloneId ||
+    paramVoiceCloneId ||
+    matchedCachedCloneForRef?.id ||
+    activeCloneRecord?.id ||
+    '';
+  const isVoiceCloneEligibleCard =
+    hasAudio &&
+    !isSeparateMode &&
+    !isDubbingMode &&
+    !isUploadedAudio &&
+    (isVoiceClone ||
+      Boolean(outputVoiceCloneId) ||
+      Boolean(paramVoiceCloneId) ||
+      (upstreamAudioRefCount === 1 && (purpose === 'voice' || isAudio15)));
+
+  const paramRefAudioUrl =
+    typeof data.params?.voice_reference_audio_url === 'string'
+      ? data.params.voice_reference_audio_url.trim()
+      : '';
+  const originalRefAudioUrl = useMemo(() => {
+    if (!isVoiceCloneEligibleCard) return '';
+    const candidates = [
+      upstreamAudioInfo?.url,
+      activeCloneRecord?.source_audio_url,
+      matchedCachedCloneForRef?.source_audio_url,
+      paramRefAudioUrl,
+    ];
+    for (const raw of candidates) {
+      const u = typeof raw === 'string' ? raw.trim() : '';
+      if (u && u !== audioUrl) return u;
+    }
+    return '';
+  }, [
+    isVoiceCloneEligibleCard,
+    upstreamAudioInfo?.url,
+    activeCloneRecord?.source_audio_url,
+    matchedCachedCloneForRef?.source_audio_url,
+    paramRefAudioUrl,
+    audioUrl,
+  ]);
+
+  const originalRefDuration =
+    upstreamAudioInfo?.duration ??
+    (typeof activeCloneRecord?.source_duration_sec === 'number' &&
+    activeCloneRecord.source_duration_sec > 0
+      ? activeCloneRecord.source_duration_sec
+      : undefined) ??
+    (typeof matchedCachedCloneForRef?.source_duration_sec === 'number' &&
+    matchedCachedCloneForRef.source_duration_sec > 0
+      ? matchedCachedCloneForRef.source_duration_sec
+      : undefined) ??
+    0;
+
+  const [auditionTrack, setAuditionTrack] = useState<'cloned' | 'original'>(() => {
+    const st = useAudioPlaybackStore.getState();
+    return st.activeNodeId === id &&
+      Boolean(originalRefAudioUrl) &&
+      st.activeUrl === originalRefAudioUrl
+      ? 'original'
+      : 'cloned';
+  });
+
+  // Reset A/B audition back to cloned whenever synthesized audio URL changes
+  const prevAudioUrlRef = useRef(audioUrl);
+  useEffect(() => {
+    if (prevAudioUrlRef.current !== audioUrl) {
+      prevAudioUrlRef.current = audioUrl;
+      setAuditionTrack('cloned');
+      const st = useAudioPlaybackStore.getState();
+      if (st.activeNodeId === id && st.activeUrl !== audioUrl) {
+        st.stopIfNode(id);
+      }
+    }
+  }, [audioUrl, id]);
+
+  // Keep A/B audition coherent across remount/hydration & stop stale playback if reference audio changes/disconnects
+  const prevOriginalRefUrlRef = useRef(originalRefAudioUrl);
+  useEffect(() => {
+    const prevRefUrl = prevOriginalRefUrlRef.current;
+    if (prevRefUrl !== originalRefAudioUrl) {
+      prevOriginalRefUrlRef.current = originalRefAudioUrl;
+      const st = useAudioPlaybackStore.getState();
+      if (
+        !prevRefUrl &&
+        originalRefAudioUrl &&
+        st.activeNodeId === id &&
+        st.activeUrl === originalRefAudioUrl
+      ) {
+        setAuditionTrack('original');
+        return;
+      }
+      if (
+        auditionTrack === 'original' ||
+        (st.activeNodeId === id && Boolean(prevRefUrl) && st.activeUrl === prevRefUrl)
+      ) {
+        st.stopIfNode(id);
+      }
+      if (!originalRefAudioUrl) {
+        setAuditionTrack('cloned');
+      }
+    } else if (auditionTrack === 'original' && !originalRefAudioUrl) {
+      setAuditionTrack('cloned');
+    }
+  }, [auditionTrack, originalRefAudioUrl, id]);
+
+  const effectiveCanvasLocked =
+    !canEditActiveCanvas || canvasInteractiveLocked || Boolean(data.locked) || lockedByAgent;
+  const showInteractiveControls = !isLowDetail && !shouldRenderLowDetail;
+  const canAuditionAb = isVoiceCloneEligibleCard && Boolean(originalRefAudioUrl);
+  const canBindVoiceToCharacter =
+    isVoiceCloneEligibleCard &&
+    !effectiveCanvasLocked &&
+    Boolean(effectiveBindVoiceCloneId || originalRefAudioUrl) &&
+    activeCharacterCards.length > 0;
+
+  useEffect(() => {
+    if (!bindCharMenuOpen) return;
+    if (
+      effectiveCanvasLocked ||
+      !showInteractiveControls ||
+      !canBindVoiceToCharacter ||
+      dragging
+    ) {
+      setBindCharMenuOpen(false);
+    }
+  }, [
+    bindCharMenuOpen,
+    effectiveCanvasLocked,
+    showInteractiveControls,
+    canBindVoiceToCharacter,
+    dragging,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!bindCharMenuOpen) {
+      setBindCharMenuPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const btn = bindCharBtnRef.current;
+      if (!btn || !btn.isConnected) {
+        setBindCharMenuOpen(false);
+        return;
+      }
+      const rect = btn.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (
+        (rect.width <= 0 && rect.height <= 0) ||
+        rect.bottom < 0 ||
+        rect.top > vh ||
+        rect.right < 0 ||
+        rect.left > vw
+      ) {
+        setBindCharMenuOpen(false);
+        return;
+      }
+      const menuRect = bindCharMenuRef.current?.getBoundingClientRect();
+      const estW = menuRect?.width || 224;
+      const estH = Math.min(menuRect?.height || 200, 224);
+      const left = Math.max(8, Math.min(rect.right - estW, vw - estW - 8));
+      const fitsBelow = rect.bottom + 6 + estH <= vh - 8;
+      const top = fitsBelow ? rect.bottom + 6 : Math.max(8, rect.top - estH - 6);
+      const roundedTop = Math.round(top);
+      const roundedLeft = Math.round(left);
+      setBindCharMenuPos((prev) =>
+        prev && prev.top === roundedTop && prev.left === roundedLeft
+          ? prev
+          : { top: roundedTop, left: roundedLeft },
+      );
+    };
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && bindCharMenuRef.current?.contains(e.target)) {
+        return;
+      }
+      updatePos();
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (e.target instanceof Node && bindCharMenuRef.current?.contains(e.target)) {
+        return;
+      }
+      setBindCharMenuOpen(false);
+    };
+    updatePos();
+    const raf = window.requestAnimationFrame(updatePos);
+    const initialTransform = rfStore.getState().transform;
+    const unsubViewport = rfStore.subscribe((state) => {
+      const [tx, ty, tz] = state.transform;
+      if (
+        Math.abs(tx - initialTransform[0]) > 0.5 ||
+        Math.abs(ty - initialTransform[1]) > 0.5 ||
+        Math.abs(tz - initialTransform[2]) > 0.001
+      ) {
+        setBindCharMenuOpen(false);
+      }
+    });
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('wheel', onWheel, { capture: true, passive: true });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      unsubViewport();
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('wheel', onWheel, true);
+    };
+  }, [bindCharMenuOpen, activeCharacterCards.length, rfStore]);
+
   // Low-zoom LOD card (hoisted audio playback continues uninterrupted!)
   if (shouldRenderLowDetail) {
     return (
@@ -2029,6 +2345,108 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     data.output?.mime_type,
     audioFormat,
   ).toUpperCase();
+
+  const handleSelectAuditionTrack = (
+    e: ReactMouseEvent<HTMLButtonElement>,
+    track: 'cloned' | 'original',
+  ) => {
+    e.stopPropagation();
+    const targetUrl = track === 'original' && originalRefAudioUrl ? originalRefAudioUrl : audioUrl;
+    const targetDur = track === 'original' && originalRefAudioUrl ? originalRefDuration : metaDuration;
+    setAuditionTrack(track);
+    if (!targetUrl) return;
+    const st = useAudioPlaybackStore.getState();
+    if (st.activeNodeId === id && st.activeUrl === targetUrl && st.isPlaying) {
+      st.toggle(id, targetUrl, targetDur);
+    } else {
+      st.play(id, targetUrl, targetDur);
+    }
+  };
+
+  const handleBindVoiceToCharacterCard = async (card: CharacterCardItem) => {
+    if (!canEditActiveCanvas || bindingCharId) return;
+    const boundClone = effectiveBindVoiceCloneId
+      ? (voiceClones.find((vc) => vc.id === effectiveBindVoiceCloneId) ??
+        activeCloneRecord ??
+        matchedCachedCloneForRef)
+      : null;
+    // STRICT GUARD: voice_reference_audio_url MUST come from voiceClones.source_audio_url or incoming ref audio node, NEVER synthesized TTS data.output.url!
+    const safeRefAudioUrl = [
+      boundClone?.source_audio_url,
+      activeCloneRecord?.source_audio_url,
+      matchedCachedCloneForRef?.source_audio_url,
+      upstreamAudioInfo?.url,
+      paramRefAudioUrl,
+    ]
+      .map((u) => (typeof u === 'string' ? u.trim() : ''))
+      .find((u) => Boolean(u) && u !== audioUrl);
+
+    if (!effectiveBindVoiceCloneId && !safeRefAudioUrl) {
+      showToast('未能解析复刻音色 ID 或原始参考音频', 'warning');
+      return;
+    }
+
+    const resolvedVoiceModelSpec = effectiveBindVoiceCloneId
+      ? boundClone?.model_spec ||
+        (boundClone?.target_model
+          ? resolveCanonicalNodeModel('audio', boundClone.target_model)
+          : null) ||
+        (isVoiceClone ? selectedModel : (card.voice_model_spec ?? null))
+      : isVoiceClone
+        ? selectedModel
+        : (card.voice_model_spec ?? null);
+
+    const cs = useCanvasStore.getState();
+    const nowIso = new Date().toISOString();
+    const patchedCard: CharacterCardItem = {
+      ...card,
+      voice_id: effectiveBindVoiceCloneId ? null : (card.voice_id ?? null),
+      voice_clone_id: effectiveBindVoiceCloneId || null,
+      voice_model_spec: resolvedVoiceModelSpec,
+      voice_reference_audio_url: safeRefAudioUrl || card.voice_reference_audio_url || null,
+      updated_at: nowIso,
+    };
+
+    const matchCard = (c: CharacterCardItem) =>
+      (c.id && card.id && c.id === card.id) ||
+      c.name.trim().toLowerCase() === card.name.trim().toLowerCase();
+
+    setBindingCharId(card.id || card.name);
+    try {
+      if (cs.canvasCharacterCards.some(matchCard)) {
+        const nextCanvasCards = cs.canvasCharacterCards.map((c) =>
+          matchCard(c) ? patchedCard : c,
+        );
+        await cs.saveCanvasCharacterCards(nextCanvasCards, cs.activeCanvasId);
+      } else if (
+        cs.activeFolderId &&
+        cs.activeFolderCanEdit &&
+        cs.folderCharacterCards.some(matchCard)
+      ) {
+        const nextFolderCards = cs.folderCharacterCards.map((c) =>
+          matchCard(c) ? patchedCard : c,
+        );
+        await cs.saveFolderCharacterCards(cs.activeFolderId, nextFolderCards);
+      } else if (cs.activeCanvasId) {
+        await cs.saveCanvasCharacterCards(
+          [...cs.canvasCharacterCards, patchedCard],
+          cs.activeCanvasId,
+        );
+      }
+      setBindCharMenuOpen(false);
+      showToast(`已将复刻音色绑定至 @${card.name}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '绑定角色音色失败', 'warning');
+    } finally {
+      setBindingCharId(null);
+    }
+  };
+
+  const activeScrubberUrl =
+    auditionTrack === 'original' && originalRefAudioUrl ? originalRefAudioUrl : audioUrl;
+  const activeScrubberDuration =
+    auditionTrack === 'original' && originalRefAudioUrl ? originalRefDuration : metaDuration;
+  const hasVoiceCloneCardRow = canAuditionAb || canBindVoiceToCharacter;
 
   return (
     <div
@@ -2288,7 +2706,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   </span>
                 </div>
                 {transcriptPreview ? (
-                  <p className="line-clamp-2 text-[11px] leading-snug text-fg-muted">
+                  <p
+                    className={`${
+                      hasVoiceCloneCardRow ? 'line-clamp-1' : 'line-clamp-2'
+                    } text-[11px] leading-snug text-fg-muted`}
+                  >
                     {transcriptPreview}
                   </p>
                 ) : (
@@ -2296,12 +2718,74 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     {isUploadedAudio ? '本地音频素材' : activeModelMeta.label}
                   </p>
                 )}
+
+                {hasVoiceCloneCardRow && (
+                  <div className="nodrag flex items-center justify-between gap-1.5 pt-0.5">
+                    {canAuditionAb ? (
+                      <div
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex h-[22px] items-center rounded-[6px] border border-line bg-control/85 p-0.5 text-[10px] font-medium"
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => handleSelectAuditionTrack(e, 'cloned')}
+                          title="播放本节点合成的复刻语音"
+                          className={`inline-flex h-[18px] items-center rounded-[4px] px-1.5 transition-colors cursor-pointer ${
+                            auditionTrack === 'cloned'
+                              ? 'bg-panel font-semibold text-accent shadow-lm-xs'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          听复刻
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => handleSelectAuditionTrack(e, 'original')}
+                          title={`对比试听原始参考人声${
+                            upstreamAudioInfo?.title ? `（${upstreamAudioInfo.title}）` : ''
+                          }`}
+                          className={`inline-flex h-[18px] items-center rounded-[4px] px-1.5 transition-colors cursor-pointer ${
+                            auditionTrack === 'original'
+                              ? 'bg-panel font-semibold text-accent shadow-lm-xs'
+                              : 'text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          听原声
+                        </button>
+                      </div>
+                    ) : (
+                      <span />
+                    )}
+
+                    {canBindVoiceToCharacter && (
+                      <button
+                        ref={bindCharBtnRef}
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setBindCharMenuOpen((v) => !v);
+                        }}
+                        title="一键将当前复刻音色与参考人声绑定到 @角色卡"
+                        className={`inline-flex h-[22px] items-center gap-1 rounded-[6px] border px-2 text-[10px] font-medium transition-colors cursor-pointer ${
+                          bindCharMenuOpen
+                            ? 'border-accent/45 bg-accent-soft text-accent'
+                            : 'border-line bg-control/85 text-fg-muted hover:border-accent/40 hover:text-fg'
+                        }`}
+                      >
+                        <UserRound className="h-2.5 w-2.5 shrink-0" strokeWidth={1.85} />
+                        <span>绑定角色音色</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <AudioPlaybackScrubber
                 nodeId={id}
-                audioUrl={audioUrl}
-                metaDuration={metaDuration}
+                audioUrl={activeScrubberUrl}
+                metaDuration={activeScrubberDuration}
                 isBusy={isBusy}
                 gracefulLanding={Boolean(
                   (status === 'generating' || status === 'queued') && runtime?.gracefulLanding,
@@ -2359,6 +2843,76 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           )}
         </div>
       </div>
+
+      {bindCharMenuOpen &&
+        bindCharMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={bindCharMenuRef}
+            data-lumen-popover="bind-char"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              top: bindCharMenuPos.top,
+              left: bindCharMenuPos.left,
+              zIndex: LAYERS.CONTEXT_PORTAL,
+            }}
+            className="lumen-anim-popover nodrag nowheel w-[224px] max-h-56 overflow-y-auto rounded-[11px] border border-line-strong bg-elevated p-1.5 text-[12px] text-fg shadow-lm-lg"
+          >
+            <div className="px-2 py-1 text-[11px] font-semibold text-fg-muted">
+              绑定复刻音色至 @角色卡
+            </div>
+            <div className="space-y-0.5">
+              {activeCharacterCards.map((card) => {
+                const isAlreadyBound = Boolean(
+                  (effectiveBindVoiceCloneId &&
+                    card.voice_clone_id === effectiveBindVoiceCloneId) ||
+                    (!effectiveBindVoiceCloneId &&
+                      originalRefAudioUrl &&
+                      card.voice_reference_audio_url === originalRefAudioUrl &&
+                      card.voice_model_spec === selectedModel),
+                );
+                const isSavingCard = bindingCharId === (card.id || card.name);
+                const thumbUrl = card.avatar_url || card.reference_image_urls?.[0] || '';
+                return (
+                  <button
+                    key={card.id || card.name}
+                    type="button"
+                    disabled={Boolean(bindingCharId)}
+                    onClick={() => void handleBindVoiceToCharacterCard(card)}
+                    className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left transition-colors hover:bg-hover disabled:opacity-50 cursor-pointer"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      {thumbUrl ? (
+                        <img
+                          src={thumbUrl}
+                          alt={card.name}
+                          className="h-5 w-5 shrink-0 rounded-full border border-line object-cover"
+                        />
+                      ) : (
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-line bg-control text-fg-muted">
+                          <UserRound className="h-3 w-3" />
+                        </span>
+                      )}
+                      <span className="truncate font-medium text-fg">@{card.name}</span>
+                    </span>
+                    {isSavingCard ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                    ) : isAlreadyBound ? (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-ok">
+                        <Check className="h-3 w-3" />
+                        <span>已绑定</span>
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (

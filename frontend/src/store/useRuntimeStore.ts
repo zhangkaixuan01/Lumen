@@ -182,6 +182,7 @@ export interface MemorySavedBannerState {
 export interface LastSubmittedPromptInfo {
   text: string;
   selectedNodeIds?: string[];
+  focusedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
   commentIds?: string[];
@@ -780,6 +781,9 @@ export function parseServerThreadMessage(
   const rawSelIds = Array.isArray(meta.selected_node_ids)
     ? (meta.selected_node_ids as string[]).map(String).filter(Boolean)
     : undefined;
+  const rawFocusedIds = Array.isArray(meta.focused_node_ids)
+    ? (meta.focused_node_ids as string[]).map(String).filter(Boolean)
+    : undefined;
   const parsedAttachments = parseMessageAttachments(
     Array.isArray(m.attachments) && m.attachments.length > 0
       ? m.attachments
@@ -921,6 +925,7 @@ export function parseServerThreadMessage(
     ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
     isError: isErr || undefined,
     selectedNodeIds: mergedSelIds,
+    ...(rawFocusedIds && rawFocusedIds.length > 0 ? { focusedNodeIds: rawFocusedIds } : {}),
     attachments: parsedAttachments,
     pointAnchor,
     rawAnnotations:
@@ -986,6 +991,7 @@ interface RuntimeStoreState {
   agentCursor: AgentCursorState | null;
   activeRunAnnotations: ActiveRunAnnotationsState | null;
   hoveredAnnotations: Record<string, unknown>[] | null;
+  hoveredDraftNodeIds: string[];
   viewportSuggestion: ViewportSuggestion | null;
   viewportFocusRequest: ViewportFocusRequest | null;
   toastMessage: ToastMessage | null;
@@ -1181,6 +1187,7 @@ interface RuntimeStoreState {
   setActiveRunAnnotations: (payload: ActiveRunAnnotationsState | null) => void;
   clearActiveRunAnnotations: (runId?: string | null, threadId?: string | null) => void;
   setHoveredAnnotations: (items: Record<string, unknown>[] | null) => void;
+  setHoveredDraftNodeIds: (ids: string[]) => void;
   setViewportSuggestion: (suggestion: ViewportSuggestion | null) => void;
   requestViewportFocus: (req: ViewportFocusRequest | null) => void;
   markCanvasInteraction: () => void;
@@ -1697,6 +1704,7 @@ function isReceptionMessageStructurallySame(
   if (!deepValueEqual(prev.clientActions ?? [], next.clientActions ?? [])) return false;
   if (!deepValueEqual(prev.entityLinks ?? [], next.entityLinks ?? [])) return false;
   if (!deepValueEqual(prev.selectedNodeIds ?? [], next.selectedNodeIds ?? [])) return false;
+  if (!deepValueEqual(prev.focusedNodeIds ?? [], next.focusedNodeIds ?? [])) return false;
   if (!deepValueEqual(prev.characterIds ?? [], next.characterIds ?? [])) return false;
   if (!deepValueEqual(prev.commentIds ?? [], next.commentIds ?? [])) return false;
   if (!deepValueEqual(prev.pointAnchor ?? null, next.pointAnchor ?? null)) return false;
@@ -1817,8 +1825,8 @@ export function placeAgentCursorForSend(opts: {
     for (const nid of opts.nodeIds) {
       const nd = curNodes.find((n) => n.id === nid && !n.hidden);
       if (nd) {
-        x = nd.position.x + 16;
-        y = nd.position.y - 14;
+        x = nd.position.x + Math.max(120, (nd.measured?.width ?? 260) - 24);
+        y = nd.position.y - 34;
         break;
       }
     }
@@ -2053,6 +2061,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   agentCursor: null,
   activeRunAnnotations: null,
   hoveredAnnotations: null,
+  hoveredDraftNodeIds: [],
   viewportSuggestion: null,
   viewportFocusRequest: null,
   toastMessage: null,
@@ -2383,16 +2392,23 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         return list;
       };
       if (existing.some((m) => m.id === serverId)) {
+        const tempMsg = existing.find((m) => m.id === tempId);
         // Server ID already reconciled (e.g. via SSE), drop duplicate temp message if still around
         const filtered = ensureRepBeforeUser(
           existing
             .filter((m) => m.id !== tempId && !(hasServerRep && m.id === tempRepId))
             .map((m) =>
-              m.id === tempRepId
-                ? { ...m, id: serverRepId, isOptimistic: false }
-                : m.id === serverRepId && m.isOptimistic
-                  ? { ...m, isOptimistic: false }
-                  : m,
+              m.id === serverId && tempMsg
+                ? {
+                    ...m,
+                    selectedNodeIds: m.selectedNodeIds ?? tempMsg.selectedNodeIds,
+                    focusedNodeIds: m.focusedNodeIds ?? tempMsg.focusedNodeIds,
+                  }
+                : m.id === tempRepId
+                  ? { ...m, id: serverRepId, isOptimistic: false }
+                  : m.id === serverRepId && m.isOptimistic
+                    ? { ...m, isOptimistic: false }
+                    : m,
             ),
         );
         if (
@@ -3140,8 +3156,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
             ? Math.max(1, Math.round((Date.now() - stream.startedAt) / 1000))
             : undefined;
 
+      const fromLiveStream = Boolean(stream || msg.fromLiveStream);
+
       const mergedMsg: ReceptionMessage = {
         ...msg,
+        ...(fromLiveStream ? { fromLiveStream: true } : {}),
         runId,
         thinkingSeconds: elapsedSec,
         reasoning: msg.reasoning || (stream?.thinking ? stream.thinking : undefined),
@@ -3657,6 +3676,9 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       const nextRefs = state.composerRefNodeIds.filter((id) => !delSet.has(id));
       const nextMentionLinked = state.composerMentionLinkedNodeIds.filter((id) => !delSet.has(id));
       const nextExcluded = state.excludedSelectedIds.filter((id) => !delSet.has(id));
+      const nextHoveredDrafts = state.hoveredDraftNodeIds.some((id) => delSet.has(id))
+        ? state.hoveredDraftNodeIds.filter((id) => !delSet.has(id))
+        : state.hoveredDraftNodeIds;
       const nextFullscreen =
         state.fullscreenNodeId && delSet.has(state.fullscreenNodeId)
           ? null
@@ -3752,6 +3774,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         composerRefNodeIds: nextRefs,
         composerMentionLinkedNodeIds: nextMentionLinked,
         excludedSelectedIds: nextExcluded,
+        hoveredDraftNodeIds: nextHoveredDrafts,
         fullscreenNodeId: nextFullscreen,
         ...(nextFullscreen === null ? { fullscreenStartEdit: false } : {}),
         imageStudioNodeId: nextImageStudio,
@@ -3844,6 +3867,17 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     }),
 
   setHoveredAnnotations: (hoveredAnnotations) => set({ hoveredAnnotations }),
+
+  setHoveredDraftNodeIds: (ids) =>
+    set((state) => {
+      const prev = state.hoveredDraftNodeIds;
+      if (prev === ids) return state;
+      if (prev.length === 0 && ids.length === 0) return state;
+      if (prev.length === ids.length && prev.every((id, i) => id === ids[i])) {
+        return state;
+      }
+      return { hoveredDraftNodeIds: ids };
+    }),
 
   setViewportSuggestion: (viewportSuggestion) => set({ viewportSuggestion }),
   requestViewportFocus: (viewportFocusRequest) => set({ viewportFocusRequest }),
@@ -4575,9 +4609,18 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
             revertedRunIds,
           });
           const prevMsg = prevById.get(nextMsg.id);
-          return prevMsg && isReceptionMessageStructurallySame(prevMsg, nextMsg)
-            ? prevMsg
+          const mergedMsg: ReceptionMessage = prevMsg
+            ? {
+                ...nextMsg,
+                selectedNodeIds: nextMsg.selectedNodeIds ?? prevMsg.selectedNodeIds,
+                focusedNodeIds: nextMsg.focusedNodeIds ?? prevMsg.focusedNodeIds,
+                ...(prevMsg.fromLiveStream ? { fromLiveStream: true } : {}),
+              }
             : nextMsg;
+          if (prevMsg && isReceptionMessageStructurallySame(prevMsg, mergedMsg)) {
+            return prevMsg;
+          }
+          return mergedMsg;
         });
       }
 
@@ -5054,6 +5097,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         agentCursor: preserveTransientUi ? prevState.agentCursor : null,
         activeRunAnnotations: preserveTransientUi ? prevState.activeRunAnnotations : null,
         hoveredAnnotations: preserveTransientUi ? prevState.hoveredAnnotations : null,
+        hoveredDraftNodeIds: preserveTransientUi ? prevState.hoveredDraftNodeIds : [],
         viewportSuggestion: preserveTransientUi ? prevState.viewportSuggestion : null,
         viewportFocusRequest: preserveTransientUi ? prevState.viewportFocusRequest : null,
         ...(!preserveTransientUi
@@ -5162,6 +5206,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       agentCursor: null,
       activeRunAnnotations: null,
       hoveredAnnotations: null,
+      hoveredDraftNodeIds: [],
       viewportSuggestion: null,
       viewportFocusRequest: null,
       toastMessage: null,

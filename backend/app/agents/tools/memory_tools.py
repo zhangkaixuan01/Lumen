@@ -195,10 +195,12 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         ):
             proj_mems.append(dict(saved))
     step_prefix = _SCOPE_STEP_VERB.get(eff_scope, "记录画布记忆")
+    txt = str(saved.get("text") or "")
+    mem_preview = txt[:24].rstrip("，,、；;：:_- ") + ("…" if len(txt) > 24 else "")
     await emit_step(
         deps,
         tool="save_memory",
-        summary=f"{step_prefix}「{saved['text'][:24]}」",
+        summary=f"{step_prefix}「{mem_preview}」",
         tool_call_id=tc_id,
     )
     fallback_suffix = ""

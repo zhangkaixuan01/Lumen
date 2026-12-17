@@ -1,4 +1,13 @@
-import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   Captions,
@@ -20,9 +29,128 @@ import {
 } from '@/api/timeline';
 import { Button, Chip, IconButton } from '@/components/ui';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import { activeCueAt, formatTimecode, normalizeSpecClient, validateSpecForRender } from './timelineMath';
+import {
+  activeCueAt,
+  clamp,
+  findClipIndexAt,
+  formatTimecode,
+  normalizeSpecClient,
+  validateSpecForRender,
+} from './timelineMath';
 import { useTimelineStudio } from './TimelineStudioContext';
-import type { TimelineSubtitlePreset } from './types';
+import {
+  TIMELINE_LIMITS,
+  type TimelineSubtitlePreset,
+  type TimelineVideoClip,
+} from './types';
+
+function computeVideoClipZoomMotionTransform(
+  clip: TimelineVideoClip | null | undefined,
+  progress: number,
+  localTime: number,
+): string {
+  if (!clip || clip.media_type === 'image') return 'none';
+  const baseScale = clamp(
+    typeof clip.scale === 'number' && Number.isFinite(clip.scale) ? clip.scale : 1,
+    TIMELINE_LIMITS.VIDEO_SCALE[0],
+    TIMELINE_LIMITS.VIDEO_SCALE[1],
+  );
+  const posX = clamp(
+    typeof clip.pos_x === 'number' && Number.isFinite(clip.pos_x) ? clip.pos_x : 0,
+    TIMELINE_LIMITS.VIDEO_POS_OFFSET[0],
+    TIMELINE_LIMITS.VIDEO_POS_OFFSET[1],
+  );
+  const posY = clamp(
+    typeof clip.pos_y === 'number' && Number.isFinite(clip.pos_y) ? clip.pos_y : 0,
+    TIMELINE_LIMITS.VIDEO_POS_OFFSET[0],
+    TIMELINE_LIMITS.VIDEO_POS_OFFSET[1],
+  );
+  const p = clamp(progress, 0, 1);
+  const motion = clip.motion ?? 'none';
+
+  let mScale = 1;
+  let mDx = 0;
+  let mDy = 0;
+  let mRot = 0;
+  switch (motion) {
+    case 'ken_burns_in':
+      mScale = 1 + 0.12 * p;
+      break;
+    case 'ken_burns_out':
+      mScale = 1.12 - 0.12 * p;
+      break;
+    case 'pan_left':
+      mScale = 1.12;
+      mDx = -5.35 + 10.7 * p;
+      break;
+    case 'pan_right':
+      mScale = 1.12;
+      mDx = 5.35 - 10.7 * p;
+      break;
+    case 'shake':
+      mScale = 1.05;
+      mDx = Math.sin(localTime * 19.3) * 0.9 + Math.cos(localTime * 11.7) * 0.5;
+      mDy = Math.cos(localTime * 16.1) * 0.7 + Math.sin(localTime * 9.3) * 0.4;
+      mRot = Math.sin(localTime * 13.7) * 0.45;
+      break;
+    case 'none':
+    default:
+      break;
+  }
+
+  const totalScale = baseScale * mScale;
+  const frameTxPct = totalScale > 1.001 ? -posX * ((totalScale - 1) / 2) * 100 : 0;
+  const frameTyPct = totalScale > 1.001 ? -posY * ((totalScale - 1) / 2) * 100 : 0;
+  const totalTx = frameTxPct + mDx;
+  const totalTy = frameTyPct + mDy;
+
+  if (
+    totalScale <= 1.001 &&
+    Math.abs(totalTx) < 0.01 &&
+    Math.abs(totalTy) < 0.01 &&
+    Math.abs(mRot) < 0.01
+  ) {
+    return 'none';
+  }
+  const rotSuffix = Math.abs(mRot) >= 0.01 ? ` rotate(${mRot.toFixed(3)}deg)` : '';
+  return `translate(${totalTx.toFixed(3)}%, ${totalTy.toFixed(3)}%) scale(${totalScale.toFixed(4)})${rotSuffix}`;
+}
+
+const HIGHLIGHT_TOKEN_RE = /\*\*([^*\r\n]{1,200}?)\*\*/g;
+
+function renderSubtitleWithHighlights(
+  rawText: string,
+  preset: TimelineSubtitlePreset,
+): ReactNode {
+  if (!rawText || !rawText.includes('**')) return rawText;
+  const highlightColor = preset === 'bold_short' ? '#FFFFFF' : '#FFE14D';
+  const parts: ReactNode[] = [];
+  HIGHLIGHT_TOKEN_RE.lastIndex = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = HIGHLIGHT_TOKEN_RE.exec(rawText)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(rawText.slice(lastIndex, match.index));
+    }
+    parts.push(
+      <span
+        key={`hl_${keyIdx++}`}
+        style={{ color: highlightColor, fontWeight: 800 }}
+      >
+        {match[1]}
+      </span>,
+    );
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (parts.length === 0) return rawText;
+  if (lastIndex < rawText.length) {
+    parts.push(rawText.slice(lastIndex));
+  }
+  return parts;
+}
 
 function parseRatio(raw: string): number {
   const m = raw.match(/^(\d+(?:\.\d+)?)\s*[:/x]\s*(\d+(?:\.\d+)?)$/);
@@ -112,6 +240,8 @@ export function PreviewStage({
   const { spec, layout } = state;
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const videoAWrapRef = useRef<HTMLDivElement | null>(null);
+  const videoBWrapRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const [showSubs, setShowSubs] = useState(true);
   const [cueText, setCueText] = useState('');
@@ -147,14 +277,77 @@ export function PreviewStage({
     return () => ro.disconnect();
   }, [ratio]);
 
-  // Timecode + subtitle overlay driven by the playback clock (no React re-render per frame)
+  // Timecode + subtitle overlay + video zoom/motion preview driven by the playback clock (0 extra React renders/frame)
   const cues = spec.subtitle?.cues;
   const cuesRef = useRef(cues);
   cuesRef.current = cues;
+  const liveSpecRef = useRef(spec);
+  liveSpecRef.current = spec;
+  const liveLayoutRef = useRef(layout);
+  liveLayoutRef.current = layout;
+
+  const syncVideoZoomTransforms = useCallback(
+    (t: number) => {
+      const curSpec = liveSpecRef.current;
+      const curLayout = liveLayoutRef.current;
+      const pairs: [HTMLVideoElement | null, HTMLDivElement | null][] = [
+        [videoARef.current, videoAWrapRef.current],
+        [videoBRef.current, videoBWrapRef.current],
+      ];
+      if (curLayout.clips.length === 0 || curSpec.video_clips.length === 0) {
+        for (const [, wrap] of pairs) {
+          if (wrap) wrap.style.transform = 'none';
+        }
+        return;
+      }
+
+      const tt = Math.min(t, Math.max(0, curLayout.total_duration_sec - 0.001));
+      const ownerIdx = findClipIndexAt(curLayout, tt);
+      if (ownerIdx < 0) return;
+      const ownerClip = curSpec.video_clips[ownerIdx];
+      const ownerLay = curLayout.clips[ownerIdx];
+      const outIdx =
+        ownerIdx > 0 && tt < curLayout.clips[ownerIdx - 1].end_sec ? ownerIdx - 1 : -1;
+      const outClip = outIdx >= 0 ? curSpec.video_clips[outIdx] : null;
+      const outLay = outIdx >= 0 ? curLayout.clips[outIdx] : null;
+
+      for (const [el, wrap] of pairs) {
+        if (!el || !wrap) continue;
+        wrap.style.zIndex = el.style.zIndex || '1';
+        const visible = el.style.opacity !== '0';
+        // Avoid double-scaling if upstream playback engine already placed scale() on <video>
+        if (!visible || el.style.transform.includes('scale(')) {
+          wrap.style.transform = 'none';
+          continue;
+        }
+        const isOwnerEl = el.style.zIndex === '2' || !outClip || !outLay;
+        const targetClip = isOwnerEl ? ownerClip : outClip;
+        const targetLay = isOwnerEl ? ownerLay : outLay;
+        if (!targetClip || !targetLay || targetClip.media_type === 'image') {
+          wrap.style.transform = 'none';
+          continue;
+        }
+        const localTime = Math.max(0, tt - targetLay.start_sec);
+        const progress = clamp(
+          localTime / Math.max(0.001, targetLay.effective_duration_sec),
+          0,
+          1,
+        );
+        wrap.style.transform = computeVideoClipZoomMotionTransform(
+          targetClip,
+          progress,
+          localTime,
+        );
+      }
+    },
+    [videoARef, videoBRef],
+  );
+
   useEffect(() => {
     let lastText = '';
     return playback.subscribe((t) => {
       if (timecodeRef.current) timecodeRef.current.textContent = formatTimecode(t);
+      syncVideoZoomTransforms(t);
       const cue = cuesRef.current ? activeCueAt(cuesRef.current, t) : null;
       const text = cue?.text ?? '';
       if (text !== lastText) {
@@ -162,12 +355,32 @@ export function PreviewStage({
         setCueText(text);
       }
     });
-  }, [playback]);
-  // Re-evaluate cue when cues change while paused
+  }, [playback, syncVideoZoomTransforms]);
+
+  // Re-evaluate cue & video zoom transform when spec/layout/cues change while paused
   useEffect(() => {
-    const cue = cues ? activeCueAt(cues, playback.getTime()) : null;
+    const t = playback.getTime();
+    const cue = cues ? activeCueAt(cues, t) : null;
     setCueText(cue?.text ?? '');
-  }, [cues, playback]);
+    const raf = window.requestAnimationFrame(() => {
+      syncVideoZoomTransforms(playback.getTime());
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [cues, spec, layout, playback, syncVideoZoomTransforms]);
+
+  // Re-run zoom/motion wrapper transform whenever videoA/videoB inline style swaps (including async seek swaps while paused)
+  useEffect(() => {
+    if (typeof MutationObserver === 'undefined') return;
+    const vidA = videoARef.current;
+    const vidB = videoBRef.current;
+    if (!vidA && !vidB) return;
+    const observer = new MutationObserver(() => {
+      syncVideoZoomTransforms(playback.getTime());
+    });
+    if (vidA) observer.observe(vidA, { attributes: true, attributeFilter: ['style'] });
+    if (vidB) observer.observe(vidB, { attributes: true, attributeFilter: ['style'] });
+    return () => observer.disconnect();
+  }, [videoARef, videoBRef, playback, syncVideoZoomTransforms]);
 
   // 2.5s polling fallback while proxyJobId is non-terminal
   useEffect(() => {
@@ -298,20 +511,30 @@ export function PreviewStage({
           onClick={() => !proxyUrl && playback.toggle()}
           className="relative overflow-hidden rounded-[10px] border border-line bg-black [color-scheme:dark] cursor-pointer"
         >
-          <video
-            ref={videoARef}
-            playsInline
-            preload="auto"
-            muted
-            className="absolute inset-0 h-full w-full object-contain will-change-[opacity,transform]"
-          />
-          <video
-            ref={videoBRef}
-            playsInline
-            preload="auto"
-            muted
-            className="absolute inset-0 h-full w-full object-contain will-change-[opacity,transform]"
-          />
+          <div
+            ref={videoAWrapRef}
+            className="pointer-events-none absolute inset-0 origin-center will-change-transform"
+          >
+            <video
+              ref={videoARef}
+              playsInline
+              preload="auto"
+              muted
+              className="absolute inset-0 h-full w-full object-contain will-change-[opacity,transform]"
+            />
+          </div>
+          <div
+            ref={videoBWrapRef}
+            className="pointer-events-none absolute inset-0 origin-center will-change-transform"
+          >
+            <video
+              ref={videoBRef}
+              playsInline
+              preload="auto"
+              muted
+              className="absolute inset-0 h-full w-full object-contain will-change-[opacity,transform]"
+            />
+          </div>
           <img
             ref={imageARef}
             alt=""
@@ -343,7 +566,7 @@ export function PreviewStage({
                 style={presetTextStyle(preset, stageSize.h)}
                 className="max-w-full text-center leading-snug whitespace-pre-wrap"
               >
-                {cueText}
+                {renderSubtitleWithHighlights(cueText, preset)}
               </div>
             </div>
           )}

@@ -246,6 +246,12 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         for sid in list(s.get("selected_node_ids") or []):
             if sid:
                 extra_node_ids.add(str(sid))
+        raw_steer_fids = s.get("focused_node_ids")
+        if isinstance(raw_steer_fids, (list, tuple)):
+            for fid in list(raw_steer_fids)[:24]:
+                fid_s = (fid if isinstance(fid, str) else str(fid or "")).strip()[:64]
+                if fid_s:
+                    extra_node_ids.add(fid_s)
         for a in list(s.get("attachments") or []):
             if isinstance(a, dict) and a.get("node_id"):
                 extra_node_ids.add(str(a["node_id"]))
@@ -357,11 +363,13 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                     referenced_node_ids.add(cand_nid)
 
         sel_labels: list[str] = []
+        s_nids: set[str] = set()
         selected_changed = False
         for raw_sid in list(s.get("selected_node_ids") or []):
             sid_s = str(raw_sid or "").strip()
             if not sid_s:
                 continue
+            s_nids.add(sid_s)
             referenced_node_ids.add(sid_s)
             if sid_s not in deps.selected_node_ids:
                 deps.selected_node_ids.append(sid_s)
@@ -369,6 +377,42 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             al = deps.aliases.alias_of(sid_s)
             t_name = deps.aliases.id_to_title.get(sid_s, "")
             sel_labels.append(f"{al}「{t_name}」" if t_name else al)
+
+        foc_labels: list[str] = []
+        if "focused_node_ids" in s and isinstance(s.get("focused_node_ids"), (list, tuple)):
+            valid_fids: list[str] = []
+            seen_fids: set[str] = set()
+            for raw_fid in s.get("focused_node_ids") or []:
+                fid_s = (
+                    raw_fid if isinstance(raw_fid, str) else str(raw_fid or "")
+                ).strip()[:64]
+                if not fid_s:
+                    continue
+                resolved_fid = (
+                    fid_s
+                    if fid_s in deps.aliases.id_to_alias
+                    else (deps.aliases.resolve(fid_s) or "")
+                )
+                if (
+                    not resolved_fid
+                    or resolved_fid not in deps.aliases.id_to_alias
+                    or resolved_fid in seen_fids
+                ):
+                    continue
+                seen_fids.add(resolved_fid)
+                valid_fids.append(resolved_fid)
+                if len(valid_fids) >= 24:
+                    break
+            if hasattr(deps, "focused_node_ids"):
+                deps.focused_node_ids = list(valid_fids)
+            excl_sel_ids = s_nids | set(deps.selected_node_ids)
+            for resolved_fid in valid_fids:
+                al = deps.aliases.id_to_alias[resolved_fid]
+                if resolved_fid in excl_sel_ids or al in excl_sel_ids:
+                    continue
+                referenced_node_ids.add(resolved_fid)
+                t_name = deps.aliases.id_to_title.get(resolved_fid, "")
+                foc_labels.append(f"{al}「{t_name}」" if t_name else al)
 
         att_labels: list[str] = []
         for a in list(s.get("attachments") or [])[:6]:
@@ -501,6 +545,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             seg_bits.append(txt)
         if sel_labels:
             seg_bits.append("新选中节点: " + "、".join(sel_labels))
+        if foc_labels:
+            seg_bits.append("当前画布检视焦点（仅指代词参考）: " + "、".join(foc_labels))
         if att_labels:
             seg_bits.append("附带文件: " + "；".join(att_labels))
         if seg_bits:

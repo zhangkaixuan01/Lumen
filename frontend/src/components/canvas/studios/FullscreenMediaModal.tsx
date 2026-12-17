@@ -1,4 +1,11 @@
-import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react';
+import {
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
@@ -26,6 +33,8 @@ import {
   Scissors,
   Sparkles,
   Sun,
+  Volume2,
+  VolumeX,
   Wand2,
   X,
 } from 'lucide-react';
@@ -43,15 +52,106 @@ import {
 } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { downloadMediaFile } from '@/api/library';
-import { executeNodeDirect, triggerReceptionRun } from '@/lib/api';
+import {
+  createCanvasEdgeApi,
+  executeNodeDirect,
+  triggerReceptionRun,
+  uploadAssetFile,
+} from '@/lib/api';
+import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
+import { captureVideoFrameToFile } from '@/lib/mediaTools';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import {
+  enqueueNodeMutation,
+  flushPendingNodeMutations,
+  runWithoutTemporalHistory,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, NodeVersionItem } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_VERSIONS: NodeVersionItem[] = [];
+const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+type VideoPlaybackRate = (typeof VIDEO_PLAYBACK_RATES)[number];
+
+function formatTransportMmSs(rawSec: number): string {
+  const safe = Number.isFinite(rawSec) && rawSec > 0 ? Math.floor(rawSec) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function connectDerivedProvenanceEdge(sourceNodeId: string, targetNodeId: string): void {
+  const { activeCanvasId, canEditActiveCanvas } = useCanvasStore.getState();
+  if (!canEditActiveCanvas || !sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) {
+    return;
+  }
+  const edgeId = `edg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const createdAtIso = new Date().toISOString();
+  useCanvasStore.setState((s) => {
+    if (s.edges.some((e) => e.source === sourceNodeId && e.target === targetNodeId)) {
+      return s;
+    }
+    return {
+      edges: [
+        ...s.edges,
+        {
+          id: edgeId,
+          type: 'scissorEdge',
+          source: sourceNodeId,
+          target: targetNodeId,
+          animated: false,
+          data: { relation: 'derived', created_at: createdAtIso },
+        },
+      ],
+    };
+  });
+  if (activeCanvasId) {
+    const originCanvasId = activeCanvasId;
+    void enqueueNodeMutation(
+      targetNodeId,
+      async () => {
+        await flushPendingNodeMutations([sourceNodeId]);
+        const createdEdge = await createCanvasEdgeApi(originCanvasId, {
+          id: edgeId,
+          source_node_id: sourceNodeId,
+          target_node_id: targetNodeId,
+          source_handle: null,
+          target_handle: null,
+          edge_meta: { relation: 'derived' },
+        });
+        if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
+          if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          runWithoutTemporalHistory(() => {
+            useCanvasStore.setState((s) => {
+              if (s.activeCanvasId !== originCanvasId) return s;
+              return {
+                edges: s.edges.map((e) =>
+                  e.id === edgeId
+                    ? {
+                        ...e,
+                        id: createdEdge.id || edgeId,
+                        data: {
+                          ...(e.data ?? {}),
+                          ...(createdEdge.created_at
+                            ? { created_at: createdEdge.created_at }
+                            : {}),
+                        },
+                      }
+                    : e,
+                ),
+              };
+            });
+          });
+        }
+      },
+      { canvasId: originCanvasId },
+    );
+  }
+}
 
 type ImageCompareViewMode = 'slider' | 'side_by_side';
 type LoupeViewMode = 'single' | 'slider' | 'side_by_side';
@@ -84,15 +184,20 @@ export function FullscreenMediaModal() {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (fullscreenNodeId ? s.nodes : EMPTY_NODES));
+  const addNode = useCanvasStore((s) => s.addNode);
   const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
 
+  const loupeRootRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const sliderBoxRef = useRef<HTMLDivElement | null>(null);
   const leftVideoRef = useRef<HTMLVideoElement | null>(null);
   const rightVideoRef = useRef<HTMLVideoElement | null>(null);
+  const comparingPrevRef = useRef(false);
+  const pendingSeekRestoreRef = useRef<{ time: number; resumePlay: boolean } | null>(null);
 
   const [editMode, setEditMode] = useState(false);
   const [comparingPrev, setComparingPrev] = useState(false);
@@ -100,6 +205,15 @@ export function FullscreenMediaModal() {
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  // Persistent Custom Video Transport Bar state
+  const [vidPlaying, setVidPlaying] = useState(false);
+  const [vidCurrentTime, setVidCurrentTime] = useState(0);
+  const [vidDuration, setVidDuration] = useState(0);
+  const [vidMuted, setVidMuted] = useState(false);
+  const [vidVolume, setVidVolume] = useState(1);
+  const [vidRate, setVidRate] = useState<VideoPlaybackRate>(1);
+  const [capturingFrame, setCapturingFrame] = useState(false);
 
   // Multi-version Compare Mode state
   const [compareOpen, setCompareOpen] = useState(false);
@@ -120,12 +234,16 @@ export function FullscreenMediaModal() {
   const node: LumenMediaNode | null =
     rawTargetNode && rawTargetNode.type === 'mediaNode' ? rawTargetNode : null;
 
-  const loupeMediaNodes = nodes.filter(
-    (n): n is LumenMediaNode =>
-      n.type === 'mediaNode' &&
-      !n.hidden &&
-      n.data.modality !== 'text' &&
-      Boolean(n.data.output?.url || n.data.output?.thumbnail_url),
+  const loupeMediaNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n): n is LumenMediaNode =>
+          n.type === 'mediaNode' &&
+          !n.hidden &&
+          n.data.modality !== 'text' &&
+          Boolean(n.data.output?.url || n.data.output?.thumbnail_url),
+      ),
+    [nodes],
   );
 
   const currentIdx = node ? loupeMediaNodes.findIndex((n) => n.id === node.id) : -1;
@@ -155,15 +273,26 @@ export function FullscreenMediaModal() {
     setEditMode(canEditActiveCanvas && fullscreenStartEdit);
   }, [fullscreenNodeId, fullscreenStartEdit, node?.id, canEditActiveCanvas]);
 
+  comparingPrevRef.current = comparingPrev;
+
   // Reset compare mode & follow-up state whenever closing or switching target node
   useEffect(() => {
+    comparingPrevRef.current = false;
+    pendingSeekRestoreRef.current = null;
     setComparingPrev(false);
     setFollowUpText('');
+    setVidPlaying(false);
+    setVidCurrentTime(0);
+    setVidRate(1);
+    setCapturingFrame(false);
     if (!node) {
+      setVidDuration(0);
       setCompareOpen(false);
       setSyncVideoPlaying(false);
       return;
     }
+    const fallbackDur = Number(node.data.output?.duration ?? node.data.params?.duration ?? 0);
+    setVidDuration(Number.isFinite(fallbackDur) && fallbackDur > 0 ? fallbackDur : 0);
     const vers = node.data.output?.versions ?? [];
     const curAct = node.data.output?.active_version ?? vers.length;
     const prevCandidate =
@@ -189,6 +318,17 @@ export function FullscreenMediaModal() {
 
   const previewMediaUrl = node
     ? node.data.output?.url || node.data.output?.thumbnail_url || ''
+    : '';
+  const prevVer =
+    nodeVersions.length > 1
+      ? nodeVersions.find((v) => v.version === nodeActiveVer - 1) ??
+        nodeVersions.find((v) => v.version !== nodeActiveVer) ??
+        nodeVersions[0]
+      : null;
+  const displayUrl = node
+    ? (comparingPrev && prevVer
+        ? prevVer.url || prevVer.thumbnail_url
+        : node.data.output?.url || node.data.output?.thumbnail_url) || ''
     : '';
   const previewActiveVerObj =
     nodeVersions.find((v) => v.version === nodeActiveVer) ??
@@ -242,6 +382,45 @@ export function FullscreenMediaModal() {
     };
   }, [node, canEditActiveCanvas, nodeLockedByAgent]);
 
+  const applyComparingPrev = useCallback(
+    (next: boolean) => {
+      if (comparingPrevRef.current === next) return;
+      if (next && (!prevVer || compareOpen)) return;
+      if (node && node.data.modality === 'video' && !compareOpen && mainVideoRef.current) {
+        const curUrl =
+          (comparingPrevRef.current && prevVer
+            ? prevVer.url || prevVer.thumbnail_url
+            : node.data.output?.url || node.data.output?.thumbnail_url) || '';
+        const nextUrl =
+          (next && prevVer
+            ? prevVer.url || prevVer.thumbnail_url
+            : node.data.output?.url || node.data.output?.thumbnail_url) || '';
+        if (curUrl && nextUrl && curUrl !== nextUrl && pendingSeekRestoreRef.current === null) {
+          pendingSeekRestoreRef.current = {
+            time: mainVideoRef.current.currentTime || 0,
+            resumePlay: !mainVideoRef.current.paused,
+          };
+        }
+      }
+      comparingPrevRef.current = next;
+      setComparingPrev(next);
+    },
+    [node, prevVer, compareOpen],
+  );
+
+  // Keep mainVideoRef audio & playbackRate synced across version toggles and controls
+  useEffect(() => {
+    const vid = mainVideoRef.current;
+    if (!vid) return;
+    vid.muted = vidMuted;
+    vid.volume = Math.max(0, Math.min(1, vidVolume));
+    try {
+      vid.playbackRate = vidRate;
+    } catch {
+      // ignore before metadata
+    }
+  }, [vidMuted, vidVolume, vidRate, displayUrl, previewMediaUrl, nodeId]);
+
   useEffect(() => {
     if (!node || node.data.modality === 'text') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -250,22 +429,79 @@ export function FullscreenMediaModal() {
         e.ctrlKey ||
         e.altKey ||
         e.defaultPrevented ||
-        useRuntimeStore.getState().settingsModalOpen
+        e.isComposing ||
+        useRuntimeStore.getState().settingsModalOpen ||
+        useRuntimeStore.getState().shortcutsModalOpen
       ) {
         return;
       }
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement ||
-        e.target instanceof HTMLMediaElement ||
-        (e.target instanceof HTMLElement && e.target.isContentEditable)
-      ) {
+      if (e.target instanceof HTMLElement) {
+        if (e.target.closest('[role="menu"], [role="listbox"]')) {
+          return;
+        }
+        const enclosingDialog = e.target.closest('[role="dialog"], [role="alertdialog"]');
+        if (enclosingDialog && loupeRootRef.current && enclosingDialog !== loupeRootRef.current) {
+          return;
+        }
+      }
+      const isEditableControl = (el: EventTarget | Element | null): boolean =>
+        (el instanceof HTMLInputElement &&
+          el.type !== 'range' &&
+          el.type !== 'button' &&
+          el.type !== 'checkbox' &&
+          el.type !== 'radio') ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement ||
+        (el instanceof HTMLElement && el.isContentEditable);
+      const isTextControl =
+        isEditableControl(e.target) ||
+        (typeof document !== 'undefined' && isEditableControl(document.activeElement));
+      if (isTextControl) {
+        return;
+      }
+      if ((e.key === ' ' || e.code === 'Space') && node.data.modality === 'video') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (compareOpen) {
+          const lv = leftVideoRef.current;
+          const rv = rightVideoRef.current;
+          if (lv || rv) {
+            const playing = Boolean((lv && !lv.paused) || (rv && !rv.paused));
+            if (playing) {
+              lv?.pause();
+              rv?.pause();
+              setSyncVideoPlaying(false);
+            } else {
+              useAudioPlaybackStore.getState().stop();
+              void lv?.play().catch(() => {});
+              void rv?.play().catch(() => {});
+              setSyncVideoPlaying(true);
+            }
+          }
+        } else {
+          const vid = mainVideoRef.current;
+          if (vid) {
+            if (vid.paused) {
+              useAudioPlaybackStore.getState().stop();
+              void vid.play().catch(() => {});
+            } else {
+              vid.pause();
+            }
+          }
+        }
         return;
       }
       if (e.key === '\\') {
-        setComparingPrev(true);
-      } else if (
+        if (!e.repeat) {
+          applyComparingPrev(true);
+        }
+        return;
+      }
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLMediaElement) {
+        return;
+      }
+      if (
         e.key === 'ArrowLeft' &&
         currentIdx >= 0 &&
         loupeMediaNodes.length > 1 &&
@@ -287,21 +523,28 @@ export function FullscreenMediaModal() {
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === '\\') setComparingPrev(false);
+      if (e.key === '\\') applyComparingPrev(false);
     };
     const onWindowBlur = () => {
-      setComparingPrev(false);
+      applyComparingPrev(false);
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
-      setComparingPrev(false);
     };
-  }, [node, loupeMediaNodes, currentIdx, openFullscreenNode, canEditActiveCanvas, compareOpen]);
+  }, [
+    node,
+    loupeMediaNodes,
+    currentIdx,
+    openFullscreenNode,
+    canEditActiveCanvas,
+    compareOpen,
+    applyComparingPrev,
+  ]);
 
   if (!node) return null;
 
@@ -348,12 +591,6 @@ export function FullscreenMediaModal() {
   const activeVerNum = node.data.output?.active_version ?? versions.length;
   const activeVerObj =
     versions.find((v) => v.version === activeVerNum) ?? versions[versions.length - 1];
-  const prevVer =
-    versions.length > 1
-      ? versions.find((v) => v.version === activeVerNum - 1) ??
-        versions.find((v) => v.version !== activeVerNum) ??
-        versions[0]
-      : null;
 
   const canCompareVersions =
     versions.length >= 2 && (node.data.modality === 'image' || node.data.modality === 'video');
@@ -381,11 +618,6 @@ export function FullscreenMediaModal() {
             mime_type: activeVerObj.mime_type ?? node.data.output?.mime_type,
           }
         : node.data.output;
-
-  const displayUrl =
-    (comparingPrev && prevVer
-      ? prevVer.url || prevVer.thumbnail_url
-      : node.data.output?.url || node.data.output?.thumbnail_url) || '';
 
   const isRealVideo =
     node.data.modality === 'video' && isVideoResource(displayUrl, activeMeta?.mime_type);
@@ -467,6 +699,9 @@ export function FullscreenMediaModal() {
 
   const handleSelectViewMode = (mode: LoupeViewMode) => {
     if (mode === 'single') {
+      leftVideoRef.current?.pause();
+      rightVideoRef.current?.pause();
+      pendingSeekRestoreRef.current = null;
       setCompareOpen(false);
       setSyncVideoPlaying(false);
       return;
@@ -476,6 +711,13 @@ export function FullscreenMediaModal() {
       return;
     }
     if (!compareOpen) {
+      if (mode === 'side_by_side' || node.data.modality === 'video') {
+        mainVideoRef.current?.pause();
+        setVidPlaying(false);
+      }
+      comparingPrevRef.current = false;
+      pendingSeekRestoreRef.current = null;
+      setComparingPrev(false);
       const defaultLeft =
         prevVer?.version ??
         versions.find((v) => v.version !== activeVerNum)?.version ??
@@ -573,8 +815,103 @@ export function FullscreenMediaModal() {
     setSyncVideoPlaying(true);
   };
 
+  const handleToggleMainVideoPlay = () => {
+    const vid = mainVideoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      useAudioPlaybackStore.getState().stop();
+      void vid.play().catch(() => {});
+    } else {
+      vid.pause();
+    }
+  };
+
+  const handleCycleVideoRate = () => {
+    const curIdx = VIDEO_PLAYBACK_RATES.indexOf(vidRate);
+    const nextRate = VIDEO_PLAYBACK_RATES[(curIdx + 1) % VIDEO_PLAYBACK_RATES.length];
+    setVidRate(nextRate);
+    if (mainVideoRef.current) {
+      try {
+        mainVideoRef.current.playbackRate = nextRate;
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleCaptureCurrentFrameToCanvas = async () => {
+    if (!canEditActiveCanvas || !isRealVideo || !displayUrl || capturingFrame) return;
+    const originCanvasId = activeCanvasId;
+    const timeLabel = formatTransportMmSs(vidCurrentTime);
+    setCapturingFrame(true);
+    try {
+      const file = await captureVideoFrameToFile(
+        displayUrl,
+        'current',
+        `${node.id}_frame_${Math.round(vidCurrentTime * 100)}.png`,
+        mainVideoRef.current,
+        { canvasId: originCanvasId, nodeId: node.id },
+      );
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+
+      const curNodes = useCanvasStore.getState().nodes;
+      const latestSrc = curNodes.find((n) => n.id === node.id) ?? node;
+      const srcW =
+        latestSrc.measured?.width ??
+        (latestSrc.type === 'mediaNode' ? (latestSrc.data.cardWidth ?? 336) : 336);
+      const pos = findNonOverlappingPosition(
+        { x: latestSrc.position.x + srcW + 64, y: latestSrc.position.y },
+        curNodes,
+      );
+      const frameTitle = `${node.data.title || '视频'} · 抓拍帧 (${timeLabel})`;
+      const framePrompt = `来自视频「${node.data.title || '视频'}」(${timeLabel}) 的当前帧抓拍`;
+      const newId = addNode('image', pos, {
+        title: frameTitle,
+        executionMode: 'manual',
+        prompt: framePrompt,
+        output: {
+          asset_id: uploaded.id,
+          url: uploaded.url,
+          thumbnail_url: uploaded.thumbnail_url,
+          mime_type: file.type || 'image/png',
+          active_version: 1,
+          versions: [
+            {
+              version: 1,
+              prompt: framePrompt,
+              created_at: new Date().toISOString(),
+              url: uploaded.url,
+              thumbnail_url: uploaded.thumbnail_url,
+              mime_type: file.type || 'image/png',
+            },
+          ],
+        },
+      });
+      if (newId) {
+        setNodeRuntime(newId, { status: 'done', progress: 100 });
+        connectDerivedProvenanceEdge(node.id, newId);
+        useRuntimeStore.getState().pulseFlashingNodes([newId]);
+        useRuntimeStore.getState().pulseHighlightNode(newId);
+      }
+      showToast('已抓拍当前帧到画布', 'success');
+      setComposerBanner({
+        kind: 'delivered',
+        agentText: `已将 ${timeLabel} 处高清帧抓拍到画布右侧并建立衍生连线`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '抓拍当前帧失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      setCapturingFrame(false);
+    }
+  };
+
   const handleSetMainVersion = (verNum: number) => {
     if (!canEditActiveCanvas) return;
+    pendingSeekRestoreRef.current = null;
     switchNodeActiveVersion(node.id, verNum);
     showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
   };
@@ -664,6 +1001,7 @@ export function FullscreenMediaModal() {
 
   return createPortal(
     <div
+      ref={loupeRootRef}
       role="dialog"
       aria-modal="true"
       aria-label={`${node.data.title || '媒体节点'} 全屏审片视图`}
@@ -720,9 +1058,9 @@ export function FullscreenMediaModal() {
           {prevVer && !isComparing && (
             <button
               type="button"
-              onMouseDown={() => setComparingPrev(true)}
-              onMouseUp={() => setComparingPrev(false)}
-              onMouseLeave={() => setComparingPrev(false)}
+              onMouseDown={() => applyComparingPrev(true)}
+              onMouseUp={() => applyComparingPrev(false)}
+              onMouseLeave={() => applyComparingPrev(false)}
               className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
                 comparingPrev
                   ? 'border-accent/40 bg-accent-soft text-accent'
@@ -1134,16 +1472,186 @@ export function FullscreenMediaModal() {
             {(node.data.modality === 'image' || node.data.modality === 'video') &&
               displayUrl &&
               (isRealVideo ? (
-                <div className="overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] shadow-lm-lg [color-scheme:dark]">
-                  <video
-                    src={displayUrl}
-                    controls
-                    autoPlay
-                    loop
-                    playsInline
-                    onPlay={() => useAudioPlaybackStore.getState().stop()}
-                    className="block max-h-[62vh] max-w-full object-contain"
-                  />
+                <div className="flex max-h-full w-full flex-col items-center gap-2.5">
+                  <div
+                    onClick={handleToggleMainVideoPlay}
+                    title={vidPlaying ? '点击暂停 (Space)' : '点击播放 (Space)'}
+                    className="relative overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] shadow-lm-lg [color-scheme:dark] cursor-pointer"
+                  >
+                    <video
+                      ref={mainVideoRef}
+                      src={displayUrl}
+                      autoPlay
+                      loop
+                      playsInline
+                      onPlay={() => {
+                        useAudioPlaybackStore.getState().stop();
+                        setVidPlaying(true);
+                      }}
+                      onPause={() => setVidPlaying(false)}
+                      onEnded={() => setVidPlaying(false)}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        v.muted = vidMuted;
+                        v.volume = Math.max(0, Math.min(1, vidVolume));
+                        try {
+                          v.playbackRate = vidRate;
+                        } catch {
+                          // ignore
+                        }
+                        if (Number.isFinite(v.duration) && v.duration > 0) {
+                          setVidDuration(v.duration);
+                        }
+                        const snap = pendingSeekRestoreRef.current;
+                        if (snap) {
+                          pendingSeekRestoreRef.current = null;
+                          const maxSeek =
+                            Number.isFinite(v.duration) && v.duration > 0
+                              ? Math.max(0, v.duration - 0.02)
+                              : snap.time;
+                          const restoredTime = Math.min(Math.max(0, snap.time), maxSeek);
+                          try {
+                            v.currentTime = restoredTime;
+                          } catch {
+                            // ignore unbuffered seek
+                          }
+                          setVidCurrentTime(restoredTime);
+                          if (snap.resumePlay) {
+                            useAudioPlaybackStore.getState().stop();
+                            void v.play().catch(() => {});
+                          } else {
+                            v.pause();
+                            setVidPlaying(false);
+                          }
+                          return;
+                        }
+                        setVidCurrentTime(v.currentTime || 0);
+                      }}
+                      onDurationChange={(e) => {
+                        const d = e.currentTarget.duration;
+                        if (Number.isFinite(d) && d > 0) {
+                          setVidDuration(d);
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        setVidCurrentTime(e.currentTarget.currentTime || 0);
+                      }}
+                      className="block max-h-[55vh] max-w-full object-contain select-none"
+                    />
+                  </div>
+
+                  {/* Always-visible Persistent Custom Video Transport Bar (min(560px, 92vw) even for 9:16 portrait videos) */}
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex w-[min(560px,92vw)] flex-wrap items-center gap-2.5 rounded-[12px] border border-line-strong bg-elevated/95 px-3 py-2 text-[12px] text-fg shadow-lm-md backdrop-blur-md select-none"
+                  >
+                    <button
+                      type="button"
+                      onClick={handleToggleMainVideoPlay}
+                      title={vidPlaying ? '暂停 (Space)' : '播放 (Space)'}
+                      aria-label={vidPlaying ? '暂停' : '播放'}
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-accent text-accent-fg shadow-lm-sm transition-opacity hover:opacity-90 cursor-pointer"
+                    >
+                      {vidPlaying ? (
+                        <Pause className="h-3.5 w-3.5 fill-current" />
+                      ) : (
+                        <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+                      )}
+                    </button>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={vidDuration > 0 ? vidDuration : 1}
+                      step={0.01}
+                      value={vidDuration > 0 ? Math.min(vidCurrentTime, vidDuration) : 0}
+                      disabled={vidDuration <= 0}
+                      aria-label="视频播放进度"
+                      onChange={(e) => {
+                        const nextTime = Number(e.target.value);
+                        setVidCurrentTime(nextTime);
+                        if (mainVideoRef.current && Number.isFinite(nextTime)) {
+                          try {
+                            mainVideoRef.current.currentTime = nextTime;
+                          } catch {
+                            // ignore unbuffered seek
+                          }
+                        }
+                      }}
+                      className="h-1.5 min-w-[110px] flex-1 accent-[var(--lm-accent)] cursor-pointer disabled:opacity-45"
+                    />
+
+                    <span className="shrink-0 font-mono text-[11px] font-medium text-fg-muted tabular-nums">
+                      {formatTransportMmSs(vidCurrentTime)} /{' '}
+                      {formatTransportMmSs(
+                        vidDuration > 0
+                          ? vidDuration
+                          : Number(activeMeta?.duration ?? node.data.output?.duration ?? 0),
+                      )}
+                    </span>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setVidMuted((m) => !m)}
+                        title={vidMuted || vidVolume <= 0.001 ? '取消静音' : '静音'}
+                        aria-label={vidMuted || vidVolume <= 0.001 ? '取消静音' : '静音'}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                      >
+                        {vidMuted || vidVolume <= 0.001 ? (
+                          <VolumeX className="h-3.5 w-3.5" />
+                        ) : (
+                          <Volume2 className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={vidMuted ? 0 : vidVolume}
+                        aria-label="视频音量"
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setVidVolume(v);
+                          if (v > 0 && vidMuted) {
+                            setVidMuted(false);
+                          }
+                        }}
+                        className="hidden h-1 w-14 accent-[var(--lm-accent)] sm:block cursor-pointer"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCycleVideoRate}
+                      title="切换播放倍速 (0.75x / 1x / 1.25x / 1.5x / 2x)"
+                      className={`inline-flex h-7 min-w-[40px] shrink-0 items-center justify-center rounded-[7px] border px-2 text-[11px] font-semibold tabular-nums transition-colors cursor-pointer ${
+                        vidRate !== 1
+                          ? 'border-accent/40 bg-accent-soft text-accent'
+                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                      }`}
+                    >
+                      {vidRate}x
+                    </button>
+
+                    {canEditActiveCanvas && (
+                      <button
+                        type="button"
+                        disabled={capturingFrame}
+                        onClick={() => void handleCaptureCurrentFrameToCanvas()}
+                        title="截取当前画面帧并作为新图片节点添加到画布右侧"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border border-line bg-control px-2.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/45 hover:bg-accent-soft hover:text-accent disabled:opacity-50 cursor-pointer"
+                      >
+                        {capturingFrame ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Camera className="h-3.5 w-3.5" />
+                        )}
+                        <span>抓拍当前帧</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div
@@ -1242,7 +1750,10 @@ export function FullscreenMediaModal() {
                       <Chip
                         key={v.version}
                         active={v.version === activeVerNum}
-                        onClick={() => switchNodeActiveVersion(node.id, v.version)}
+                        onClick={() => {
+                          pendingSeekRestoreRef.current = null;
+                          switchNodeActiveVersion(node.id, v.version);
+                        }}
                         className="tabular-nums"
                       >
                         v{v.version}

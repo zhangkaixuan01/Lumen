@@ -194,6 +194,7 @@ _CLAUSE_MINOR_PUNCT = frozenset("，,、：:…—")
 _CJK_BREAK_AFTER = frozenset("的了着过吗呢吧啊呀哦啦嘛哇和与跟把被给让在从向到为")
 _CJK_BREAK_BEFORE = frozenset("但可而并却就才也都还再把被给让在从向到为和与跟")
 _LATIN_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_'-]")
+_ASS_HIGHLIGHT_RE = re.compile(r"\*\*([^\*\r\n]{1,200}?)\*\*")
 _IMAGE_OVERSAMPLE_MAX_DIM = 2560
 
 _MAX_XFADE_GROUP = 6
@@ -269,7 +270,8 @@ def _char_visual_width(ch: str) -> float:
 
 
 def _text_visual_width(s: str) -> float:
-    return sum(_char_visual_width(ch) for ch in s)
+    cleaned = _ASS_HIGHLIGHT_RE.sub(r"\1", s) if "**" in s else s
+    return sum(_char_visual_width(ch) for ch in cleaned)
 
 
 def _is_cjk_ideograph(ch: str) -> bool:
@@ -293,12 +295,22 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
 
     for _ in range(64):
         remaining = remaining.strip()
+        if "****" in remaining:
+            remaining = remaining.replace("****", "").strip()
         if not remaining:
             break
         n = len(remaining)
+        hi_delim_idxs: set[int] = set()
+        hi_spans: list[tuple[int, int]] = []
+        if "**" in remaining:
+            for hm in _ASS_HIGHLIGHT_RE.finditer(remaining):
+                ms, me = hm.start(), hm.end()
+                hi_delim_idxs.update((ms, ms + 1, me - 2, me - 1))
+                hi_spans.append((ms, me))
         pw: list[float] = [0.0] * (n + 1)
         for i, ch in enumerate(remaining):
-            pw[i + 1] = pw[i] + _char_visual_width(ch)
+            w_ch = 0.0 if i in hi_delim_idxs else _char_visual_width(ch)
+            pw[i + 1] = pw[i] + w_ch
         tot = pw[n]
         if tot <= max_w + 1e-6 or n <= 1:
             out_lines.append(remaining)
@@ -318,8 +330,28 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
                 break
 
         for k in range(1, max_fit_k + 1):
-            left_ch = remaining[k - 1]
-            right_ch = remaining[k]
+            # Never split inside a `**` delimiter token or right between `**` and its inner text
+            if hi_spans and any(
+                k in (ms + 1, ms + 2, me - 2, me - 1) for ms, me in hi_spans
+            ):
+                continue
+            if hi_spans and any(
+                ms + 2 < k < me - 2
+                and (not remaining[ms + 2 : k].strip() or not remaining[k : me - 2].strip())
+                for ms, me in hi_spans
+            ):
+                continue
+
+            li = k - 1
+            while li >= 0 and li in hi_delim_idxs:
+                li -= 1
+            ri = k
+            while ri < n and ri in hi_delim_idxs:
+                ri += 1
+            if li < 0 or ri >= n:
+                continue
+            left_ch = remaining[li]
+            right_ch = remaining[ri]
 
             # Never split inside an ASCII/Latin word when scoring normal breaks
             if _is_latin_word_char(left_ch) and _is_latin_word_char(right_ch):
@@ -333,6 +365,8 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
             left_w = pw[k]
             right_w = tot - left_w
             score = -abs(left_w - target_w) * 1.4
+            if any(ms + 2 < k < me - 2 for ms, me in hi_spans):
+                score -= 22.0
 
             # Strongly prefer keeping a 2-line sentence on 2 lines instead of spilling into 3
             if n_lines == 2 and right_w > max_w + 1e-6:
@@ -353,19 +387,19 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
             elif _is_cjk_ideograph(left_ch) != _is_cjk_ideograph(right_ch):
                 score += 4.5
             else:
-                if left_ch in _CJK_BREAK_AFTER and k <= n - 2:
+                if left_ch in _CJK_BREAK_AFTER and ri <= n - 2:
                     score += 3.5
-                if right_ch in _CJK_BREAK_BEFORE and k >= 2:
+                if right_ch in _CJK_BREAK_BEFORE and li >= 1:
                     score += 3.5
                 if _is_cjk_ideograph(left_ch) and _is_cjk_ideograph(right_ch):
                     # Respect 2-char Chinese word rhythm within contiguous CJK spans
                     run_left = 0
-                    j = k - 1
+                    j = li
                     while j >= 0 and _is_cjk_ideograph(remaining[j]):
                         run_left += 1
                         j -= 1
                     run_right = 0
-                    j = k
+                    j = ri
                     while j < n and _is_cjk_ideograph(remaining[j]):
                         run_right += 1
                         j += 1
@@ -382,11 +416,51 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
         if best_k is None or (pw[best_k] < max_w * 0.25 and max_fit_k > best_k and best_score < -8.0):
             best_k = max(1, max_fit_k)
 
-        left_part = remaining[:best_k].rstrip()
-        right_part = remaining[best_k:].lstrip()
+        # Ensure `best_k` (including from hard-break fallback) never lands inside `**` or on empty inner edge
+        for ms, me in hi_spans:
+            if best_k in (ms + 1, ms + 2):
+                if ms >= 1:
+                    best_k = ms
+                else:
+                    best_k = min(n - 1, ms + 3)
+            if best_k in (me - 2, me - 1):
+                if me < n and pw[me] <= max_w + 1e-6:
+                    best_k = me
+                elif me - 3 > ms + 2:
+                    best_k = me - 3
+                elif ms >= 1:
+                    best_k = ms
+
+        active_span = next(
+            ((ms, me) for ms, me in hi_spans if ms + 2 < best_k < me - 2),
+            None,
+        )
+        if active_span is not None:
+            ms, me = active_span
+            inner_left = remaining[ms + 2 : best_k].strip()
+            inner_right = remaining[best_k : me - 2].strip()
+            if inner_left and inner_right:
+                left_part = f"{remaining[:best_k].rstrip()}**"
+                right_part = f"**{remaining[best_k:].lstrip()}"
+            elif not inner_left and inner_right:
+                left_part = remaining[:ms].rstrip()
+                right_part = f"**{remaining[best_k:].lstrip()}"
+            elif inner_left and not inner_right:
+                left_part = f"{remaining[:best_k].rstrip()}**"
+                right_part = remaining[me:].lstrip()
+            else:
+                left_part = remaining[:ms].rstrip()
+                right_part = remaining[me:].lstrip()
+        else:
+            left_part = remaining[:best_k].rstrip()
+            right_part = remaining[best_k:].lstrip()
+
+        left_part = left_part.replace("****", "").strip()
+        right_part = right_part.replace("****", "").strip()
         if not left_part:
-            left_part = remaining[: max(1, max_fit_k)]
-            right_part = remaining[len(left_part) :].lstrip()
+            if right_part:
+                out_lines.append(right_part)
+            break
         out_lines.append(left_part)
         remaining = right_part
 
@@ -409,6 +483,39 @@ def _escape_ass_text(text: str) -> str:
     """Escape ASS override control characters (`\\`, `{`, `}`) and turn newlines into `\\N`."""
     escaped = text.replace("\\", "\\\u2060").replace("{", r"\{").replace("}", r"\}")
     return escaped.replace("\n", r"\N")
+
+
+def _format_ass_text_with_highlights(
+    raw_text: str,
+    style_preset: str = "cinema_clean",
+) -> str:
+    """Escape ASS text and convert inline `**重点词**` spans into primary-color ASS overrides."""
+    if not raw_text:
+        return ""
+    if "****" in raw_text:
+        raw_text = raw_text.replace("****", "")
+    preset_key = str(style_preset or "cinema_clean").strip().lower()
+    style = _ASS_PRESETS.get(preset_key, _ASS_PRESETS["cinema_clean"])  # type: ignore[arg-type]
+    base_primary = (
+        style.primary_colour
+        if style.primary_colour.endswith("&")
+        else f"{style.primary_colour}&"
+    )
+    hi_color = "&H00FFFFFF&" if preset_key == "bold_short" else "&H004DE1FF&"
+    parts: list[str] = []
+    last_idx = 0
+    for m in _ASS_HIGHLIGHT_RE.finditer(raw_text):
+        if m.start() > last_idx:
+            parts.append(_escape_ass_text(raw_text[last_idx : m.start()]))
+        inner_escaped = _escape_ass_text(m.group(1))
+        parts.append(f"{{\\1c{hi_color}}}{inner_escaped}{{\\1c{base_primary}}}")
+        last_idx = m.end()
+    if last_idx < len(raw_text):
+        parts.append(_escape_ass_text(raw_text[last_idx:]))
+    return "".join(parts)
+
+
+_escape_ass_text_with_highlights = _format_ass_text_with_highlights
 
 
 def _format_ass_ts(sec: float) -> str:
@@ -501,7 +608,7 @@ def _build_ass_subtitle_file(
 
         if not wrapped:
             continue
-        ass_txt = shrink_prefix + _escape_ass_text(wrapped)
+        ass_txt = shrink_prefix + _format_ass_text_with_highlights(wrapped, preset)
         event_lines.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{ass_txt}")
 
     return "\n".join([*header_lines, *event_lines]) + "\n"
@@ -657,38 +764,156 @@ def _build_image_zoompan_filter(
     target_w: int,
     target_h: int,
     fps: int,
+    scale: float = 1.0,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
 ) -> str:
     """Build smooth FFmpeg `zoompan` filter string for still-image Ken Burns / pan / shake motions."""
     denom = max(1, int(n_frames) - 1)
     m = str(motion or "ken_burns_in").strip().lower()
+    raw_scale = (
+        float(scale)
+        if (scale is not None and math.isfinite(float(scale)))
+        else 1.0
+    )
+    base_scale = max(1.0, min(2.5, float(raw_scale or 1.0)))
+    raw_px = (
+        float(pos_x)
+        if (pos_x is not None and math.isfinite(float(pos_x)))
+        else 0.0
+    )
+    raw_py = (
+        float(pos_y)
+        if (pos_y is not None and math.isfinite(float(pos_y)))
+        else 0.0
+    )
+    fx = max(0.0, min(1.0, 0.5 * (1.0 + max(-1.0, min(1.0, raw_px)))))
+    fy = max(0.0, min(1.0, 0.5 * (1.0 + max(-1.0, min(1.0, raw_py)))))
+
     if m == "none":
-        z_expr = "1"
-        x_expr = "0"
-        y_expr = "0"
+        if base_scale <= 1.001:
+            z_expr = "1"
+            x_expr = "0"
+            y_expr = "0"
+        else:
+            z_expr = f"{base_scale:.4f}"
+            x_expr = f"(iw-iw/zoom)*{fx:.4f}"
+            y_expr = f"(ih-ih/zoom)*{fy:.4f}"
     elif m == "ken_burns_out":
-        z_expr = f"1.12-0.12*on/{denom}"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
+        z_lo = base_scale
+        z_hi = min(2.6, max(z_lo + 0.08, round(base_scale * 1.12, 4)))
+        dz = round(z_hi - z_lo, 4)
+        z_expr = f"{z_hi:.4f}-{dz:.4f}*on/{denom}"
+        x_expr = f"(iw-iw/zoom)*{fx:.4f}"
+        y_expr = f"(ih-ih/zoom)*{fy:.4f}"
     elif m == "pan_left":
-        z_expr = "1.12"
+        eff_z = max(1.12, base_scale)
+        z_expr = f"{eff_z:.4f}"
         x_expr = f"(iw-iw/zoom)*(1-on/{denom})"
-        y_expr = "ih/2-(ih/zoom/2)"
+        y_expr = f"(ih-ih/zoom)*{fy:.4f}"
     elif m == "pan_right":
-        z_expr = "1.12"
+        eff_z = max(1.12, base_scale)
+        z_expr = f"{eff_z:.4f}"
         x_expr = f"(iw-iw/zoom)*(on/{denom})"
-        y_expr = "ih/2-(ih/zoom/2)"
+        y_expr = f"(ih-ih/zoom)*{fy:.4f}"
     elif m == "shake":
-        z_expr = "1.06"
-        x_expr = "iw/2-(iw/zoom/2)+sin(on*0.85)*iw*0.012"
-        y_expr = "ih/2-(ih/zoom/2)+cos(on*1.15)*ih*0.012"
+        eff_z = max(1.06, base_scale)
+        z_expr = f"{eff_z:.4f}"
+        x_expr = f"(iw-iw/zoom)*{fx:.4f}+sin(on*0.85)*iw*0.012"
+        y_expr = f"(ih-ih/zoom)*{fy:.4f}+cos(on*1.15)*ih*0.012"
     else:
         # Default: `ken_burns_in`
-        z_expr = f"1+0.12*on/{denom}"
-        x_expr = "iw/2-(iw/zoom/2)"
-        y_expr = "ih/2-(ih/zoom/2)"
+        z_lo = base_scale
+        z_hi = min(2.6, max(z_lo + 0.08, round(base_scale * 1.12, 4)))
+        dz = round(z_hi - z_lo, 4)
+        z_expr = f"{z_lo:.4f}+{dz:.4f}*on/{denom}"
+        x_expr = f"(iw-iw/zoom)*{fx:.4f}"
+        y_expr = f"(ih-ih/zoom)*{fy:.4f}"
     return (
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}'"
         f":d={max(1, int(n_frames))}:s={target_w}x{target_h}:fps={fps}"
+    )
+
+
+def _build_video_clip_visual_filter(
+    vclip: Any,
+    target_w: int,
+    target_h: int,
+    clip_dur: float,
+) -> str:
+    """Build native-FPS visual filter chain for `media_type == 'video'` (crop-zoom + camera motion)."""
+    base_geom = (
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    )
+    base_scale = max(1.0, min(2.5, float(getattr(vclip, "scale", 1.0) or 1.0)))
+    px = max(-1.0, min(1.0, float(getattr(vclip, "pos_x", 0.0) or 0.0)))
+    py = max(-1.0, min(1.0, float(getattr(vclip, "pos_y", 0.0) or 0.0)))
+    motion = str(getattr(vclip, "motion", "none") or "none").strip().lower()
+    if motion not in ("none", "ken_burns_in", "ken_burns_out", "pan_left", "pan_right", "shake"):
+        motion = "none"
+
+    # Case A: default unzoomed static framing (zero extra filter cost)
+    if motion == "none" and base_scale <= 1.001:
+        return base_geom
+
+    # Case B: static jump-cut punch-in / framing offset (integer scale + crop, zero expression escaping)
+    if motion == "none":
+        sw = max(target_w + 2, int(round(target_w * base_scale)) // 2 * 2)
+        sh = max(target_h + 2, int(round(target_h * base_scale)) // 2 * 2)
+        mx = sw - target_w
+        my = sh - target_h
+        cx = max(0, min(mx, int(round(mx * 0.5 * (1.0 + px)))))
+        cy = max(0, min(my, int(round(my * 0.5 * (1.0 + py)))))
+        return f"{base_geom},scale={sw}:{sh},crop={target_w}:{target_h}:{cx}:{cy}"
+
+    # Case C: smooth native-FPS video motion (ken_burns_in / ken_burns_out / pan_left / pan_right / shake)
+    dur = max(0.2, float(clip_dur))
+    fx = max(0.0, min(1.0, 0.5 * (1.0 + px)))
+    fy = max(0.0, min(1.0, 0.5 * (1.0 + py)))
+
+    if motion in ("ken_burns_in", "ken_burns_out"):
+        z_lo = base_scale
+        z_hi = min(2.6, max(z_lo + 0.12, round(base_scale * 1.16, 4)))
+        dz = z_hi - z_lo
+        if motion == "ken_burns_in":
+            z_expr = f"{z_lo:.4f}+{dz:.4f}*min(1,max(0,t/{dur:.4f}))"
+        else:
+            z_expr = f"{z_hi:.4f}-{dz:.4f}*min(1,max(0,t/{dur:.4f}))"
+        w_expr = f"max({target_w},trunc({target_w}*({z_expr})/2)*2)"
+        h_expr = f"max({target_h},trunc({target_h}*({z_expr})/2)*2)"
+        return (
+            f"{base_geom},"
+            f"scale=w='{w_expr}':h='{h_expr}':eval=frame,"
+            f"crop={target_w}:{target_h}:x='(({w_expr})-{target_w})*{fx:.4f}':y='(({h_expr})-{target_h})*{fy:.4f}'"
+        )
+
+    if motion in ("pan_left", "pan_right"):
+        eff_s = max(base_scale, 1.16)
+        sw = max(target_w + 4, int(round(target_w * eff_s)) // 2 * 2)
+        sh = max(target_h + 4, int(round(target_h * eff_s)) // 2 * 2)
+        cy_bias = max(0, min(sh - target_h, int(round((sh - target_h) * fy))))
+        if motion == "pan_left":
+            x_expr = f"(iw-ow)*(1-min(1,max(0,t/{dur:.4f})))"
+        else:
+            x_expr = f"(iw-ow)*min(1,max(0,t/{dur:.4f}))"
+        return f"{base_geom},scale={sw}:{sh},crop={target_w}:{target_h}:x='{x_expr}':y='{cy_bias}'"
+
+    # motion == "shake": gentle damped/clamped high-frequency camera shake
+    eff_s = max(base_scale, 1.08)
+    sw = max(target_w + 4, int(round(target_w * eff_s)) // 2 * 2)
+    sh = max(target_h + 4, int(round(target_h * eff_s)) // 2 * 2)
+    mx = sw - target_w
+    my = sh - target_h
+    cx_bias = max(0, min(mx, int(round(mx * fx))))
+    cy_bias = max(0, min(my, int(round(my * fy))))
+    amp_x = max(1.5, min(mx * 0.42, target_w * 0.012))
+    amp_y = max(1.5, min(my * 0.42, target_h * 0.012))
+    return (
+        f"{base_geom},scale={sw}:{sh},"
+        f"crop={target_w}:{target_h}"
+        f":x='min(iw-ow,max(0,{cx_bias}+{amp_x:.2f}*sin(t*22)))'"
+        f":y='min(ih-oh,max(0,{cy_bias}+{amp_y:.2f}*cos(t*17)))'"
     )
 
 
@@ -731,6 +956,9 @@ def _build_stage1_normalize_cmd(
                 target_w=target_w,
                 target_h=target_h,
                 fps=fps,
+                scale=getattr(vclip, "scale", 1.0),
+                pos_x=getattr(vclip, "pos_x", 0.0),
+                pos_y=getattr(vclip, "pos_y", 0.0),
             ),
             "setsar=1",
             "format=yuv420p",
@@ -781,17 +1009,24 @@ def _build_stage1_normalize_cmd(
 
     play_dur = max(0.0, out_s - in_s) / speed
     pad_hold = max(float(vclip.hold_sec), max(0.0, target_d - play_dur))
+    clip_motion = str(getattr(vclip, "motion", "none") or "none").strip().lower()
+    has_video_motion = clip_motion not in ("", "none")
     vf_chain: list[str] = [
         f"trim=start={in_s:.4f}:end={out_s:.4f}",
         f"setpts=(PTS-STARTPTS)/{speed:.6f}",
-        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease",
-        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2",
-        "setsar=1",
     ]
-    if pad_hold > 0.005:
+    if pad_hold > 0.005 and has_video_motion:
         vf_chain.append(f"tpad=stop_mode=clone:stop_duration={pad_hold:.4f}")
+        vf_chain.append(_build_video_clip_visual_filter(vclip, target_w, target_h, target_d))
+    else:
+        vf_chain.append(
+            _build_video_clip_visual_filter(vclip, target_w, target_h, max(0.2, play_dur))
+        )
+        if pad_hold > 0.005:
+            vf_chain.append(f"tpad=stop_mode=clone:stop_duration={pad_hold:.4f}")
     vf_chain.extend(
         [
+            "setsar=1",
             f"fps={fps}",
             "format=yuv420p",
             f"trim=0:{target_d:.4f}",

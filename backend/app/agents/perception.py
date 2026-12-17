@@ -20,7 +20,8 @@ import mimetypes
 import re
 import subprocess
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,7 +42,7 @@ from app.core.database import release_readonly_tx
 from app.core.pricing import deepseek_image_tokens, deepseek_request_image_dimensions
 from app.models.canvas import Canvas, CanvasNode
 from app.providers import ModelRegistry, TextGenerationRequest
-from app.services.usage_audit import begin_audit
+from app.services.usage_audit import begin_audit, record_completed_audit
 from app.storage import StorageProvider
 from app.storage.auth import (
     extract_storage_object_key,
@@ -180,7 +181,10 @@ AUDIO_PERCEPTION_PROMPT = (
     "请按以下 5 个维度客观、精准地解析这段音频，供后续导演、分轨与剪辑 Agent 使用：\n"
     "1. 物理声学属性：音质清晰度、声场空间（干声/室内混响/户外）、信噪比及底噪情况；\n"
     "2. 说话人音色特征：性别年龄感、音色质感、语速语调与情绪起伏；\n"
-    "3. 带时间戳分角色台词原话：按 `[spk1][起-止] 原文` 格式逐句忠实转录人声台词或歌词（最长约 500 字，纯音乐/无台词请明确注明「无人声台词」）；\n"
+    "3. 带时间戳分角色台词原话：按 `[spk1][起-止] 原文` 格式逐句忠实转录人声台词或歌词"
+    "（⚠️重要：高音调的人类幼崽/萌宝奶音/童声、卡通角色音、激动喊叫或夸张语气对白均属于有效人类语音，"
+    "只要存在中英文词句就必须逐字仔细辨听转录，严禁将高音调童声/萌宝奶音误判为「没有清晰的人类说话内容」或单纯咿呀学语；"
+    "仅在纯音乐/纯环境音确无台词时明确注明「无人声台词」，最长约 500 字）；\n"
     "4. 环境与关键音效事件：出现的具体环境声、拟音及起止节点；\n"
     "5. 背景配乐信息：乐器编配、曲风、节拍律动与情绪氛围（无配乐请注明）。\n"
     "请直接输出结构化解析正文，切勿编造音频中不存在的内容。"
@@ -1666,6 +1670,332 @@ def _save_caption_on_node(
         node.summary = cleaned.replace("\n", " ")[:110]
 
 
+def _has_volcengine_speech_creds(settings: Any) -> bool:
+    return bool(
+        getattr(settings, "volcengine_speech_api_key", None)
+        or (
+            getattr(settings, "volcengine_speech_app_id", None)
+            and getattr(settings, "volcengine_speech_access_token", None)
+        )
+    )
+
+
+def _format_sauc_asr_ts(sec: float) -> str:
+    s = max(0.0, float(sec))
+    mins = int(s // 60)
+    rem = s - mins * 60
+    return f"{mins:02d}:{rem:05.2f}" if mins > 0 else f"{rem:.2f}s"
+
+
+def _infer_media_temp_suffix(media: LoadedMedia) -> str:
+    mime_low = (media.mime_type or "").split(";", 1)[0].strip().lower()
+    mime_map = {
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/wave": ".wav",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/mp4": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/m4a": ".m4a",
+        "audio/aac": ".aac",
+        "audio/ogg": ".ogg",
+        "audio/flac": ".flac",
+        "audio/webm": ".webm",
+        "video/quicktime": ".mov",
+        "video/webm": ".webm",
+        "video/mp4": ".mp4",
+    }
+    if mime_low in mime_map:
+        return mime_map[mime_low]
+    url_ext = Path((media.url or "").split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+    if url_ext in (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".mov", ".mp4"):
+        return url_ext
+    return ".wav" if mime_low.startswith("audio/") else ".mp4"
+
+
+async def _stream_transcribe_pcm_with_audit(
+    models: ModelRegistry,
+    aud_prov: Any,
+    pcm_bytes: bytes,
+    *,
+    format_ts_fn: Any = _format_sauc_asr_ts,
+    max_sec: int = 90,
+    node: CanvasNode | None = None,
+    canvas_id: str | None = None,
+    user_id: str | None = None,
+    audit_deps: Any = None,
+    operation: str = "agent_media_asr",
+) -> str:
+    if not pcm_bytes or not hasattr(aud_prov, "stream_transcribe"):
+        return ""
+    eff_uid = user_id or (
+        getattr(audit_deps, "requester_user_id", None) if audit_deps is not None else None
+    )
+    eff_cid = (
+        canvas_id
+        or (getattr(audit_deps, "canvas_id", None) if audit_deps is not None else None)
+        or (getattr(node, "canvas_id", None) if node is not None else None)
+    )
+    eff_nid = getattr(node, "id", None) if node is not None else None
+    eff_tid = getattr(audit_deps, "thread_id", None) if audit_deps is not None else None
+    eff_rid = getattr(audit_deps, "run_id", None) if audit_deps is not None else None
+
+    step = 6400  # 200ms @ 16kHz 16-bit mono PCM
+    chunk_count = math.ceil(len(pcm_bytes) / step)
+    pcm_duration_sec = round(len(pcm_bytes) / 32000.0, 3)
+    asr_provider_name = str(getattr(aud_prov, "provider_name", "") or "volcengine")
+    settings_obj = getattr(models, "settings", None)
+    eff_asr_model_id = (
+        "deepseek-asr"
+        if asr_provider_name == "deepseek"
+        else (
+            str(getattr(settings_obj, "volcengine_asr_resource_id", "") or "").strip()
+            or "volcengine-asr"
+        )
+    )
+
+    async def _pcm_iter(raw: bytes = pcm_bytes) -> AsyncIterator[bytes]:
+        for off in range(0, len(raw), step):
+            yield raw[off : off + step]
+
+    started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
+    final_text = ""
+    latest_utterances: list[dict[str, Any]] = []
+    last_log_id: str | None = None
+    asr_status = "success"
+    asr_error: BaseException | None = None
+    transcript_out = ""
+    try:
+        async for chunk in aud_prov.stream_transcribe(
+            _pcm_iter(),
+            audio_format="pcm",
+            sample_rate=16000,
+        ):
+            if getattr(chunk, "text", None):
+                final_text = str(chunk.text).strip()
+            utts = getattr(chunk, "utterances", None)
+            if isinstance(utts, list) and utts:
+                latest_utterances = [u for u in utts if isinstance(u, dict)]
+            if getattr(chunk, "log_id", None):
+                last_log_id = str(chunk.log_id)
+
+        lines_out: list[str] = []
+        for utt in latest_utterances:
+            u_txt = str(utt.get("text") or "").strip()
+            if not u_txt:
+                continue
+            raw_st = utt.get("start_time")
+            raw_et = utt.get("end_time")
+            try:
+                st_s = float(raw_st) / 1000.0 if raw_st is not None else None
+                et_s = float(raw_et) / 1000.0 if raw_et is not None else None
+            except (TypeError, ValueError):
+                st_s, et_s = None, None
+            if st_s is not None and et_s is not None and et_s > st_s:
+                lines_out.append(f"[{format_ts_fn(st_s)}–{format_ts_fn(et_s)}] {u_txt}")
+            else:
+                lines_out.append(u_txt)
+        transcript_out = "\n".join(lines_out) if lines_out else final_text
+        return transcript_out
+    except asyncio.CancelledError as c_exc:
+        asr_status = "cancelled"
+        asr_error = c_exc
+        raise
+    except Exception as exc:
+        asr_status = "failed"
+        asr_error = exc
+        raise
+    finally:
+        latency_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        vendor_processed = (
+            asr_status == "success"
+            or last_log_id is not None
+            or bool(final_text)
+            or bool(latest_utterances)
+        )
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await record_completed_audit(
+                category="asr",
+                provider=asr_provider_name,
+                model_id=eff_asr_model_id,
+                action=operation,
+                status=asr_status,
+                input_summary=f"媒体音轨识别 (pcm, 16000Hz, {len(pcm_bytes)}B)",
+                input_payload={
+                    "audio_format": "pcm",
+                    "sample_rate": 16000,
+                    "audio_bytes": len(pcm_bytes),
+                    "chunk_count": chunk_count,
+                },
+                params={
+                    "audio_format": "pcm",
+                    "sample_rate": 16000,
+                    "max_sec": max_sec,
+                },
+                output_summary=(transcript_out or final_text or None),
+                output_payload={
+                    "transcript": transcript_out or final_text,
+                    "log_id": last_log_id,
+                },
+                usage=(
+                    {
+                        "duration_sec": pcm_duration_sec,
+                        "audio_bytes": len(pcm_bytes),
+                    }
+                    if vendor_processed
+                    else None
+                ),
+                vendor_request_id=last_log_id,
+                duration_sec=pcm_duration_sec if vendor_processed else None,
+                latency_ms=latency_ms,
+                started_at=started_at,
+                error=asr_error,
+                user_id=eff_uid,
+                canvas_id=eff_cid,
+                node_id=eff_nid,
+                thread_id=eff_tid,
+                run_id=eff_rid,
+                preloaded_node=node,
+            )
+
+
+async def run_sauc_timestamped_asr_for_media(
+    models: ModelRegistry,
+    media: LoadedMedia | None,
+    *,
+    timeout_sec: float = 12.0,
+    max_sec: int = 90,
+    node: CanvasNode | None = None,
+    canvas_id: str | None = None,
+    user_id: str | None = None,
+    audit_deps: Any = None,
+    operation: str = "agent_media_asr",
+) -> str:
+    """Non-fatal, lock-free SAUC 2.0 timestamped ASR helper for parallel perception & audio inspect."""
+    if media is None or (media.local_path is None and not media.data):
+        return ""
+    if not _has_volcengine_speech_creds(getattr(models, "settings", None)):
+        return ""
+
+    from app.services.image_studio import (
+        SubprocessCancelToken,
+        activate_subprocess_cancel_token,
+        reset_subprocess_cancel_token,
+        run_ffmpeg_killable,
+    )
+
+    cancel_token = SubprocessCancelToken()
+
+    def _extract_pcm_16k_sync() -> bytes | None:
+        ctx_tok = activate_subprocess_cancel_token(cancel_token)
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            with tempfile.TemporaryDirectory(
+                prefix="lumen_sauc_asr_", ignore_cleanup_errors=True
+            ) as td_str:
+                td = Path(td_str)
+                src_p: Path | None = None
+                if media.local_path is not None and media.local_path.is_file():
+                    src_p = media.local_path
+                elif media.data:
+                    src_p = td / f"input{_infer_media_temp_suffix(media)}"
+                    src_p.write_bytes(media.data)
+                if src_p is None or not src_p.is_file():
+                    return None
+                pcm_p = td / "track_16k.pcm"
+                cmd = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(src_p.resolve()),
+                    "-t",
+                    str(max_sec),
+                    "-vn",
+                    "-map",
+                    "0:a:0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    str(pcm_p.resolve()),
+                ]
+                proc = run_ffmpeg_killable(
+                    cmd, cwd=str(td), timeout=10, cancel_token=cancel_token
+                )
+                if proc.returncode != 0 or not pcm_p.is_file() or pcm_p.stat().st_size <= 0:
+                    return None
+                return pcm_p.read_bytes()
+        finally:
+            reset_subprocess_cancel_token(ctx_tok)
+
+    async def _run_sauc_inner() -> str:
+        aud_prov, _ = models.resolve_audio("volcengine:seed-audio-1.0")
+        if not hasattr(aud_prov, "stream_transcribe"):
+            return ""
+        pcm_bytes = await asyncio.to_thread(_extract_pcm_16k_sync)
+        if not pcm_bytes:
+            return ""
+        return await _stream_transcribe_pcm_with_audit(
+            models,
+            aud_prov,
+            pcm_bytes,
+            format_ts_fn=_format_sauc_asr_ts,
+            max_sec=max_sec,
+            node=node,
+            canvas_id=canvas_id,
+            user_id=user_id,
+            audit_deps=audit_deps,
+            operation=operation,
+        )
+
+    async def _reap_proc() -> None:
+        if cancel_token.has_active_procs():
+            try:
+                await asyncio.shield(
+                    asyncio.to_thread(cancel_token.cancel_and_kill_all, 1.5)
+                )
+            except BaseException:
+                cancel_token.cancel_and_kill_all(0.2)
+        else:
+            cancel_token.cancel_and_kill_all(0.2)
+
+    try:
+        return (await asyncio.wait_for(_run_sauc_inner(), timeout=timeout_sec)).strip()
+    except TimeoutError:
+        await _reap_proc()
+        logger.debug("Parallel SAUC 2.0 ASR timed out after %.1fs (non-fatal)", timeout_sec)
+        return ""
+    except asyncio.CancelledError:
+        cancel_token.cancel_and_kill_all(0.2)
+        raise
+    except Exception as exc:
+        await _reap_proc()
+        logger.debug("Parallel SAUC 2.0 ASR failed (non-fatal): %s", exc)
+        return ""
+
+
+def _append_sauc_asr_to_caption(caption: str | None, asr_text: str) -> str | None:
+    clean_asr = " / ".join(
+        ln.strip() for ln in (asr_text or "").splitlines() if ln.strip()
+    ).strip()
+    if not clean_asr:
+        return caption
+    asr_line = (
+        "\n  - [ASR 逐句台词时间戳（可直接用于 export_rough_cut subtitles 打轴，无需再调 inspect）]: "
+        f"{clean_asr[:1000]}"
+    )
+    if caption:
+        return f"{caption}{asr_line}"
+    return asr_line.lstrip("\n")
+
+
 async def _perceive_single_node(
     node: CanvasNode,
     *,
@@ -1681,6 +2011,7 @@ async def _perceive_single_node(
     question: str | None = None,
     character_cards: Sequence[dict[str, Any]] | None = None,
     explicit_character_ids: Sequence[str] | None = None,
+    include_sauc_asr: bool = True,
 ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
     """Analyze a single media node if needed. Returns `(caption, image_part, mutated, dims)`."""
     out = dict(effective_meta if effective_meta is not None else (node.output or {}))
@@ -1975,28 +2306,54 @@ async def _perceive_single_node(
                 # `question` is set (`bypass_cache`). On initial TTFT, inject fast Contact Sheet +
                 # cached caption immediately and let the Agent call `inspect(detail="video_audio")` on demand.
                 should_run_ark_av = bool(models.settings.volcengine_ark_api_key and bypass_cache)
+                should_run_sauc_vis = bool(
+                    include_sauc_asr
+                    and bypass_cache
+                    and has_usable_media
+                    and has_audio_track
+                    and _has_volcengine_speech_creds(models.settings)
+                )
                 ark_av_prompt = (
                     f"导演审片核查问题：{clean_question}\n{VIDEO_PERCEPTION_PROMPT}"
                     if bypass_cache
                     else VIDEO_PERCEPTION_PROMPT
                 )
 
+                async def _noop_str() -> str:
+                    return ""
+
                 vis_sheet_bytes: bytes | None = None
                 ark_av_caption = ""
-                if should_run_ark_av:
-                    vis_sheet_bytes, ark_av_caption = await asyncio.gather(
+                sauc_asr_vis = ""
+                if should_run_ark_av or should_run_sauc_vis:
+                    vis_sheet_bytes, ark_av_caption, sauc_asr_vis = await asyncio.gather(
                         _extract_vis_sheet(),
-                        _run_ark_video_stream_understanding(
-                            models=models,
-                            url=url,
-                            out=out,
-                            media=v_media_vis,
-                            is_external_public=is_external_public,
-                            prompt=ark_av_prompt,
-                            dur_sec=eff_dur_f,
-                            prefer_lite=True,
-                            node=node,
-                            user_id=requester_user_id,
+                        (
+                            _run_ark_video_stream_understanding(
+                                models=models,
+                                url=url,
+                                out=out,
+                                media=v_media_vis,
+                                is_external_public=is_external_public,
+                                prompt=ark_av_prompt,
+                                dur_sec=eff_dur_f,
+                                prefer_lite=True,
+                                node=node,
+                                user_id=requester_user_id,
+                            )
+                            if should_run_ark_av
+                            else _noop_str()
+                        ),
+                        (
+                            run_sauc_timestamped_asr_for_media(
+                                models,
+                                v_media_vis,
+                                timeout_sec=12.0,
+                                node=node,
+                                user_id=requester_user_id,
+                            )
+                            if should_run_sauc_vis
+                            else _noop_str()
                         ),
                     )
                 else:
@@ -2020,13 +2377,19 @@ async def _perceive_single_node(
                         dur_tag = f"时长:{eff_dur_raw}s · " if eff_dur_raw else ""
                         audio_hint = (
                             "；含内嵌音轨，如需听写对白或细粒度动作可调 inspect(detail='video_audio')"
-                            if (has_audio_track and not already_has_ark_av and not ark_av_caption)
+                            if (
+                                has_audio_track
+                                and not already_has_ark_av
+                                and not ark_av_caption
+                                and not sauc_asr_vis
+                            )
                             else ""
                         )
                         if ark_av_caption:
                             if bypass_cache:
                                 meta_note = (
-                                    f"（{dur_tag}已提取视频首/中/尾三帧胶片条 + 原生音视频流解析，请核查：{clean_question}）\n"
+                                    f"（{dur_tag}已提取视频首/中/尾三帧胶片条 + 原生音视频流解析，"
+                                    f"请核查：{clean_question}）\n"
                                     f"{ark_av_caption}"
                                 )
                             else:
@@ -2041,80 +2404,156 @@ async def _perceive_single_node(
                         else:
                             meta_note = f"（{dur_tag}已提取视频首/中/尾三帧胶片条供视觉审片{audio_hint}）"
                         return (
-                            meta_note,
+                            _append_sauc_asr_to_caption(meta_note, sauc_asr_vis),
                             BinaryContent(data=norm_b, media_type=norm_m),
                             mutated_av,
                             (tw, th),
                         )
-                elif ark_av_caption:
-                    return ark_av_caption, None, mutated_av, (0, 0)
+                elif ark_av_caption or sauc_asr_vis:
+                    return (
+                        _append_sauc_asr_to_caption(ark_av_caption or None, sauc_asr_vis),
+                        None,
+                        mutated_av,
+                        (0, 0),
+                    )
             finally:
                 if v_media_vis is not None:
                     v_media_vis.cleanup()
 
         if bypass_cache and not agent_supports_vision:
-            if models.settings.volcengine_ark_api_key:
-                ark_qa_ans = await _run_ark_video_stream_understanding(
-                    models=models,
-                    url=url,
-                    out=out,
-                    media=None,
-                    is_external_public=is_external_public,
-                    prompt=f"导演审片提问：{clean_question}\n{VIDEO_PERCEPTION_PROMPT}",
-                    dur_sec=(
-                        float(out["duration"])
-                        if isinstance(out.get("duration"), (int, float))
-                        else None
-                    ),
-                    prefer_lite=True,
-                    node=node,
-                    user_id=requester_user_id,
-                    load_media_cb=lambda: load_node_media(
-                        node,
-                        storage,
-                        target_url=url,
-                        max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-                        db=db,
-                        requester_user_id=requester_user_id,
-                        preauthorized_keys=preauthorized_keys,
-                        allow_temp_file=True,
-                    ),
+            want_sauc_nv = bool(
+                include_sauc_asr and _has_volcengine_speech_creds(models.settings)
+            )
+            v_media_nv: LoadedMedia | None = None
+            if want_sauc_nv:
+                v_media_nv = await load_node_media(
+                    node,
+                    storage,
+                    target_url=url,
+                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_keys,
+                    allow_temp_file=True,
                 )
-                if ark_qa_ans:
-                    return f"针对「{clean_question[:80]}」的视频审阅：{ark_qa_ans}", None, False, (0, 0)
+            try:
+                async def _noop_sauc_nv() -> str:
+                    return ""
 
-            kf_sheet = await build_video_keyframes_sheet(
-                url,
-                num_frames=5,
-                storage=storage,
-                node=node,
-                db=db,
-                requester_user_id=requester_user_id,
-                preauthorized_keys=preauthorized_keys,
-            )
-            kf_uris: list[str] = []
-            if kf_sheet:
-                nb, nm, _, _ = await asyncio.to_thread(
-                    _normalize_image_for_deepseek_vision, kf_sheet, "image/png"
+                if models.settings.volcengine_ark_api_key:
+                    ark_qa_ans, sauc_asr_nv = await asyncio.gather(
+                        _run_ark_video_stream_understanding(
+                            models=models,
+                            url=url,
+                            out=out,
+                            media=v_media_nv,
+                            is_external_public=is_external_public,
+                            prompt=f"导演审片提问：{clean_question}\n{VIDEO_PERCEPTION_PROMPT}",
+                            dur_sec=(
+                                float(out["duration"])
+                                if isinstance(out.get("duration"), (int, float))
+                                else None
+                            ),
+                            prefer_lite=True,
+                            node=node,
+                            user_id=requester_user_id,
+                            load_media_cb=(
+                                None
+                                if v_media_nv is not None
+                                else lambda: load_node_media(
+                                    node,
+                                    storage,
+                                    target_url=url,
+                                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                    db=db,
+                                    requester_user_id=requester_user_id,
+                                    preauthorized_keys=preauthorized_keys,
+                                    allow_temp_file=True,
+                                )
+                            ),
+                        ),
+                        (
+                            run_sauc_timestamped_asr_for_media(
+                                models,
+                                v_media_nv,
+                                timeout_sec=12.0,
+                                node=node,
+                                user_id=requester_user_id,
+                            )
+                            if want_sauc_nv
+                            else _noop_sauc_nv()
+                        ),
+                    )
+                    if ark_qa_ans:
+                        return (
+                            _append_sauc_asr_to_caption(
+                                f"针对「{clean_question[:80]}」的视频审阅：{ark_qa_ans}",
+                                sauc_asr_nv,
+                            ),
+                            None,
+                            False,
+                            (0, 0),
+                        )
+                else:
+                    sauc_asr_nv = (
+                        await run_sauc_timestamped_asr_for_media(
+                            models,
+                            v_media_nv,
+                            timeout_sec=12.0,
+                            node=node,
+                            user_id=requester_user_id,
+                        )
+                        if want_sauc_nv
+                        else ""
+                    )
+
+                kf_sheet = await build_video_keyframes_sheet(
+                    url,
+                    num_frames=5,
+                    storage=storage,
+                    node=node,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_keys,
                 )
-                kf_uris.append(
-                    await LoadedMedia(mime_type=nm, url=url, size=len(nb), data=nb).to_data_uri_async()
+                kf_uris: list[str] = []
+                if kf_sheet:
+                    nb, nm, _, _ = await asyncio.to_thread(
+                        _normalize_image_for_deepseek_vision, kf_sheet, "image/png"
+                    )
+                    kf_uris.append(
+                        await LoadedMedia(
+                            mime_type=nm, url=url, size=len(nb), data=nb
+                        ).to_data_uri_async()
+                    )
+                vlm_ans = await answer_visual_question_with_vlm(
+                    question=clean_question,
+                    models=models,
+                    image_urls=kf_uris,
+                    video_urls=[url] if (is_external_public and not kf_uris) else (),
+                    character_cards=character_cards,
+                    explicit_character_ids=explicit_character_ids,
+                    storage=storage,
+                    node=node,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_keys,
                 )
-            vlm_ans = await answer_visual_question_with_vlm(
-                question=clean_question,
-                models=models,
-                image_urls=kf_uris,
-                video_urls=[url] if (is_external_public and not kf_uris) else (),
-                character_cards=character_cards,
-                explicit_character_ids=explicit_character_ids,
-                storage=storage,
-                node=node,
-                db=db,
-                requester_user_id=requester_user_id,
-                preauthorized_keys=preauthorized_keys,
-            )
-            if vlm_ans:
-                return f"针对「{clean_question[:80]}」的视频审阅：{vlm_ans}", None, False, (0, 0)
+                if vlm_ans or sauc_asr_nv:
+                    base_nv = (
+                        f"针对「{clean_question[:80]}」的视频审阅：{vlm_ans}"
+                        if vlm_ans
+                        else None
+                    )
+                    return (
+                        _append_sauc_asr_to_caption(base_nv, sauc_asr_nv),
+                        None,
+                        False,
+                        (0, 0),
+                    )
+            finally:
+                if v_media_nv is not None:
+                    v_media_nv.cleanup()
 
         if cached_caption:
             return cached_caption, None, False, (0, 0)
@@ -2423,162 +2862,233 @@ async def _perceive_single_node(
                     (0, 0),
                 )
 
-            if models.settings.volcengine_ark_api_key:
+            want_sauc_aud = bool(
+                include_sauc_asr
+                and bypass_cache
+                and not is_music_or_sfx
+                and _has_volcengine_speech_creds(models.settings)
+            )
+            if want_sauc_aud and aud_media is None:
+                aud_media = await load_node_media(
+                    node,
+                    storage,
+                    target_url=url,
+                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                    db=db,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauthorized_keys,
+                    allow_temp_file=True,
+                )
+
+            async def _run_ark_aud_understand() -> str:
+                if not models.settings.volcengine_ark_api_key:
+                    return ""
                 if dur_sec is not None and dur_sec > ARK_AUDIO_MAX_DURATION_SEC:
                     logger.warning(
                         "Audio node %s duration %.1fs exceeds Ark 120-minute cap; skipping Ark audio perception",
                         node.id,
                         dur_sec,
                     )
-                else:
-                    try:
-                        aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
-                        audio_urls: list[str] = []
-                        file_ids: list[dict[str, str]] = []
-                        known_aud_size = int(
-                            (aud_media.size if aud_media is not None and aud_media.size else 0)
-                            or out.get("size_bytes")
-                            or 0
-                        )
-                        url_aud_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
-                        raw_aud_mime = (
-                            (aud_media.mime_type if aud_media is not None else "")
-                            or str(out.get("mime_type") or "")
-                        ).split(";", 1)[0].strip().lower()
-                        if raw_aud_mime == "audio/mp4" or url_aud_ext == ".m4a":
-                            raw_aud_mime = "audio/x-m4a"
-                        is_aud_fmt_supported = (
-                            raw_aud_mime in _ARK_AUDIO_SUPPORTED_MIMES
-                            or url_aud_ext in _ARK_AUDIO_SUPPORTED_EXTS
-                        )
+                    return ""
+                nonlocal aud_media
+                try:
+                    aud_llm, aud_id = models.resolve_llm(
+                        models.default_spec("audio_understanding")
+                    )
+                    audio_urls: list[str] = []
+                    file_ids: list[dict[str, str]] = []
+                    known_aud_size = int(
+                        (aud_media.size if aud_media is not None and aud_media.size else 0)
+                        or out.get("size_bytes")
+                        or 0
+                    )
+                    url_aud_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+                    raw_aud_mime = (
+                        (aud_media.mime_type if aud_media is not None else "")
+                        or str(out.get("mime_type") or "")
+                    ).split(";", 1)[0].strip().lower()
+                    if raw_aud_mime == "audio/mp4" or url_aud_ext == ".m4a":
+                        raw_aud_mime = "audio/x-m4a"
+                    is_aud_fmt_supported = (
+                        raw_aud_mime in _ARK_AUDIO_SUPPORTED_MIMES
+                        or url_aud_ext in _ARK_AUDIO_SUPPORTED_EXTS
+                    )
 
-                        if (
-                            is_external_public
-                            and is_aud_fmt_supported
-                            and (known_aud_size <= 0 or known_aud_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES)
+                    if (
+                        is_external_public
+                        and is_aud_fmt_supported
+                        and (
+                            known_aud_size <= 0
+                            or known_aud_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES
+                        )
+                    ):
+                        audio_urls = [url]
+                    else:
+                        if aud_media is None:
+                            aud_media = await load_node_media(
+                                node,
+                                storage,
+                                target_url=url,
+                                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                db=db,
+                                requester_user_id=requester_user_id,
+                                preauthorized_keys=preauthorized_keys,
+                                allow_temp_file=True,
+                            )
+                        if aud_media is not None and (
+                            aud_media.local_path is not None or aud_media.data
                         ):
-                            audio_urls = [url]
-                        else:
-                            if aud_media is None:
-                                aud_media = await load_node_media(
-                                    node,
-                                    storage,
-                                    target_url=url,
-                                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-                                    db=db,
-                                    requester_user_id=requester_user_id,
-                                    preauthorized_keys=preauthorized_keys,
-                                    allow_temp_file=True,
-                                )
-                            if aud_media is not None and (aud_media.local_path is not None or aud_media.data):
-                                eff_amime = (aud_media.mime_type or "").split(";", 1)[0].strip().lower()
-                                src_aext = (
-                                    aud_media.local_path.suffix.lower()
-                                    if aud_media.local_path is not None
-                                    else url_aud_ext
-                                )
-                                if eff_amime == "audio/mp4" or src_aext == ".m4a":
-                                    eff_amime = "audio/x-m4a"
-                                eff_supported = (
-                                    eff_amime in _ARK_AUDIO_SUPPORTED_MIMES
-                                    or src_aext in _ARK_AUDIO_SUPPORTED_EXTS
-                                )
-                                with tempfile.TemporaryDirectory(prefix="lumen_ark_audp_") as atd:
-                                    atd_p = Path(atd)
-                                    ap_src = (
-                                        aud_media.local_path
-                                        if (aud_media.local_path is not None and aud_media.local_path.is_file())
-                                        else None
+                            eff_amime = (
+                                (aud_media.mime_type or "").split(";", 1)[0].strip().lower()
+                            )
+                            src_aext = (
+                                aud_media.local_path.suffix.lower()
+                                if aud_media.local_path is not None
+                                else url_aud_ext
+                            )
+                            if eff_amime == "audio/mp4" or src_aext == ".m4a":
+                                eff_amime = "audio/x-m4a"
+                            eff_supported = (
+                                eff_amime in _ARK_AUDIO_SUPPORTED_MIMES
+                                or src_aext in _ARK_AUDIO_SUPPORTED_EXTS
+                            )
+                            with tempfile.TemporaryDirectory(prefix="lumen_ark_audp_") as atd:
+                                atd_p = Path(atd)
+                                ap_src = (
+                                    aud_media.local_path
+                                    if (
+                                        aud_media.local_path is not None
+                                        and aud_media.local_path.is_file()
                                     )
-                                    if not eff_supported:
-                                        if ap_src is None and aud_media.data:
-                                            ap_src = atd_p / f"src{src_aext or '.ogg'}"
-                                            await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
-                                        if ap_src is not None:
-                                            mp3_p = await asyncio.to_thread(
-                                                _transcode_audio_for_ark_sync, ap_src, atd_p
-                                            )
-                                            if mp3_p.stat().st_size <= ARK_AUDIO_BASE64_MAX_BYTES:
-                                                mp3_b = await asyncio.to_thread(mp3_p.read_bytes)
-                                                audio_urls = [
-                                                    "data:audio/mpeg;base64,"
-                                                    + await _b64encode_async(mp3_b)
-                                                ]
-                                            elif hasattr(aud_llm, "upload_media_file"):
-                                                fid = await asyncio.wait_for(
-                                                    aud_llm.upload_media_file(mp3_p),  # type: ignore[attr-defined]
-                                                    timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
-                                                )
-                                                file_ids = [{"type": "input_audio", "file_id": fid}]
-                                    elif (
-                                        aud_media.data
-                                        and len(aud_media.data) <= ARK_AUDIO_BASE64_MAX_BYTES
-                                        and eff_amime.startswith("audio/")
-                                    ):
-                                        audio_urls = [
-                                            f"data:{eff_amime};base64,"
-                                            + await _b64encode_async(aud_media.data)
-                                        ]
-                                    else:
-                                        if ap_src is None and aud_media.data:
-                                            ap_src = atd_p / f"upload{src_aext or '.wav'}"
-                                            await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
-                                        if ap_src is not None and hasattr(aud_llm, "upload_media_file"):
+                                    else None
+                                )
+                                if not eff_supported:
+                                    if ap_src is None and aud_media.data:
+                                        ap_src = atd_p / f"src{src_aext or '.ogg'}"
+                                        await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
+                                    if ap_src is not None:
+                                        mp3_p = await asyncio.to_thread(
+                                            _transcode_audio_for_ark_sync, ap_src, atd_p
+                                        )
+                                        if mp3_p.stat().st_size <= ARK_AUDIO_BASE64_MAX_BYTES:
+                                            mp3_b = await asyncio.to_thread(mp3_p.read_bytes)
+                                            audio_urls = [
+                                                "data:audio/mpeg;base64,"
+                                                + await _b64encode_async(mp3_b)
+                                            ]
+                                        elif hasattr(aud_llm, "upload_media_file"):
                                             fid = await asyncio.wait_for(
-                                                aud_llm.upload_media_file(ap_src),  # type: ignore[attr-defined]
+                                                aud_llm.upload_media_file(mp3_p),  # type: ignore[attr-defined]
                                                 timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
                                             )
                                             file_ids = [{"type": "input_audio", "file_id": fid}]
+                                elif (
+                                    aud_media.data
+                                    and len(aud_media.data) <= ARK_AUDIO_BASE64_MAX_BYTES
+                                    and eff_amime.startswith("audio/")
+                                ):
+                                    audio_urls = [
+                                        f"data:{eff_amime};base64,"
+                                        + await _b64encode_async(aud_media.data)
+                                    ]
+                                else:
+                                    if ap_src is None and aud_media.data:
+                                        ap_src = atd_p / f"upload{src_aext or '.wav'}"
+                                        await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
+                                    if ap_src is not None and hasattr(
+                                        aud_llm, "upload_media_file"
+                                    ):
+                                        fid = await asyncio.wait_for(
+                                            aud_llm.upload_media_file(ap_src),  # type: ignore[attr-defined]
+                                            timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
+                                        )
+                                        file_ids = [{"type": "input_audio", "file_id": fid}]
 
-                        if audio_urls or file_ids:
-                            aud_prompt = (
-                                f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
-                                if bypass_cache
-                                else AUDIO_PERCEPTION_PROMPT
-                            )
-                            res = await _audited_vlm_generate_text(
-                                aud_llm,
-                                TextGenerationRequest(
-                                    model_id=aud_id,
-                                    prompt=aud_prompt,
-                                    audio_urls=audio_urls,
-                                    file_ids=file_ids,
-                                    thinking_enabled=False,
-                                ),
-                                action="vlm_audio_understand",
-                                node=node,
-                                user_id=requester_user_id,
-                                timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
-                            )
-                            if res.text.strip():
-                                ac_txt = res.text.strip()
-                                if can_persist_caption:
-                                    _save_caption_on_node(node, url, ac_txt)
-                                out_parts = [*meta_bits]
-                                if not is_music_or_sfx and spoken_text and spoken_text[:40] not in ac_txt:
-                                    out_parts.append(f"台词:{spoken_text[:300]}")
-                                out_parts.append(ac_txt)
-                                return " | ".join(out_parts), None, can_persist_caption, (0, 0)
-                    except TimeoutError:
-                        logger.warning(
-                            "Volcengine Ark audio perception timed out after %.1fs for node %s",
-                            ARK_MULTIMODAL_TIMEOUT_SEC,
-                            node.id,
+                    if audio_urls or file_ids:
+                        aud_prompt = (
+                            f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
+                            if bypass_cache
+                            else AUDIO_PERCEPTION_PROMPT
                         )
-                    except Exception as exc:
-                        logger.warning(
-                            "Volcengine Ark audio perception failed for node %s: %s", node.id, exc
+                        res = await _audited_vlm_generate_text(
+                            aud_llm,
+                            TextGenerationRequest(
+                                model_id=aud_id,
+                                prompt=aud_prompt,
+                                audio_urls=audio_urls,
+                                file_ids=file_ids,
+                                thinking_enabled=False,
+                            ),
+                            action="vlm_audio_understand",
+                            node=node,
+                            user_id=requester_user_id,
+                            timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
                         )
+                        return res.text.strip()
+                except TimeoutError:
+                    logger.warning(
+                        "Volcengine Ark audio perception timed out after %.1fs for node %s",
+                        ARK_MULTIMODAL_TIMEOUT_SEC,
+                        node.id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Volcengine Ark audio perception failed for node %s: %s",
+                        node.id,
+                        exc,
+                    )
+                return ""
+
+            if want_sauc_aud:
+                ac_txt, sauc_asr_aud = await asyncio.gather(
+                    _run_ark_aud_understand(),
+                    run_sauc_timestamped_asr_for_media(
+                        models,
+                        aud_media,
+                        timeout_sec=12.0,
+                        node=node,
+                        user_id=requester_user_id,
+                    ),
+                )
+            else:
+                ac_txt = await _run_ark_aud_understand()
+                sauc_asr_aud = ""
+
+            if ac_txt:
+                if can_persist_caption:
+                    _save_caption_on_node(node, url, ac_txt)
+                out_parts = [*meta_bits]
+                if not is_music_or_sfx and spoken_text and spoken_text[:40] not in ac_txt:
+                    out_parts.append(f"台词:{spoken_text[:300]}")
+                out_parts.append(ac_txt)
+                return (
+                    _append_sauc_asr_to_caption(" | ".join(out_parts), sauc_asr_aud),
+                    None,
+                    can_persist_caption,
+                    (0, 0),
+                )
 
             if not is_music_or_sfx and spoken_text:
                 return (
-                    " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
+                    _append_sauc_asr_to_caption(
+                        " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
+                        sauc_asr_aud,
+                    ),
                     None,
                     False,
                     (0, 0),
                 )
             if is_music_or_sfx and spoken_text:
                 meta_bits.append(f"生成描述:{spoken_text[:200]}")
+
+            if sauc_asr_aud:
+                base_aud_sauc = " | ".join(meta_bits) if meta_bits else None
+                return (
+                    _append_sauc_asr_to_caption(base_aud_sauc, sauc_asr_aud),
+                    None,
+                    False,
+                    (0, 0),
+                )
 
             if not models.settings.volcengine_ark_api_key:
                 fallback_notice = (

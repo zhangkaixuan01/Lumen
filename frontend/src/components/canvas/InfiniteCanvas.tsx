@@ -1010,6 +1010,44 @@ function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number
   return Math.min(Math.round(stageH * 0.56), Math.max(140, targetPx));
 }
 
+function willSingleNodeOpenBottomParamDock(
+  target: LumenNode | undefined,
+  allNodes: readonly LumenNode[],
+): boolean {
+  if (!target || target.type !== 'mediaNode' || target.hidden) return false;
+  const cs = useCanvasStore.getState();
+  if (!cs.canEditActiveCanvas || target.data.locked) return false;
+  const rt = useRuntimeStore.getState();
+  if (rt.nodeRuntime[target.id]?.lockedByAgent) return false;
+  const rawOut = target.data.output as Record<string, unknown> | undefined;
+  const isUploaded = Boolean(
+    target.data.params?.is_uploaded ||
+      target.data.params?.source === 'upload' ||
+      rawOut?.source === 'upload' ||
+      rawOut?.is_uploaded,
+  );
+  if (isUploaded && target.data.modality !== 'text') return false;
+  const hasTimelineSpec = Boolean(
+    target.data.modality === 'video' &&
+      ((target.data.timelineSpec && typeof target.data.timelineSpec === 'object') ||
+        (target.data.params?.timeline_spec &&
+          typeof target.data.params.timeline_spec === 'object')),
+  );
+  if (hasTimelineSpec) return false;
+
+  let selectedMediaCount = 0;
+  let selectedId = '';
+  for (let i = 0; i < allNodes.length; i += 1) {
+    const n = allNodes[i];
+    if (n.selected && !n.hidden && n.type === 'mediaNode') {
+      selectedMediaCount += 1;
+      selectedId = n.id;
+      if (selectedMediaCount > 1) return false;
+    }
+  }
+  return selectedMediaCount === 0 || selectedId === target.id;
+}
+
 /**
  * Subtle Agent Cursor rendered in ReactFlow flow coordinates and glided smoothly
  * over 280ms in flow space while staying zero-lag during viewport pan/zoom.
@@ -1017,12 +1055,56 @@ function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number
 const AgentCursorOverlay = memo(function AgentCursorOverlay() {
   const agentCursor = useRuntimeStore((s) => s.agentCursor);
   const agentAppearance = useCanvasStore((s) => s.canvasSettings.agent_appearance ?? 'character');
+  const graphMetaVersion = useCanvasStore((s) => (agentCursor ? s.graphMetaVersion : -1));
   const transform = useStore((s) => (agentCursor ? s.transform : IDLE_TRANSFORM));
+
+  const [tx, ty, zoom] = transform;
+  const effectiveZoom = Math.max(0.15, zoom);
+
+  const headerClearanceMarginPx = useMemo(() => {
+    void graphMetaVersion;
+    if (!agentCursor) return undefined;
+    const curNodes = useCanvasStore.getState().nodes;
+    const rawNodeId = (agentCursor as unknown as { nodeId?: string }).nodeId;
+    let targetNode: LumenNode | undefined;
+    if (typeof rawNodeId === 'string' && rawNodeId.trim()) {
+      targetNode = curNodes.find(
+        (n) => !n.hidden && n.type === 'mediaNode' && n.id === rawNodeId.trim(),
+      );
+    }
+    if (!targetNode) {
+      let bestAbsOffset = Infinity;
+      for (let i = 0; i < curNodes.length; i += 1) {
+        const n = curNodes[i];
+        if (n.hidden || n.type !== 'mediaNode') continue;
+        const nw = n.measured?.width ?? n.data.cardWidth ?? 336;
+        if (agentCursor.x < n.position.x - 48 || agentCursor.x > n.position.x + nw + 48) {
+          continue;
+        }
+        const cursorFromTopPx = (agentCursor.y - n.position.y) * effectiveZoom;
+        if (cursorFromTopPx >= -44 && cursorFromTopPx <= 36) {
+          const absOffset = Math.abs(cursorFromTopPx);
+          if (absOffset < bestAbsOffset) {
+            bestAbsOffset = absOffset;
+            targetNode = n;
+          }
+        }
+      }
+    }
+    if (!targetNode || targetNode.type !== 'mediaNode') return undefined;
+    const nh = targetNode.measured?.height ?? targetNode.data.cardHeight ?? 200;
+    const cardScreenH = nh * effectiveZoom;
+    const desiredClearancePx = Math.min(16, Math.max(8, Math.round(cardScreenH * 0.35)));
+    const cursorFromTopPx = (agentCursor.y - targetNode.position.y) * effectiveZoom;
+    if (cursorFromTopPx >= -44 && cursorFromTopPx < desiredClearancePx) {
+      return Math.round(desiredClearancePx - cursorFromTopPx);
+    }
+    return undefined;
+  }, [agentCursor, effectiveZoom, graphMetaVersion]);
 
   if (!agentCursor) return null;
 
-  const [tx, ty, zoom] = transform;
-  const invZoom = 1 / Math.max(0.15, zoom);
+  const invZoom = 1 / effectiveZoom;
   const color = agentCursor.color || '#5E63F0';
   const useDarkPillInk = isLightCursorFill(color);
   const isDotMode = agentAppearance === 'dot';
@@ -1047,7 +1129,14 @@ const AgentCursorOverlay = memo(function AgentCursorOverlay() {
           className="transition-transform duration-280 ease-[var(--ease-out-smooth)] will-change-transform"
         >
           {isDotMode ? (
-            <div className="relative flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center">
+            <div
+              style={
+                headerClearanceMarginPx !== undefined
+                  ? { marginTop: `${headerClearanceMarginPx}px` }
+                  : undefined
+              }
+              className="relative flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+            >
               <span
                 style={{ backgroundColor: color }}
                 className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-55"
@@ -1058,7 +1147,14 @@ const AgentCursorOverlay = memo(function AgentCursorOverlay() {
               />
             </div>
           ) : (
-            <div className="relative flex items-start">
+            <div
+              style={
+                headerClearanceMarginPx !== undefined
+                  ? { marginTop: `${headerClearanceMarginPx}px` }
+                  : undefined
+              }
+              className="relative flex items-start"
+            >
               <svg
                 width="18"
                 height="18"
@@ -1570,7 +1666,8 @@ function CanvasInner() {
 
   const focusNodeSmooth = useCallback(
     (nodeId: string) => {
-      const target = useCanvasStore.getState().nodes.find((n) => n.id === nodeId);
+      const curNodes = useCanvasStore.getState().nodes;
+      const target = curNodes.find((n) => n.id === nodeId);
       if (!target) return;
       const w =
         target.measured?.width ??
@@ -1584,7 +1681,10 @@ function CanvasInner() {
           : (target.data.cardHeight ?? 240));
       useRuntimeStore.getState().pulseHighlightNode(nodeId);
       const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
-      const shiftFlowY = bottomPadPx > 0 ? (bottomPadPx * 0.45) / DEFAULT_CANVAS_ZOOM : 0;
+      const dockShiftScreenPx = willSingleNodeOpenBottomParamDock(target, curNodes) ? 90 : 0;
+      const effectiveShiftScreenPx = Math.max(bottomPadPx * 0.45, dockShiftScreenPx);
+      const shiftFlowY =
+        effectiveShiftScreenPx > 0 ? effectiveShiftScreenPx / DEFAULT_CANVAS_ZOOM : 0;
       void setCenter(target.position.x + w / 2, target.position.y + h / 2 + shiftFlowY, {
         zoom: DEFAULT_CANVAS_ZOOM,
         duration: 340,
@@ -1796,12 +1896,27 @@ function CanvasInner() {
           const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
           if (existingIds.length > 0) {
             const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
+            let dockBottomPadPx = 0;
+            if (existingIds.length === 1) {
+              const focusedNode = curNodes.find((n) => n.id === existingIds[0]);
+              if (willSingleNodeOpenBottomParamDock(focusedNode, curNodes)) {
+                const stageH =
+                  stageRef.current?.getBoundingClientRect().height || window.innerHeight;
+                const topPadPx = Math.round(stageH * 0.12);
+                // Asymmetric bottom padding yielding a +90px upward screen-space Y shift for ~220px parameter dock
+                dockBottomPadPx = Math.min(
+                  Math.round(stageH * 0.54),
+                  Math.max(220, topPadPx + 180),
+                );
+              }
+            }
+            const effectiveBottomPadPx = Math.max(bottomPadPx, dockBottomPadPx);
             void fitView({
               nodes: existingIds.map((id) => ({ id })),
               includeHiddenNodes: true,
               padding:
-                bottomPadPx > 0
-                  ? { top: '12%', right: '14%', left: '14%', bottom: `${bottomPadPx}px` }
+                effectiveBottomPadPx > 0
+                  ? { top: '12%', right: '14%', left: '14%', bottom: `${effectiveBottomPadPx}px` }
                   : 0.28,
               maxZoom: DEFAULT_CANVAS_ZOOM,
               duration: 420,
@@ -2089,6 +2204,16 @@ function CanvasInner() {
   const handleNodeClick = useCallback(
     (e: MouseEvent, node: LumenNode) => {
       const rt = useRuntimeStore.getState();
+      if (
+        rt.canvasToolMode !== 'comment' &&
+        !rt.refPickSession &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        node.type !== 'groupNode'
+      ) {
+        rt.includeSelectedNodeId(node.id);
+      }
       if (rt.canvasToolMode !== 'comment' || !useCanvasStore.getState().canEditActiveCanvas) {
         return;
       }

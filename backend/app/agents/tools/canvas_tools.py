@@ -10,7 +10,7 @@ import logging
 import math
 import re
 import tempfile
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -39,11 +39,15 @@ from app.agents.perception import (
     VIDEO_KEYFRAMES_PROMPT,
     VIDEO_PERCEPTION_PROMPT,
     LoadedMedia,
+    _audited_vlm_generate_text,
     _extract_storage_object_key,
+    _infer_media_temp_suffix,
     _is_local_storage_backed,
     _is_safe_download_url,
     _normalize_image_for_deepseek_vision,
+    _perceive_single_node,
     _run_ark_video_stream_understanding,
+    _stream_transcribe_pcm_with_audit,
     answer_visual_question_with_vlm,
     batch_hydrate_character_cards,
     build_video_keyframes_sheet,
@@ -491,36 +495,37 @@ async def _preauthorize_inspect_storage_keys(
 
 
 async def canvas_ops(ctx: RunContext[AgentDeps], ops: list[dict[str, Any]]) -> str:
-    """批量执行画布操作（≤100项，每项含op）。支持：
-- create_node: {ref?, node_type:"text"|"image"|"video"|"audio", \
-title, text?, prompt?, model?, params?, placement?:"right_of"|"left_of"|"below"|"above"|\
-"in_group"|"near_selection"|"at_anchor"|"in_view", anchor?, url?, attachment_index?, asset_id?, \
-card_color?, pin_color?}
-- update_node/duplicate_node/move_nodes: {target, title?, text?, prompt?, model?, params?, card_color?}/\
-{target, ref?, title?, placement?}/{targets:[], placement?, anchor?, dx?, dy?}
-- delete_nodes: {targets:[], delete_members?:false}
-- connect/disconnect: {source, target, slot?}
-- group/ungroup/update_group: {ref?, title, color?, members:[]}/{target}/\
-{target, title?, color?, add_members?:[], remove_members?:[]}
-- auto_layout: {mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|"moodboard"|"scenes", targets?:[], group?}
-- set_active_version/split_version: {target, version, ref?, title?}
-- lock/pin: {targets:[], locked?:bool}/{target, color|colors}
-- add_comment/reply_comment/resolve_comment: {text, target?}/{comment_id, text, resolve?}/{comment_id}
-- 素材库: save_to_assets({target?|attachment_index?, title?, folder?, space_type?})|\
-update_asset({asset_id, title?, folder?, space_type?})|delete_assets({asset_ids:[], scope?})|\
-manage_asset_folder({action:"create"|"delete", name, space_type?})
-- 模板库: save_template({name, description?, tags?:[], targets?:[], group?, space_type?, overwrite_template_id?})|\
-apply_template({template_id?, query?})|update_template({template_id, name?, description?, tags?:[]})|\
+    """批量执行画布操作(≤100项,每项含op):
+- create_node:{ref?,node_type:"text"|"image"|"video"|"audio",title,text?,prompt?,model?,params?,\
+placement?:"right_of"|"left_of"|"below"|"above"|"in_group"|"near_selection"|"at_anchor"|"in_view",\
+anchor?,url?,attachment_index?,asset_id?,card_color?,pin_color?}
+- update_node/duplicate_node/move_nodes:{target,title?,text?,prompt?,model?,params?,card_color?}/\
+{target,ref?,title?,placement?}/{targets:[],placement?,anchor?,dx?,dy?}
+- delete_nodes:{targets:[],delete_members?:false}
+- connect/disconnect:{source,target,slot?}
+- group/ungroup/update_group:{ref?,title,color?,members:[]}/{target}/\
+{target,title?,color?,add_members?:[],remove_members?:[]}
+- auto_layout:{mode:"flow"|"grid"|"row"|"storyboard"|"ab_compare"|"moodboard"|"scenes",targets?:[],group?}
+- set_active_version/split_version:{target,version,ref?,title?}
+- lock/pin:{targets:[],locked?:bool}/{target,color|colors}
+- add_comment/reply_comment/resolve_comment:{text,target?}/{comment_id,text,resolve?}/{comment_id}
+- 素材库:save_to_assets({target?|attachment_index?,title?,folder?,space_type?})|\
+update_asset({asset_id,title?,folder?,space_type?})|delete_assets({asset_ids:[],scope?})|\
+manage_asset_folder({action:"create"|"delete",name,space_type?})
+- 模板库:save_template({name,description?,tags?:[],targets?:[],group?,overwrite_template_id?})|\
+apply_template({template_id?,query?})|update_template({template_id,name?,description?,tags?:[]})|\
 delete_templates({template_ids:[]})
-- 角色卡/圣经: upsert_character_card({card_id?, name?, aliases?:[], scope?:"canvas"|"project", \
-role_tag?, description?, negative_prompt?, voice_id?, ark_asset_id?, source_nodes?:[], \
-attachment_index?, asset_id?, add_source_nodes?, remove_source_nodes?, copy_from_card_id?})|\
-delete_character_card({card_id?, name?, cards?:[], scope?})|upsert_production_bible({...})
-- export_rough_cut: {ref?, video_targets?:[], group?, audio_target?, bgm_target?, subtitle_target?, \
-subtitle_style?, sfx_items?:[], clip_audio_mode?, ratio?, transition?, resolution?, title?}
-- edit_timeline: {target, expected_revision?, render?:false, quality?, title?, timeline_ops:[{type:...}]}
-- 精修工坊: video_breakdown|video_clip|extract_video_frame|extend_video|\
-audio_clip|image_process|image_studio_prompt|rename_canvas（详参load_skill）"""
+- 角色卡/圣经:upsert_character_card({card_id?,name?,aliases?:[],scope?,role_tag?,description?,\
+negative_prompt?,voice_id?,voice_node?,ark_asset_id?,source_nodes?:[],attachment_index?,asset_id?,\
+add_source_nodes?,remove_source_nodes?,copy_from_card_id?})|delete_character_card({card_id?,name?,scope?})|\
+upsert_production_bible({...})
+- export_rough_cut:{ref?,video_targets?:[],group?,audio_target?,bgm_target?,subtitle_target?,\
+subtitle_srt?,subtitles?:[{start,end,text}],auto_align_subtitles?:bool,subtitle_style?,sfx_items?:[],\
+clip_audio_mode?,ratio?,transition?,resolution?,title?}(支持**重点词**)
+- edit_timeline:{target,expected_revision?,render?:false,quality?,timeline_ops:[{type:...}]}\
+(含set_subtitle cues:[{start_sec,end_sec,text}]与视频scale)
+- 工坊:video_breakdown|video_clip|extract_video_frame|extend_video|audio_clip|image_process|\
+image_studio_prompt|rename_canvas(详参load_skill)"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     deps.canvas_ops_in_flight += 1
@@ -667,6 +672,7 @@ async def _run_video_audio_asr_extract(
     deps: AgentDeps,
     video_media: LoadedMedia | None,
     has_audio_track: bool | None = None,
+    node: CanvasNode | None = None,
 ) -> str:
     """Extract timestamped spoken dialogue from a pre-loaded local video file (SAUC 2.0 first, Ark lite fallback).
 
@@ -702,7 +708,7 @@ async def _run_video_audio_asr_extract(
                 if video_media.local_path is not None and video_media.local_path.is_file():
                     src_video_path = video_media.local_path
                 elif video_media.data:
-                    src_video_path = td / "input_video.mp4"
+                    src_video_path = td / f"input_media{_infer_media_temp_suffix(video_media)}"
                     src_video_path.write_bytes(video_media.data)
                 if src_video_path is None or not src_video_path.is_file():
                     return None
@@ -730,47 +736,18 @@ async def _run_video_audio_asr_extract(
                 if pcm_bytes:
                     aud_prov, _ = deps.models.resolve_audio("volcengine:seed-audio-1.0")
                     if hasattr(aud_prov, "stream_transcribe"):
-
-                        async def _pcm_iter(raw: bytes = pcm_bytes) -> AsyncIterator[bytes]:
-                            step = 6400  # 200ms @ 16kHz 16-bit mono PCM
-                            for off in range(0, len(raw), step):
-                                yield raw[off : off + step]
-
-                        final_text = ""
-                        latest_utterances: list[dict[str, Any]] = []
-                        async for chunk in aud_prov.stream_transcribe(
-                            _pcm_iter(),
-                            audio_format="pcm",
-                            sample_rate=16000,
-                        ):
-                            if getattr(chunk, "text", None):
-                                final_text = str(chunk.text).strip()
-                            utts = getattr(chunk, "utterances", None)
-                            if isinstance(utts, list) and utts:
-                                latest_utterances = [u for u in utts if isinstance(u, dict)]
-
-                        lines_out: list[str] = []
-                        for utt in latest_utterances:
-                            u_txt = str(utt.get("text") or "").strip()
-                            if not u_txt:
-                                continue
-                            raw_st = utt.get("start_time")
-                            raw_et = utt.get("end_time")
-                            try:
-                                st_s = float(raw_st) / 1000.0 if raw_st is not None else None
-                                et_s = float(raw_et) / 1000.0 if raw_et is not None else None
-                            except (TypeError, ValueError):
-                                st_s, et_s = None, None
-                            if st_s is not None and et_s is not None and et_s > st_s:
-                                lines_out.append(
-                                    f"[{_format_asr_ts(st_s)}–{_format_asr_ts(et_s)}] {u_txt}"
-                                )
-                            else:
-                                lines_out.append(u_txt)
-                        if lines_out:
-                            return "\n".join(lines_out)
-                        if final_text:
-                            return final_text
+                        sauc_txt = await _stream_transcribe_pcm_with_audit(
+                            deps.models,
+                            aud_prov,
+                            pcm_bytes,
+                            format_ts_fn=_format_asr_ts,
+                            max_sec=_VIDEO_ASR_MAX_SEC,
+                            node=node,
+                            audit_deps=deps,
+                            operation="inspect_media_asr",
+                        )
+                        if sauc_txt:
+                            return sauc_txt
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -790,18 +767,24 @@ async def _run_video_audio_asr_extract(
                     aud_spec = "volcengine:doubao-seed-2-1-lite-260915"
                 llm_prov, llm_id = deps.models.resolve_llm(aud_spec)
                 asr_prompt = (
-                    "请逐句精准听写这段音频中的真实人声台词（不要猜测或脑补，不要描述画面），"
+                    "请逐句精准听写这段音频中的真实人声台词（包括高音调的人类幼崽/萌宝奶音/童声、卡通音与激动喊叫对白；"
+                    "不要猜测或脑补，不要描述画面），"
                     "每句一行按 `[开始秒s–结束秒s] 原话台词` 输出（例如 `[1.20s–4.50s] 我不想上班`）；"
-                    "若纯音乐/纯环境音无人声，只输出空字符串。"
+                    "若纯音乐/纯环境音确无词句，只输出空字符串。"
                 )
-                res = await llm_prov.generate_text(
+                res = await _audited_vlm_generate_text(
+                    llm_prov,
                     TextGenerationRequest(
                         model_id=llm_id,
                         prompt=asr_prompt,
                         audio_urls=[data_uri],
                         thinking_enabled=False,
                         params={"max_tokens": 800, "temperature": 0.0},
-                    )
+                    ),
+                    action="vlm_audio_asr_fallback",
+                    node=node,
+                    canvas_id=deps.canvas_id,
+                    user_id=deps.requester_user_id,
                 )
                 raw_ans = str(getattr(res, "text", "") or "").strip()
                 if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
@@ -946,6 +929,7 @@ async def _run_native_video_audio_review(
             deps=deps,
             video_media=eff_media,
             has_audio_track=has_audio_track,
+            node=nd,
         )
 
     try:
@@ -993,7 +977,7 @@ async def inspect(
     - versions: 查看所有历史版本列表（含文本正文、seed、duration、last_frame_url、草稿 draft_task_id）
     - image: 查看图像或指定历史版本原图（支持 version=N 与 question=... 定向视觉核查）
     - keyframes: 提取视频 4~6 帧带时间戳分格胶片进行动作与崩坏审片（配 Ark Key 时附原生音画摘要）
-    - video_audio: 调用原生视频流+内嵌音轨联合审片（核查动态流畅度、台词语气、音效与 BGM）
+    - video_audio: 调用原生视频流+音轨审片，或对音频节点做原生审听+SAUC 2.0 逐句台词时间戳转写
     - timeline: 探测视频/音频真实 FFmpeg 时长、音轨有无、SRT 字幕轴与时长对齐警告；对成片工程节点返回完整时间轴轨道表
     - anchors: 提取稀疏时间锚点（切镜/动作峰/重音/节拍/气口，不含波形数组）；\
 对成片工程节点自动换算为时间轴秒数并标注 clip_id
@@ -1189,11 +1173,18 @@ async def inspect(
                 deps=deps,
                 skip_card_hydration=cards_prehydrated,
             )
+            if resolved_nodes and all(n.node_type == "audio" for n in resolved_nodes):
+                img_step_summary = f"审听 {len(resolved_nodes)} 个音频节点" + (
+                    f" (v{version})" if version is not None else ""
+                )
+            else:
+                img_step_summary = f"查看 {len(resolved_nodes)} 个媒体节点画面" + (
+                    f" (v{version})" if version is not None else ""
+                )
             await emit_step(
                 deps,
                 tool="inspect",
-                summary=f"查看 {len(resolved_nodes)} 个媒体节点画面"
-                + (f" (v{version})" if version is not None else ""),
+                summary=img_step_summary,
                 node_ids=touched,
                 tool_call_id=tc_id,
             )
@@ -1368,10 +1359,13 @@ async def inspect(
             for nd in resolved_nodes:
                 al = deps.aliases.alias_of(nd.id)
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
-                if nd.node_type == "video":
+                if nd.node_type in ("video", "audio"):
                     v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
                     want_vis_sheet = bool(
-                        v_url and supports_vis and vis_slot_count < MAX_FLASH_INLINE_IMAGES
+                        nd.node_type == "video"
+                        and v_url
+                        and supports_vis
+                        and vis_slot_count < MAX_FLASH_INLINE_IMAGES
                     )
                     if want_vis_sheet:
                         vis_slot_count += 1
@@ -1398,13 +1392,109 @@ async def inspect(
                 spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
             ) -> tuple[str, BinaryContent | None]:
                 nd, al, c_meta, v_url, v_meta, is_hist, want_vis_sheet = spec
-                if nd.node_type != "video":
+                if nd.node_type not in ("video", "audio"):
                     return (
-                        f"- {al}「{nd.title}」{c_meta} 不是视频节点（当前类型: {nd.node_type}），"
+                        f"- {al}「{nd.title}」{c_meta} 不是音视频节点（当前类型: {nd.node_type}），"
                         "请改用 inspect(detail='image'|'timeline')。",
                         None,
                     )
                 ver_tag = f" [v{version}]" if version is not None else ""
+                if nd.node_type == "audio":
+                    if not v_url:
+                        return f"- {al}{ver_tag}「{nd.title}」{c_meta} 暂无可用的音频文件。", None
+                    node_preauth = preauth_by_node_va.get(nd.id, set()) | shared_preauth_va
+                    async with va_sem:
+                        probed_a = await probe_node_media_timeline(
+                            nd,
+                            deps.storage,
+                            target_url=v_url,
+                            db=None,
+                            requester_user_id=deps.requester_user_id,
+                            preauthorized_keys=node_preauth,
+                        )
+                    dur_a = probed_a.get("duration_sec")
+                    eff_dur_a = (
+                        float(dur_a)
+                        if isinstance(dur_a, (int, float))
+                        and not isinstance(dur_a, bool)
+                        and dur_a > 0
+                        else None
+                    )
+                    aud_track_meta = (
+                        f"时长 {eff_dur_a:.2f}s" if eff_dur_a is not None else "音频轨"
+                    )
+                    shared_aud_media: LoadedMedia | None = None
+                    try:
+                        try:
+                            async with va_sem:
+                                shared_aud_media = await load_node_media(
+                                    nd,
+                                    deps.storage,
+                                    target_url=v_url,
+                                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                    db=None,
+                                    requester_user_id=deps.requester_user_id,
+                                    preauthorized_keys=node_preauth,
+                                    allow_temp_file=True,
+                                )
+                        except Exception:
+                            shared_aud_media = None
+
+                        aud_q = (question or "").strip() or "请审听音质清晰度、说话人音色与逐句台词内容"
+                        async with va_sem:
+                            (aud_cap, _bin_a, _chg_a, _dims_a), aud_asr = await asyncio.gather(
+                                _perceive_single_node(
+                                    nd,
+                                    models=deps.models,
+                                    storage=deps.storage,
+                                    agent_supports_vision=supports_vis,
+                                    db=None,
+                                    requester_user_id=deps.requester_user_id,
+                                    preauthorized_keys=node_preauth,
+                                    target_url=v_url,
+                                    effective_meta=v_meta,
+                                    is_historical_version=is_hist,
+                                    question=aud_q,
+                                    character_cards=eff_cards,
+                                    explicit_character_ids=eff_explicit_cids,
+                                    include_sauc_asr=False,
+                                ),
+                                _run_video_audio_asr_extract(
+                                    deps=deps,
+                                    video_media=shared_aud_media,
+                                    has_audio_track=True,
+                                    node=nd,
+                                ),
+                            )
+                    finally:
+                        if shared_aud_media is not None:
+                            shared_aud_media.cleanup()
+
+                    aud_asr_s = (aud_asr or "").strip()[:1200]
+                    aud_cap_raw = (aud_cap or "").strip()
+                    if aud_asr_s and "未配置火山方舟" in aud_cap_raw:
+                        kept_aud_segs = [
+                            seg.strip()
+                            for seg in aud_cap_raw.split("|")
+                            if seg.strip()
+                            and "未配置火山方舟" not in seg
+                            and not seg.strip().startswith(("用途:", "真实时长:"))
+                        ]
+                        aud_cap_raw = " | ".join(kept_aud_segs)
+                    aud_cap_s = aud_cap_raw[:1200]
+                    if aud_cap_s and aud_asr_s:
+                        body_a = f"[音频审听]\n{aud_cap_s}\n\n[ASR 逐句台词时间戳]\n{aud_asr_s}"
+                    elif aud_asr_s:
+                        body_a = f"[ASR 逐句台词时间戳]\n{aud_asr_s}"
+                    elif aud_cap_s:
+                        body_a = f"[音频审听]\n{aud_cap_s}"
+                    else:
+                        body_a = "暂未获取到音频审听或语音识别结果（请检查音频文件或语音/方舟密钥配置，切勿猜测台词）。"
+                    return (
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{aud_track_meta}）原生音频审听：\n  {body_a}",
+                        None,
+                    )
+
                 if not v_url:
                     return f"- {al}{ver_tag}「{nd.title}」{c_meta} 暂无可用的视频文件。", None
 
@@ -1609,10 +1699,16 @@ async def inspect(
                 if bin_img is not None and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
                     va_binaries.append(bin_img)
 
+            if all(n.node_type == "audio" for n in resolved_nodes):
+                va_step_summary = f"审听 {len(resolved_nodes)} 个音频节点"
+            elif all(n.node_type == "video" for n in resolved_nodes):
+                va_step_summary = f"原生音画审片 {len(resolved_nodes)} 个视频节点"
+            else:
+                va_step_summary = f"审片与审听 {len(resolved_nodes)} 个音视频节点"
             await emit_step(
                 deps,
                 tool="inspect",
-                summary=f"原生音画审片 {len(resolved_nodes)} 个视频节点",
+                summary=va_step_summary,
                 node_ids=touched,
                 tool_call_id=tc_id,
             )

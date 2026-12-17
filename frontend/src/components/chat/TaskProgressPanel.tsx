@@ -27,11 +27,14 @@ import {
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
 import { formatCostCny } from '@/components/chat/chatHelpers';
+import type { SendPromptOptions } from '@/components/chat/ChatMessageCard';
 import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { isHappyWanVideoModel } from '@/config/models';
+import { isDerivedEdge } from '@/lib/connectionValidator';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import type { StreamingThreadState } from '@/store/useChatStreamStore';
 import {
   type NodeRuntimeInfo,
@@ -109,6 +112,73 @@ function isVideoTaskItem(task: TaskBoardItem): boolean {
     .getState()
     .nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode');
   return Boolean(found && found.type === 'mediaNode' && found.data.modality === 'video');
+}
+
+function hasNonEmptyMediaParam(raw: unknown): boolean {
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  if (Array.isArray(raw)) return raw.length > 0;
+  return false;
+}
+
+function countMediaParamList(raw: unknown): number {
+  if (typeof raw === 'string') return raw.trim().length > 0 ? 1 : 0;
+  if (Array.isArray(raw)) return raw.filter(Boolean).length;
+  return 0;
+}
+
+function isHappyWanHeavyVideoTask(task: TaskBoardItem): boolean {
+  if (!isVideoTaskItem(task)) return false;
+  const cvs = useCanvasStore.getState();
+  const targetNode = task.targetNodeId
+    ? cvs.nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode')
+    : undefined;
+  const modelSpec =
+    task.modelSpec || (targetNode && targetNode.type === 'mediaNode' ? targetNode.data.model : '');
+  if (!isHappyWanVideoModel(modelSpec)) return false;
+
+  const mergedParams: Record<string, unknown> = {
+    ...(targetNode && targetNode.type === 'mediaNode' ? (targetNode.data.params ?? {}) : {}),
+    ...(task.params ?? {}),
+  };
+  let audioRefs =
+    countMediaParamList(mergedParams.reference_audios) +
+    countMediaParamList(mergedParams.reference_audio_urls) +
+    (hasNonEmptyMediaParam(mergedParams.audio_url) ||
+    hasNonEmptyMediaParam(mergedParams.reference_audio_url) ||
+    hasNonEmptyMediaParam(mergedParams.driving_audio_url)
+      ? 1
+      : 0);
+  let videoRefs =
+    countMediaParamList(mergedParams.reference_videos) +
+    (hasNonEmptyMediaParam(mergedParams.reference_video_url) ? 1 : 0);
+  let imageRefs = Math.max(
+    countMediaParamList(mergedParams.reference_images),
+    countMediaParamList(mergedParams.reference_image_urls),
+    hasNonEmptyMediaParam(mergedParams.reference_image_url) ? 1 : 0,
+  );
+
+  if (task.targetNodeId) {
+    const nodeById = new Map(cvs.nodes.map((n) => [n.id, n]));
+    let edgeAudio = 0;
+    let edgeVideo = 0;
+    let edgeImage = 0;
+    for (const e of cvs.edges) {
+      if (e.target !== task.targetNodeId || isDerivedEdge(e)) continue;
+      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
+      const src = nodeById.get(e.source);
+      const srcMod = src && src.type === 'mediaNode' ? src.data.modality : undefined;
+      if (slot === 'audio_drive' || srcMod === 'audio') edgeAudio += 1;
+      else if (slot === 'video_ref' || srcMod === 'video') edgeVideo += 1;
+      else if (srcMod === 'image' && slot !== 'first_frame' && slot !== 'last_frame') {
+        edgeImage += 1;
+      }
+    }
+    audioRefs = Math.max(audioRefs, edgeAudio);
+    videoRefs = Math.max(videoRefs, edgeVideo);
+    imageRefs = Math.max(imageRefs, edgeImage);
+  }
+
+  return audioRefs > 0 || videoRefs > 0 || imageRefs + videoRefs + audioRefs > 1;
 }
 
 export const ClientActionButtons = memo(function ClientActionButtons({
@@ -225,6 +295,7 @@ export function LiveStreamProgressCard({
   onSendPrompt?: (
     text: string,
     explicitNodeIds?: string[],
+    opts?: SendPromptOptions,
   ) => Promise<boolean | void> | boolean | void;
   onOpenSettings: (section: SettingsSection) => void;
   visibleQueuedSteers: QueuedSteerItem[];
@@ -286,6 +357,21 @@ export function LiveStreamProgressCard({
   const activeRunningStep = visibleLiveSteps.length
     ? [...visibleLiveSteps].reverse().find((s) => s.status === 'running')
     : undefined;
+  const [liveStepsExpanded, setLiveStepsExpanded] = useState(false);
+  useEffect(() => {
+    setLiveStepsExpanded(false);
+  }, [threadRunId]);
+
+  const canCollapseLiveSteps = visibleLiveSteps.length > 5;
+  const displayedLiveSteps =
+    canCollapseLiveSteps && !liveStepsExpanded
+      ? visibleLiveSteps.slice(-3)
+      : visibleLiveSteps;
+  const displayedStepOffset = visibleLiveSteps.length - displayedLiveSteps.length;
+  const hiddenErrorCount =
+    canCollapseLiveSteps && !liveStepsExpanded
+      ? visibleLiveSteps.slice(0, displayedStepOffset).filter((s) => s.status === 'error').length
+      : 0;
   return (
     <div className="lumen-anim-msg space-y-3">
       {/* Status + Live Cost Badge Row */}
@@ -379,7 +465,32 @@ export function LiveStreamProgressCard({
       {/* Live Animated agent.step Checklist */}
       {visibleLiveSteps.length > 0 && (
         <div className="space-y-1.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-          {visibleLiveSteps.map((st, sIdx) => {
+          {canCollapseLiveSteps && (
+            <button
+              type="button"
+              onClick={() => setLiveStepsExpanded((v) => !v)}
+              className="mb-1 inline-flex w-full items-center justify-between gap-1.5 rounded-[7px] border border-line bg-control/65 px-2.5 py-1 text-left text-[11.5px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate">
+                  已执行 {visibleLiveSteps.length} 步（
+                  {liveStepsExpanded ? '点击收起' : '点击展开全部'}）
+                </span>
+                {!liveStepsExpanded && hiddenErrorCount > 0 && (
+                  <span className="shrink-0 rounded-[5px] border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[10.5px] font-medium text-danger tabular-nums">
+                    含 {hiddenErrorCount} 步异常
+                  </span>
+                )}
+              </span>
+              {liveStepsExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+              )}
+            </button>
+          )}
+          {displayedLiveSteps.map((st, sIdx) => {
+            const origIdx = displayedStepOffset + sIdx;
             const isRunning = st.status === 'running';
             const isMcpStep =
               st.tool === 'mcp_call' ||
@@ -390,7 +501,7 @@ export function LiveStreamProgressCard({
             const isWaitingExternalWrite = st.summary.startsWith('等待确认外部写入');
             return (
               <div
-                key={`live_st_${st.step}_${sIdx}`}
+                key={`live_st_${st.step}_${origIdx}`}
                 className="flex items-start justify-between gap-2 text-[12px]"
               >
                 <div className="flex min-w-0 items-start gap-2">
@@ -939,6 +1050,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     const isCancelling = Boolean(cancellingIds[task.id]);
     const showSwitchEngine =
       !readOnly && isLive && elapsedSec >= 180 && isVideoTaskItem(task);
+    const showHappyWanDurationHint = isLive && isHappyWanHeavyVideoTask(task);
 
     return (
       <div
@@ -986,6 +1098,15 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           </div>
 
           <div className="ml-1 flex shrink-0 items-center gap-1.5">
+            {showHappyWanDurationHint && (
+              <span
+                title="HappyWan 音频驱动/多参考视频合成通常需 3~5 分钟，请耐心等待"
+                className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-control/80 px-1.5 py-0.5 text-[10px] text-fg-faint"
+              >
+                <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
+                <span>预计 3~5 分钟</span>
+              </span>
+            )}
             {isLive && stageText && (
               <span
                 className={`max-w-[96px] truncate rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${
@@ -1071,6 +1192,28 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     );
   };
 
+  const handleFocusApprovalNode = useCallback(
+    (nid: string) => {
+      const matched = activeTasks.find((t) => t.targetNodeId === nid);
+      if (matched) {
+        onSelectTask(matched);
+        return;
+      }
+      const rt = useRuntimeStore.getState();
+      rt.pulseHighlightNode(nid);
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          nodes: s.nodes.map((n) =>
+            n.selected === (n.id === nid) ? n : { ...n, selected: n.id === nid },
+          ),
+          graphMetaVersion: s.graphMetaVersion + 1,
+        }));
+      });
+      rt.requestViewportFocus({ nodeIds: [nid], highlight: true, ts: Date.now() });
+    },
+    [activeTasks, onSelectTask],
+  );
+
   if (
     isWaitingApproval &&
     threadRunId &&
@@ -1085,10 +1228,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
         rejectingRunId={rejectingRunId}
         onApprove={onApproveRun}
         onReject={onRejectRun}
-        onFocusNode={(nid) => {
-          const matched = activeTasks.find((t) => t.targetNodeId === nid);
-          if (matched) onSelectTask(matched);
-        }}
+        onFocusNode={handleFocusApprovalNode}
         readOnly={readOnly}
         className="lumen-anim-msg"
       />
@@ -1205,10 +1345,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           rejectingRunId={rejectingRunId}
           onApprove={onApproveRun}
           onReject={onRejectRun}
-          onFocusNode={(nid) => {
-            const matched = activeTasks.find((t) => t.targetNodeId === nid);
-            if (matched) onSelectTask(matched);
-          }}
+          onFocusNode={handleFocusApprovalNode}
           readOnly={readOnly}
           className={progressListTasks.length > 0 ? 'mt-2.5' : ''}
         />
@@ -1377,6 +1514,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   onSendPrompt: (
     text: string,
     explicitNodeIds?: string[],
+    opts?: SendPromptOptions,
   ) => Promise<boolean | void> | boolean | void;
   onRevertRun: (runId: string) => void;
   onOpenDrawer: () => void;

@@ -56,6 +56,7 @@ import type {
 } from '@/types/canvas';
 
 export interface SendPromptOptions {
+  focusedNodeIds?: string[];
   attachments?: MessageAttachmentItem[];
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];
@@ -471,7 +472,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       (isBudgetErr ? '已达到单次任务预算上限，任务已暂停。' : '任务执行异常，请重试。');
 
     return (
-      <div className="lumen-anim-msg">
+      <div className={m.fromLiveStream ? undefined : 'lumen-anim-msg'}>
         <div className="flex flex-col gap-2.5 rounded-[12px] border border-danger/25 bg-danger/8 px-3.5 py-3">
           <div className="flex items-start gap-2.5">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" strokeWidth={1.75} />
@@ -515,7 +516,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 <button
                   type="button"
                   onClick={() =>
-                    onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds, {
+                    onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds ?? [], {
+                      focusedNodeIds: prevUserMsg.focusedNodeIds ?? [],
                       attachments: prevUserMsg.attachments,
                       pointAnchor: prevUserMsg.pointAnchor,
                       rawAnnotations: prevUserMsg.rawAnnotations,
@@ -639,7 +641,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   );
 
   return (
-    <div className="lumen-anim-msg space-y-2">
+    <div className={m.fromLiveStream ? 'space-y-2' : 'lumen-anim-msg space-y-2'}>
       {showTimeSep && hm && (
         <div className="pb-1 text-center text-[12px] text-fg-faint select-none tabular-nums">
           {hm}
@@ -1101,7 +1103,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     type="button"
                     onClick={() => {
                       onCloseMoreMenu();
-                      onSendPrompt(prevMessage.content, prevMessage.selectedNodeIds, {
+                      onSendPrompt(prevMessage.content, prevMessage.selectedNodeIds ?? [], {
+                        focusedNodeIds: prevMessage.focusedNodeIds ?? [],
                         attachments: prevMessage.attachments,
                         pointAnchor: prevMessage.pointAnchor,
                         rawAnnotations: prevMessage.rawAnnotations,
