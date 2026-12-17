@@ -116,6 +116,7 @@ export function HomeLanding() {
   const [prompt, setPrompt] = useState('');
   const [isComposing, setIsComposing] = useState(false);
   const [attachedItems, setAttachedItems] = useState<HomeAttachmentItem[]>([]);
+  const [videoDurations, setVideoDurations] = useState<Record<string, number>>({});
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   const [everPreviewed, setEverPreviewed] = useState(false);
   const [dragOverCard, setDragOverCard] = useState(false);
@@ -423,6 +424,12 @@ export function HomeLanding() {
     const next = prev.filter((it) => it.id !== targetId);
     attachedItemsRef.current = next;
     setAttachedItems(next);
+    setVideoDurations((prevDur) => {
+      if (!(targetId in prevDur)) return prevDur;
+      const nextDur = { ...prevDur };
+      delete nextDur[targetId];
+      return nextDur;
+    });
   }, []);
 
   const hasHomeClearable = prompt.length > 0 || attachedItems.length > 0;
@@ -437,6 +444,7 @@ export function HomeLanding() {
       attachedItemsRef.current = [];
       setAttachedItems([]);
     }
+    setVideoDurations({});
     requestAnimationFrame(() => {
       promptInputRef.current?.focus();
     });
@@ -780,10 +788,60 @@ export function HomeLanding() {
                                 muted
                                 playsInline
                                 preload="metadata"
+                                onLoadedMetadata={(e) => {
+                                  const v = e.currentTarget;
+                                  const dur =
+                                    Number.isFinite(v.duration) && v.duration > 0
+                                      ? v.duration
+                                      : 0;
+                                  if (dur > 0) {
+                                    setVideoDurations((prev) =>
+                                      prev[item.id] === dur ? prev : { ...prev, [item.id]: dur },
+                                    );
+                                  }
+                                  const targetTime = Math.min(0.1, (dur || 1) / 2);
+                                  if (v.dataset.thumbSeeked !== '1' && v.currentTime < targetTime) {
+                                    try {
+                                      v.currentTime = targetTime;
+                                      v.dataset.thumbSeeked = '1';
+                                    } catch {
+                                      // Ignore seek errors on unready media
+                                    }
+                                  }
+                                }}
+                                onLoadedData={(e) => {
+                                  const v = e.currentTarget;
+                                  const dur =
+                                    Number.isFinite(v.duration) && v.duration > 0
+                                      ? v.duration
+                                      : 0;
+                                  const targetTime = Math.min(0.1, (dur || 1) / 2);
+                                  if (v.dataset.thumbSeeked !== '1' && v.currentTime < targetTime) {
+                                    try {
+                                      v.currentTime = targetTime;
+                                      v.dataset.thumbSeeked = '1';
+                                    } catch {
+                                      // Ignore seek errors on unready media
+                                    }
+                                  }
+                                }}
                                 className="h-full w-full object-cover transition-transform duration-200 group-hover/att:scale-105"
                               />
-                              <span className="pointer-events-none absolute bottom-1 left-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px]">
-                                <Play className="h-2.5 w-2.5 fill-current" />
+                              <span className="pointer-events-none absolute right-1 bottom-1 left-1 flex items-center justify-between gap-1">
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-[2px]">
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                </span>
+                                {videoDurations[item.id] && videoDurations[item.id] > 0 && (() => {
+                                  const clampedSec = Math.max(
+                                    1,
+                                    Math.round(videoDurations[item.id]),
+                                  );
+                                  return (
+                                    <span className="rounded-[4px] bg-black/68 px-1 py-0.2 font-mono text-[9px] leading-tight font-medium text-white tabular-nums backdrop-blur-[2px]">
+                                      {`${Math.floor(clampedSec / 60)}:${String(clampedSec % 60).padStart(2, '0')}`}
+                                    </span>
+                                  );
+                                })()}
                               </span>
                             </>
                           ) : (

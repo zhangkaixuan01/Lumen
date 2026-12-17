@@ -21,12 +21,13 @@ from app.agents.ops.serializers import sync_video_mode_params
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, release_readonly_tx
-from app.core.redis import get_arq_pool, is_node_locked
+from app.core.redis import get_arq_pool, get_redis, is_node_locked
 from app.core.security import get_current_user
 from app.core.user_credentials import (
     require_user_credentials_for_generation,
     resolve_user_registry,
 )
+from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
@@ -1270,6 +1271,14 @@ async def execute_node_direct_endpoint(
             detail="该节点正在生成中，请勿重复提交",
         )
 
+    exec_nonce = generate_id("ndir")
+    try:
+        rds = get_redis()
+        await rds.set(f"lumen:node_direct_nonce:{node.id}", exec_nonce, ex=3600)
+        await rds.delete(f"lumen:cancel:node_direct:{node.id}")
+    except Exception:
+        pass
+
     client_ip = get_current_client_ip()
     pool = await get_arq_pool()
     job = await pool.enqueue_job(
@@ -1280,6 +1289,7 @@ async def execute_node_direct_endpoint(
         payload.params,
         current_user.id,
         client_ip=client_ip,
+        exec_nonce=exec_nonce,
     )
 
     return NodeExecuteResponse(
@@ -1298,7 +1308,14 @@ async def clip_video_node_endpoint(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if payload.save_to_canvas:
-        node = await _get_executable_node(db, node_id, current_user.id)
+        if payload.mode == "extract_audio":
+            # `extract_audio` never mutates the source video node; it spawns a new audio node
+            # on the canvas, so locked reference videos can still have their audio track extracted.
+            node = await get_editable_node(db, node_id, current_user.id)
+            if is_group_node(node):
+                raise HTTPException(status_code=400, detail="分组容器不支持视频音轨提取")
+        else:
+            node = await _get_executable_node(db, node_id, current_user.id)
     else:
         node = await get_accessible_node(db, node_id, current_user.id)
         if is_group_node(node):

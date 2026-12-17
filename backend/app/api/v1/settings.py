@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -22,6 +24,10 @@ from app.providers.dashscope import (
     BAILIAN_CONSOLE_URL,
     probe_dashscope_connection,
     resolve_dashscope_base_url,
+)
+from app.providers.dashscope.audio import (
+    probe_dashscope_audio_connection,
+    resolve_dashscope_audio_base_url,
 )
 from app.providers.deepseek import DeepSeekAPIError, fetch_deepseek_user_balance
 from app.providers.volcengine.client import (
@@ -45,6 +51,9 @@ class ProviderSettingsRead(BaseModel):
     ark_enabled: bool = False
     speech_enabled: bool = False
     dashscope_enabled: bool = False
+    dashscope_audio_enabled: bool = False
+    volcengine_icl_enabled: bool = False
+    volcengine_icl_train_enabled: bool = False
 
 
 class ProviderSettingsUpdate(BaseModel):
@@ -55,6 +64,9 @@ class ProviderSettingsUpdate(BaseModel):
     deepseek_api_key: str | None = None
     volcengine_ark_api_key: str | None = None
     volcengine_speech_api_key: str | None = None
+    volcengine_speech_app_id: str | None = None
+    volcengine_speech_access_token: str | None = None
+    volcengine_icl_speaker_id: str | None = None
     dashscope_api_key: str | None = None
     dashscope_endpoint: str | None = None
 
@@ -107,7 +119,13 @@ class DashScopeCheckRead(BaseModel):
     console_url: str = BAILIAN_CONSOLE_URL
 
 
-_UNMASKED_CREDENTIAL_FIELDS = frozenset({"dashscope_endpoint"})
+_UNMASKED_CREDENTIAL_FIELDS = frozenset(
+    {
+        "dashscope_endpoint",
+        "volcengine_speech_app_id",
+        "volcengine_icl_speaker_id",
+    }
+)
 
 
 def _build_state(user: User) -> ProviderSettingsRead:
@@ -119,12 +137,22 @@ def _build_state(user: User) -> ProviderSettingsRead:
         )
         for key in USER_CREDENTIAL_KEYS
     }
+    speech_enabled = bool(
+        creds.get("volcengine_speech_api_key")
+        or (creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token"))
+    )
+    volcengine_icl_train_enabled = bool(
+        creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token")
+    )
     return ProviderSettingsRead(
         fields=fields,
         deepseek_enabled=bool(creds.get("deepseek_api_key")),
         ark_enabled=bool(creds.get("volcengine_ark_api_key")),
-        speech_enabled=bool(creds.get("volcengine_speech_api_key")),
+        speech_enabled=speech_enabled,
         dashscope_enabled=bool(creds.get("dashscope_api_key") and creds.get("dashscope_endpoint")),
+        dashscope_audio_enabled=bool(creds.get("dashscope_api_key")),
+        volcengine_icl_enabled=speech_enabled,
+        volcengine_icl_train_enabled=volcengine_icl_train_enabled,
     )
 
 
@@ -239,5 +267,27 @@ async def check_my_dashscope_connection(
     api_key = draft_key or creds.get("dashscope_api_key", "").strip()
     endpoint = draft_ep or creds.get("dashscope_endpoint", "").strip()
     await release_readonly_tx(db)
+    if endpoint:
+        result = await probe_dashscope_connection(api_key, endpoint)
+        return DashScopeCheckRead.model_validate(result)
+    if api_key:
+        ok, detail = await probe_dashscope_audio_connection(api_key)
+        status = (
+            "available"
+            if ok
+            else (
+                "unreachable"
+                if "无法连接" in detail
+                else ("auth_error" if ("无效" in detail or "无权" in detail) else "error")
+            )
+        )
+        return DashScopeCheckRead(
+            ok=ok,
+            status=status,
+            detail=detail,
+            resolved_base_url=resolve_dashscope_audio_base_url(None),
+            checked_at=datetime.now(UTC).isoformat(),
+            console_url=BAILIAN_CONSOLE_URL,
+        )
     result = await probe_dashscope_connection(api_key, endpoint)
     return DashScopeCheckRead.model_validate(result)

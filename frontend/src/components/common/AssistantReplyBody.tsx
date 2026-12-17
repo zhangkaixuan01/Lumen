@@ -11,7 +11,7 @@ import {
 } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { FileText, Image as ImageIcon, Layers, Music, Video } from 'lucide-react';
+import { FileText, Image as ImageIcon, Layers, Music, UserRound, Video } from 'lucide-react';
 import {
   MarkdownCodeBlock,
   MarkdownTableBlock,
@@ -19,8 +19,9 @@ import {
   SafeMarkdownLink,
   preprocessStreamingMarkdown,
 } from '@/components/common/MarkdownBlocks';
-import { useCanvasStore } from '@/store/useCanvasStore';
-import type { EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
+import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { CharacterCardItem, EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
 
 const REMARK_PLUGINS = [remarkGfm];
 
@@ -60,6 +61,81 @@ export function cleanLeakedAliases(raw: string): string {
     )
     .replace(/@[ng](?=[a-z0-9]*\d)[a-z0-9]{4,8}\b/g, '')
     .replace(/\b(?:nod|edg)_[A-Za-z0-9_-]{4,64}\b/g, '');
+}
+
+/**
+ * Normalize full-width/half-width brackets, colons, spaces, and middle dots so
+ * `[参考帧·墙角坐姿（全身）]` cleanly matches `参考帧 · 墙角坐姿 (全身)`.
+ */
+function normalizePillMatchKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\u3000/g, ' ')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/【/g, '[')
+    .replace(/】/g, ']')
+    .replace(/：/g, ':')
+    .replace(/[•‧・●]/g, '·')
+    .replace(/\s*·\s*/g, '·')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)/g, ')')
+    .replace(/\s*:\s*/g, ':')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function titleToFlexibleRegexPattern(title: string): string {
+  const canonical = title
+    .trim()
+    .replace(/\u3000/g, ' ')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/：/g, ':')
+    .replace(/[•‧・●]/g, '·')
+    .replace(/\s*·\s*/g, '·')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)/g, ')')
+    .replace(/\s*:\s*/g, ':')
+    .replace(/\s+/g, ' ');
+  let out = '';
+  for (let i = 0; i < canonical.length; i += 1) {
+    const ch = canonical[i];
+    if (ch === '(') {
+      out += '\\s*[(\\uff08]\\s*';
+    } else if (ch === ')') {
+      out += '\\s*[)\\uff09]';
+    } else if (ch === '·') {
+      out += '\\s*[·•‧・●]\\s*';
+    } else if (ch === ':') {
+      out += '\\s*[:：]\\s*';
+    } else if (ch === ' ') {
+      out += '\\s+';
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return out;
+}
+
+function renderCharacterCardPill(card: CharacterCardItem, key: string): ReactNode {
+  const avatar = card.avatar_url || card.reference_image_urls?.[0] || '';
+  return (
+    <button
+      key={key}
+      type="button"
+      title={`角色卡：${card.name}（点击打开角色卡管理）`}
+      onClick={() => useRuntimeStore.getState().openCharacterModal(true)}
+      className="mx-0.5 inline-flex h-[22px] items-center gap-1.5 rounded-[6px] border border-accent/30 bg-accent-soft/75 px-2 align-middle text-[12px] font-medium text-fg transition-colors hover:border-accent/55 hover:bg-accent-soft cursor-pointer"
+    >
+      {avatar ? (
+        <img src={avatar} alt="" className="h-3.5 w-3.5 shrink-0 rounded-full object-cover" />
+      ) : (
+        <UserRound className="h-3 w-3 shrink-0 text-accent" strokeWidth={1.85} />
+      )}
+      <span className="max-w-[140px] truncate">{card.name}</span>
+    </button>
+  );
 }
 
 function renderNodePill(
@@ -131,14 +207,19 @@ interface AssistantReplyMdContextValue {
   compiledNodeRegex: RegExp | null;
   bracketOffsetsByTitle: Map<string, number[]>;
   linksByTitle: Map<string, EntityLinkItem[]>;
+  normalizedLinksByTitle: Map<string, EntityLinkItem[]>;
   liveNodesById: Map<string, LumenNode>;
   nodesByTitle: Map<string, LumenNode>;
+  normalizedNodesByTitle: Map<string, LumenNode>;
+  characterCardsByNormName: Map<string, CharacterCardItem>;
   onFocusNode: (nodeId: string) => void;
 }
 
 const EMPTY_OFFSETS_MAP = new Map<string, number[]>();
 const EMPTY_LINKS_MAP = new Map<string, EntityLinkItem[]>();
 const EMPTY_NODES_MAP = new Map<string, LumenNode>();
+const EMPTY_CHAR_MAP = new Map<string, CharacterCardItem>();
+const EMPTY_CHAR_LIST: CharacterCardItem[] = [];
 const NOOP_FOCUS = () => {};
 
 const AssistantReplyMdContext = createContext<AssistantReplyMdContextValue>({
@@ -146,8 +227,11 @@ const AssistantReplyMdContext = createContext<AssistantReplyMdContextValue>({
   compiledNodeRegex: null,
   bracketOffsetsByTitle: EMPTY_OFFSETS_MAP,
   linksByTitle: EMPTY_LINKS_MAP,
+  normalizedLinksByTitle: EMPTY_LINKS_MAP,
   liveNodesById: EMPTY_NODES_MAP,
   nodesByTitle: EMPTY_NODES_MAP,
+  normalizedNodesByTitle: EMPTY_NODES_MAP,
+  characterCardsByNormName: EMPTY_CHAR_MAP,
   onFocusNode: NOOP_FOCUS,
 });
 
@@ -180,8 +264,11 @@ function renderStringWithPillsPure(
     compiledNodeRegex,
     bracketOffsetsByTitle,
     linksByTitle,
+    normalizedLinksByTitle,
     liveNodesById,
     nodesByTitle,
+    normalizedNodesByTitle,
+    characterCardsByNormName,
     onFocusNode,
   } = ctx;
   if (!compiledNodeRegex || !rawStr || (!rawStr.includes('@') && !rawStr.includes('['))) {
@@ -201,16 +288,18 @@ function renderStringWithPillsPure(
       parts.push(rawStr.slice(lastIndex, m.index));
     }
     const isBracketMatch = Boolean(m[2]);
-    const matchedTitle = m[2] || m[1] || '';
-    const linksForTitle = linksByTitle.get(matchedTitle);
+    const matchedTitle = (m[2] || m[1] || '').trim();
+    const normTitle = normalizePillMatchKey(matchedTitle);
+    const linksForTitle = linksByTitle.get(matchedTitle) ?? normalizedLinksByTitle.get(normTitle);
     let resolvedNode: LumenNode | undefined;
     let handledByEntityLink = false;
 
     if (isBracketMatch) {
-      const localIdx = localOccByTitle.get(matchedTitle) ?? 0;
-      localOccByTitle.set(matchedTitle, localIdx + 1);
+      const occKey = normTitle || matchedTitle;
+      const localIdx = localOccByTitle.get(occKey) ?? 0;
+      localOccByTitle.set(occKey, localIdx + 1);
       const occIdx =
-        countOffsetsBefore(bracketOffsetsByTitle.get(matchedTitle), startOffset) + localIdx;
+        countOffsetsBefore(bracketOffsetsByTitle.get(occKey), startOffset) + localIdx;
 
       if (linksForTitle && linksForTitle.length > 0) {
         let matchedLink = linksForTitle.find((l) => l.occ === occIdx);
@@ -235,13 +324,24 @@ function renderStringWithPillsPure(
     }
 
     if (!handledByEntityLink) {
-      resolvedNode = nodesByTitle.get(matchedTitle);
+      resolvedNode = nodesByTitle.get(matchedTitle) ?? normalizedNodesByTitle.get(normTitle);
     }
+
+    const resolvedCharacterCard = !resolvedNode
+      ? characterCardsByNormName.get(normTitle)
+      : undefined;
 
     segIdx += 1;
     if (resolvedNode) {
       parts.push(
         renderNodePill(resolvedNode, `${keyPrefix}_nd_${resolvedNode.id}_${segIdx}`, onFocusNode),
+      );
+    } else if (resolvedCharacterCard) {
+      parts.push(
+        renderCharacterCardPill(
+          resolvedCharacterCard,
+          `${keyPrefix}_cc_${resolvedCharacterCard.id || normTitle}_${segIdx}`,
+        ),
       );
     } else {
       parts.push(m[0]);
@@ -629,6 +729,7 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
   text,
   nodesByTitle,
   nodesById,
+  characterCards,
   onFocusNode,
   entityLinks,
   streamingCursor = false,
@@ -637,15 +738,61 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
   text: string;
   nodesByTitle: Map<string, LumenNode>;
   nodesById?: Map<string, LumenNode>;
+  characterCards?: CharacterCardItem[];
   onFocusNode: (nodeId: string) => void;
   entityLinks?: EntityLinkItem[];
   streamingCursor?: boolean;
   compact?: boolean;
 }) {
   const hasExternalNodesById = nodesById !== undefined;
+  const hasExternalChars = characterCards !== undefined;
   const fallbackGraphMetaVersion = useCanvasStore((s) =>
     hasExternalNodesById || !entityLinks || entityLinks.length === 0 ? 0 : s.graphMetaVersion,
   );
+  const storeFolderChars = useCanvasStore((s) =>
+    hasExternalChars ? EMPTY_CHAR_LIST : s.folderCharacterCards,
+  );
+  const storeCanvasChars = useCanvasStore((s) =>
+    hasExternalChars ? EMPTY_CHAR_LIST : s.canvasCharacterCards,
+  );
+
+  const activeCharacterCards = useMemo(() => {
+    if (characterCards !== undefined) return characterCards;
+    if (storeFolderChars.length === 0 && storeCanvasChars.length === 0) return EMPTY_CHAR_LIST;
+    return mergeActiveCharacterCards(storeFolderChars, storeCanvasChars);
+  }, [characterCards, storeCanvasChars, storeFolderChars]);
+
+  const characterCardsByNormName = useMemo(() => {
+    if (activeCharacterCards.length === 0) return EMPTY_CHAR_MAP;
+    const map = new Map<string, CharacterCardItem>();
+    for (const card of activeCharacterCards) {
+      const cleanName = card.name?.trim();
+      if (cleanName) {
+        const nk = normalizePillMatchKey(cleanName);
+        if (nk && !map.has(nk)) map.set(nk, card);
+      }
+      if (Array.isArray(card.aliases)) {
+        for (const al of card.aliases) {
+          const cleanAl = typeof al === 'string' ? al.trim() : '';
+          if (cleanAl) {
+            const ak = normalizePillMatchKey(cleanAl);
+            if (ak && !map.has(ak)) map.set(ak, card);
+          }
+        }
+      }
+    }
+    return map.size > 0 ? map : EMPTY_CHAR_MAP;
+  }, [activeCharacterCards]);
+
+  const normalizedNodesByTitle = useMemo(() => {
+    if (nodesByTitle.size === 0) return EMPTY_NODES_MAP;
+    const map = new Map<string, LumenNode>();
+    for (const [title, nd] of nodesByTitle.entries()) {
+      const nk = normalizePillMatchKey(title);
+      if (nk && !map.has(nk)) map.set(nk, nd);
+    }
+    return map.size > 0 ? map : EMPTY_NODES_MAP;
+  }, [nodesByTitle]);
 
   const liveNodesById = useMemo(() => {
     if (nodesById !== undefined) return nodesById;
@@ -662,19 +809,29 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
     return byId;
   }, [entityLinks, fallbackGraphMetaVersion, nodesById]);
 
-  const linksByTitle = useMemo(() => {
+  const { linksByTitle, normalizedLinksByTitle } = useMemo(() => {
     if (!entityLinks || entityLinks.length === 0) {
-      return EMPTY_LINKS_MAP;
+      return { linksByTitle: EMPTY_LINKS_MAP, normalizedLinksByTitle: EMPTY_LINKS_MAP };
     }
     const map = new Map<string, EntityLinkItem[]>();
+    const normMap = new Map<string, EntityLinkItem[]>();
     for (const link of entityLinks) {
       const t = (link.title || '').trim();
       if (!t || !link.node_id) continue;
       const list = map.get(t);
       if (list) list.push(link);
       else map.set(t, [link]);
+      const nk = normalizePillMatchKey(t);
+      if (nk) {
+        const nList = normMap.get(nk);
+        if (nList) nList.push(link);
+        else normMap.set(nk, [link]);
+      }
     }
-    return map.size > 0 ? map : EMPTY_LINKS_MAP;
+    return {
+      linksByTitle: map.size > 0 ? map : EMPTY_LINKS_MAP,
+      normalizedLinksByTitle: normMap.size > 0 ? normMap : EMPTY_LINKS_MAP,
+    };
   }, [entityLinks]);
 
   const cleanedText = useMemo(() => cleanLeakedAliases(text || ''), [text]);
@@ -698,20 +855,36 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
   }, [cleanedText, linksByTitle.size, streamingCursor]);
 
   const { nodePatternSource, compiledNodeRegex } = useMemo(() => {
-    const titleSet = new Set<string>();
+    const titleByNorm = new Map<string, string>();
+    const addCandidate = (rawTitle: string) => {
+      const trimmed = rawTitle.trim();
+      if (!trimmed) return;
+      const nk = normalizePillMatchKey(trimmed);
+      if (nk && !titleByNorm.has(nk)) {
+        titleByNorm.set(nk, trimmed);
+      }
+    };
     for (const k of nodesByTitle.keys()) {
-      if (k) titleSet.add(k);
+      if (k) addCandidate(k);
     }
     for (const k of linksByTitle.keys()) {
-      if (k) titleSet.add(k);
+      if (k) addCandidate(k);
     }
-    if (titleSet.size === 0) {
+    for (const card of activeCharacterCards) {
+      if (card.name) addCandidate(card.name);
+      if (Array.isArray(card.aliases)) {
+        for (const al of card.aliases) {
+          if (typeof al === 'string' && al.trim()) addCandidate(al);
+        }
+      }
+    }
+    if (titleByNorm.size === 0) {
       return {
         nodePatternSource: null as string | null,
         compiledNodeRegex: null as RegExp | null,
       };
     }
-    const titles = Array.from(titleSet)
+    const titles = Array.from(titleByNorm.values())
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     if (titles.length === 0) {
@@ -720,13 +893,13 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
         compiledNodeRegex: null as RegExp | null,
       };
     }
-    const escaped = titles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-    const source = `(?:@(${escaped})|\\[(${escaped})\\](?!\\())`;
+    const escaped = titles.map((t) => titleToFlexibleRegexPattern(t)).join('|');
+    const source = `(?:@(${escaped})|\\[\\s*(${escaped})\\s*\\](?!\\())`;
     return {
       nodePatternSource: source,
       compiledNodeRegex: new RegExp(source, 'g'),
     };
-  }, [linksByTitle, nodesByTitle]);
+  }, [activeCharacterCards, linksByTitle, nodesByTitle]);
 
   const bracketOffsetsByTitle = useMemo(() => {
     if (
@@ -742,10 +915,10 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
     let m = scanRe.exec(processedMarkdown);
     while (m !== null) {
       if (m[2]) {
-        const title = m[2];
-        const list = offsets.get(title);
+        const occKey = normalizePillMatchKey(m[2]) || m[2];
+        const list = offsets.get(occKey);
         if (list) list.push(m.index);
-        else offsets.set(title, [m.index]);
+        else offsets.set(occKey, [m.index]);
       }
       m = scanRe.exec(processedMarkdown);
     }
@@ -758,8 +931,11 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
       compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,
+      normalizedLinksByTitle,
       liveNodesById,
       nodesByTitle,
+      normalizedNodesByTitle,
+      characterCardsByNormName,
       onFocusNode,
     }),
     [
@@ -767,8 +943,11 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
       compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,
+      normalizedLinksByTitle,
       liveNodesById,
       nodesByTitle,
+      normalizedNodesByTitle,
+      characterCardsByNormName,
       onFocusNode,
     ],
   );

@@ -288,12 +288,14 @@ async def search_workspace(
 ) -> str:
     """统一站内检索工具（列举全部时 query 留空）：
     - nodes: 在超大画布中按关键词、类型、状态、钉色(pin_color)或当前视野检索节点/分组，支持 offset 翻页
-    - assets: 检索个人与团队素材库（支持 node_type 类型与 folder 目录筛选，未分类传 folder="未分类"），返回 asset_id、目录、空间与删除权限
+    - assets: 检索个人与团队素材库（支持 node_type 类型与 folder 目录筛选，
+      未分类传 folder="未分类"），返回 asset_id、目录、空间与删除权限
     - templates: 检索可用工作流模板，返回 template_id、空间、节点数、标签与编辑/删除权限
     - characters: 检索当前及跨画布/跨项目角色资产卡，返回 card_id、作用域、别名、外貌与参考图摘要
     - history: 在当前会话的全部原始消息中检索被压缩前的早期细节
     - project: 跨画布检索所属项目（或同空间）其他画布的设定与素材（返回可复用的 asset_id）
-    - sfx: 检索内置音效库（支持 query 关键词及 category="transition"|"impact"|"riser"|"ui"|"accent"|"ambience" 分类），返回可直接用于 edit_timeline / export_rough_cut 的 sfx://<id>
+    - sfx: 检索内置音效库（支持 query 关键词及 category="transition"|"impact"|"riser"|
+      "ui"|"accent"|"ambience" 分类），返回可直接用于 edit_timeline / export_rough_cut 的 sfx://<id>
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -370,7 +372,8 @@ async def search_workspace(
             end_sfx = safe_off + len(page_sfx)
             return _with_reminder(
                 f"内置音效库共命中 {len(sfx_hits)} 项（当前展示 {safe_off}..{end_sfx}，"
-                "在 edit_timeline 的 add_sfx / add_transition_sfx 或 export_rough_cut 的 sfx_items 中传 sfx_id 即可零费用使用）：\n"
+                "在 edit_timeline 的 add_sfx / add_transition_sfx 或 "
+                "export_rough_cut 的 sfx_items 中传 sfx_id 即可零费用使用）：\n"
                 + "\n".join(sfx_lines)
             )
 
@@ -1304,8 +1307,10 @@ async def search_workspace(
             cards_body = _escape_memory_guidance_tags("\n".join(lines))
             body = (
                 f"角色资产卡检索共命中 {len(matched_cards)} 项（当前展示 {safe_off}..{end_cards}，"
-                "[当前项目]/[当前画布]卡可直接用 upsert_character_card(card_id=...) 编辑/重命名或 delete_character_card(card_id=...) 删除；"
-                "[其他项目]/[其他画布]卡须先用 upsert_character_card(copy_from_card_id=..., from_canvas_id/from_folder_id=...) 导入当前画布/项目后再本地编辑）：\n"
+                "[当前项目]/[当前画布]卡可直接用 upsert_character_card(card_id=...) "
+                "编辑/重命名或 delete_character_card(card_id=...) 删除；"
+                "[其他项目]/[其他画布]卡须先用 upsert_character_card("
+                "copy_from_card_id=..., from_canvas_id/from_folder_id=...) 导入当前画布/项目后再本地编辑）：\n"
                 '<external_content type="character_cards" untrusted="true">\n'
                 + cards_body
                 + "\n</external_content>"
@@ -1764,7 +1769,8 @@ async def search_workspace(
             end_tpls = safe_off + len(page_tpls)
             return _with_reminder(
                 f"工作流模板检索共命中 {len(matched_tpls)} 项（当前展示 {safe_off}..{end_tpls}，"
-                "可用 apply_template 套用，或 update_template / save_template(overwrite_template_id=...) / delete_templates 管理）：\n"
+                "可用 apply_template 套用，或 update_template / "
+                "save_template(overwrite_template_id=...) / delete_templates 管理）：\n"
                 + "\n".join(lines)
             )
 
@@ -1812,7 +1818,20 @@ async def load_skill(
     reminder = _check_loop_breaker(deps, "load_skill", {"name": name}, is_mutating=False)
     if deps.loop_breaker_triggered and reminder:
         return reminder
+    skill_name = str(name or "").strip()
+    loaded_set = getattr(deps, "loaded_skills", None)
+    if isinstance(loaded_set, set) and skill_name in loaded_set:
+        receipt = f"技能规范「{skill_name}」本轮已在上下文中生效，无需重复加载。"
+        await emit_step(
+            deps,
+            tool="load_skill",
+            summary=f"复用已加载规范「{skill_name}」",
+            tool_call_id=tc_id,
+        )
+        return f"{receipt}\n\n{reminder}" if reminder else receipt
     card = get_skill_card(name)
+    if isinstance(loaded_set, set) and skill_name and not card.startswith("未知技能卡"):
+        loaded_set.add(skill_name)
     await emit_step(
         deps,
         tool="load_skill",

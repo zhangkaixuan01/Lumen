@@ -1,3 +1,4 @@
+import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import type { AssetItem, SpaceType, WorkflowTemplateItem } from '@/types/canvas';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
@@ -260,6 +261,267 @@ function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export interface UploadedAssetResponse {
+  id: string;
+  media_type?: string;
+  title?: string;
+  url: string;
+  thumbnail_url: string;
+  mime_type?: string | null;
+  width?: number | null;
+  height?: number | null;
+  duration?: number | null;
+  resolution?: string | null;
+  fps?: number | null;
+}
+
+export interface UploadedNodeOutputInput {
+  id?: string | null;
+  asset_id?: string | null;
+  url: string;
+  thumbnail_url?: string | null;
+  mime_type?: string | null;
+  media_type?: string | null;
+  title?: string | null;
+  width?: number | null;
+  height?: number | null;
+  duration?: number | null;
+  resolution?: string | null;
+  fps?: number | null;
+}
+
+export interface UploadedNodeOutputPatch {
+  source: 'upload';
+  is_uploaded: true;
+  asset_id?: string;
+  url: string;
+  thumbnail_url: string;
+  mime_type?: string;
+  width?: number;
+  height?: number;
+  duration?: number;
+  resolution?: string;
+  fps?: number;
+  ratio?: string;
+  active_version: number;
+  versions: Array<{
+    version: number;
+    prompt: string;
+    created_at: string;
+    url: string;
+    thumbnail_url: string;
+    mime_type?: string;
+    duration?: number;
+    resolution?: string;
+  }>;
+}
+
+function deriveUploadedResolutionLabel(
+  width?: number | null,
+  height?: number | null,
+): string | undefined {
+  if (!width || !height || !Number.isFinite(width) || !Number.isFinite(height)) return undefined;
+  const shortSide = Math.min(width, height);
+  if (shortSide <= 0) return undefined;
+  if (shortSide >= 2100) return '4K';
+  if (shortSide >= 1000) return '1080p';
+  if (shortSide >= 680) return '720p';
+  if (shortSide >= 460) return '480p';
+  return `${Math.round(shortSide)}p`;
+}
+
+function deriveUploadedStandardRatio(
+  width?: number | null,
+  height?: number | null,
+): string | undefined {
+  if (!width || !height || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return undefined;
+  }
+  const r = width / height;
+  const presets: [string, number][] = [
+    ['16:9', 16 / 9],
+    ['9:16', 9 / 16],
+    ['1:1', 1],
+    ['4:3', 4 / 3],
+    ['3:4', 3 / 4],
+    ['21:9', 21 / 9],
+  ];
+  let best = presets[0][0];
+  let bestDiff = Infinity;
+  for (const [label, val] of presets) {
+    const diff = Math.abs(r - val) / val;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = label;
+    }
+  }
+  return bestDiff <= 0.12 ? best : `${Math.round(width)}:${Math.round(height)}`;
+}
+
+/**
+ * Normalize an uploaded asset response into a media node `output` patch
+ * preserving real probed metadata and marking `source: 'upload'` / `is_uploaded: true`.
+ */
+export function buildUploadedNodeOutput(
+  asset: UploadedNodeOutputInput,
+  opts?: {
+    file?: File | null;
+    mimeType?: string;
+    prompt?: string;
+  },
+): UploadedNodeOutputPatch {
+  const assetId = (asset.id || asset.asset_id || '').trim() || undefined;
+  const url = asset.url;
+  const thumbnailUrl = asset.thumbnail_url || asset.url;
+  const mimeType = (opts?.mimeType || opts?.file?.type || asset.mime_type || '').trim() || undefined;
+  const width =
+    typeof asset.width === 'number' && Number.isFinite(asset.width) && asset.width > 0
+      ? Math.round(asset.width)
+      : undefined;
+  const height =
+    typeof asset.height === 'number' && Number.isFinite(asset.height) && asset.height > 0
+      ? Math.round(asset.height)
+      : undefined;
+  const duration =
+    typeof asset.duration === 'number' && Number.isFinite(asset.duration) && asset.duration > 0
+      ? Math.round(asset.duration * 1000) / 1000
+      : undefined;
+  const isVideo = asset.media_type === 'video' || Boolean(mimeType?.startsWith('video/'));
+  const resolution =
+    (typeof asset.resolution === 'string' && asset.resolution.trim()
+      ? asset.resolution.trim()
+      : undefined) ?? (isVideo ? deriveUploadedResolutionLabel(width, height) : undefined);
+  const fps =
+    typeof asset.fps === 'number' && Number.isFinite(asset.fps) && asset.fps > 0
+      ? Math.round(asset.fps * 100) / 100
+      : undefined;
+  const ratio = deriveUploadedStandardRatio(width, height);
+  const prompt =
+    opts?.prompt ??
+    (opts?.file?.name
+      ? `本地上传: ${opts.file.name}`
+      : asset.title
+        ? `本地上传: ${asset.title}`
+        : '本地上传');
+  const createdAt = new Date().toISOString();
+
+  return {
+    source: 'upload',
+    is_uploaded: true,
+    ...(assetId ? { asset_id: assetId } : {}),
+    url,
+    thumbnail_url: thumbnailUrl,
+    ...(mimeType ? { mime_type: mimeType } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(duration !== undefined ? { duration } : {}),
+    ...(resolution ? { resolution } : {}),
+    ...(fps !== undefined ? { fps } : {}),
+    ...(ratio ? { ratio } : {}),
+    active_version: 1,
+    versions: [
+      {
+        version: 1,
+        prompt,
+        created_at: createdAt,
+        url,
+        thumbnail_url: thumbnailUrl,
+        ...(mimeType ? { mime_type: mimeType } : {}),
+        ...(duration !== undefined ? { duration } : {}),
+        ...(resolution ? { resolution } : {}),
+      },
+    ],
+  };
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Defer revoking object URL so Safari/Firefox can finish initiating the download
+  window.setTimeout(() => {
+    URL.revokeObjectURL(objUrl);
+  }, 60_000);
+}
+
+/**
+ * Download a media file as an attachment without ever navigating the browser tab away.
+ * 1) For blob:/data: URLs, triggers a direct anchor download.
+ * 2) Attempts direct CORS fetch -> Blob download.
+ * 3) On CORS / cross-origin failure, falls back to authenticated `/api/v1/assets/download-proxy`.
+ */
+export async function downloadMediaFile(
+  url: string,
+  filename: string,
+  opts?: { assetId?: string; canvasId?: string; nodeId?: string },
+): Promise<void> {
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) {
+    throw new Error('缺少可下载的文件地址');
+  }
+  const safeName = (filename || '').trim() || `lumen_download_${Date.now()}`;
+
+  if (cleanUrl.startsWith('blob:') || cleanUrl.startsWith('data:')) {
+    const a = document.createElement('a');
+    a.href = cleanUrl;
+    a.download = safeName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+
+  let sameOrigin = false;
+  if (cleanUrl.startsWith('/') && !cleanUrl.startsWith('//')) {
+    sameOrigin = true;
+  } else if (typeof window !== 'undefined') {
+    try {
+      sameOrigin = new URL(cleanUrl, window.location.href).origin === window.location.origin;
+    } catch {
+      sameOrigin = false;
+    }
+  }
+
+  try {
+    const directRes = sameOrigin
+      ? await fetch(cleanUrl, { headers: authHeaders() })
+      : await fetch(cleanUrl, { mode: 'cors', credentials: 'omit' });
+    if (directRes.ok) {
+      const blob = await directRes.blob();
+      triggerBlobDownload(blob, safeName);
+      return;
+    }
+  } catch {
+    // Fall through to authenticated same-origin download proxy
+  }
+
+  const qs = new URLSearchParams({ url: cleanUrl, filename: safeName });
+  if (opts?.assetId) {
+    qs.set('asset_id', opts.assetId);
+  }
+  const effCanvasId = (opts?.canvasId || getCanvasStoreState()?.activeCanvasId || '').trim();
+  if (effCanvasId) {
+    qs.set('canvas_id', effCanvasId);
+  }
+  if (opts?.nodeId) {
+    qs.set('node_id', opts.nodeId);
+  }
+  const proxyRes = await fetch(`${API_BASE}/assets/download-proxy?${qs.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!proxyRes.ok) {
+    throw new Error(await parseErrorMessage(proxyRes, '下载文件失败'));
+  }
+  const blob = await proxyRes.blob();
+  triggerBlobDownload(blob, safeName);
+}
+
 export async function uploadAssetFile(
   file: File,
   opts?: {
@@ -269,13 +531,7 @@ export async function uploadAssetFile(
     onProgress?: (pct: number) => void;
     signal?: AbortSignal;
   },
-): Promise<{
-  id: string;
-  media_type?: string;
-  title?: string;
-  url: string;
-  thumbnail_url: string;
-}> {
+): Promise<UploadedAssetResponse> {
   if (file.size > DIRECT_UPLOAD_MIN_BYTES) {
     const presignRes = await fetch(`${API_BASE}/assets/upload-presign`, {
       method: 'POST',

@@ -18,12 +18,47 @@ import {
   sourceTimeAt,
 } from './timelineMath';
 import type {
+  TimelineImageMotion,
   TimelineLayout,
   TimelineMediaInfo,
   TimelineSpec,
   TimelineVideoClip,
   TrackMixMap,
 } from './types';
+
+function computeImageMotionTransform(
+  motion: TimelineImageMotion | undefined,
+  progress: number,
+  localTime: number,
+): string {
+  const p = clamp(progress, 0, 1);
+  switch (motion ?? 'ken_burns_in') {
+    case 'none':
+      return '';
+    case 'ken_burns_out':
+      return `scale(${(1.12 - 0.12 * p).toFixed(4)})`;
+    case 'pan_left':
+      return `scale(1.12) translateX(${(-5.35 + 10.7 * p).toFixed(3)}%)`;
+    case 'pan_right':
+      return `scale(1.12) translateX(${(5.35 - 10.7 * p).toFixed(3)}%)`;
+    case 'shake': {
+      const dx = Math.sin(localTime * 19.3) * 0.9 + Math.cos(localTime * 11.7) * 0.5;
+      const dy = Math.cos(localTime * 16.1) * 0.7 + Math.sin(localTime * 9.3) * 0.4;
+      const rot = Math.sin(localTime * 13.7) * 0.45;
+      return `scale(1.05) translate(${dx.toFixed(3)}%, ${dy.toFixed(3)}%) rotate(${rot.toFixed(3)}deg)`;
+    }
+    case 'ken_burns_in':
+    default:
+      return `scale(${(1 + 0.12 * p).toFixed(4)})`;
+  }
+}
+
+function combineCssTransforms(outer: string, inner: string): string {
+  const a = outer && outer !== 'none' ? outer : '';
+  const b = inner && inner !== 'none' ? inner : '';
+  if (a && b) return `${a} ${b}`;
+  return a || b || 'none';
+}
 
 const DRIFT_SEC = 0.06;
 const CORRECTION_COOLDOWN_MS = 300;
@@ -69,6 +104,8 @@ export interface UseTimelinePlaybackArgs {
   trackMix: TrackMixMap;
   videoARef: RefObject<HTMLVideoElement | null>;
   videoBRef: RefObject<HTMLVideoElement | null>;
+  imageARef?: RefObject<HTMLImageElement | null>;
+  imageBRef?: RefObject<HTMLImageElement | null>;
   flashOverlayRef?: RefObject<HTMLDivElement | null>;
   loop: boolean;
 }
@@ -81,6 +118,8 @@ export function useTimelinePlayback({
   trackMix,
   videoARef,
   videoBRef,
+  imageARef,
+  imageBRef,
   flashOverlayRef,
   loop,
 }: UseTimelinePlaybackArgs) {
@@ -108,6 +147,7 @@ export function useTimelinePlayback({
   const subscribersRef = useRef(new Set<(t: number) => void>());
   const slotClipRef = useRef<[string | null, string | null]>([null, null]);
   const slotUrlRef = useRef<[string, string]>(['', '']);
+  const slotKindRef = useRef<['video' | 'image' | null, 'video' | 'image' | null]>([null, null]);
   const lastCorrectionRef = useRef<[number, number]>([0, 0]);
   const scrubTimerRef = useRef<number | null>(null);
   const lastScrubSyncRef = useRef(0);
@@ -572,16 +612,59 @@ export function useTimelinePlayback({
     [envelopeAt],
   );
 
-  /* -------------------------- video sync -------------------------- */
+  /* -------------------------- video / image sync -------------------------- */
+
+  const isImageClip = useCallback((clip: TimelineVideoClip | null): boolean => {
+    if (!clip) return false;
+    if (clip.media_type === 'image') return true;
+    return resolveRef.current(clip.node_id)?.modality === 'image';
+  }, []);
 
   const loadSlot = useCallback(
-    (slot: 0 | 1, clip: TimelineVideoClip | null, el: HTMLVideoElement | null) => {
-      if (!el) return;
+    (
+      slot: 0 | 1,
+      clip: TimelineVideoClip | null,
+      el: HTMLVideoElement | null,
+      imgEl: HTMLImageElement | null,
+    ) => {
       const id = clip?.clip_id ?? null;
+      const asImage = isImageClip(clip);
+      const kind: 'video' | 'image' | null = clip ? (asImage ? 'image' : 'video') : null;
       const url = clip ? resolveRef.current(clip.node_id)?.url || '' : '';
-      if (slotClipRef.current[slot] === id && slotUrlRef.current[slot] === url) return;
+      if (
+        slotClipRef.current[slot] === id &&
+        slotUrlRef.current[slot] === url &&
+        slotKindRef.current[slot] === kind
+      ) {
+        return;
+      }
       slotClipRef.current[slot] = id;
       slotUrlRef.current[slot] = url;
+      slotKindRef.current[slot] = kind;
+
+      if (asImage) {
+        if (el) {
+          if (!el.paused) el.pause();
+          el.muted = true;
+          el.style.opacity = '0';
+        }
+        if (imgEl) {
+          if (!url) {
+            imgEl.removeAttribute('src');
+            imgEl.style.opacity = '0';
+          } else if (imgEl.getAttribute('src') !== url) {
+            imgEl.src = url;
+          }
+        }
+        return;
+      }
+
+      if (imgEl) {
+        imgEl.style.opacity = '0';
+        imgEl.style.transform = 'none';
+        imgEl.style.clipPath = 'none';
+      }
+      if (!el) return;
       if (!url) {
         el.removeAttribute('src');
         try {
@@ -600,12 +683,16 @@ export function useTimelinePlayback({
         // will seek after metadata
       }
     },
-    [],
+    [isImageClip],
   );
 
   const syncVideo = useCallback(
     (t: number, playing: boolean, force: boolean) => {
       const els: [HTMLVideoElement | null, HTMLVideoElement | null] = [videoARef.current, videoBRef.current];
+      const imgEls: [HTMLImageElement | null, HTMLImageElement | null] = [
+        imageARef?.current ?? null,
+        imageBRef?.current ?? null,
+      ];
       const sp = specRef.current;
       const lay = layoutRef.current;
       const mix = mixRef.current;
@@ -618,6 +705,13 @@ export function useTimelinePlayback({
           if (el) {
             el.pause();
             el.style.opacity = '0';
+          }
+        });
+        imgEls.forEach((imgEl) => {
+          if (imgEl) {
+            imgEl.style.opacity = '0';
+            imgEl.style.transform = 'none';
+            imgEl.style.clipPath = 'none';
           }
         });
         pauseFallbackPool();
@@ -639,8 +733,8 @@ export function useTimelinePlayback({
       else if (secondClip && slots[1] === secondClip.clip_id) ownerSlot = 0;
       else ownerSlot = 0;
       const otherSlot = (ownerSlot ^ 1) as 0 | 1;
-      loadSlot(ownerSlot, ownerClip, els[ownerSlot]);
-      loadSlot(otherSlot, secondClip, els[otherSlot]);
+      loadSlot(ownerSlot, ownerClip, els[ownerSlot], imgEls[ownerSlot]);
+      loadSlot(otherSlot, secondClip, els[otherSlot], imgEls[otherSlot]);
 
       const anyVoice = sp.clip_audio_mode === 'duck' && isAnyVoiceActiveAt(sp, tt);
       const v1Audible = isAudible(mix, 'V1') && sp.clip_audio_mode !== 'mute';
@@ -655,8 +749,31 @@ export function useTimelinePlayback({
         audioFactor: number,
       ) => {
         const el = els[slot];
-        if (!el) return;
+        const imgEl = imgEls[slot];
         const cl = lay.clips[clipIdx];
+        if (isImageClip(clip)) {
+          if (el) {
+            if (!el.paused) el.pause();
+            el.muted = true;
+            el.style.opacity = '0';
+          }
+          if (imgEl) {
+            const localTime = Math.max(0, tt - cl.start_sec);
+            const progress = clamp(localTime / Math.max(0.001, cl.effective_duration_sec), 0, 1);
+            const motionTf = computeImageMotionTransform(clip.motion, progress, localTime);
+            imgEl.style.opacity = String(visual.opacity);
+            imgEl.style.transform = combineCssTransforms(visual.transform, motionTf);
+            imgEl.style.clipPath = visual.clipPath;
+            imgEl.style.zIndex = String(visual.z);
+          }
+          return;
+        }
+        if (imgEl) {
+          imgEl.style.opacity = '0';
+          imgEl.style.transform = 'none';
+          imgEl.style.clipPath = 'none';
+        }
+        if (!el) return;
         const { src, inHold } = sourceTimeAt(clip, cl, tt);
         const mediaDur =
           Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
@@ -774,6 +891,13 @@ export function useTimelinePlayback({
         );
       } else {
         const el = els[otherSlot];
+        const imgEl = imgEls[otherSlot];
+        if (imgEl) {
+          imgEl.style.opacity = '0';
+          imgEl.style.transform = 'none';
+          imgEl.style.clipPath = 'none';
+          imgEl.style.zIndex = '1';
+        }
         if (el) {
           if (!el.paused) el.pause();
           el.style.opacity = '0';
@@ -783,6 +907,7 @@ export function useTimelinePlayback({
           el.muted = true;
           if (
             secondClip &&
+            !isImageClip(secondClip) &&
             el.readyState >= 1 &&
             Math.abs(el.currentTime - secondClip.in_sec) > 0.1 &&
             now - lastCorrectionRef.current[otherSlot] > CORRECTION_COOLDOWN_MS
@@ -802,7 +927,18 @@ export function useTimelinePlayback({
       const fbOver = syncFallbackAudio(tt, playing);
       setClamp(overUnity || fbOver);
     },
-    [flashOverlayRef, loadSlot, pauseFallbackPool, setClamp, syncFallbackAudio, videoARef, videoBRef],
+    [
+      flashOverlayRef,
+      imageARef,
+      imageBRef,
+      isImageClip,
+      loadSlot,
+      pauseFallbackPool,
+      setClamp,
+      syncFallbackAudio,
+      videoARef,
+      videoBRef,
+    ],
   );
 
   /* -------------------------- clock -------------------------- */
@@ -999,6 +1135,7 @@ export function useTimelinePlayback({
       timeRef.current = 0;
       slotClipRef.current = [null, null];
       slotUrlRef.current = ['', ''];
+      slotKindRef.current = [null, null];
     }
   }, [enabled, pause, teardownAudioEngine]);
 

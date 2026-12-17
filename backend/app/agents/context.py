@@ -1940,6 +1940,7 @@ def prune_large_run_observations(
     *,
     explicit_character_ids: Sequence[str] | None = None,
     character_cards: Sequence[dict[str, Any]] | None = None,
+    on_skill_pruned: Any = None,
 ) -> list[ModelMessage]:
     """2-tier intra-run observation pruning + quantum inline-image offloading:
     1) Offload oldest batch of 4 inline `BinaryContent` images when > 8 images or > 12 MiB.
@@ -1973,6 +1974,8 @@ def prune_large_run_observations(
                         req_parts = list(m.parts)
                     part = replace(part, content=bounded_txt)
                     req_parts[pi] = part
+                    if part.tool_name == "load_skill" and callable(on_skill_pruned):
+                        on_skill_pruned()
                 raw_txt = bounded_txt
             else:
                 raw_txt = str(part.content or "")
@@ -2015,6 +2018,8 @@ def prune_large_run_observations(
         after_t = estimate_tokens_from_text(shrunk)
         parts[pi] = replace(old_part, content=shrunk)
         pruned[mi] = replace(req, parts=parts)
+        if old_part.tool_name == "load_skill" and callable(on_skill_pruned):
+            on_skill_pruned()
         return max(0, before_t - after_t), len(shrunk)
 
     cand_list = [[mi, pi, tok, char_len] for mi, pi, tok, char_len in candidates]
@@ -3293,6 +3298,35 @@ async def build_canvas_blackboard_and_diff(
             tags.append(f"卡色:{card_c}")
         if str(out.get("last_frame_url") or "").strip():
             tags.append("可抽尾帧")
+        vers_list = list(out.get("versions") or [])
+        has_timeline_flag = isinstance(cfg.get("timeline_spec"), dict)
+        has_anchors_flag = bool(
+            (isinstance(out.get("media_anchors"), dict) and out.get("media_anchors"))
+            or (isinstance(cfg.get("media_anchors"), dict) and cfg.get("media_anchors"))
+            or (isinstance(out.get("anchors"), dict) and out.get("anchors"))
+        )
+        if not has_anchors_flag and n.node_type in ("video", "audio"):
+            anc_cache_src = str(out.get("object_key") or out.get("url") or "").strip()
+            if anc_cache_src:
+                try:
+                    from app.services.media_anchors import (
+                        _lru_get as _anchors_lru_get,
+                    )
+                    from app.services.media_anchors import (
+                        media_anchors_cache_key,
+                    )
+
+                    if _anchors_lru_get(media_anchors_cache_key(anc_cache_src)) is not None:
+                        has_anchors_flag = True
+                except Exception:
+                    pass
+        has_multi_ver_flag = int(n.version or 1) > 1 or len(vers_list) > 1
+        if has_timeline_flag:
+            tags.append("has_timeline")
+        if has_anchors_flag:
+            tags.append("has_anchors")
+        if has_multi_ver_flag:
+            tags.append("v>1")
         tag_str = f" [{'·'.join(tags)}]" if tags else ""
 
         cfg_params = dict(cfg.get("params") or {})
@@ -3302,32 +3336,94 @@ async def build_canvas_blackboard_and_diff(
             normalize_node_model_spec,
         )
 
+        active_ver_entry: dict[str, Any] = {}
+        if vers_list:
+            act_v_num = out.get("active_version") or n.version
+            for v_it in vers_list:
+                if isinstance(v_it, dict) and v_it.get("version") == act_v_num:
+                    active_ver_entry = v_it
+                    break
+            if not active_ver_entry and isinstance(vers_list[-1], dict):
+                active_ver_entry = vers_list[-1]
+
+        gen_provider_v = str(
+            active_ver_entry.get("generation_provider") or out.get("generation_provider") or ""
+        ).strip().lower()
+        vendor_task_id_v = str(
+            active_ver_entry.get("vendor_task_id") or out.get("vendor_task_id") or ""
+        ).strip()
+        out_source_v = str(
+            active_ver_entry.get("source") or out.get("source") or ""
+        ).strip().lower()
+        cfg_source_v = str(
+            cfg.get("source") or cfg_params.get("source") or ""
+        ).strip().lower()
+        explicit_upload_v = (
+            out_source_v == "upload"
+            or cfg_source_v == "upload"
+            or bool(cfg.get("is_uploaded"))
+            or bool(cfg_params.get("is_uploaded"))
+        )
+        has_gen_provenance_v = bool(gen_provider_v or vendor_task_id_v)
+        raw_cfg_prompt_chk = str(cfg.get("prompt") or "").strip()
+        is_legacy_upload_v = bool(
+            not has_gen_provenance_v
+            and n.status == "done"
+            and str(out.get("url") or "").strip()
+            and not str(active_ver_entry.get("model_id") or out.get("model_id") or "").strip()
+            and raw_cfg_prompt_chk.startswith(("本地上传", "上传素材", "Uploaded", "uploaded:"))
+        )
+        is_uploaded_media = bool(
+            n.node_type in ("image", "video", "audio")
+            and out_source_v != "generated"
+            and not has_gen_provenance_v
+            and (explicit_upload_v or is_legacy_upload_v)
+        )
+
         raw_cfg_m = str(cfg.get("model") or "").strip()
         norm_cfg_m, _ = normalize_node_model_spec(n.node_type, raw_cfg_m) if raw_cfg_m else (None, None)
         eff_cfg_m = norm_cfg_m or raw_cfg_m
-        raw_out_m = str(out.get("model_id") or "").strip()
+        raw_out_m = str(active_ver_entry.get("model_id") or out.get("model_id") or "").strip()
         norm_out_m, _ = normalize_node_model_spec(n.node_type, raw_out_m) if raw_out_m else (None, None)
         eff_out_m = norm_out_m or raw_out_m
 
-        if n.node_type in ("image", "video", "audio"):
+        if is_uploaded_media:
+            spec_bits.append("[本地上传外部素材 · 非模型原生生成]")
+        elif n.node_type in ("image", "video", "audio"):
             disp_m = eff_cfg_m or eff_out_m or get_default_node_model_spec(n.node_type)
             if disp_m:
                 if eff_cfg_m and eff_out_m and eff_cfg_m != eff_out_m:
                     spec_bits.append(f"模型:{disp_m}(旧版产物:{eff_out_m.split(':', 1)[-1]})")
                 else:
                     spec_bits.append(f"模型:{disp_m}")
+            norm_prov_model = (eff_out_m or eff_cfg_m or "").strip().lower()
+            is_ark_native = (gen_provider_v == "volcengine") or (
+                not is_uploaded_media
+                and bool(vendor_task_id_v)
+                and norm_prov_model.startswith("volcengine:")
+            )
+            if is_ark_native and n.node_type in ("image", "video") and n.status == "done":
+                spec_bits.append("方舟原生生成")
         elif n.node_type == "text" and eff_cfg_m:
             spec_bits.append(f"模型:{eff_cfg_m}")
-        ratio_v = out.get("ratio") or cfg_params.get("ratio") or cfg_params.get("aspect_ratio")
+        ratio_v = (
+            out.get("ratio")
+            if is_uploaded_media
+            else (out.get("ratio") or cfg_params.get("ratio") or cfg_params.get("aspect_ratio"))
+        )
         if ratio_v and n.node_type in ("image", "video"):
             spec_bits.append(str(ratio_v))
-        dur_v = out.get("duration") or cfg_params.get("duration")
+        dur_v = out.get("duration") if is_uploaded_media else (out.get("duration") or cfg_params.get("duration"))
         if dur_v and n.node_type in ("video", "audio"):
             spec_bits.append(f"{dur_v}s")
-        if out.get("is_draft") or cfg_params.get("is_draft"):
+        if not is_uploaded_media and (out.get("is_draft") or cfg_params.get("is_draft")):
             spec_bits.append("480p草稿")
         else:
-            res_v = out.get("resolution") or cfg_params.get("resolution") or cfg_params.get("size")
+            res_v = (
+                out.get("resolution")
+                if is_uploaded_media
+                else (out.get("resolution") or cfg_params.get("resolution") or cfg_params.get("size"))
+            )
             if res_v and n.node_type in ("image", "video"):
                 spec_bits.append(str(res_v))
         if n.node_type == "video":
@@ -3516,7 +3612,6 @@ async def build_canvas_blackboard_and_diff(
         h = int(n.height or 260)
         px_i = int(n.position_x)
         py_i = int(n.position_y)
-        vers_list = list(out.get("versions") or [])
         ver_str = (
             f"v{n.version}/共{len(vers_list)}版"
             if len(vers_list) > 1
@@ -3562,7 +3657,11 @@ async def build_canvas_blackboard_and_diff(
                         r_has_media = bool(r_url and not r_svg)
                         r_dur_raw = r_out.get("duration")
                         r_dur: float | None = None
-                        if isinstance(r_dur_raw, (int, float)) and not isinstance(r_dur_raw, bool) and float(r_dur_raw) > 0:
+                        if (
+                            isinstance(r_dur_raw, (int, float))
+                            and not isinstance(r_dur_raw, bool)
+                            and float(r_dur_raw) > 0
+                        ):
                             r_dur = float(r_dur_raw) / 1000.0 if float(r_dur_raw) > 3600.0 else float(r_dur_raw)
                         tl_refs_map[mref.node_id] = MediaRefInfo(
                             node_id=ref_nd.id,

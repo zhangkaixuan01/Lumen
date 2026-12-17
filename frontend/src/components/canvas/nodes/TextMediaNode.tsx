@@ -60,6 +60,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
+import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -263,6 +264,11 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const [savedFlag, setSavedFlag] = useState(false);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
+  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
+  const toolbarClampX = useClampedToolbarOffset(
+    bottomComposerPresence.mounted && !dragging,
+    bottomToolbarRef,
+  );
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -1140,7 +1146,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
               )}
               <RichMarkdownView text={data.output?.text || ''} className="flex-1" />
               {isBusy &&
-                (status === 'generating' && runtime?.gracefulLanding ? (
+                ((status === 'generating' || status === 'queued') && runtime?.gracefulLanding ? (
                   <div
                     title={runtime?.message}
                     className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px]"
@@ -1165,7 +1171,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 {canEditActiveCanvas ? '双击进入全屏编辑器，或在下方输入提示词生成' : '暂无文本内容'}
               </span>
               {isBusy &&
-                (status === 'generating' && runtime?.gracefulLanding ? (
+                ((status === 'generating' || status === 'queued') && runtime?.gracefulLanding ? (
                   <div
                     title={runtime?.message}
                     className="inline-flex max-w-full self-start items-center gap-1.5 rounded-[6px] border border-warn/35 bg-warn/12 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-warn"
@@ -1239,6 +1245,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           className="lumen-node-hover-ui nodrag nopan nowheel"
         >
         <div
+          ref={bottomToolbarRef}
+          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg transition-[opacity,translate] ${

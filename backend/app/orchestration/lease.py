@@ -450,6 +450,9 @@ def _call_prune_observations_for_deps(
         kwargs["explicit_character_ids"] = getattr(deps, "explicit_character_ids", None)
     if accepts_var_kw or "character_cards" in sig.parameters:
         kwargs["character_cards"] = getattr(deps, "character_cards", None)
+    loaded_sk = getattr(deps, "loaded_skills", None)
+    if isinstance(loaded_sk, set) and (accepts_var_kw or "on_skill_pruned" in sig.parameters):
+        kwargs["on_skill_pruned"] = loaded_sk.clear
     return prune_large_run_observations(messages, **kwargs)
 
 
@@ -795,6 +798,15 @@ async def _persist_run_state(
             ]
             state["changeset"] = deps.changeset
             state["executed_tool_calls"] = deps.executed_tool_calls
+            state["loaded_skills"] = (
+                []
+                if prune_messages
+                else sorted(
+                    str(s).strip()
+                    for s in (getattr(deps, "loaded_skills", None) or ())
+                    if str(s or "").strip()
+                )
+            )
             state["steps"] = deps.steps
             state["pending_confirmations"] = deps.pending_confirmations
             state["pending_spec_confirmation"] = bool(
@@ -825,6 +837,12 @@ async def _persist_run_state(
             state["node_retry_counts"] = deps.node_retry_counts
             state["node_aesthetic_reroll_counts"] = dict(
                 getattr(deps, "node_aesthetic_reroll_counts", {}) or {}
+            )
+            state["turn_audio_voice_dispatches"] = int(
+                getattr(deps, "turn_audio_voice_dispatches", 0) or 0
+            )
+            state["approval_user_locked_models"] = dict(
+                getattr(deps, "approval_user_locked_models", None) or {}
             )
             state["recent_op_signatures"] = list(
                 getattr(deps, "recent_op_signatures", []) or []

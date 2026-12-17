@@ -18,8 +18,10 @@ from app.core.config import Settings
 from app.providers.base import (
     MediaGenerationResult,
     ProgressCallback,
+    VendorPollingTimeoutError,
     VideoGenerationRequest,
     VideoGenProvider,
+    coerce_enum_str,
 )
 from app.providers.volcengine.client import (
     build_volcengine_ark_client,
@@ -38,6 +40,23 @@ async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None
         from app.orchestration.direct_runner import ExecutionCancelledError
 
         raise ExecutionCancelledError("任务已手动停止，中止视频生成轮询")
+
+
+async def _safe_progress(
+    on_progress: ProgressCallback | None,
+    progress: int,
+    message: str,
+) -> None:
+    if on_progress is None:
+        return
+    try:
+        await on_progress(progress, message)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if any(cls.__name__ == "ExecutionCancelledError" for cls in type(exc).__mro__):
+            raise
+        logger.debug("on_progress callback failed (%s%% %s): %s", progress, message, exc)
 
 
 async def _sleep_with_cancel(
@@ -530,8 +549,7 @@ class VolcengineVideoProvider(VideoGenProvider):
         created_req_id: str | None = None
         if clean_resume_id:
             task_id = clean_resume_id
-            if on_progress:
-                await on_progress(12, f"正在恢复轮询已有火山方舟视频任务 ({task_id})...")
+            await _safe_progress(on_progress, 12, f"正在恢复轮询已有火山方舟视频任务 ({task_id})...")
             try:
                 await notify_current_audit_vendor_ids(
                     vendor_task_id=task_id,
@@ -544,8 +562,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                     audit_exc,
                 )
         else:
-            if on_progress:
-                await on_progress(8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
+            await _safe_progress(on_progress, 8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
             try:
                 created = await self._get_ark().content_generation.tasks.create(**create_kwargs)
             except Exception as exc:
@@ -579,6 +596,7 @@ class VolcengineVideoProvider(VideoGenProvider):
 
         deadline = time.monotonic() + timeout_seconds
         attempt = 0
+        running_attempts = 0
         consecutive_poll_errors = 0
         last_req_id: str | None = created_req_id
         while time.monotonic() < deadline:
@@ -618,7 +636,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                         backoff,
                     )
                     await _sleep_with_cancel(backoff, cancel_check)
-            status = str(getattr(task, "status", "") or "").strip()
+            status = coerce_enum_str(getattr(task, "status", ""))
             status_low = status.lower()
             eff_req_id = _extract_request_id(task) or last_req_id
 
@@ -629,8 +647,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                     err_no_url = RuntimeError("Volcengine video task succeeded without video_url")
                     _attach_video_err_ids(err_no_url, task_id=task_id, request_id=eff_req_id)
                     raise err_no_url
-                if on_progress:
-                    await on_progress(90, "视频生成完成，正在转存至对象存储...")
+                await _safe_progress(on_progress, 90, "视频生成完成，正在转存至对象存储...")
                 last_frame_url = (
                     getattr(task_content, "last_frame_url", None) if task_content else None
                 )
@@ -730,11 +747,25 @@ class VolcengineVideoProvider(VideoGenProvider):
                 raise err
 
             if on_progress:
-                est_progress = min(85, 12 + attempt * 3)
-                await on_progress(est_progress, f"视频生成中 ({status})...")
+                if status_low in ("queued", "pending", "submitted"):
+                    est_progress = min(25, 10 + attempt * 2)
+                    await _safe_progress(on_progress, est_progress, f"方舟排队中 ({status_low})...")
+                elif status_low == "running":
+                    running_attempts += 1
+                    est_progress = min(85, 25 + running_attempts * 3)
+                    await _safe_progress(on_progress, est_progress, "方舟渲染中...")
+                else:
+                    est_progress = min(25, 10 + attempt * 2)
+                    await _safe_progress(
+                        on_progress,
+                        est_progress,
+                        f"方舟排队中 ({status_low or 'pending'})...",
+                    )
 
-        timeout_err = TimeoutError(
-            f"Volcengine video task {task_id} timed out after {timeout_seconds}s."
+        timeout_err = VendorPollingTimeoutError(
+            f"Volcengine video task {task_id} timed out after {timeout_seconds}s.",
+            vendor_task_id=task_id,
+            elapsed_seconds=timeout_seconds,
         )
         _attach_video_err_ids(timeout_err, task_id=task_id, request_id=last_req_id)
         raise timeout_err

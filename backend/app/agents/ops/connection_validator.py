@@ -18,6 +18,7 @@ from typing import Any
 from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import (
     DEFAULT_NODE_MODELS,
+    is_voice_clone_audio_model,
     normalize_edge_slot,
     normalize_node_model_spec,
 )
@@ -46,6 +47,7 @@ MAX_VIDEO_REFS_FOR_HAPPYWAN = 10
 MAX_TOTAL_REFS_FOR_HAPPYWAN = 70
 MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3
 MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6
+MAX_AUDIO_REFS_FOR_VOICE_CLONE = 1
 
 MULTIMODAL_TEXT_UPGRADE_MODEL = "volcengine:doubao-seed-2-1-pro-260915"
 SEED_AUDIO_1_5_UPGRADE_MODEL = "volcengine:doubao-seed-audio-1-5-261128"
@@ -117,7 +119,12 @@ def _needs_text_multimodal_upgrade(raw_model: Any, src_mod: str) -> bool:
 
 
 def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
-    params = dict((target.config or {}).get("params") or {})
+    cfg = dict(target.config or {})
+    raw_model = cfg.get("model")
+    norm_model, _ = normalize_node_model_spec("audio", raw_model)
+    if is_voice_clone_audio_model(raw_model) or is_voice_clone_audio_model(norm_model):
+        return "voice"
+    params = dict(cfg.get("params") or {})
     raw_p = str(params.get("purpose") or "").strip().lower()
     if raw_p in ("separate", "split", "stem", "stems"):
         return "separate"
@@ -129,7 +136,10 @@ def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
         return "sfx"
     if raw_p == "music":
         return "music"
-    if any(params.get(k) for k in ("voice_id", "voice_type", "speaker", "subtitles")):
+    if any(
+        params.get(k)
+        for k in ("voice_clone_id", "voice_id", "voice_type", "speaker", "subtitles")
+    ):
         return "voice"
     return "music"
 
@@ -240,6 +250,12 @@ def validate_agent_connection(
         if exclude_edge_id and e.id == exclude_edge_id:
             continue
         if e.target_node_id != target.id:
+            continue
+        edge_meta = getattr(e, "edge_meta", None)
+        if (
+            isinstance(edge_meta, dict)
+            and str(edge_meta.get("relation") or "").strip().lower() == "derived"
+        ):
             continue
         sn = node_by_id.get(e.source_node_id)
         if sn is not None:
@@ -585,10 +601,16 @@ def validate_agent_connection(
         t_params = dict(t_cfg.get("params") or {})
         norm_aud_m, _ = normalize_node_model_spec("audio", t_cfg.get("model"))
         eff_aud_model = (norm_aud_m or str(t_cfg.get("model") or "")).strip()
-        is_audio_1_5 = is_seed_audio_1_5_model(eff_aud_model)
-        purpose = _resolve_effective_audio_purpose(target)
+        is_voice_clone = is_voice_clone_audio_model(t_cfg.get("model")) or is_voice_clone_audio_model(
+            eff_aud_model
+        )
+        is_audio_1_5 = (not is_voice_clone) and is_seed_audio_1_5_model(eff_aud_model)
+        has_explicit_purpose = bool(str(t_params.get("purpose") or "").strip())
+        purpose = "voice" if is_voice_clone else _resolve_effective_audio_purpose(target)
         raw_task_a = str(t_params.get("audio_task_type") or "").strip().lower()
-        if raw_task_a in ("generate", "separate", "dubbing"):
+        if is_voice_clone:
+            intended_audio_task = "generate"
+        elif raw_task_a in ("generate", "separate", "dubbing"):
             intended_audio_task = raw_task_a
         elif raw_task_a in ("split", "stem", "stems"):
             intended_audio_task = "separate"
@@ -616,6 +638,44 @@ def validate_agent_connection(
         existing_img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
         existing_aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
         existing_vid_cnt = sum(1 for _, sn in incoming if sn.node_type == "video")
+
+        if is_voice_clone:
+            if src_mod == "text":
+                return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
+            if src_mod == "video":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="专业声音复刻仅接收纯音频节点，请先用 extract_audio 从视频提取纯 WAV 音频",
+                )
+            if src_mod == "image":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason="当前声音复刻模型不支持接入参考图片；请连接 3~20 秒清晰人声参考音频节点",
+                )
+            if src_mod == "audio":
+                if existing_aud_cnt >= MAX_AUDIO_REFS_FOR_VOICE_CLONE:
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason="专业声音复刻最多支持接入 1 段参考音频（3~20 秒清晰人声 WAV）",
+                    )
+                needs_vc_patch = (
+                    str(t_params.get("purpose") or "").strip().lower() != "voice"
+                    or raw_task_a != "generate"
+                )
+                vc_patch = (
+                    {"purpose": "voice", "audio_task_type": "generate"}
+                    if needs_vc_patch
+                    else {}
+                )
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot=slot_val or "reference",
+                    target_params_patch=vc_patch,
+                )
+            return AgentConnectionValidationResult(
+                ok=False,
+                reason=f"专业声音复刻不支持连接 {src_mod} 到音频节点",
+            )
 
         if src_mod == "video":
             s_cfg = dict(source.config or {})
@@ -774,6 +834,10 @@ def validate_agent_connection(
                     ok=False,
                     reason="音频节点已接入参考图片，不能同时混用参考音频",
                 )
+            auto_voice_patch: dict[str, Any] = {}
+            if not has_explicit_purpose and eff_audio_task not in ("separate", "dubbing"):
+                purpose = "voice"
+                auto_voice_patch["purpose"] = "voice"
             if not is_audio_1_5 and purpose in ("music", "sfx"):
                 return AgentConnectionValidationResult(
                     ok=False,
@@ -828,6 +892,7 @@ def validate_agent_connection(
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val or "reference",
+                target_params_patch=auto_voice_patch,
             )
 
         return AgentConnectionValidationResult(ok=False, reason=f"不支持连接 {src_mod} 到音频节点")

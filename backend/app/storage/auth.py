@@ -456,6 +456,8 @@ async def is_storage_object_key_authorized(
     - `users/<owner_uid>/...`
     - `canvas/<canvas_id>/...`
     - `avatars/<owner_uid>/...`
+    - `previews/timeline/<canvas_id>/...`
+    - `previews/timeline_bundles/<canvas_id>/...`
     All other prefixes fail closed (`False`).
     """
     norm = normalize_storage_object_key(obj_key)
@@ -731,6 +733,23 @@ async def is_storage_object_key_authorized(
 
     if prefix == "avatars":
         return bool(len(parts) >= 3 and requester_user_id and parts[1] == requester_user_id)
+
+    if prefix == "previews":
+        if (
+            len(parts) < 4
+            or parts[1].lower() not in ("timeline", "timeline_bundles")
+            or not parts[2]
+        ):
+            return False
+        target_canvas_id = parts[2]
+        if requester_user_id:
+            if db is None:
+                return False
+            cvs = await db.get(Canvas, target_canvas_id)
+            return bool(await has_canvas_access(db, cvs, requester_user_id))
+        if allow_unauthenticated_same_canvas and canvas_id and target_canvas_id == canvas_id:
+            return True
+        return False
 
     # All other prefixes fail closed
     return False

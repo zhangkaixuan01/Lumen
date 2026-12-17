@@ -12,6 +12,7 @@ import {
   Video,
 } from 'lucide-react';
 import { uploadAssetApi } from '@/api';
+import { buildUploadedNodeOutput } from '@/api/library';
 import { IconButton, Kbd, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
@@ -172,24 +173,12 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         const nid = addNode(modality, pos, {
           title: cleanTitle,
           executionMode: 'manual',
-          params: { is_uploaded: true },
-          output: {
-            asset_id: asset.id,
-            url: asset.url,
-            thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: file.type,
-            active_version: 1,
-            versions: [
-              {
-                version: 1,
-                prompt: cleanTitle,
-                created_at: new Date().toISOString(),
-                url: asset.url,
-                thumbnail_url: asset.thumbnail_url || asset.url,
-                mime_type: file.type,
-              },
-            ],
-          },
+          params: { is_uploaded: true, source: 'upload' },
+          output: buildUploadedNodeOutput(asset, {
+            file,
+            mimeType: file.type || undefined,
+            prompt: cleanTitle,
+          }),
         });
         if (nid) {
           setNodeRuntime(nid, { status: 'done', progress: 100 });

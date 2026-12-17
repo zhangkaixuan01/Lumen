@@ -131,6 +131,7 @@ class AgentDeps:
     changeset: list[dict[str, Any]] = field(default_factory=list)
     removed_changeset_task_ids: set[str] = field(default_factory=set)
     executed_tool_calls: dict[str, str] = field(default_factory=dict)  # tool_call_id -> result (idempotency)
+    loaded_skills: set[str] = field(default_factory=set)  # Per-AgentRun loaded skill dedup (cleared on compaction)
     steps: list[dict[str, Any]] = field(default_factory=list)
     pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
     search_sources: list[dict[str, str]] = field(default_factory=list)
@@ -146,6 +147,8 @@ class AgentDeps:
     approval_plan_note: str = ""
     node_retry_counts: dict[str, int] = field(default_factory=dict)
     node_aesthetic_reroll_counts: dict[str, int] = field(default_factory=dict)
+    turn_audio_voice_dispatches: int = 0
+    approval_user_locked_models: dict[str, str] = field(default_factory=dict)
     pending_spec_confirmation: bool = False
 
     # Control signals set by tools and read by agent_runner after CallToolsNode

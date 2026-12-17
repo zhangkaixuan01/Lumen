@@ -313,7 +313,44 @@ def estimate_generation_cost_cny(
             base *= 1.15
         return round(base, 4), False
     if mod == "audio":
-        from app.providers.volcengine.audio import is_seed_audio_1_5_model
+        from app.providers.dashscope.audio import (
+            COSYVOICE_V3_FLASH_MODEL_ID,
+            COSYVOICE_V3_PLUS_MODEL_ID,
+            QWEN_TTS_VC_MODEL_ID,
+            is_dashscope_voice_clone_model,
+            is_qwen_tts_vc_model,
+            normalize_dashscope_audio_model_id,
+        )
+        from app.providers.volcengine.audio import (
+            SEED_ICL_2_0_MODEL_ID,
+            is_seed_audio_1_5_model,
+            is_seed_icl_2_0_model,
+        )
+
+        if is_dashscope_voice_clone_model(model_spec) or is_seed_icl_2_0_model(model_spec):
+            vc_key = (
+                SEED_ICL_2_0_MODEL_ID
+                if is_seed_icl_2_0_model(model_spec)
+                else normalize_dashscope_audio_model_id(model_spec)
+            )
+            rate_10k = VOICE_CLONE_TTS_CNY_PER_10K_CHARS.get(
+                vc_key, VOICE_CLONE_TTS_CNY_PER_10K_CHARS[QWEN_TTS_VC_MODEL_ID]
+            )
+            text_sample = str(p.get("text") or p.get("prompt") or "").strip()
+            raw_aud_dur_vc = p.get("duration") or p.get("estimated_duration")
+            if text_sample:
+                est_chars = max(20, len(text_sample))
+            elif raw_aud_dur_vc is not None and str(raw_aud_dur_vc).strip() != "":
+                est_chars = max(50, _coerce_duration_sec(raw_aud_dur_vc, default=15) * 5)
+            else:
+                est_chars = 150
+            synth_cost = max(0.01, (est_chars / 10_000.0) * rate_10k)
+            enroll_extra = 0.0
+            if is_qwen_tts_vc_model(vc_key) and not str(p.get("voice_clone_id") or "").strip():
+                enroll_extra = VOICE_ENROLL_CNY_PER_CALL["qwen-voice-enrollment"]
+            elif vc_key in (COSYVOICE_V3_PLUS_MODEL_ID, COSYVOICE_V3_FLASH_MODEL_ID):
+                enroll_extra = VOICE_ENROLL_CNY_PER_CALL["voice-enrollment"]
+            return round(synth_cost + enroll_extra, 4), False
 
         sa_spec = model_spec
         if mspec.startswith(("ark:", "doubao:")):
@@ -554,6 +591,29 @@ SEED_AUDIO_CNY_PER_MINUTE: dict[str, float] = {
     "dubbing": 1.50,
 }
 
+# Official Bailian & Volcengine ICL 2.0 Voice Cloning tariffs (CNY)
+VOICE_ENROLL_CNY_PER_CALL: dict[str, float] = {
+    "qwen-voice-enrollment": 0.01,  # ¥0.01 / enrollment call (cache hit = ¥0)
+    "voice-enrollment": 0.0,
+    "seed-icl-2.0": 0.0,
+}
+
+VOICE_CLONE_TTS_CNY_PER_10K_CHARS: dict[str, float] = {
+    "cosyvoice-v3-flash": 1.00,                # ¥1.00 / 10k chars
+    "cosyvoice-v3-plus": 2.00,                 # ¥2.00 / 10k chars
+    "qwen3-tts-vc-realtime-2026-01-15": 1.60,  # ¥1.60 / 10k chars
+    "qwen3-tts-vc-2026-01-22": 1.60,           # ¥1.60 / 10k chars (legacy alias)
+    "seed-icl-2.0": 4.50,                      # ¥4.50 / 10k chars
+}
+
+VOICE_CLONE_TTS_CNY_PER_MINUTE: dict[str, float] = {
+    "cosyvoice-v3-flash": 0.15,
+    "cosyvoice-v3-plus": 0.30,
+    "qwen3-tts-vc-realtime-2026-01-15": 0.24,
+    "qwen3-tts-vc-2026-01-22": 0.24,
+    "seed-icl-2.0": 0.45,
+}
+
 ASR_CNY_PER_SECOND = 1.80 / 3600.0  # ¥1.80 / hour
 
 
@@ -771,7 +831,16 @@ def calculate_actual_cost_cny(
     # (e.g. Seedance/Seedream/HappyWan/Seed Audio succeeded upstream and only local/TOS persistence failed).
     has_explicit_vendor_usage = any(
         _safe_int(u.get(k), 0) > 0
-        for k in ("completion_tokens", "total_tokens", "generated_images", "search_calls", "count")
+        for k in (
+            "completion_tokens",
+            "total_tokens",
+            "generated_images",
+            "search_calls",
+            "count",
+            "characters",
+            "character_count",
+            "text_words",
+        )
     ) or any(
         (_safe_float(u.get(k)) or 0.0) > 0.0
         for k in ("duration", "video_duration", "duration_ms", "final_duration_ms", "duration_sec")
@@ -971,9 +1040,120 @@ def calculate_actual_cost_cny(
             duration_sec=eff_dur,
         )
 
-    # 5. Audio Generation (Seed Audio 1.5 / Seed Audio 1.0 / DeepSeek TTS)
+    # 5a. Voice Cloning Enrollment (DashScope qwen-voice-enrollment / voice-enrollment / Volcengine ICL 2.0)
+    if cat == "voice_enroll":
+        if status != "success":
+            return ActualCostBreakdown(
+                cost_cny=0.0,
+                cost_basis="zero",
+                pricing_detail={"reason": status},
+            )
+        bare_enroll_mid = mid.split(":", 1)[-1] if ":" in mid else mid
+        if "qwen-voice-enrollment" in bare_enroll_mid or "qwen3-tts" in bare_enroll_mid:
+            enroll_key = "qwen-voice-enrollment"
+        elif "voice-enrollment" in bare_enroll_mid or "cosyvoice" in bare_enroll_mid:
+            enroll_key = "voice-enrollment"
+        elif "seed-icl" in bare_enroll_mid:
+            enroll_key = "seed-icl-2.0"
+        else:
+            enroll_key = bare_enroll_mid
+        unit_cny = VOICE_ENROLL_CNY_PER_CALL.get(enroll_key, 0.0)
+        return ActualCostBreakdown(
+            cost_cny=round(unit_cny, 6),
+            cost_basis="exact_usage" if enroll_key in VOICE_ENROLL_CNY_PER_CALL else "zero",
+            pricing_detail={
+                "meter": "voice_enroll_call",
+                "model": enroll_key,
+                "unit_cny": unit_cny,
+            },
+            media_count=max(1, safe_media_count),
+            duration_sec=safe_caller_dur,
+        )
+
+    # 5. Audio Generation (Seed Audio 1.5 / Seed Audio 1.0 / DeepSeek TTS / Voice Cloning TTS)
     if cat == "audio":
-        from app.providers.volcengine.audio import is_seed_audio_1_5_model
+        from app.providers.dashscope.audio import (
+            is_dashscope_voice_clone_model,
+            normalize_dashscope_audio_model_id,
+        )
+        from app.providers.volcengine.audio import (
+            SEED_ICL_2_0_MODEL_ID,
+            is_seed_audio_1_5_model,
+            is_seed_icl_2_0_model,
+        )
+
+        is_vc_dashscope = is_dashscope_voice_clone_model(model_spec)
+        is_vc_icl2 = is_seed_icl_2_0_model(model_spec)
+        if is_vc_dashscope or is_vc_icl2:
+            vc_tier = (
+                SEED_ICL_2_0_MODEL_ID
+                if is_vc_icl2
+                else normalize_dashscope_audio_model_id(model_spec)
+            )
+            vendor_chars = _safe_int(
+                u.get("characters")
+                if u.get("characters") is not None
+                else (
+                    u.get("character_count")
+                    if u.get("character_count") is not None
+                    else u.get("text_words")
+                ),
+                0,
+            )
+            vendor_dur_sec_vc = (
+                _safe_positive_float(u.get("duration_sec"))
+                or _safe_positive_float(u.get("duration"))
+                or (
+                    round(_safe_positive_float(u.get("duration_ms")) / 1000.0, 3)  # type: ignore[operator]
+                    if _safe_positive_float(u.get("duration_ms")) is not None
+                    else None
+                )
+            )
+            eff_dur_vc = vendor_dur_sec_vc if vendor_dur_sec_vc is not None else safe_caller_dur
+            if status != "success" and vendor_chars <= 0 and vendor_dur_sec_vc is None:
+                return ActualCostBreakdown(
+                    cost_cny=0.0,
+                    cost_basis="zero",
+                    pricing_detail={"reason": status},
+                )
+            rate_10k = VOICE_CLONE_TTS_CNY_PER_10K_CHARS.get(vc_tier, 1.60)
+            if vendor_chars > 0:
+                cost_vc = round((vendor_chars / 10_000.0) * rate_10k, 6)
+                return ActualCostBreakdown(
+                    cost_cny=cost_vc,
+                    cost_basis="exact_usage",
+                    pricing_detail={
+                        "meter": "voice_clone_characters",
+                        "model_tier": vc_tier,
+                        "characters": vendor_chars,
+                        "rate_cny_per_10k_chars": rate_10k,
+                    },
+                    media_count=max(1, safe_media_count),
+                    duration_sec=eff_dur_vc,
+                )
+            if eff_dur_vc and eff_dur_vc > 0:
+                rate_min = VOICE_CLONE_TTS_CNY_PER_MINUTE.get(vc_tier, 0.24)
+                cost_vc = round((eff_dur_vc / 60.0) * rate_min, 6)
+                return ActualCostBreakdown(
+                    cost_cny=cost_vc,
+                    cost_basis="exact_usage" if vendor_dur_sec_vc is not None else "estimated",
+                    pricing_detail={
+                        "meter": "voice_clone_duration",
+                        "model_tier": vc_tier,
+                        "rate_cny_per_min": rate_min,
+                        "duration_sec": eff_dur_vc,
+                    },
+                    media_count=max(1, safe_media_count),
+                    duration_sec=eff_dur_vc,
+                )
+            est_vc, _ = estimate_generation_cost_cny("audio", model_spec, p)
+            return ActualCostBreakdown(
+                cost_cny=round(est_vc, 6),
+                cost_basis="estimated",
+                pricing_detail={"meter": "voice_clone_estimate", "model_tier": vc_tier},
+                media_count=max(1, safe_media_count),
+                duration_sec=eff_dur_vc,
+            )
 
         is_sa15 = is_seed_audio_1_5_model(model_spec)
         vendor_dur_ms = _safe_positive_float(u.get("final_duration_ms")) or _safe_positive_float(

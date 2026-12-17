@@ -11,6 +11,7 @@ import {
   Video,
 } from 'lucide-react';
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
+import { isDerivedEdge } from '@/lib/connectionValidator';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type { LumenEdge, LumenNode, NodeModality, PinColor } from '@/types/canvas';
 
@@ -355,10 +356,12 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
 
   return useMemo(() => {
     if (!enabled || incomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
+    const refIncomingEdges = incomingEdges.filter((e) => !isDerivedEdge(e));
+    if (refIncomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
     const { nodes } = useCanvasStore.getState();
     const neededSourceIds = new Set<string>();
-    for (let i = 0; i < incomingEdges.length; i += 1) {
-      neededSourceIds.add(incomingEdges[i].source);
+    for (let i = 0; i < refIncomingEdges.length; i += 1) {
+      neededSourceIds.add(refIncomingEdges[i].source);
     }
     const byId = new Map<string, LumenNode>();
     for (let i = 0; i < nodes.length; i += 1) {
@@ -368,7 +371,7 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
         if (byId.size === neededSourceIds.size) break;
       }
     }
-    const sortedIncoming = [...incomingEdges].sort((a, b) => {
+    const sortedIncoming = [...refIncomingEdges].sort((a, b) => {
       const edgeTsDiff =
         parseTimestampSortKey(a.data?.created_at) - parseTimestampSortKey(b.data?.created_at);
       if (edgeTsDiff !== 0) return edgeTsDiff;

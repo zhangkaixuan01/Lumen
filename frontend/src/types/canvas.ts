@@ -106,6 +106,7 @@ export type EdgeSlotType =
 
 export interface LumenEdgeData extends Record<string, unknown> {
   slot?: EdgeSlotType | string;
+  relation?: string;
   created_at?: string;
 }
 
@@ -239,6 +240,9 @@ export interface CharacterCardItem {
   source_node_ids?: string[];
   avatar_url?: string | null;
   voice_id?: string | null;
+  voice_clone_id?: string | null;
+  voice_model_spec?: string | null;
+  voice_reference_audio_url?: string | null;
   ark_asset_id?: string | null;
   negative_prompt?: string;
   created_at?: string;

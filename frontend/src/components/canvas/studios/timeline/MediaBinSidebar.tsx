@@ -4,6 +4,7 @@ import {
   Captions,
   Clapperboard,
   Film,
+  Image as ImageIcon,
   Pause,
   Play,
   Plus,
@@ -15,30 +16,31 @@ import {
 import { type SfxCatalogItem } from '@/api/timeline';
 import { Badge, Button, HelpTip, IconButton, Input } from '@/components/ui';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import type { LumenMediaNode } from '@/types/canvas';
 import {
   estimateNodeDurationSec,
   getTextNodeBody,
+  isPlayableCanvasImageNode,
   isSubtitleLikeTextNode,
   resolveAudioRole,
   resolveNodePosterUrl,
+  resolveShotAspectRatio,
+  sortNodesByPosition,
 } from './canvasMedia';
-import { buildDropAction } from './dropActions';
+import { buildDropAction, type StudioDragPayload } from './dropActions';
 import { formatSec } from './timelineMath';
-import {
-  TIMELINE_DND_MIME,
-  type TimelineDragPayload,
-  useTimelineStudio,
-} from './TimelineStudioContext';
+import { TIMELINE_DND_MIME, useTimelineStudio } from './TimelineStudioContext';
 import { useSfxCatalog } from './useTimelineAssets';
 
-type BinTab = 'video' | 'audio' | 'text' | 'sfx';
+type BinTab = 'video' | 'image' | 'audio' | 'text' | 'sfx';
 
-const TABS: { id: BinTab; label: string; Icon: typeof Film }[] = [
-  { id: 'video', label: '画布视频', Icon: Film },
-  { id: 'audio', label: '画布音频', Icon: AudioLines },
-  { id: 'text', label: '字幕文本', Icon: Captions },
-  { id: 'sfx', label: '内置音效', Icon: Sparkles },
+const TABS: { id: BinTab; label: string; title: string; Icon: typeof Film }[] = [
+  { id: 'video', label: '视频', title: '画布视频', Icon: Film },
+  { id: 'image', label: '图片', title: '画布图片', Icon: ImageIcon },
+  { id: 'audio', label: '音频', title: '画布音频', Icon: AudioLines },
+  { id: 'text', label: '字幕', title: '字幕文本', Icon: Captions },
+  { id: 'sfx', label: '音效', title: '内置音效', Icon: Sparkles },
 ];
 
 const ROLE_LABEL: Record<'voice' | 'music' | 'sfx', string> = {
@@ -56,7 +58,7 @@ const SFX_CATEGORY_LABEL: Record<string, string> = {
   ambience: '氛围',
 };
 
-function setDragPayload(e: DragEvent, payload: TimelineDragPayload) {
+function setDragPayload(e: DragEvent, payload: StudioDragPayload) {
   e.dataTransfer.setData(TIMELINE_DND_MIME, JSON.stringify(payload));
   e.dataTransfer.effectAllowed = 'copy';
 }
@@ -68,11 +70,19 @@ export interface MediaBinSidebarProps {
 export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
   const studio = useTimelineStudio();
   const { state, playback, videoNodes, audioNodes, textNodes, resolveMedia, canEdit } = studio;
-  const [tab, setTab] = useState<BinTab>('video');
+  const canvasNodes = useCanvasStore((s) => s.nodes);
+  const imageNodes = useMemo(
+    () => sortNodesByPosition(canvasNodes.filter(isPlayableCanvasImageNode)),
+    [canvasNodes],
+  );
+  const [tab, setTab] = useState<BinTab>(() =>
+    videoNodes.length === 0 && imageNodes.length > 0 ? 'image' : 'video',
+  );
   const [query, setQuery] = useState('');
   const [sfxCategory, setSfxCategory] = useState<string>('all');
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [videoPreview, setVideoPreview] = useState<{ url: string; title: string } | null>(null);
+  const [imagePreview, setImagePreview] = useState<{ url: string; title: string } | null>(null);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiDesc, setAiDesc] = useState('');
   const [aiDur, setAiDur] = useState(2);
@@ -147,7 +157,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
     setPreviewKey(key);
   };
 
-  const addAtPlayhead = (payload: TimelineDragPayload, forceTrack?: 'A1' | 'A2' | 'A3') => {
+  const addAtPlayhead = (payload: StudioDragPayload, forceTrack?: 'A1' | 'A2' | 'A3') => {
     const at = playback.getTime();
     studio.runAction(
       buildDropAction(payload, at, { resolveMedia, textNodes }, forceTrack ? { track: forceTrack } : undefined),
@@ -158,7 +168,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
     const poster = resolveNodePosterUrl(n);
     const dur = resolveMedia(n.id)?.durationSec ?? estimateNodeDurationSec(n);
     const used = usedCounts.get(n.id) ?? 0;
-    const payload: TimelineDragPayload = { kind: 'canvas_video', nodeId: n.id };
+    const payload: StudioDragPayload = { kind: 'canvas_video', nodeId: n.id };
     return (
       <div
         key={n.id}
@@ -196,13 +206,53 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
     );
   };
 
+  const renderImageRow = (n: LumenMediaNode) => {
+    const thumb = resolveNodePosterUrl(n) || n.data.output?.url || '';
+    const ratioLabel = resolveMedia(n.id)?.ratio || resolveShotAspectRatio(n);
+    const used = usedCounts.get(n.id) ?? 0;
+    const payload: StudioDragPayload = { kind: 'canvas_image', nodeId: n.id };
+    return (
+      <div
+        key={n.id}
+        draggable
+        onDragStart={(e) => setDragPayload(e, payload)}
+        className="group/bin flex items-center gap-2 rounded-[10px] border border-transparent px-1.5 py-1.5 transition-colors hover:border-line hover:bg-control/60 cursor-grab active:cursor-grabbing"
+        title="拖到 V1 轨道，或点击 + 作为动态图片片段插入（支持 Ken Burns 运镜）"
+      >
+        <button
+          type="button"
+          onClick={() => setImagePreview({ url: n.data.output?.url || thumb, title: n.data.title })}
+          title="预览图片"
+          className="relative h-9 w-14 shrink-0 overflow-hidden rounded-[6px] bg-[#0b0c0f] cursor-pointer"
+        >
+          {thumb ? (
+            <img src={thumb} alt="" draggable={false} className="h-full w-full object-cover" />
+          ) : (
+            <ImageIcon className="m-auto h-3.5 w-3.5 text-white/50" />
+          )}
+        </button>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12px] font-medium text-fg">{n.data.title || '图片画面'}</div>
+          <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
+            <span>{ratioLabel}</span>
+            <span>· 3s</span>
+            {used > 0 && <span className="text-accent">· 已用 {used}</span>}
+          </div>
+        </div>
+        <IconButton size="xs" onClick={() => addAtPlayhead(payload)} title="插入到播放头所在镜头之后" aria-label="添加到时间轴">
+          <Plus className="h-3.5 w-3.5" />
+        </IconButton>
+      </div>
+    );
+  };
+
   const renderAudioRow = (n: LumenMediaNode) => {
     const role = resolveAudioRole(n);
     const dur = resolveMedia(n.id)?.durationSec ?? estimateNodeDurationSec(n);
     const used = usedCounts.get(n.id) ?? 0;
     const key = `node:${n.id}`;
     const playing = previewKey === key;
-    const payload: TimelineDragPayload = { kind: 'canvas_audio', nodeId: n.id, role };
+    const payload: StudioDragPayload = { kind: 'canvas_audio', nodeId: n.id, role };
     return (
       <div
         key={n.id}
@@ -252,7 +302,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
     const isSrt = body.includes('-->');
     const subLike = isSubtitleLikeTextNode(n);
     const isSource = state.spec.subtitle?.source_node_id === n.id;
-    const payload: TimelineDragPayload = { kind: 'text_node', nodeId: n.id };
+    const payload: StudioDragPayload = { kind: 'text_node', nodeId: n.id };
     return (
       <div
         key={n.id}
@@ -292,7 +342,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
     const key = `sfx:${it.sfx_id}`;
     const playing = previewKey === key;
     const used = usedCounts.get(`sfx://${it.sfx_id}`) ?? 0;
-    const payload: TimelineDragPayload = { kind: 'builtin_sfx', item: it };
+    const payload: StudioDragPayload = { kind: 'builtin_sfx', item: it };
     return (
       <div
         key={it.sfx_id}
@@ -328,6 +378,13 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
   if (tab === 'video') {
     const list = videoNodes.filter((n) => filterByTitle(n.data.title || ''));
     body = list.length ? list.map(renderVideoRow) : <EmptyHint text="画布上暂无可用的视频镜头" />;
+  } else if (tab === 'image') {
+    const list = imageNodes.filter((n) => filterByTitle(n.data.title || ''));
+    body = list.length ? (
+      list.map(renderImageRow)
+    ) : (
+      <EmptyHint text="画布上暂无可用的图片节点；图片拖入 V1 后支持 Ken Burns 运镜" />
+    );
   } else if (tab === 'audio') {
     const list = audioNodes.filter((n) => filterByTitle(n.data.title || ''));
     body = list.length ? list.map(renderAudioRow) : <EmptyHint text="画布上暂无音频节点（配音 / 配乐 / 音效）" />;
@@ -353,13 +410,13 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
 
   return (
     <aside className="flex min-h-0 w-full flex-col overflow-hidden rounded-[12px] border border-line bg-panel">
-      <div className="grid shrink-0 grid-cols-4 gap-0.5 border-b border-line p-1">
-        {TABS.map(({ id, label, Icon }) => (
+      <div className="grid shrink-0 grid-cols-5 gap-0.5 border-b border-line p-1">
+        {TABS.map(({ id, label, title, Icon }) => (
           <button
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            title={label}
+            title={title}
             aria-pressed={tab === id}
             className={`flex flex-col items-center gap-0.5 rounded-[8px] py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
               tab === id ? 'bg-accent-soft text-accent' : 'text-fg-muted hover:bg-hover hover:text-fg'
@@ -415,6 +472,25 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
           <button
             type="button"
             onClick={() => setVideoPreview(null)}
+            title="关闭预览"
+            aria-label="关闭预览"
+            className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {imagePreview && tab === 'image' && (
+        <div className="relative mx-2 mb-1 shrink-0 overflow-hidden rounded-[8px] border border-line bg-[#0b0c0f]">
+          <img
+            src={imagePreview.url}
+            alt={imagePreview.title || '图片预览'}
+            className="aspect-video w-full object-contain"
+          />
+          <button
+            type="button"
+            onClick={() => setImagePreview(null)}
             title="关闭预览"
             aria-label="关闭预览"
             className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black cursor-pointer"

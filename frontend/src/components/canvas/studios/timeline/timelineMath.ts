@@ -8,6 +8,7 @@ import {
   getTextNodeBody,
   isCanvasTextNodeWithContent,
   isPlayableCanvasAudioNode,
+  isPlayableCanvasImageNode,
   isPlayableCanvasVideoNode,
   isSubtitleLikeTextNode,
   orderVideoNodesTopologically,
@@ -21,11 +22,13 @@ import {
   TIMELINE_LIMITS,
   type TimelineAnchorMarker,
   type TimelineBgmSpec,
+  type TimelineImageMotion,
   type TimelineLayout,
   type TimelineMediaInfo,
   type TimelineSfxClip,
   type TimelineSpec,
   type TimelineSubtitleCue,
+  type TimelineSubtitlePreset,
   type TimelineSubtitleSpec,
   type TimelineTransitionType,
   type TimelineVideoClip,
@@ -294,8 +297,10 @@ export function splitVideoClip(
     return { error: `视频片段最多 ${TIMELINE_LIMITS.MAX_VIDEO_CLIPS} 段` };
   }
   const clip = spec.video_clips[idx];
+  const isImage = clip.media_type === 'image';
+  const minMargin = isImage ? TIMELINE_LIMITS.IMAGE_DURATION[0] : TIMELINE_LIMITS.MIN_SOURCE_SPAN;
   const local = atSec - lay.start_sec;
-  if (local <= TIMELINE_LIMITS.MIN_SOURCE_SPAN || local >= lay.play_duration_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN) {
+  if (local <= minMargin || local >= lay.play_duration_sec - minMargin) {
     return {
       error:
         local >= lay.play_duration_sec && clip.hold_sec > 0
@@ -303,15 +308,29 @@ export function splitVideoClip(
           : '切分点离镜头边缘太近',
     };
   }
-  const srcSplit = round3(clip.in_sec + local * (clip.speed || 1));
   const rightId = newClipId || genId('v', collectAllIds(spec));
-  const left: TimelineVideoClip = { ...clip, out_sec: srcSplit, hold_sec: 0 };
-  const right: TimelineVideoClip = {
-    ...clip,
-    clip_id: rightId,
-    in_sec: srcSplit,
-    transition_in: { type: 'none', duration_sec: 0 },
-  };
+  let left: TimelineVideoClip;
+  let right: TimelineVideoClip;
+  if (isImage) {
+    left = { ...clip, in_sec: 0, out_sec: round3(local), hold_sec: 0 };
+    right = {
+      ...clip,
+      clip_id: rightId,
+      in_sec: 0,
+      out_sec: round3(Math.max(TIMELINE_LIMITS.IMAGE_DURATION[0], lay.play_duration_sec - local)),
+      hold_sec: 0,
+      transition_in: { type: 'none', duration_sec: 0 },
+    };
+  } else {
+    const srcSplit = round3(clip.in_sec + local * (clip.speed || 1));
+    left = { ...clip, out_sec: srcSplit, hold_sec: 0 };
+    right = {
+      ...clip,
+      clip_id: rightId,
+      in_sec: srcSplit,
+      transition_in: { type: 'none', duration_sec: 0 },
+    };
+  }
   const videoClips = [...spec.video_clips];
   videoClips.splice(idx, 1, left, right);
 
@@ -351,12 +370,42 @@ const TRANSITION_TYPES: TimelineTransitionType[] = [
   'circleopen',
 ];
 
+const IMAGE_MOTIONS: TimelineImageMotion[] = [
+  'none',
+  'ken_burns_in',
+  'ken_burns_out',
+  'pan_left',
+  'pan_right',
+  'shake',
+];
+
+const SUBTITLE_PRESETS: TimelineSubtitlePreset[] = [
+  'cinema_clean',
+  'classic_box',
+  'bold_short',
+  'bold_short_white',
+  'top_caption',
+];
+
 function coerceTransitionType(raw: unknown): TimelineTransitionType {
   if (raw === 'fade') return 'fade_black';
   if (raw === 'cut') return 'none';
   return TRANSITION_TYPES.includes(raw as TimelineTransitionType)
     ? (raw as TimelineTransitionType)
     : 'none';
+}
+
+function coerceImageMotion(raw: unknown): TimelineImageMotion {
+  return IMAGE_MOTIONS.includes(raw as TimelineImageMotion)
+    ? (raw as TimelineImageMotion)
+    : 'ken_burns_in';
+}
+
+function coerceSubtitlePreset(raw: unknown): TimelineSubtitlePreset {
+  const s = str(raw);
+  return SUBTITLE_PRESETS.includes(s as TimelineSubtitlePreset)
+    ? (s as TimelineSubtitlePreset)
+    : 'cinema_clean';
 }
 
 export function createEmptySpec(): TimelineSpec {
@@ -388,10 +437,39 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
   const video_clips: TimelineVideoClip[] = (r.video_clips as unknown[]).map((v, i) => {
     const o = asObj(v);
     const tr = asObj(o.transition_in);
+    const mediaType: 'video' | 'image' = o.media_type === 'image' ? 'image' : 'video';
+    if (mediaType === 'image') {
+      const rawIn = Math.max(0, num(o.in_sec, 0));
+      const rawOut = num(o.out_sec, TIMELINE_LIMITS.IMAGE_DEFAULT_SEC);
+      const rawDur = rawOut > rawIn ? rawOut - rawIn : rawOut;
+      const outSec = clamp(
+        rawDur > 0 ? rawDur : TIMELINE_LIMITS.IMAGE_DEFAULT_SEC,
+        TIMELINE_LIMITS.IMAGE_DURATION[0],
+        TIMELINE_LIMITS.IMAGE_DURATION[1],
+      );
+      return {
+        clip_id: str(o.clip_id) || `v_${i + 1}`,
+        node_id: str(o.node_id),
+        media_type: 'image',
+        motion: coerceImageMotion(o.motion),
+        source_version: optNum(o.source_version),
+        source_duration_sec: null,
+        title: str(o.title),
+        in_sec: 0,
+        out_sec: round3(outSec),
+        speed: 1,
+        hold_sec: 0,
+        volume_db: num(o.volume_db, 0),
+        muted: true,
+        transition_in: { type: coerceTransitionType(tr.type), duration_sec: num(tr.duration_sec, 0) },
+      };
+    }
     const inSec = num(o.in_sec, 0);
     return {
       clip_id: str(o.clip_id) || `v_${i + 1}`,
       node_id: str(o.node_id),
+      media_type: 'video',
+      ...(o.motion !== undefined ? { motion: coerceImageMotion(o.motion) } : {}),
       source_version: optNum(o.source_version),
       source_duration_sec: optNum(o.source_duration_sec),
       title: str(o.title),
@@ -460,13 +538,10 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
   let subtitle: TimelineSubtitleSpec | null = null;
   if (r.subtitle && typeof r.subtitle === 'object') {
     const o = asObj(r.subtitle);
-    const preset = str(o.style_preset);
     subtitle = {
       enabled: o.enabled === undefined ? true : Boolean(o.enabled),
       source_node_id: optStr(o.source_node_id),
-      style_preset: (['cinema_clean', 'classic_box', 'bold_short', 'top_caption'].includes(preset)
-        ? preset
-        : 'cinema_clean') as TimelineSubtitleSpec['style_preset'],
+      style_preset: coerceSubtitlePreset(o.style_preset),
       cues: (Array.isArray(o.cues) ? o.cues : []).map((c, i) => {
         const co = asObj(c);
         const s = num(co.start_sec, 0);
@@ -505,6 +580,33 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
   const fadeC = (v: number) => clamp(v, L.FADE[0], L.FADE[1]);
   const volC = (v: number) => clamp(v, L.VOLUME_DB[0], L.VOLUME_DB[1]);
   const video_clips = spec.video_clips.slice(0, L.MAX_VIDEO_CLIPS).map((c, idx) => {
+    const trType = idx === 0 ? 'none' : c.transition_in.type;
+    if (c.media_type === 'image') {
+      const rawIn = Math.max(0, Number.isFinite(c.in_sec) ? c.in_sec : 0);
+      const rawOut = Number.isFinite(c.out_sec) ? c.out_sec : L.IMAGE_DEFAULT_SEC;
+      const span = rawOut > rawIn ? rawOut - rawIn : rawOut;
+      const outSec = clamp(
+        span > 0 ? span : L.IMAGE_DEFAULT_SEC,
+        L.IMAGE_DURATION[0],
+        L.IMAGE_DURATION[1],
+      );
+      return {
+        ...c,
+        media_type: 'image' as const,
+        motion: coerceImageMotion(c.motion),
+        source_duration_sec: null,
+        in_sec: 0,
+        out_sec: round3(outSec),
+        speed: 1,
+        hold_sec: 0,
+        volume_db: round2(volC(c.volume_db)),
+        muted: true,
+        transition_in: {
+          type: trType,
+          duration_sec: trType === 'none' ? 0 : round3(clamp(c.transition_in.duration_sec, 0, L.XFADE_MAX_SEC)),
+        },
+      };
+    }
     const srcDur = c.source_duration_sec && c.source_duration_sec > 0 ? c.source_duration_sec : null;
     let inSec = Math.max(0, c.in_sec);
     let outSec = srcDur ? Math.min(c.out_sec, srcDur) : c.out_sec;
@@ -512,7 +614,6 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
       if (srcDur && inSec + L.MIN_SOURCE_SPAN > srcDur) inSec = Math.max(0, srcDur - L.MIN_SOURCE_SPAN);
       outSec = inSec + L.MIN_SOURCE_SPAN;
     }
-    const trType = idx === 0 ? 'none' : c.transition_in.type;
     return {
       ...c,
       in_sec: round3(inSec),
@@ -575,6 +676,7 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
     subtitle: spec.subtitle
       ? {
           ...spec.subtitle,
+          style_preset: coerceSubtitlePreset(spec.subtitle.style_preset),
           cues: spec.subtitle.cues.slice(0, L.MAX_SUB_CUES).map((cue) => {
             const s = round3(Math.max(0, cue.start_sec));
             return {
@@ -852,7 +954,11 @@ export function computeMediaRefStatus(
   ) => {
     if (!nodeId) return;
     const info = lookup(nodeId);
-    if (!info || !info.url || info.modality !== expectedModality) {
+    const modalityOk =
+      expectedModality === 'video'
+        ? info?.modality === 'video' || info?.modality === 'image'
+        : info?.modality === expectedModality;
+    if (!info || !info.url || !modalityOk) {
       out[key] = 'offline';
       return;
     }
@@ -879,13 +985,20 @@ export function realignUpdatedRefs(
   lookup: (nodeId: string) => TimelineMediaInfo | null,
   onlyKey?: string,
 ): TimelineSpec {
-  const refresh = <T extends { clip_id: string; node_id: string | null; source_version: number | null; source_duration_sec: number | null; in_sec: number; out_sec: number }>(
+  const refresh = <T extends { clip_id: string; node_id: string | null; source_version: number | null; source_duration_sec: number | null; in_sec: number; out_sec: number; media_type?: 'video' | 'image' }>(
     c: T,
   ): T => {
     if (onlyKey && c.clip_id !== onlyKey) return c;
     if (!c.node_id) return c;
     const info = lookup(c.node_id);
     if (!info || !info.url) return c;
+    if (c.media_type === 'image' || info.modality === 'image') {
+      return {
+        ...c,
+        source_version: info.activeVersion,
+        source_duration_sec: null,
+      };
+    }
     const dur = info.durationSec ?? c.source_duration_sec;
     let out = c.out_sec;
     let inS = c.in_sec;
@@ -1025,11 +1138,14 @@ export function planInitialTimeline(
   const sel = new Set(initialIds);
   const hasSel = sel.size > 0;
   const allVideos = nodes.filter(isPlayableCanvasVideoNode);
+  const allImages = nodes.filter(isPlayableCanvasImageNode);
+  const allVisuals = [...allVideos, ...allImages];
   const allAudios = nodes.filter(isPlayableCanvasAudioNode);
   const allTexts = nodes.filter(isCanvasTextNodeWithContent);
 
-  const picked = hasSel ? allVideos.filter((v) => sel.has(v.id)) : [];
-  const videos = orderVideoNodesTopologically(picked.length > 0 ? picked : allVideos, edges);
+  const picked = hasSel ? allVisuals.filter((v) => sel.has(v.id)) : [];
+  const defaultVisuals = allVideos.length > 0 ? allVideos : allImages;
+  const videos = orderVideoNodesTopologically(picked.length > 0 ? picked : defaultVisuals, edges);
   const videoIds = new Set(videos.map((v) => v.id));
   const audioById = new Map(allAudios.map((a) => [a.id, a]));
 
@@ -1102,13 +1218,38 @@ export function buildInitialTimelineSpec(
   spec.resolution = opts.resolution ?? '720p';
 
   spec.video_clips = plan.videos.slice(0, TIMELINE_LIMITS.MAX_VIDEO_CLIPS).map((v, i) => {
-    const knownDur = knownNodeDuration(v, durations);
-    const dur = knownDur ?? 5;
+    const isImage = v.data.modality === 'image';
     const voice = plan.perClipVoice[i];
     const voiceDur = voice ? (knownNodeDuration(voice, durations) ?? 0) : 0;
+    if (isImage) {
+      const imgDur = clamp(
+        voiceDur > TIMELINE_LIMITS.IMAGE_DEFAULT_SEC ? voiceDur : TIMELINE_LIMITS.IMAGE_DEFAULT_SEC,
+        TIMELINE_LIMITS.IMAGE_DURATION[0],
+        TIMELINE_LIMITS.IMAGE_DURATION[1],
+      );
+      return {
+        clip_id: genId('v', taken),
+        node_id: v.id,
+        media_type: 'image' as const,
+        motion: 'ken_burns_in' as const,
+        source_version: activeVersionOf(v),
+        source_duration_sec: null,
+        title: v.data.title || `画面 ${i + 1}`,
+        in_sec: 0,
+        out_sec: round3(imgDur),
+        speed: 1,
+        hold_sec: 0,
+        volume_db: 0,
+        muted: true,
+        transition_in: { type: 'none' as const, duration_sec: 0 },
+      };
+    }
+    const knownDur = knownNodeDuration(v, durations);
+    const dur = knownDur ?? 5;
     return {
       clip_id: genId('v', taken),
       node_id: v.id,
+      media_type: 'video' as const,
       source_version: activeVersionOf(v),
       source_duration_sec: knownDur !== null ? round3(knownDur) : null,
       title: v.data.title || `镜头 ${i + 1}`,
@@ -1118,7 +1259,7 @@ export function buildInitialTimelineSpec(
       hold_sec: round3(clamp(voiceDur - dur, 0, TIMELINE_LIMITS.HOLD[1])),
       volume_db: 0,
       muted: false,
-      transition_in: { type: 'none', duration_sec: 0 },
+      transition_in: { type: 'none' as const, duration_sec: 0 },
     };
   });
 
@@ -1167,15 +1308,28 @@ export function buildInitialTimelineSpec(
       fade_out_sec: 0.12,
       muted: false,
     });
-    // Last clip hold to cover the global voice
+    // Last clip hold (or image duration extension) to cover the global voice
     const gap = dur - layout.total_duration_sec;
     if (gap > 0.05) {
       const lastIdx = spec.video_clips.length - 1;
       const last = spec.video_clips[lastIdx];
-      spec.video_clips[lastIdx] = {
-        ...last,
-        hold_sec: round3(clamp(last.hold_sec + gap, 0, TIMELINE_LIMITS.HOLD[1])),
-      };
+      if (last.media_type === 'image') {
+        spec.video_clips[lastIdx] = {
+          ...last,
+          out_sec: round3(
+            clamp(
+              last.out_sec + gap,
+              TIMELINE_LIMITS.IMAGE_DURATION[0],
+              TIMELINE_LIMITS.IMAGE_DURATION[1],
+            ),
+          ),
+        };
+      } else {
+        spec.video_clips[lastIdx] = {
+          ...last,
+          hold_sec: round3(clamp(last.hold_sec + gap, 0, TIMELINE_LIMITS.HOLD[1])),
+        };
+      }
       layout = computeTimelineLayout(spec);
     }
   }

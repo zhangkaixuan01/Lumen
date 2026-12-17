@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   AtSign,
+  AudioLines,
   Check,
   ExternalLink,
   FolderOpen,
   ImagePlus,
   Layers,
   Lock,
+  Mic,
+  Pause,
   Pencil,
+  Play,
   Plus,
   Sparkles,
   Star,
@@ -19,6 +24,13 @@ import {
   X,
 } from 'lucide-react';
 import { uploadAssetFile } from '@/api';
+import {
+  enrollVoiceCloneApi,
+  listVoiceClonesApi,
+  VoiceCloneOverwriteConfirmError,
+  type VoiceCloneOverwriteInfo,
+  type VoiceCloneRecord,
+} from '@/api/voiceClones';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import {
   Badge,
@@ -32,12 +44,19 @@ import {
   Skeleton,
   Textarea,
 } from '@/components/ui';
-import { AUDIO_VOICE_OPTIONS } from '@/config/models';
+import {
+  AUDIO_MODELS,
+  AUDIO_VOICE_OPTIONS,
+  getShortNodeModelLabel,
+  isVolcengineIcl20Model,
+  resolveCanonicalNodeModel,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CharacterCardItem, LumenMediaNode, LumenNode } from '@/types/canvas';
@@ -49,6 +68,9 @@ const MAX_CHARACTER_REF_IMAGES = 6;
 const ARK_AVATAR_LIBRARY_URL =
   'https://ark.volcengine.com/region:cn-beijing/experience/gen_video?model=doubao-seedance-2-0-260128';
 const ARK_ASSET_ID_RE = /^asset:\/\/[^\s"'<>]{2,240}$/;
+const VOICE_CLONE_MODELS = AUDIO_MODELS.filter((m) => m.isVoiceClone);
+const DEFAULT_VOICE_CLONE_MODEL =
+  VOICE_CLONE_MODELS[0]?.id ?? 'dashscope:cosyvoice-v3-flash';
 
 type CardScopeTab = 'project' | 'canvas';
 
@@ -61,6 +83,9 @@ interface DraftCardForm {
   reference_image_urls: string[];
   avatar_url: string | null;
   voice_id: string | null;
+  voice_clone_id: string | null;
+  voice_model_spec: string | null;
+  voice_reference_audio_url: string | null;
   ark_asset_id: string;
   negative_prompt: string;
 }
@@ -120,6 +145,9 @@ function emptyDraftForm(): DraftCardForm {
     reference_image_urls: [],
     avatar_url: null,
     voice_id: null,
+    voice_clone_id: null,
+    voice_model_spec: null,
+    voice_reference_audio_url: null,
     ark_asset_id: '',
     negative_prompt: '',
   };
@@ -134,7 +162,10 @@ function cardToDraft(card: CharacterCardItem): DraftCardForm {
     description: card.description || '',
     reference_image_urls: [...(card.reference_image_urls ?? [])],
     avatar_url: card.avatar_url ?? card.reference_image_urls?.[0] ?? null,
-    voice_id: card.voice_id ?? null,
+    voice_id: card.voice_clone_id ? null : (card.voice_id ?? null),
+    voice_clone_id: card.voice_clone_id ?? null,
+    voice_model_spec: card.voice_model_spec ?? null,
+    voice_reference_audio_url: card.voice_reference_audio_url ?? null,
     ark_asset_id: card.ark_asset_id ?? '',
     negative_prompt: card.negative_prompt || '',
   };
@@ -156,6 +187,9 @@ function draftFingerprint(d: DraftCardForm): string {
     reference_image_urls: d.reference_image_urls,
     avatar_url: avatar,
     voice_id: d.voice_id || null,
+    voice_clone_id: d.voice_clone_id || null,
+    voice_model_spec: d.voice_model_spec || null,
+    voice_reference_audio_url: d.voice_reference_audio_url || null,
     ark_asset_id: normalizeArkAssetIdInput(d.ark_asset_id) ?? null,
     negative_prompt: d.negative_prompt.trim(),
   });
@@ -207,6 +241,20 @@ export function CharacterCardsModal() {
   const [uploadingRef, setUploadingRef] = useState(false);
   const [canvasPickerOpen, setCanvasPickerOpen] = useState(false);
   const [formError, setFormError] = useState('');
+
+  // Voice cloning state & audition
+  const [voiceClones, setVoiceClones] = useState<VoiceCloneRecord[]>([]);
+  const [quickCloneOpen, setQuickCloneOpen] = useState(false);
+  const [quickCloneNodeId, setQuickCloneNodeId] = useState('');
+  const [quickCloneName, setQuickCloneName] = useState('');
+  const [quickCloneModel, setQuickCloneModel] = useState(DEFAULT_VOICE_CLONE_MODEL);
+  const [quickCloneSpeakerId, setQuickCloneSpeakerId] = useState('');
+  const [quickCloneOverwriteInfo, setQuickCloneOverwriteInfo] =
+    useState<VoiceCloneOverwriteInfo | null>(null);
+  const [quickCloning, setQuickCloning] = useState(false);
+  const [quickCloneError, setQuickCloneError] = useState('');
+  const [auditionPlayingUrl, setAuditionPlayingUrl] = useState<string | null>(null);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // null = closed/browsing; 'new' or card.id = editing in right pane
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -269,10 +317,64 @@ export function CharacterCardsModal() {
     [nodes],
   );
 
+  const canvasAudioNodes = useMemo(
+    () =>
+      nodes.filter(
+        (n): n is LumenMediaNode =>
+          n.type === 'mediaNode' &&
+          !n.hidden &&
+          n.data.modality === 'audio' &&
+          Boolean(n.data.output?.url),
+      ),
+    [nodes],
+  );
+
+  const stopAudition = () => {
+    const el = auditionAudioRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    setAuditionPlayingUrl(null);
+  };
+
+  const toggleAuditionUrl = (url: string | null | undefined) => {
+    const cleanUrl = (url || '').trim();
+    if (!cleanUrl) return;
+    if (auditionPlayingUrl === cleanUrl) {
+      stopAudition();
+      return;
+    }
+    if (!auditionAudioRef.current) {
+      const a = new Audio();
+      a.onended = () => setAuditionPlayingUrl(null);
+      a.onerror = () => setAuditionPlayingUrl(null);
+      auditionAudioRef.current = a;
+    }
+    const el = auditionAudioRef.current;
+    el.pause();
+    el.src = cleanUrl;
+    el.currentTime = 0;
+    useAudioPlaybackStore.getState().stop();
+    setAuditionPlayingUrl(cleanUrl);
+    void el.play().catch(() => setAuditionPlayingUrl(null));
+  };
+
+  useEffect(() => {
+    return () => {
+      const el = auditionAudioRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute('src');
+        auditionAudioRef.current = null;
+      }
+    };
+  }, []);
+
   useEscapeLayer(
     open,
     () => {
-      if (saving || pendingDeleteCard || pendingDiscardAction) return true;
+      if (saving || quickCloning || pendingDeleteCard || pendingDiscardAction) return true;
       if (canvasPickerOpen) {
         setCanvasPickerOpen(false);
         return true;
@@ -288,10 +390,14 @@ export function CharacterCardsModal() {
     if (!open) {
       backdropPointerDownRef.current = false;
       setPendingDiscardAction(null);
+      setQuickCloneOpen(false);
+      stopAudition();
       return;
     }
     setFormError('');
     setCanvasPickerOpen(false);
+    setQuickCloneOpen(false);
+    setQuickCloneError('');
     setPendingDeleteCard(null);
     setPendingDiscardAction(null);
 
@@ -329,6 +435,9 @@ export function CharacterCardsModal() {
         reference_image_urls: imgUrl ? [imgUrl] : [],
         avatar_url: imgUrl || null,
         voice_id: null,
+        voice_clone_id: null,
+        voice_model_spec: null,
+        voice_reference_audio_url: null,
         ark_asset_id: '',
         negative_prompt: '',
       };
@@ -346,6 +455,11 @@ export function CharacterCardsModal() {
     Promise.allSettled([
       activeFolderId ? loadFolderCharacterCards(activeFolderId) : Promise.resolve([]),
       activeCanvasId ? loadCanvasCharacterCards(activeCanvasId) : Promise.resolve([]),
+      listVoiceClonesApi().then((list) => {
+        if (!cancelled) {
+          setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+        }
+      }),
     ]).finally(() => {
       if (!cancelled) setLoading(false);
     });
@@ -392,6 +506,9 @@ export function CharacterCardsModal() {
 
   useEffect(() => {
     setUploadingRef(false);
+    setQuickCloneOpen(false);
+    setQuickCloneError('');
+    stopAudition();
   }, [open, editingKey, draft.id]);
 
   if (!presence.mounted || typeof document === 'undefined') return null;
@@ -567,14 +684,17 @@ export function CharacterCardsModal() {
       reference_image_urls: draft.reference_image_urls,
       ...(existing?.source_node_ids ? { source_node_ids: existing.source_node_ids } : {}),
       avatar_url: draft.avatar_url || draft.reference_image_urls[0] || null,
-      voice_id: draft.voice_id || null,
+      voice_id: draft.voice_clone_id ? null : draft.voice_id || null,
+      voice_clone_id: draft.voice_clone_id || null,
+      voice_model_spec: draft.voice_model_spec || null,
+      voice_reference_audio_url: draft.voice_reference_audio_url || null,
       ark_asset_id: normalizedArkAssetId,
       negative_prompt: draft.negative_prompt.trim() || undefined,
       created_at: existing?.created_at || nowIso,
       updated_at: nowIso,
     };
 
-    const nextList = existing
+    const nextList: CharacterCardItem[] = existing
       ? currentCards.map((c) => (c.id === nextItem.id ? nextItem : c))
       : [...currentCards, nextItem];
 
@@ -650,8 +770,98 @@ export function CharacterCardsModal() {
     );
   };
 
+  const handleQuickCloneFromCanvasAudio = async (confirmOverwrite = false) => {
+    if (!canEditCurrentTab || quickCloning) return;
+    const srcNode = canvasAudioNodes.find((n) => n.id === quickCloneNodeId);
+    if (!srcNode || !srcNode.data.output?.url) {
+      setQuickCloneError('请先选择一个包含有效音频的画布节点');
+      return;
+    }
+    const cleanVoiceName = (
+      quickCloneName.trim() ||
+      normalizeCharacterName(draft.name) ||
+      srcNode.data.title ||
+      '角色音色'
+    ).slice(0, 48);
+    const isIcl = isVolcengineIcl20Model(quickCloneModel);
+    const trimmedSpk = quickCloneSpeakerId.trim();
+    if (isIcl && trimmedSpk && !/^S_[A-Za-z0-9_-]{2,}$/.test(trimmedSpk)) {
+      setQuickCloneError('火山 ICL 2.0 槽位 ID 须以 S_ 开头（例如 S_xxxxxxxx）');
+      return;
+    }
+
+    const originEditingKey = editingKeyRef.current;
+    const originDraftId = draftRef.current.id;
+    const isStaleDraftTarget = () =>
+      !openRef.current ||
+      editingKeyRef.current !== originEditingKey ||
+      draftRef.current.id !== originDraftId;
+
+    setQuickCloning(true);
+    setQuickCloneError('');
+    if (confirmOverwrite) {
+      setQuickCloneOverwriteInfo(null);
+    }
+    try {
+      const rec = await enrollVoiceCloneApi({
+        audio_node_id: srcNode.id,
+        name: cleanVoiceName,
+        target_model: quickCloneModel,
+        ...(isIcl && trimmedSpk ? { speaker_id: trimmedSpk } : {}),
+        confirm_overwrite: confirmOverwrite,
+      });
+      setVoiceClones((prev) => [rec, ...prev.filter((item) => item.id !== rec.id)]);
+      if (isStaleDraftTarget()) {
+        return;
+      }
+      setQuickCloneOverwriteInfo(null);
+      const canonicalSpec =
+        rec.model_spec || resolveCanonicalNodeModel('audio', rec.target_model || quickCloneModel);
+      setDraft((d) => ({
+        ...d,
+        voice_clone_id: rec.id,
+        voice_model_spec: canonicalSpec,
+        voice_reference_audio_url: rec.source_audio_url || srcNode.data.output?.url || null,
+        voice_id: null,
+      }));
+      setQuickCloneOpen(false);
+      showToast(
+        `已复刻并绑定音色「${rec.name || cleanVoiceName}」${rec.cache_hit ? '（命中缓存）' : ''}`,
+        'success',
+      );
+    } catch (err) {
+      if (isStaleDraftTarget()) {
+        return;
+      }
+      if (err instanceof VoiceCloneOverwriteConfirmError) {
+        setQuickCloneOverwriteInfo(err.info);
+        setQuickCloneError('');
+        return;
+      }
+      setQuickCloneOverwriteInfo(null);
+      const msg = err instanceof Error ? err.message : '复刻画布音频失败';
+      setQuickCloneError(msg);
+      showToast(msg, 'warning');
+    } finally {
+      setQuickCloning(false);
+    }
+  };
+
   const refCount = draft.reference_image_urls.length;
   const isRefLimitReached = refCount >= MAX_CHARACTER_REF_IMAGES;
+
+  const readyVoiceClones = voiceClones.filter((vc) => vc.status === 'ready' || !vc.status);
+  const selectedDraftClone = draft.voice_clone_id
+    ? voiceClones.find((vc) => vc.id === draft.voice_clone_id) ?? null
+    : null;
+  const draftAuditionUrl =
+    selectedDraftClone?.source_audio_url || draft.voice_reference_audio_url || null;
+  const isDraftAuditionPlaying = Boolean(draftAuditionUrl && auditionPlayingUrl === draftAuditionUrl);
+  const voiceSelectValue = draft.voice_clone_id
+    ? `clone:${draft.voice_clone_id}`
+    : draft.voice_id
+      ? `preset:${draft.voice_id}`
+      : '';
 
   return (
     <>
@@ -668,8 +878,15 @@ export function CharacterCardsModal() {
             if (e.target !== e.currentTarget) backdropPointerDownRef.current = false;
           }}
           onClick={(e) => {
+            if (quickCloning) {
+              backdropPointerDownRef.current = false;
+              return;
+            }
             const shouldClose =
-              e.target === e.currentTarget && backdropPointerDownRef.current && !saving;
+              e.target === e.currentTarget &&
+              backdropPointerDownRef.current &&
+              !saving &&
+              !quickCloning;
             backdropPointerDownRef.current = false;
             if (shouldClose) guardUnsavedChanges(() => openCharacterModal(false));
           }}
@@ -708,8 +925,11 @@ export function CharacterCardsModal() {
           </div>
 
           <IconButton
-            disabled={saving}
-            onClick={() => guardUnsavedChanges(() => openCharacterModal(false))}
+            disabled={saving || quickCloning}
+            onClick={() => {
+              if (quickCloning) return;
+              guardUnsavedChanges(() => openCharacterModal(false));
+            }}
             aria-label="关闭"
             className="-mr-1.5"
           >
@@ -831,9 +1051,26 @@ export function CharacterCardsModal() {
                 currentCards.map((card) => {
                   const isEditingThis = editingKey === card.id;
                   const avatar = card.avatar_url || card.reference_image_urls?.[0] || '';
+                  const matchedClone = card.voice_clone_id
+                    ? voiceClones.find((vc) => vc.id === card.voice_clone_id)
+                    : card.voice_id
+                      ? voiceClones.find(
+                          (vc) => vc.id === card.voice_id || vc.vendor_voice_id === card.voice_id,
+                        )
+                      : undefined;
                   const voiceMeta = card.voice_id
                     ? AUDIO_VOICE_OPTIONS.find((v) => v.id === card.voice_id)
                     : null;
+                  const cardVoiceLabel = matchedClone
+                    ? `复刻 · ${matchedClone.name}`
+                    : card.voice_clone_id
+                      ? `复刻音色${card.voice_model_spec ? ` (${getShortNodeModelLabel('audio', card.voice_model_spec)})` : ''}`
+                      : voiceMeta
+                        ? voiceMeta.label
+                        : card.voice_id
+                          ? card.voice_id
+                          : null;
+                  const isCardClonedVoice = Boolean(matchedClone || card.voice_clone_id);
 
                   return (
                     <div
@@ -919,12 +1156,21 @@ export function CharacterCardsModal() {
                                   </span>
                                 </>
                               )}
-                              {voiceMeta && (
+                              {cardVoiceLabel && (
                                 <>
                                   <span>·</span>
-                                  <span className="inline-flex items-center gap-0.5 text-fg-muted">
-                                    <Volume2 className="h-3 w-3" />
-                                    {voiceMeta.label}
+                                  <span
+                                    className={`inline-flex max-w-[140px] items-center gap-0.5 truncate ${
+                                      isCardClonedVoice ? 'font-medium text-accent' : 'text-fg-muted'
+                                    }`}
+                                    title={cardVoiceLabel}
+                                  >
+                                    {isCardClonedVoice ? (
+                                      <Mic className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <Volume2 className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span className="truncate">{cardVoiceLabel}</span>
                                   </span>
                                 </>
                               )}
@@ -1273,28 +1519,381 @@ export function CharacterCardsModal() {
                       )}
                   </div>
 
-                  {/* Voice Preset & Negative Prompt */}
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <label className="block">
-                      <span className="mb-1.5 block text-[12px] font-medium text-fg">
-                        固定配音音色预设
-                      </span>
-                      <select
-                        disabled={!canEditCurrentTab}
-                        value={draft.voice_id ?? ''}
-                        onChange={(e) =>
-                          setDraft((d) => ({ ...d, voice_id: e.target.value || null }))
-                        }
-                        className="h-8 w-full rounded-[8px] border border-line bg-control px-3 text-[13px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring disabled:opacity-50"
-                      >
-                        <option value="">不绑定特定音色</option>
-                        {AUDIO_VOICE_OPTIONS.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.label}（{v.desc}）
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  {/* Voice Preset / Cloned Voice & Negative Prompt */}
+                  <div className="space-y-3">
+                    <div className="rounded-[10px] border border-line bg-panel/60 p-3">
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                          <Mic className="h-3.5 w-3.5 text-accent" />
+                          <span>固定配音音色（复刻音色 / 内置预设）</span>
+                        </span>
+                        {canEditCurrentTab && (
+                          <Button
+                            variant={quickCloneOpen ? 'primary' : 'secondary'}
+                            size="sm"
+                            disabled={quickCloning}
+                            icon={<AudioLines className="h-3 w-3" />}
+                            onClick={() => {
+                              setQuickCloneError('');
+                              setQuickCloneOverwriteInfo(null);
+                              setQuickCloneOpen((v) => {
+                                const nextOpen = !v;
+                                if (nextOpen) {
+                                  const firstAudio = canvasAudioNodes[0];
+                                  setQuickCloneNodeId((prev) =>
+                                    prev && canvasAudioNodes.some((n) => n.id === prev)
+                                      ? prev
+                                      : (firstAudio?.id ?? ''),
+                                  );
+                                  setQuickCloneName(
+                                    normalizeCharacterName(draft.name) ||
+                                      firstAudio?.data.title ||
+                                      '',
+                                  );
+                                }
+                                return nextOpen;
+                              });
+                            }}
+                          >
+                            从画布音频一键复刻
+                          </Button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <select
+                          disabled={!canEditCurrentTab}
+                          value={voiceSelectValue}
+                          onChange={(e) => {
+                            const rawVal = e.target.value;
+                            stopAudition();
+                            if (!rawVal) {
+                              setDraft((d) => ({
+                                ...d,
+                                voice_id: null,
+                                voice_clone_id: null,
+                                voice_model_spec: null,
+                                voice_reference_audio_url: null,
+                              }));
+                              return;
+                            }
+                            if (rawVal.startsWith('clone:')) {
+                              const cid = rawVal.slice('clone:'.length);
+                              const vc = voiceClones.find((item) => item.id === cid);
+                              if (vc) {
+                                const canonicalSpec =
+                                  vc.model_spec ||
+                                  (vc.target_model
+                                    ? resolveCanonicalNodeModel('audio', vc.target_model)
+                                    : null);
+                                setDraft((d) => ({
+                                  ...d,
+                                  voice_clone_id: vc.id,
+                                  voice_model_spec: canonicalSpec,
+                                  voice_reference_audio_url: vc.source_audio_url ?? null,
+                                  voice_id: null,
+                                }));
+                              } else {
+                                setDraft((d) => ({
+                                  ...d,
+                                  voice_clone_id: cid,
+                                  voice_id: null,
+                                }));
+                              }
+                              return;
+                            }
+                            const pid = rawVal.startsWith('preset:')
+                              ? rawVal.slice('preset:'.length)
+                              : rawVal;
+                            setDraft((d) => ({
+                              ...d,
+                              voice_id: pid || null,
+                              voice_clone_id: null,
+                              voice_model_spec: null,
+                              voice_reference_audio_url: null,
+                            }));
+                          }}
+                          className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 text-[13px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring disabled:opacity-50"
+                        >
+                          <option value="">不绑定特定音色</option>
+                          <optgroup label="我的复刻音色（高保真）">
+                            {readyVoiceClones.map((vc) => (
+                              <option key={vc.id} value={`clone:${vc.id}`}>
+                                {vc.name} · {getShortNodeModelLabel('audio', vc.target_model)}
+                                {typeof vc.source_duration_sec === 'number' &&
+                                vc.source_duration_sec > 0
+                                  ? ` (${vc.source_duration_sec.toFixed(1)}s)`
+                                  : ''}
+                              </option>
+                            ))}
+                            {draft.voice_clone_id &&
+                              !readyVoiceClones.some((vc) => vc.id === draft.voice_clone_id) && (
+                                <option value={`clone:${draft.voice_clone_id}`}>
+                                  已绑定共享复刻音色（{draft.voice_clone_id}
+                                  {draft.voice_model_spec
+                                    ? ` · ${getShortNodeModelLabel('audio', draft.voice_model_spec)}`
+                                    : ''}
+                                  ）
+                                </option>
+                              )}
+                            {readyVoiceClones.length === 0 && !draft.voice_clone_id && (
+                              <option value="" disabled>
+                                暂无复刻音色（可点右上角从画布音频一键复刻）
+                              </option>
+                            )}
+                          </optgroup>
+                          <optgroup label="内置预设音色">
+                            {AUDIO_VOICE_OPTIONS.map((v) => (
+                              <option key={v.id} value={`preset:${v.id}`}>
+                                {v.label}（{v.desc}）
+                              </option>
+                            ))}
+                            {!draft.voice_clone_id &&
+                              draft.voice_id &&
+                              !AUDIO_VOICE_OPTIONS.some((v) => v.id === draft.voice_id) && (
+                                <option value={`preset:${draft.voice_id}`}>
+                                  自定义音色 ({draft.voice_id})
+                                </option>
+                              )}
+                          </optgroup>
+                        </select>
+
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!draftAuditionUrl}
+                          title={
+                            draftAuditionUrl
+                              ? isDraftAuditionPlaying
+                                ? '停止试听参考音色'
+                                : '试听该复刻音色参考音频'
+                              : '选择带有参考音频的复刻音色后可试听'
+                          }
+                          onClick={() => toggleAuditionUrl(draftAuditionUrl)}
+                          icon={
+                            isDraftAuditionPlaying ? (
+                              <Pause className="h-3.5 w-3.5" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                            )
+                          }
+                        >
+                          {isDraftAuditionPlaying ? '停止' : '试听'}
+                        </Button>
+                      </div>
+
+                      {draft.voice_clone_id && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-fg-faint">
+                          {draft.voice_model_spec && (
+                            <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 text-[10px] font-medium text-fg-muted">
+                              引擎：{getShortNodeModelLabel('audio', draft.voice_model_spec)}
+                            </span>
+                          )}
+                          <span className="truncate font-mono text-[10px]">
+                            ID: {draft.voice_clone_id}
+                          </span>
+                          {draft.voice_reference_audio_url && (
+                            <span className="text-[10px] text-ok">已存参考音（支持跨成员复刻）</span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Inline Quick-Clone from Canvas Audio Drawer */}
+                      {canEditCurrentTab && quickCloneOpen && (
+                        <div className="mt-2.5 space-y-2.5 rounded-[10px] border border-line bg-elevated p-3">
+                          {canvasAudioNodes.length === 0 ? (
+                            <div className="text-[11px] leading-relaxed text-fg-faint">
+                              当前画布暂无可用的纯音频节点。请先上传音频，或在视频节点打开工坊点击「提取选段音轨 (WAV)」。
+                            </div>
+                          ) : (
+                            <>
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <div>
+                                  <span className="mb-1 block text-[11px] font-medium text-fg-muted">
+                                    选择画布音频节点
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <select
+                                      disabled={quickCloning}
+                                      value={quickCloneNodeId}
+                                      onChange={(e) => {
+                                        const nextId = e.target.value;
+                                        setQuickCloneNodeId(nextId);
+                                        setQuickCloneError('');
+                                        setQuickCloneOverwriteInfo(null);
+                                        const nd = canvasAudioNodes.find((n) => n.id === nextId);
+                                        if (nd && !quickCloneName.trim()) {
+                                          setQuickCloneName(
+                                            normalizeCharacterName(draft.name) || nd.data.title || '',
+                                          );
+                                        }
+                                      }}
+                                      className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+                                    >
+                                      {canvasAudioNodes.map((nd) => {
+                                        const dur = Number(nd.data.output?.duration ?? 0);
+                                        return (
+                                          <option key={nd.id} value={nd.id}>
+                                            {nd.data.title || '音频节点'}
+                                            {Number.isFinite(dur) && dur > 0
+                                              ? ` (${dur.toFixed(1)}s)`
+                                              : ''}
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                    {(() => {
+                                      const pickedNode = canvasAudioNodes.find(
+                                        (n) => n.id === quickCloneNodeId,
+                                      );
+                                      const pickedUrl = pickedNode?.data.output?.url;
+                                      const isPlayingPicked = Boolean(
+                                        pickedUrl && auditionPlayingUrl === pickedUrl,
+                                      );
+                                      return (
+                                        <IconButton
+                                          size="sm"
+                                          disabled={!pickedUrl}
+                                          title={isPlayingPicked ? '停止试听' : '试听该音频节点'}
+                                          onClick={() => toggleAuditionUrl(pickedUrl)}
+                                        >
+                                          {isPlayingPicked ? (
+                                            <Pause className="h-3.5 w-3.5" />
+                                          ) : (
+                                            <Play className="h-3.5 w-3.5 fill-current" />
+                                          )}
+                                        </IconButton>
+                                      );
+                                    })()}
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <span className="mb-1 block text-[11px] font-medium text-fg-muted">
+                                    复刻引擎
+                                  </span>
+                                  <select
+                                    disabled={quickCloning}
+                                    value={quickCloneModel}
+                                    onChange={(e) => {
+                                      setQuickCloneModel(e.target.value);
+                                      setQuickCloneOverwriteInfo(null);
+                                      setQuickCloneError('');
+                                    }}
+                                    className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+                                  >
+                                    {VOICE_CLONE_MODELS.map((m) => (
+                                      <option key={m.id} value={m.id}>
+                                        {m.label}
+                                        {m.recommended ? '（推荐）' : ''}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Input
+                                  type="text"
+                                  disabled={quickCloning}
+                                  maxLength={48}
+                                  value={quickCloneName}
+                                  onChange={(e) => {
+                                    setQuickCloneName(e.target.value);
+                                    if (quickCloneError) setQuickCloneError('');
+                                  }}
+                                  placeholder="音色名称（默认使用角色名）"
+                                  className="min-w-[160px] flex-1"
+                                />
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  loading={quickCloning}
+                                  disabled={quickCloning || !quickCloneNodeId}
+                                  icon={<Sparkles className="h-3.5 w-3.5" />}
+                                  onClick={() => void handleQuickCloneFromCanvasAudio(false)}
+                                >
+                                  立即复刻并绑定
+                                </Button>
+                              </div>
+
+                              {isVolcengineIcl20Model(quickCloneModel) && (
+                                <div className="space-y-1.5 rounded-[8px] border border-warn/35 bg-warn/10 p-2 text-[11px]">
+                                  <div className="flex items-start gap-1.5 text-amber-800 dark:text-warn">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span>
+                                      火山 ICL 2.0 每个 S_... 槽位限 10 次覆写训练（新槽位或同音频缓存无需额外确认，覆写已有音色前将提示确认）。
+                                    </span>
+                                  </div>
+                                  <Input
+                                    type="text"
+                                    disabled={quickCloning}
+                                    value={quickCloneSpeakerId}
+                                    onChange={(e) => {
+                                      setQuickCloneSpeakerId(e.target.value);
+                                      setQuickCloneOverwriteInfo(null);
+                                      if (quickCloneError) setQuickCloneError('');
+                                    }}
+                                    placeholder="可选 S_... 槽位 ID（留空用设置默认槽位）"
+                                    className="font-mono text-[11px]"
+                                  />
+                                </div>
+                              )}
+
+                              {quickCloneOverwriteInfo && (
+                                <div className="space-y-2 rounded-[8px] border border-warn/50 bg-warn/12 p-2.5 text-[11px]">
+                                  <div className="flex items-start gap-1.5 text-amber-900 dark:text-warn">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <div className="space-y-0.5 leading-snug">
+                                      <div className="font-semibold">
+                                        确认覆写火山 ICL 2.0 槽位
+                                        {quickCloneOverwriteInfo.speaker_id
+                                          ? ` (${quickCloneOverwriteInfo.speaker_id})`
+                                          : ''}
+                                      </div>
+                                      <div>
+                                        当前槽位已绑定音色「
+                                        {quickCloneOverwriteInfo.existing_name || '未命名音色'}」，
+                                        已训练 {quickCloneOverwriteInfo.train_count}/
+                                        {quickCloneOverwriteInfo.max_train_count} 次（剩余{' '}
+                                        {quickCloneOverwriteInfo.remaining_train_count} 次）。
+                                        继续覆写将消耗 1 次训练额度。
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center justify-end gap-2">
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      disabled={quickCloning}
+                                      onClick={() => setQuickCloneOverwriteInfo(null)}
+                                    >
+                                      取消
+                                    </Button>
+                                    <Button
+                                      variant="primary"
+                                      size="sm"
+                                      loading={quickCloning}
+                                      disabled={
+                                        quickCloning ||
+                                        quickCloneOverwriteInfo.remaining_train_count <= 0
+                                      }
+                                      onClick={() => void handleQuickCloneFromCanvasAudio(true)}
+                                    >
+                                      确认覆写并消耗 1 次额度
+                                    </Button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {quickCloneError && (
+                                <div className="text-[11px] text-danger">{quickCloneError}</div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
 
                     <label className="block">
                       <span className="mb-1.5 block text-[12px] font-medium text-fg">

@@ -1,25 +1,44 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   AudioLines,
   Captions,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Gauge,
+  Mic,
   Music,
   Pause,
   Play,
   Scissors,
+  Sparkles,
   Volume2,
   X,
 } from 'lucide-react';
 import {
+  enrollVoiceCloneApi,
+  VoiceCloneOverwriteConfirmError,
+  type VoiceCloneOverwriteInfo,
+  type VoiceCloneRecord,
+} from '@/api/voiceClones';
+import {
   Badge,
   Button,
   IconButton,
+  Input,
   SegmentedControl,
   type SegmentedOption,
   Slider,
   Switch,
   Textarea,
 } from '@/components/ui';
+import {
+  AUDIO_MODELS,
+  extractSpokenScriptForVerbatimTts,
+  isVolcengineIcl20Model,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
@@ -39,6 +58,10 @@ const AUDIO_TOOL_OPTIONS: SegmentedOption<AudioStudioTool>[] = [
   { value: 'trim', label: '裁剪与淡入淡出', icon: <Scissors className="h-3.5 w-3.5" /> },
   { value: 'subtitles', label: '提取 SRT 字幕节点', icon: <Captions className="h-3.5 w-3.5" /> },
 ];
+
+const VOICE_CLONE_MODELS = AUDIO_MODELS.filter((m) => m.isVoiceClone);
+const DEFAULT_VOICE_CLONE_MODEL =
+  VOICE_CLONE_MODELS[0]?.id ?? 'dashscope:cosyvoice-v3-flash';
 
 const WAVEFORM_BARS = [
   24, 46, 38, 68, 52, 86, 60, 92, 48, 74, 96, 56, 82, 44, 90, 62, 78, 42, 66, 50, 72, 36, 58, 30,
@@ -79,7 +102,21 @@ export function AudioStudioModal() {
   const [fadeOutSec, setFadeOutSec] = useState(0);
   const [volumeGainDb, setVolumeGainDb] = useState(0);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
+  const [speed, setSpeed] = useState(1.0);
+  const [pitchSemitones, setPitchSemitones] = useState(0);
   const [outputFormat, setOutputFormat] = useState<'wav' | 'mp3'>('wav');
+
+  // Inline "选段复刻为我的音色" panel state
+  const [clonePanelOpen, setClonePanelOpen] = useState(false);
+  const [cloneName, setCloneName] = useState('');
+  const [cloneModel, setCloneModel] = useState(DEFAULT_VOICE_CLONE_MODEL);
+  const [cloneSpeakerId, setCloneSpeakerId] = useState('');
+  const [cloneOverwriteInfo, setCloneOverwriteInfo] = useState<VoiceCloneOverwriteInfo | null>(
+    null,
+  );
+  const [enrollingClone, setEnrollingClone] = useState(false);
+  const [cloneError, setCloneError] = useState('');
+  const [lastEnrolledClone, setLastEnrolledClone] = useState<VoiceCloneRecord | null>(null);
 
   // Tab 2: Extract SRT Subtitles state
   const [textHint, setTextHint] = useState('');
@@ -102,7 +139,7 @@ export function AudioStudioModal() {
   useEscapeLayer(
     open,
     () => {
-      if (!busy) openAudioStudio(null);
+      if (!busy && !enrollingClone) openAudioStudio(null);
       return true;
     },
     LAYERS.STUDIO,
@@ -152,9 +189,38 @@ export function AudioStudioModal() {
     setFadeOutSec(0);
     setVolumeGainDb(0);
     setNormalizeLoudness(false);
+    setSpeed(1.0);
+    setPitchSemitones(0);
     setOutputFormat(curNode?.data.params?.format === 'mp3' ? 'mp3' : 'wav');
-    setTextHint(String(curNode?.data.output?.text || curNode?.data.prompt || ''));
+    const rawOut = curNode?.data.output as
+      | (NonNullable<LumenMediaNode['data']['output']> & { subtitle_text?: unknown })
+      | undefined;
+    const rawHint =
+      (typeof rawOut?.subtitle_text === 'string' && rawOut.subtitle_text.trim()) ||
+      rawOut?.transcript ||
+      rawOut?.text ||
+      curNode?.data.prompt ||
+      '';
+    setTextHint(extractSpokenScriptForVerbatimTts(String(rawHint)).text);
+    setClonePanelOpen(false);
+    setCloneName((curNode?.data.title || '自定义音色').slice(0, 32));
+    setCloneModel(DEFAULT_VOICE_CLONE_MODEL);
+    setCloneSpeakerId('');
+    setCloneOverwriteInfo(null);
+    setEnrollingClone(false);
+    setCloneError('');
+    setLastEnrolledClone(null);
   }, [open, nodeId]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    try {
+      el.playbackRate = Math.min(2.0, Math.max(0.5, speed));
+    } catch {
+      // ignore playbackRate assignment errors before metadata loads
+    }
+  }, [speed, open, nodeId]);
 
   const activeNode = node ?? lastNodeRef.current;
   const activeAudioUrl = audioUrl || lastUrlRef.current;
@@ -255,7 +321,7 @@ export function AudioStudioModal() {
   };
 
   const handleExportProcessedAudio = async () => {
-    if (!guardWritable() || busy) return;
+    if (!guardWritable() || busy || enrollingClone) return;
     const safeStart = Math.max(0, Math.min(startSec, Math.max(0, audioDuration - 0.2)));
     const safeEnd = Math.max(safeStart + 0.2, Math.min(endSec, audioDuration));
     setBusy(true);
@@ -268,6 +334,8 @@ export function AudioStudioModal() {
         fade_out_sec: fadeOutSec,
         volume_gain_db: volumeGainDb,
         normalize_loudness: normalizeLoudness,
+        speed: Number(speed.toFixed(2)),
+        pitch_semitones: pitchSemitones,
         output_format: outputFormat,
         save_to_canvas: true,
       });
@@ -281,8 +349,64 @@ export function AudioStudioModal() {
     }
   };
 
+  const handleEnrollVoiceClone = async (confirmOverwrite = false) => {
+    if (!guardWritable() || busy || enrollingClone) return;
+    const trimmedName = cloneName.trim();
+    if (!trimmedName) {
+      setCloneError('请先填写复刻音色名称');
+      return;
+    }
+    const safeStart = Math.max(0, Math.min(startSec, Math.max(0, audioDuration - 0.2)));
+    const safeEnd = Math.max(safeStart + 0.2, Math.min(endSec, audioDuration));
+    if (safeEnd - safeStart < 3.0) {
+      setCloneError('选段时长不足 3 秒，请拉宽入出点至 3~20 秒清晰人声后再复刻');
+      return;
+    }
+    const isIcl = isVolcengineIcl20Model(cloneModel);
+    const trimmedSpeaker = cloneSpeakerId.trim();
+    if (isIcl && trimmedSpeaker && !/^S_[A-Za-z0-9_-]{2,}$/.test(trimmedSpeaker)) {
+      setCloneError('火山 ICL 2.0 槽位 ID 须以 S_ 开头（例如 S_xxxxxxxx）');
+      return;
+    }
+
+    setEnrollingClone(true);
+    setCloneError('');
+    if (confirmOverwrite) {
+      setCloneOverwriteInfo(null);
+    }
+    try {
+      const rec = await enrollVoiceCloneApi({
+        audio_node_id: activeNode.id,
+        name: trimmedName,
+        target_model: cloneModel,
+        start_sec: Number(safeStart.toFixed(2)),
+        end_sec: Number(safeEnd.toFixed(2)),
+        ...(isIcl && trimmedSpeaker ? { speaker_id: trimmedSpeaker } : {}),
+        confirm_overwrite: confirmOverwrite,
+      });
+      setCloneOverwriteInfo(null);
+      setLastEnrolledClone(rec);
+      const cacheNote = rec.cache_hit ? '（命中缓存 · 免重复扣费）' : '';
+      const okMsg = `已复刻音色「${rec.name || trimmedName}」${cacheNote}，可在音频节点或角色卡中选用`;
+      showToast(okMsg, 'success');
+      setComposerBanner({ kind: 'delivered', agentText: okMsg });
+    } catch (err) {
+      if (err instanceof VoiceCloneOverwriteConfirmError) {
+        setCloneOverwriteInfo(err.info);
+        setCloneError('');
+        return;
+      }
+      setCloneOverwriteInfo(null);
+      const msg = err instanceof Error ? err.message : '选段复刻音色失败';
+      setCloneError(msg);
+      showToast(msg, 'warning');
+    } finally {
+      setEnrollingClone(false);
+    }
+  };
+
   const handleExtractSubtitles = async () => {
-    if (!guardWritable() || busy) return;
+    if (!guardWritable() || busy || enrollingClone) return;
     setBusy(true);
     try {
       const res = await clipAudioNodeApi(activeNode.id, {
@@ -338,7 +462,10 @@ export function AudioStudioModal() {
       }}
       onClick={(e) => {
         const shouldClose =
-          e.target === e.currentTarget && backdropPointerDownRef.current && !busy;
+          e.target === e.currentTarget &&
+          backdropPointerDownRef.current &&
+          !busy &&
+          !enrollingClone;
         backdropPointerDownRef.current = false;
         if (shouldClose) openAudioStudio(null);
       }}
@@ -372,16 +499,16 @@ export function AudioStudioModal() {
               options={AUDIO_TOOL_OPTIONS}
               value={activeTool}
               onChange={(nextTool) => {
-                if (!busy) openAudioStudio(activeNode.id, nextTool);
+                if (!busy && !enrollingClone) openAudioStudio(activeNode.id, nextTool);
               }}
             />
           </div>
 
           {/* Right: Close IconButton */}
           <IconButton
-            disabled={busy}
+            disabled={busy || enrollingClone}
             onClick={() => {
-              if (!busy) openAudioStudio(null);
+              if (!busy && !enrollingClone) openAudioStudio(null);
             }}
             aria-label="关闭音频工坊"
             className="-mr-1.5"
@@ -596,13 +723,14 @@ export function AudioStudioModal() {
                       min={0}
                       max={Math.max(0.5, audioDuration)}
                       step={0.1}
-                      disabled={busy}
+                      disabled={busy || enrollingClone}
                       value={Math.min(startSec, Math.max(0, endSec - 0.2))}
-                      onChange={(v) =>
+                      onChange={(v) => {
                         setStartSec(
                           Number(Math.max(0, Math.min(v, Math.max(0, endSec - 0.2))).toFixed(1)),
-                        )
-                      }
+                        );
+                        setCloneOverwriteInfo(null);
+                      }}
                       ariaLabel="入点起点"
                     />
                   </div>
@@ -618,13 +746,14 @@ export function AudioStudioModal() {
                       min={0}
                       max={Math.max(0.5, audioDuration)}
                       step={0.1}
-                      disabled={busy}
+                      disabled={busy || enrollingClone}
                       value={Math.max(startSec + 0.2, Math.min(endSec, audioDuration))}
-                      onChange={(v) =>
+                      onChange={(v) => {
                         setEndSec(
                           Number(Math.min(audioDuration, Math.max(startSec + 0.2, v)).toFixed(1)),
-                        )
-                      }
+                        );
+                        setCloneOverwriteInfo(null);
+                      }}
                       ariaLabel="出点终点"
                     />
                   </div>
@@ -691,6 +820,72 @@ export function AudioStudioModal() {
                     />
                   </div>
 
+                  {/* Lossless Speed & Pitch Shift Sliders */}
+                  <div className="space-y-2 border-t border-line pt-2.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span className="inline-flex items-center gap-1">
+                          <Gauge className="h-3 w-3" />
+                          <span>无损变速</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {speed !== 1.0 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setSpeed(1.0)}
+                              className="text-[10px] font-medium text-accent hover:underline cursor-pointer"
+                            >
+                              重置
+                            </button>
+                          )}
+                          <span className="font-mono text-fg tabular-nums">
+                            {speed.toFixed(2).replace(/0$/, '')}x
+                          </span>
+                        </div>
+                      </div>
+                      <Slider
+                        min={0.5}
+                        max={2.0}
+                        step={0.05}
+                        disabled={busy}
+                        value={speed}
+                        onChange={(v) => setSpeed(Number(v.toFixed(2)))}
+                        ariaLabel="无损变速倍率"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span>音调微调（半音）</span>
+                        <div className="flex items-center gap-1.5">
+                          {pitchSemitones !== 0 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setPitchSemitones(0)}
+                              className="text-[10px] font-medium text-accent hover:underline cursor-pointer"
+                            >
+                              重置
+                            </button>
+                          )}
+                          <span className="font-mono text-fg tabular-nums">
+                            {pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones} st
+                          </span>
+                        </div>
+                      </div>
+                      <Slider
+                        min={-12}
+                        max={12}
+                        step={1}
+                        disabled={busy}
+                        value={pitchSemitones}
+                        onChange={setPitchSemitones}
+                        ariaLabel="音调半音偏移"
+                      />
+                    </div>
+                  </div>
+
                   <div className="flex items-center justify-between gap-2 border-t border-line pt-2.5">
                     <span className="text-[12px] font-medium text-fg">
                       智能响度均衡 (EBU R128)
@@ -720,6 +915,194 @@ export function AudioStudioModal() {
                     ]}
                   />
                 </div>
+
+                {/* Enroll Selected Segment as My Cloned Voice */}
+                <div className="rounded-[12px] border border-line bg-elevated p-3">
+                  <button
+                    type="button"
+                    disabled={busy || enrollingClone}
+                    onClick={() => {
+                      setClonePanelOpen((v) => !v);
+                      setCloneError('');
+                      setCloneOverwriteInfo(null);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 text-left cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      <span className="text-[12px] font-semibold text-fg">
+                        选段复刻为我的音色
+                      </span>
+                      <span className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-fg-faint tabular-nums">
+                        {selectedSegmentDur.toFixed(1)}s
+                      </span>
+                    </div>
+                    {clonePanelOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                    )}
+                  </button>
+
+                  {clonePanelOpen && (
+                    <div className="mt-2.5 space-y-2.5 border-t border-line pt-2.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-fg-muted tabular-nums">
+                          区间：{startSec.toFixed(1)}s – {endSec.toFixed(1)}s
+                        </span>
+                        {selectedSegmentDur < 3 ? (
+                          <span className="font-medium text-warn">需 ≥3s 清晰人声</span>
+                        ) : selectedSegmentDur > 20 ? (
+                          <span className="font-medium text-warn">&gt;20s 自动裁最佳段</span>
+                        ) : (
+                          <span className="font-medium text-ok">3~20s 最佳复刻时长</span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-medium text-fg-muted">
+                          音色名称
+                        </label>
+                        <Input
+                          type="text"
+                          disabled={enrollingClone || busy || !canEditActiveCanvas}
+                          maxLength={48}
+                          value={cloneName}
+                          onChange={(e) => {
+                            setCloneName(e.target.value);
+                            if (cloneError) setCloneError('');
+                          }}
+                          placeholder="例如：林夏原声 / 宝宝萌音"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-medium text-fg-muted">
+                          复刻引擎
+                        </label>
+                        <select
+                          disabled={enrollingClone || busy || !canEditActiveCanvas}
+                          value={cloneModel}
+                          onChange={(e) => {
+                            setCloneModel(e.target.value);
+                            setCloneOverwriteInfo(null);
+                            setCloneError('');
+                          }}
+                          className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+                        >
+                          {VOICE_CLONE_MODELS.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                              {m.recommended ? '（推荐 · 仅需百炼 Key）' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {isVolcengineIcl20Model(cloneModel) && (
+                        <div className="space-y-2 rounded-[8px] border border-warn/35 bg-warn/10 p-2.5">
+                          <div className="flex items-start gap-1.5 text-[11px] leading-snug text-amber-800 dark:text-warn">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              火山 ICL 2.0 每个 S_... 槽位仅限 10 次覆写训练。新槽位或相同参考音缓存可直接复刻；若覆写已有音色将先提示槽位名与剩余额度确认。
+                            </span>
+                          </div>
+                          <Input
+                            type="text"
+                            disabled={enrollingClone || busy || !canEditActiveCanvas}
+                            value={cloneSpeakerId}
+                            onChange={(e) => {
+                              setCloneSpeakerId(e.target.value);
+                              setCloneOverwriteInfo(null);
+                              if (cloneError) setCloneError('');
+                            }}
+                            placeholder="可选 S_... 槽位 ID（留空使用设置默认槽位）"
+                            className="font-mono text-[11px]"
+                          />
+                        </div>
+                      )}
+
+                      {cloneOverwriteInfo && (
+                        <div className="space-y-2 rounded-[8px] border border-warn/50 bg-warn/12 p-2.5 text-[11px]">
+                          <div className="flex items-start gap-1.5 text-amber-900 dark:text-warn">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <div className="space-y-0.5 leading-snug">
+                              <div className="font-semibold">
+                                确认覆写火山 ICL 2.0 槽位
+                                {cloneOverwriteInfo.speaker_id
+                                  ? ` (${cloneOverwriteInfo.speaker_id})`
+                                  : ''}
+                              </div>
+                              <div>
+                                当前槽位已绑定「{cloneOverwriteInfo.existing_name || '未命名音色'}
+                                」，已训练 {cloneOverwriteInfo.train_count}/
+                                {cloneOverwriteInfo.max_train_count} 次（剩余{' '}
+                                {cloneOverwriteInfo.remaining_train_count} 次）。
+                                继续覆写将消耗 1 次训练额度。
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-end gap-2">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={enrollingClone || busy}
+                              onClick={() => setCloneOverwriteInfo(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={enrollingClone}
+                              disabled={
+                                enrollingClone ||
+                                busy ||
+                                cloneOverwriteInfo.remaining_train_count <= 0
+                              }
+                              onClick={() => void handleEnrollVoiceClone(true)}
+                            >
+                              确认覆写并消耗 1 次额度
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {cloneError && (
+                        <div className="rounded-[7px] border border-danger/30 bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger">
+                          {cloneError}
+                        </div>
+                      )}
+
+                      {lastEnrolledClone && (
+                        <div className="flex items-center gap-1.5 rounded-[7px] border border-ok/30 bg-ok/10 px-2.5 py-1.5 text-[11px] text-ok">
+                          <Check className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">
+                            已就绪：{lastEnrolledClone.name}（{lastEnrolledClone.id}）
+                          </span>
+                        </div>
+                      )}
+
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={enrollingClone}
+                        disabled={
+                          busy ||
+                          enrollingClone ||
+                          !canEditActiveCanvas ||
+                          selectedSegmentDur < 3 ||
+                          !cloneName.trim()
+                        }
+                        onClick={() => void handleEnrollVoiceClone(false)}
+                        icon={<Mic className="h-3.5 w-3.5" />}
+                        className="w-full"
+                      >
+                        {enrollingClone ? '正在复刻音色...' : '复刻当前选段为我的音色'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="space-y-3.5">
@@ -744,7 +1127,7 @@ export function AudioStudioModal() {
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || enrollingClone}
                   onClick={() => void handleExportProcessedAudio()}
                   icon={<Scissors className="h-3.5 w-3.5" />}
                   className="w-full"
@@ -755,7 +1138,7 @@ export function AudioStudioModal() {
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || enrollingClone}
                   onClick={() => void handleExtractSubtitles()}
                   icon={<Captions className="h-3.5 w-3.5" />}
                   className="w-full"

@@ -8,6 +8,7 @@ import {
   Download,
   FileText,
   Film,
+  Image as ImageIcon,
   Link2,
   Loader2,
   Mic,
@@ -23,6 +24,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { downloadMediaFile } from '@/api/library';
 import {
   cancelTimelineRenderJobApi,
   exportTimelineBundleApi,
@@ -82,8 +84,10 @@ import {
 import { useTimelineStudio } from './TimelineStudioContext';
 import {
   CANVAS_RATIO_OPTIONS,
+  IMAGE_MOTION_OPTIONS,
   SUBTITLE_PRESET_OPTIONS,
   TIMELINE_LIMITS,
+  type TimelineImageMotion,
   type TimelineSubtitlePreset,
   type TimelineTransitionType,
   TRANSITION_OPTIONS,
@@ -258,6 +262,8 @@ export function ClipInspectorPanel({
   const [srtDraft, setSrtDraft] = useState('');
   const [exportingSrt, setExportingSrt] = useState(false);
   const [preparingPdf, setPreparingPdf] = useState(false);
+  const [downloadingMp4, setDownloadingMp4] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [bundleJobId, setBundleJobId] = useState<string | null>(null);
   const [bundleStarting, setBundleStarting] = useState(false);
   const bundleJob = useRuntimeStore((s) =>
@@ -463,6 +469,58 @@ export function ClipInspectorPanel({
     notify('已导出 Markdown 分镜单', 'success');
   };
 
+  const handleDownloadMp4 = async () => {
+    const url = renderJob?.result?.url;
+    if (!url || downloadingMp4) return;
+    setDownloadingMp4(true);
+    try {
+      const targetCanvasId = renderJob?.canvas_id || canvasId || undefined;
+      const targetNodeId =
+        renderJob?.result?.node_id ||
+        renderJob?.client_timeline_node_id ||
+        state.nodeId ||
+        undefined;
+      await downloadMediaFile(
+        url,
+        `${sanitizeFileBase(timelineTitle || canvasTitle, '成片')}.mp4`,
+        {
+          ...(targetCanvasId ? { canvasId: targetCanvasId } : {}),
+          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+        },
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '下载成片 MP4 失败', 'warning');
+    } finally {
+      setDownloadingMp4(false);
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    const url = bundleJob?.result?.url;
+    if (!url || downloadingZip) return;
+    setDownloadingZip(true);
+    try {
+      const targetCanvasId = bundleJob?.canvas_id || canvasId || undefined;
+      const targetNodeId =
+        bundleJob?.result?.node_id ||
+        bundleJob?.client_timeline_node_id ||
+        state.nodeId ||
+        undefined;
+      await downloadMediaFile(
+        url,
+        `${sanitizeFileBase(timelineTitle || canvasTitle, 'project')}_fcpxml.zip`,
+        {
+          ...(targetCanvasId ? { canvasId: targetCanvasId } : {}),
+          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+        },
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '下载工程包 ZIP 失败', 'warning');
+    } finally {
+      setDownloadingZip(false);
+    }
+  };
+
   /* -------------------------- Clip Tab Renderers -------------------------- */
 
   const renderStatusBanner = (statusKey: string) => {
@@ -601,20 +659,28 @@ export function ClipInspectorPanel({
     const idx = selectedVideoIdx;
     const lay = layout.by_id[clip.clip_id];
     const info = resolveMedia(clip.node_id);
-    const srcDur = clip.source_duration_sec ?? info?.durationSec ?? null;
+    const isImage = clip.media_type === 'image' || info?.modality === 'image';
+    const srcDur = isImage ? null : (clip.source_duration_sec ?? info?.durationSec ?? null);
+    const imgDur = clamp(
+      clip.out_sec - clip.in_sec,
+      TIMELINE_LIMITS.IMAGE_DURATION[0],
+      TIMELINE_LIMITS.IMAGE_DURATION[1],
+    );
+    const curMotion: TimelineImageMotion = clip.motion ?? 'ken_burns_in';
     const playhead = playback.getTime();
+    const splitMargin = isImage ? TIMELINE_LIMITS.IMAGE_DURATION[0] : TIMELINE_LIMITS.MIN_SOURCE_SPAN;
     const canSplitHere =
       Boolean(lay) &&
-      playhead > lay.start_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN &&
-      playhead < lay.start_sec + lay.play_duration_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN;
+      playhead > lay.start_sec + splitMargin &&
+      playhead < lay.start_sec + lay.play_duration_sec - splitMargin;
 
     return (
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Badge tone="accent">
-              <Film className="h-3 w-3" />
-              镜头 #{String(idx + 1).padStart(2, '0')}
+              {isImage ? <ImageIcon className="h-3 w-3" /> : <Film className="h-3 w-3" />}
+              {isImage ? '图片' : '镜头'} #{String(idx + 1).padStart(2, '0')}
             </Badge>
             {lay && (
               <span className="font-mono text-[11px] text-fg-faint tabular-nums">
@@ -638,7 +704,7 @@ export function ClipInspectorPanel({
         {renderStatusBanner(clip.clip_id)}
 
         <div>
-          <FieldLabel label="镜头标题" />
+          <FieldLabel label={isImage ? '画面标题' : '镜头标题'} />
           <Input
             value={clip.title}
             onChange={(e) =>
@@ -647,149 +713,256 @@ export function ClipInspectorPanel({
                 { coalesceKey: `vtitle:${clip.clip_id}` },
               )
             }
-            placeholder={`镜头 ${idx + 1}`}
+            placeholder={isImage ? `画面 ${idx + 1}` : `镜头 ${idx + 1}`}
             className="!h-7 !text-[12px]"
           />
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
-          <div>
-            <FieldLabel label="入点 in" />
-            <NumericField
-              value={clip.in_sec}
-              min={0}
-              max={Math.max(0, clip.out_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN)}
-              step={0.1}
-              unit="s"
-              ariaLabel="视频入点秒数"
-              onCommit={(v) =>
-                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { in_sec: v }) }))
-              }
-            />
-          </div>
-          <div>
-            <FieldLabel label="出点 out" hint={srcDur ? `/${formatSec(srcDur)}` : undefined} />
-            <NumericField
-              value={clip.out_sec}
-              min={clip.in_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN}
-              max={srcDur && srcDur > 0 ? srcDur : 600}
-              step={0.1}
-              unit="s"
-              ariaLabel="视频出点秒数"
-              onCommit={(v) =>
-                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { out_sec: v }) }))
-              }
-            />
-          </div>
-          <div>
-            <FieldLabel label="尾帧定格" />
-            <NumericField
-              value={clip.hold_sec}
-              min={TIMELINE_LIMITS.HOLD[0]}
-              max={TIMELINE_LIMITS.HOLD[1]}
-              step={0.1}
-              unit="s"
-              ariaLabel="尾帧定格秒数"
-              onCommit={(v) =>
-                runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { hold_sec: v }) }))
-              }
-            />
-          </div>
-        </div>
-
-        <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="font-medium text-fg-muted">播放倍速</span>
-            <span className="font-mono text-fg tabular-nums">
-              {round2(clip.speed)}x · 有效 {formatSec(lay?.effective_duration_sec ?? 0)}
-            </span>
-          </div>
-          <Slider
-            min={TIMELINE_LIMITS.SPEED[0]}
-            max={TIMELINE_LIMITS.SPEED[1]}
-            step={0.05}
-            value={clip.speed}
-            ariaLabel="镜头倍速"
-            onChange={(v) =>
-              runAction(
-                (s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: round2(v) }) }),
-                { coalesceKey: `vspeed:${clip.clip_id}` },
-              )
-            }
-          />
-          <div className="flex flex-wrap gap-1 pt-0.5">
-            {[0.5, 0.75, 1, 1.25, 1.5, 2].map((sp) => (
-              <button
-                key={sp}
-                type="button"
-                onClick={() =>
-                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: sp }) }))
-                }
-                className={`rounded-[6px] border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
-                  Math.abs(clip.speed - sp) < 0.02
-                    ? 'border-accent/45 bg-accent-soft text-accent'
-                    : 'border-line bg-panel text-fg-muted hover:text-fg'
-                }`}
-              >
-                {sp}x
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Original Clip Audio */}
-        <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg">
-              {clip.muted ? (
-                <VolumeX className="h-3.5 w-3.5 text-fg-faint" />
-              ) : (
-                <Volume2 className="h-3.5 w-3.5 text-accent" />
-              )}
-              镜头原声
-            </span>
-            <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-              <span>静音</span>
-              <Switch
-                size="sm"
-                checked={clip.muted}
-                ariaLabel="静音镜头原声"
-                onChange={(muted) =>
-                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { muted }) }))
-                }
-              />
+        {isImage ? (
+          <>
+            <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
+              <FieldLabel label="停留时长" hint="0.4s ~ 30s" />
+              <div className="grid grid-cols-[1fr_76px] items-center gap-2">
+                <Slider
+                  min={TIMELINE_LIMITS.IMAGE_DURATION[0]}
+                  max={TIMELINE_LIMITS.IMAGE_DURATION[1]}
+                  step={0.1}
+                  value={imgDur}
+                  ariaLabel="图片停留时长"
+                  onChange={(v) =>
+                    runAction(
+                      (s) => ({
+                        spec: updateVideoClip(s, clip.clip_id, {
+                          media_type: 'image',
+                          in_sec: 0,
+                          out_sec: round2(v),
+                          hold_sec: 0,
+                        }),
+                      }),
+                      { coalesceKey: `idur:${clip.clip_id}` },
+                    )
+                  }
+                />
+                <NumericField
+                  value={imgDur}
+                  min={TIMELINE_LIMITS.IMAGE_DURATION[0]}
+                  max={TIMELINE_LIMITS.IMAGE_DURATION[1]}
+                  step={0.1}
+                  decimals={1}
+                  unit="s"
+                  ariaLabel="图片停留时长秒数"
+                  onCommit={(v) =>
+                    runAction((s) => ({
+                      spec: updateVideoClip(s, clip.clip_id, {
+                        media_type: 'image',
+                        in_sec: 0,
+                        out_sec: round2(v),
+                        hold_sec: 0,
+                      }),
+                    }))
+                  }
+                />
+              </div>
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {[1.5, 2, 3, 5, 8, 10].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() =>
+                      runAction((s) => ({
+                        spec: updateVideoClip(s, clip.clip_id, {
+                          media_type: 'image',
+                          in_sec: 0,
+                          out_sec: sec,
+                          hold_sec: 0,
+                        }),
+                      }))
+                    }
+                    className={`rounded-[6px] border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
+                      Math.abs(imgDur - sec) < 0.05
+                        ? 'border-accent/45 bg-accent-soft text-accent'
+                        : 'border-line bg-panel text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-          {!clip.muted && (
-            <div className="grid grid-cols-[1fr_76px] items-center gap-2 pt-0.5">
+
+            <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+              <FieldLabel label="画面动效" hint="Ken Burns" />
+              <div className="grid grid-cols-3 gap-1">
+                {IMAGE_MOTION_OPTIONS.map((opt) => {
+                  const sel = curMotion === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      title={opt.hint}
+                      onClick={() =>
+                        runAction((s) => ({
+                          spec: updateVideoClip(s, clip.clip_id, {
+                            media_type: 'image',
+                            motion: opt.value,
+                          }),
+                        }))
+                      }
+                      className={`rounded-[7px] border px-2 py-1 text-center text-[11px] font-medium transition-colors cursor-pointer ${
+                        sel
+                          ? 'border-accent/50 bg-accent-soft text-accent'
+                          : 'border-line bg-panel text-fg-muted hover:text-fg'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <FieldLabel label="入点 in" />
+                <NumericField
+                  value={clip.in_sec}
+                  min={0}
+                  max={Math.max(0, clip.out_sec - TIMELINE_LIMITS.MIN_SOURCE_SPAN)}
+                  step={0.1}
+                  unit="s"
+                  ariaLabel="视频入点秒数"
+                  onCommit={(v) =>
+                    runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { in_sec: v }) }))
+                  }
+                />
+              </div>
+              <div>
+                <FieldLabel label="出点 out" hint={srcDur ? `/${formatSec(srcDur)}` : undefined} />
+                <NumericField
+                  value={clip.out_sec}
+                  min={clip.in_sec + TIMELINE_LIMITS.MIN_SOURCE_SPAN}
+                  max={srcDur && srcDur > 0 ? srcDur : 600}
+                  step={0.1}
+                  unit="s"
+                  ariaLabel="视频出点秒数"
+                  onCommit={(v) =>
+                    runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { out_sec: v }) }))
+                  }
+                />
+              </div>
+              <div>
+                <FieldLabel label="尾帧定格" />
+                <NumericField
+                  value={clip.hold_sec}
+                  min={TIMELINE_LIMITS.HOLD[0]}
+                  max={TIMELINE_LIMITS.HOLD[1]}
+                  step={0.1}
+                  unit="s"
+                  ariaLabel="尾帧定格秒数"
+                  onCommit={(v) =>
+                    runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { hold_sec: v }) }))
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-fg-muted">播放倍速</span>
+                <span className="font-mono text-fg tabular-nums">
+                  {round2(clip.speed)}x · 有效 {formatSec(lay?.effective_duration_sec ?? 0)}
+                </span>
+              </div>
               <Slider
-                min={TIMELINE_LIMITS.VOLUME_DB[0]}
-                max={TIMELINE_LIMITS.VOLUME_DB[1]}
-                step={0.5}
-                value={clip.volume_db}
-                ariaLabel="镜头原声音量 dB"
+                min={TIMELINE_LIMITS.SPEED[0]}
+                max={TIMELINE_LIMITS.SPEED[1]}
+                step={0.05}
+                value={clip.speed}
+                ariaLabel="镜头倍速"
                 onChange={(v) =>
                   runAction(
-                    (s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }),
-                    { coalesceKey: `vvol:${clip.clip_id}` },
+                    (s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: round2(v) }) }),
+                    { coalesceKey: `vspeed:${clip.clip_id}` },
                   )
                 }
               />
-              <NumericField
-                value={clip.volume_db}
-                min={TIMELINE_LIMITS.VOLUME_DB[0]}
-                max={TIMELINE_LIMITS.VOLUME_DB[1]}
-                step={0.5}
-                decimals={1}
-                unit="dB"
-                ariaLabel="镜头音量 dB"
-                onCommit={(v) =>
-                  runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }))
-                }
-              />
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {[0.5, 0.75, 1, 1.25, 1.5, 2].map((sp) => (
+                  <button
+                    key={sp}
+                    type="button"
+                    onClick={() =>
+                      runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { speed: sp }) }))
+                    }
+                    className={`rounded-[6px] border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
+                      Math.abs(clip.speed - sp) < 0.02
+                        ? 'border-accent/45 bg-accent-soft text-accent'
+                        : 'border-line bg-panel text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    {sp}x
+                  </button>
+                ))}
+              </div>
             </div>
-          )}
-        </div>
+
+            {/* Original Clip Audio */}
+            <div className="space-y-1.5 rounded-[10px] border border-line bg-control/35 p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                  {clip.muted ? (
+                    <VolumeX className="h-3.5 w-3.5 text-fg-faint" />
+                  ) : (
+                    <Volume2 className="h-3.5 w-3.5 text-accent" />
+                  )}
+                  镜头原声
+                </span>
+                <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+                  <span>静音</span>
+                  <Switch
+                    size="sm"
+                    checked={clip.muted}
+                    ariaLabel="静音镜头原声"
+                    onChange={(muted) =>
+                      runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { muted }) }))
+                    }
+                  />
+                </div>
+              </div>
+              {!clip.muted && (
+                <div className="grid grid-cols-[1fr_76px] items-center gap-2 pt-0.5">
+                  <Slider
+                    min={TIMELINE_LIMITS.VOLUME_DB[0]}
+                    max={TIMELINE_LIMITS.VOLUME_DB[1]}
+                    step={0.5}
+                    value={clip.volume_db}
+                    ariaLabel="镜头原声音量 dB"
+                    onChange={(v) =>
+                      runAction(
+                        (s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }),
+                        { coalesceKey: `vvol:${clip.clip_id}` },
+                      )
+                    }
+                  />
+                  <NumericField
+                    value={clip.volume_db}
+                    min={TIMELINE_LIMITS.VOLUME_DB[0]}
+                    max={TIMELINE_LIMITS.VOLUME_DB[1]}
+                    step={0.5}
+                    decimals={1}
+                    unit="dB"
+                    ariaLabel="镜头音量 dB"
+                    onCommit={(v) =>
+                      runAction((s) => ({ spec: updateVideoClip(s, clip.clip_id, { volume_db: v }) }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          </>
+        )}
 
         {/* Incoming Transition */}
         <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
@@ -1659,16 +1832,19 @@ export function ClipInspectorPanel({
             )}
 
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              <a
-                href={renderJob.result.url}
-                download={`${sanitizeFileBase(timelineTitle || canvasTitle, '成片')}.mp4`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg hover:bg-cta-hover"
+              <button
+                type="button"
+                disabled={downloadingMp4}
+                onClick={() => void handleDownloadMp4()}
+                className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg hover:bg-cta-hover disabled:opacity-60 cursor-pointer"
               >
-                <Download className="h-3.5 w-3.5" />
-                下载 MP4
-              </a>
+                {downloadingMp4 ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {downloadingMp4 ? '下载中…' : '下载 MP4'}
+              </button>
               {renderJob.result.node_id && onLocateNodeOnCanvas && (
                 <Button
                   size="sm"
@@ -1812,15 +1988,15 @@ export function ClipInspectorPanel({
           {bundleJob?.status === 'done' && bundleJob.result?.url && (
             <div className="flex items-center justify-between rounded-[8px] border border-ok/35 bg-ok/10 px-2.5 py-1.5 text-[11px]">
               <span className="text-ok">FCPXML 工程包已就绪（Resolve / FCP）</span>
-              <a
-                href={bundleJob.result.url}
-                download={`${sanitizeFileBase(timelineTitle || canvasTitle, 'project')}_fcpxml.zip`}
-                target="_blank"
-                rel="noreferrer"
-                className="font-semibold text-accent hover:underline"
+              <button
+                type="button"
+                disabled={downloadingZip}
+                onClick={() => void handleDownloadZip()}
+                className="inline-flex items-center gap-1 font-semibold text-accent hover:underline disabled:opacity-60 cursor-pointer"
               >
-                下载 ZIP
-              </a>
+                {downloadingZip && <Loader2 className="h-3 w-3 animate-spin" />}
+                {downloadingZip ? '下载中…' : '下载 ZIP'}
+              </button>
             </div>
           )}
         </div>

@@ -19,6 +19,9 @@ import {
   Brain,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -27,8 +30,11 @@ import {
   Layers,
   Loader2,
   LogOut,
+  Mic,
   Monitor,
   Moon,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -39,6 +45,12 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  deleteVoiceCloneApi,
+  listVoiceClonesApi,
+  type VoiceCloneRecord,
+} from '@/api/voiceClones';
+import { getShortNodeModelLabel, isVolcengineIcl20Model } from '@/config/models';
 import {
   MemoryTierListEditor,
   useUserMemoriesUpdater,
@@ -68,6 +80,7 @@ import {
   deleteUserAvatarApi,
   fetchDeepSeekBalanceApi,
   fetchProviderSettingsApi,
+  mapProviderSettingsToRuntimeStatus,
   type ProviderSettingKey,
   type ProviderSettingsData,
   updateProviderSettingsApi,
@@ -1777,12 +1790,23 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'volcengine_speech_api_key',
     title: '火山语音',
-    subtitle: 'Volcengine Speech · 音频 1.0 与语音识别',
-    tip: '未配置时由 DeepSeek 提供语音识别兜底',
+    subtitle: 'Volcengine Speech · 音频 1.0、语音识别与 ICL 2.0 声音复刻',
+    tip: '未配置时由 DeepSeek 提供语音识别兜底；支持展开配置 ICL 2.0 复刻槽位',
     placeholder: '粘贴火山语音 API Key',
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
     apiKeyLinkLabel: '获取 Key',
   },
+];
+
+const ALL_PROVIDER_SETTING_KEYS: readonly ProviderSettingKey[] = [
+  'deepseek_api_key',
+  'volcengine_ark_api_key',
+  'volcengine_speech_api_key',
+  'volcengine_speech_app_id',
+  'volcengine_speech_access_token',
+  'volcengine_icl_speaker_id',
+  'dashscope_api_key',
+  'dashscope_endpoint',
 ];
 
 function ProvidersSection({
@@ -1815,16 +1839,24 @@ function ProvidersSection({
   const [dashCheckLoading, setDashCheckLoading] = useState(false);
   const [dashCheckError, setDashCheckError] = useState('');
 
+  // Volcengine ICL 2.0 collapsible advanced credentials section
+  const [iclAdvancedOpen, setIclAdvancedOpen] = useState(false);
+
+  // My Cloned Voices management block
+  const [voiceClones, setVoiceClones] = useState<VoiceCloneRecord[]>([]);
+  const [voiceClonesLoading, setVoiceClonesLoading] = useState(false);
+  const [voiceClonesError, setVoiceClonesError] = useState('');
+  const [deletingCloneId, setDeletingCloneId] = useState<string | null>(null);
+  const [confirmDeleteCloneId, setConfirmDeleteCloneId] = useState<string | null>(null);
+  const [copiedCloneId, setCopiedCloneId] = useState<string | null>(null);
+  const [playingCloneId, setPlayingCloneId] = useState<string | null>(null);
+  const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
+
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
 
   const isDirty = useMemo(() => {
     if (cleared.size > 0) return true;
-    const allKeys: ProviderSettingKey[] = [
-      ...PROVIDER_FIELDS.map((f) => f.key),
-      'dashscope_api_key',
-      'dashscope_endpoint',
-    ];
-    return allKeys.some((k) => Boolean((drafts[k] ?? '').trim()));
+    return ALL_PROVIDER_SETTING_KEYS.some((k) => Boolean((drafts[k] ?? '').trim()));
   }, [drafts, cleared]);
 
   useEffect(() => {
@@ -1835,12 +1867,111 @@ function ProvidersSection({
   const balanceReqSeqRef = useRef(0);
   const volcengineCheckSeqRef = useRef(0);
   const dashScopeCheckSeqRef = useRef(0);
+  const voiceClonesReqSeqRef = useRef(0);
+
+  const stopCloneAudition = useCallback(() => {
+    const el = cloneAudioRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    setPlayingCloneId(null);
+  }, []);
+
+  const toggleCloneAudition = useCallback(
+    (rec: VoiceCloneRecord) => {
+      const url = (rec.source_audio_url || '').trim();
+      if (!url) return;
+      if (playingCloneId === rec.id) {
+        stopCloneAudition();
+        return;
+      }
+      if (!cloneAudioRef.current) {
+        const a = new Audio();
+        a.onended = () => setPlayingCloneId(null);
+        a.onerror = () => setPlayingCloneId(null);
+        cloneAudioRef.current = a;
+      }
+      const el = cloneAudioRef.current;
+      el.pause();
+      el.src = url;
+      el.currentTime = 0;
+      setPlayingCloneId(rec.id);
+      void el.play().catch(() => setPlayingCloneId(null));
+    },
+    [playingCloneId, stopCloneAudition],
+  );
+
+  const loadVoiceClones = useCallback(async () => {
+    const seq = ++voiceClonesReqSeqRef.current;
+    setVoiceClonesLoading(true);
+    setVoiceClonesError('');
+    try {
+      const list = await listVoiceClonesApi({ includeEnrolling: true });
+      if (seq !== voiceClonesReqSeqRef.current) return;
+      setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+    } catch (err) {
+      if (seq !== voiceClonesReqSeqRef.current) return;
+      setVoiceClonesError(err instanceof Error ? err.message : '加载复刻音色列表失败');
+    } finally {
+      if (seq === voiceClonesReqSeqRef.current) {
+        setVoiceClonesLoading(false);
+      }
+    }
+  }, []);
+
+  const handleDeleteVoiceClone = useCallback(
+    async (rec: VoiceCloneRecord) => {
+      if (deletingCloneId) return;
+      setDeletingCloneId(rec.id);
+      try {
+        const res = await deleteVoiceCloneApi(rec.id);
+        if (playingCloneId === rec.id) {
+          stopCloneAudition();
+        }
+        setVoiceClones((prev) => prev.filter((item) => item.id !== rec.id));
+        setConfirmDeleteCloneId(null);
+        const vendorWarn = (res.warning || res.vendor_error || '').trim();
+        if (res.vendor_deleted === false) {
+          if (vendorWarn) {
+            useRuntimeStore
+              .getState()
+              .showToast(`已从本地移除音色「${rec.name}」，云端同步提示：${vendorWarn}`, 'warning');
+          } else if (rec.provider === 'volcengine') {
+            useRuntimeStore
+              .getState()
+              .showToast(`已从本地移除该音色记录（火山槽位需在控制台管理）`, 'info');
+          } else {
+            useRuntimeStore
+              .getState()
+              .showToast(`已从本地移除复刻音色记录「${rec.name}」`, 'info');
+          }
+        } else {
+          useRuntimeStore.getState().showToast(`已删除复刻音色「${rec.name}」并释放配额`, 'success');
+        }
+      } catch (err) {
+        useRuntimeStore
+          .getState()
+          .showToast(err instanceof Error ? err.message : '删除复刻音色失败', 'warning');
+      } finally {
+        setDeletingCloneId(null);
+      }
+    },
+    [deletingCloneId, playingCloneId, stopCloneAudition],
+  );
 
   useEffect(() => {
     return () => {
       balanceReqSeqRef.current += 1;
       volcengineCheckSeqRef.current += 1;
       dashScopeCheckSeqRef.current += 1;
+      voiceClonesReqSeqRef.current += 1;
+      const el = cloneAudioRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute('src');
+        cloneAudioRef.current = null;
+      }
     };
   }, []);
 
@@ -1909,13 +2040,7 @@ function ProvidersSection({
       setData(next);
       setDrafts({});
       setCleared(new Set());
-      useRuntimeStore.getState().setProviderStatus({
-        loaded: true,
-        deepseekEnabled: Boolean(next.deepseek_enabled),
-        arkEnabled: Boolean(next.ark_enabled),
-        speechEnabled: Boolean(next.speech_enabled),
-        dashscopeEnabled: Boolean(next.dashscope_enabled),
-      });
+      useRuntimeStore.getState().setProviderStatus(mapProviderSettingsToRuntimeStatus(next));
       if (next.deepseek_enabled) {
         void loadBalance();
       } else {
@@ -1930,7 +2055,11 @@ function ProvidersSection({
         setModelCheck(null);
         setCheckError('');
       }
-      if (!next.dashscope_enabled) {
+      if (
+        !next.dashscope_enabled &&
+        !next.dashscope_audio_enabled &&
+        !next.fields?.dashscope_api_key?.configured
+      ) {
         dashScopeCheckSeqRef.current += 1;
         setDashCheckLoading(false);
         setDashCheck(null);
@@ -1960,19 +2089,15 @@ function ProvidersSection({
       .catch((err) => {
         if (!cancelled) setLoadError(err instanceof Error ? err.message : '加载模型服务配置失败');
       });
+    void loadVoiceClones();
     return () => {
       cancelled = true;
     };
-  }, [applyLoaded, reloadTick]);
+  }, [applyLoaded, loadVoiceClones, reloadTick]);
 
   const save = useCallback(async () => {
     const patch: Partial<Record<ProviderSettingKey, string>> = {};
-    const allKeys: ProviderSettingKey[] = [
-      ...PROVIDER_FIELDS.map((f) => f.key),
-      'dashscope_api_key',
-      'dashscope_endpoint',
-    ];
-    for (const k of allKeys) {
+    for (const k of ALL_PROVIDER_SETTING_KEYS) {
       const draft = (drafts[k] ?? '').trim();
       if (cleared.has(k)) patch[k] = '';
       else if (draft) patch[k] = draft;
@@ -2275,6 +2400,289 @@ function ProvidersSection({
             </div>
           </FieldBlock>
 
+          {/* Volcengine Speech ICL 2.0 Optional Speaker Slot & Training Credentials */}
+          {f.key === 'volcengine_speech_api_key' && (() => {
+            const spkSt = data.fields.volcengine_icl_speaker_id;
+            const appIdSt = data.fields.volcengine_speech_app_id;
+            const tokenSt = data.fields.volcengine_speech_access_token;
+            const spkDraft = drafts.volcengine_icl_speaker_id ?? '';
+            const appIdDraft = drafts.volcengine_speech_app_id ?? '';
+            const tokenDraft = drafts.volcengine_speech_access_token ?? '';
+            const spkCleared = cleared.has('volcengine_icl_speaker_id');
+            const appIdCleared = cleared.has('volcengine_speech_app_id');
+            const tokenCleared = cleared.has('volcengine_speech_access_token');
+            const tokenRevealed = revealed.has('volcengine_speech_access_token');
+            const hasAnyIclConfigured =
+              (Boolean(spkSt?.configured) && !spkCleared) ||
+              (Boolean(appIdSt?.configured) && !appIdCleared) ||
+              (Boolean(tokenSt?.configured) && !tokenCleared);
+
+            return (
+              <div className="mt-3.5 border-t border-line pt-3">
+                <button
+                  type="button"
+                  onClick={() => setIclAdvancedOpen((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 text-left text-[12px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span className="truncate">ICL 2.0 声音复刻槽位与训练凭据（可选）</span>
+                    <HelpTip label="每个 S_... 音色槽位限 10 次覆写训练（同音频自动命中缓存不扣次）。仅配 API Key + S_... 可直接合成已训练音色；补填 App ID 与 Access Token 后可在应用内发起训练。" />
+                    {hasAnyIclConfigured && (
+                      <Badge tone="ok" className="shrink-0">
+                        已配置
+                      </Badge>
+                    )}
+                  </span>
+                  {iclAdvancedOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                  )}
+                </button>
+
+                {iclAdvancedOpen && (
+                  <div className="mt-3 space-y-3 rounded-[10px] border border-line bg-control/45 p-3">
+                    <div className="text-[11px] leading-relaxed text-fg-faint">
+                      每个 <code className="font-mono text-fg-muted">S_...</code> 槽位限{' '}
+                      <strong className="font-medium text-warn">10 次覆写训练</strong>
+                      。仅填槽位即可直连合成；填写 App ID + Access Token 后支持在应用内直接上传参考音训练。
+                    </div>
+
+                    <FieldBlock
+                      label="ICL 2.0 音色槽位 ID (Speaker ID)"
+                      meta={
+                        spkCleared ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleSet(setCleared, 'volcengine_icl_speaker_id', false)}
+                            className="text-accent hover:underline cursor-pointer"
+                          >
+                            撤销清除
+                          </button>
+                        ) : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          name="lumen_volcengine_icl_speaker_id"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={spkDraft}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              onSubmitEnter();
+                            }
+                          }}
+                          onChange={(e) => {
+                            setDrafts((prev) => ({
+                              ...prev,
+                              volcengine_icl_speaker_id: e.target.value,
+                            }));
+                            if (spkCleared) toggleSet(setCleared, 'volcengine_icl_speaker_id', false);
+                          }}
+                          placeholder={
+                            spkCleared
+                              ? '点击保存后将清除'
+                              : spkSt?.configured
+                                ? `已配置 ${spkSt.value}（留空保持不变）`
+                                : 'S_xxxxxxxx'
+                          }
+                          className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                        />
+                        {((spkSt?.configured && !spkCleared) || Boolean(spkDraft)) && (
+                          <IconButton
+                            tone="danger"
+                            size="sm"
+                            title={spkSt?.configured && !spkCleared ? '清除已保存槽位' : '清空输入'}
+                            onClick={() => {
+                              if (spkSt?.configured && !spkCleared) {
+                                toggleSet(setCleared, 'volcengine_icl_speaker_id', true);
+                              }
+                              setDrafts((prev) => ({ ...prev, volcengine_icl_speaker_id: '' }));
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      </div>
+                    </FieldBlock>
+
+                    <FieldBlock
+                      label="火山语音 App ID（应用内训练用）"
+                      meta={
+                        appIdCleared ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleSet(setCleared, 'volcengine_speech_app_id', false)}
+                            className="text-accent hover:underline cursor-pointer"
+                          >
+                            撤销清除
+                          </button>
+                        ) : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          name="lumen_volcengine_speech_app_id"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={appIdDraft}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              onSubmitEnter();
+                            }
+                          }}
+                          onChange={(e) => {
+                            setDrafts((prev) => ({
+                              ...prev,
+                              volcengine_speech_app_id: e.target.value,
+                            }));
+                            if (appIdCleared) toggleSet(setCleared, 'volcengine_speech_app_id', false);
+                          }}
+                          placeholder={
+                            appIdCleared
+                              ? '点击保存后将清除'
+                              : appIdSt?.configured
+                                ? `已配置 ${appIdSt.value}（留空保持不变）`
+                                : '粘贴火山语音控制台 App ID'
+                          }
+                          className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                        />
+                        {((appIdSt?.configured && !appIdCleared) || Boolean(appIdDraft)) && (
+                          <IconButton
+                            tone="danger"
+                            size="sm"
+                            title={appIdSt?.configured && !appIdCleared ? '清除已保存 App ID' : '清空输入'}
+                            onClick={() => {
+                              if (appIdSt?.configured && !appIdCleared) {
+                                toggleSet(setCleared, 'volcengine_speech_app_id', true);
+                              }
+                              setDrafts((prev) => ({ ...prev, volcengine_speech_app_id: '' }));
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      </div>
+                    </FieldBlock>
+
+                    <FieldBlock
+                      label="火山语音 Access Token（应用内训练用）"
+                      meta={
+                        tokenCleared ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              toggleSet(setCleared, 'volcengine_speech_access_token', false)
+                            }
+                            className="text-accent hover:underline cursor-pointer"
+                          >
+                            撤销清除
+                          </button>
+                        ) : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2">
+                        <div className="relative min-w-0 flex-1">
+                          <input
+                            type={
+                              !tokenRevealed &&
+                              tokenDraft &&
+                              !(
+                                typeof document !== 'undefined' &&
+                                'WebkitTextSecurity' in document.documentElement.style
+                              )
+                                ? 'password'
+                                : 'text'
+                            }
+                            name="lumen_volcengine_speech_access_token"
+                            autoComplete="off"
+                            style={
+                              !tokenRevealed &&
+                              tokenDraft &&
+                              typeof document !== 'undefined' &&
+                              'WebkitTextSecurity' in document.documentElement.style
+                                ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                                : undefined
+                            }
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            spellCheck={false}
+                            value={tokenDraft}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                onSubmitEnter();
+                              }
+                            }}
+                            onChange={(e) => {
+                              setDrafts((prev) => ({
+                                ...prev,
+                                volcengine_speech_access_token: e.target.value,
+                              }));
+                              if (tokenCleared) {
+                                toggleSet(setCleared, 'volcengine_speech_access_token', false);
+                              }
+                            }}
+                            placeholder={
+                              tokenCleared
+                                ? '点击保存后将清除'
+                                : tokenSt?.configured
+                                  ? `已配置 ${tokenSt.value}（留空保持不变）`
+                                  : '粘贴火山语音 Access Token'
+                            }
+                            className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                          />
+                          <button
+                            type="button"
+                            title={tokenRevealed ? '隐藏 Token' : '显示 Token'}
+                            onClick={() =>
+                              toggleSet(setRevealed, 'volcengine_speech_access_token', !tokenRevealed)
+                            }
+                            className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                          >
+                            {tokenRevealed ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        {((tokenSt?.configured && !tokenCleared) || Boolean(tokenDraft)) && (
+                          <IconButton
+                            tone="danger"
+                            size="sm"
+                            title={
+                              tokenSt?.configured && !tokenCleared
+                                ? '清除已保存 Access Token'
+                                : '清空输入'
+                            }
+                            onClick={() => {
+                              if (tokenSt?.configured && !tokenCleared) {
+                                toggleSet(setCleared, 'volcengine_speech_access_token', true);
+                              }
+                              setDrafts((prev) => ({
+                                ...prev,
+                                volcengine_speech_access_token: '',
+                              }));
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      </div>
+                    </FieldBlock>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* DeepSeek Live Balance Feedback */}
           {f.key === 'deepseek_api_key' && balanceError && (
             <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
@@ -2494,17 +2902,24 @@ function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: data.dashscope_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor:
+                data.dashscope_enabled ||
+                data.dashscope_audio_enabled ||
+                data.fields.dashscope_api_key?.configured
+                  ? 'var(--lm-ok)'
+                  : 'var(--lm-fg-faint)',
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
             <div className="truncate text-[11px] text-fg-faint">
               {data.dashscope_enabled
-                ? '已连接'
-                : data.fields.dashscope_api_key?.configured || data.fields.dashscope_endpoint?.configured
-                  ? '配置未完整 · 请补齐 Key 与空间'
-                  : '未配置 · 可选'}
+                ? '已连接 · 视频与声音复刻就绪'
+                : data.dashscope_audio_enabled || data.fields.dashscope_api_key?.configured
+                  ? '声音复刻已就绪 · 补业务空间可用 HappyWan'
+                  : data.fields.dashscope_endpoint?.configured
+                    ? '配置未完整 · 请补齐 API Key'
+                    : '未配置 · 可选'}
             </div>
           </div>
         </div>
@@ -2569,7 +2984,8 @@ function ProvidersSection({
         const keyConfigured = Boolean(keySt?.configured) && !keyCleared;
         const epConfigured = Boolean(epSt?.configured) && !epCleared;
         const fullyConfigured = keyConfigured && epConfigured;
-        const partialConfigured = (keyConfigured || epConfigured) && !fullyConfigured;
+        const audioReadyOnly = keyConfigured && !epConfigured && !epCleared;
+        const missingKeyOnly = !keyConfigured && epConfigured && !keyCleared;
 
         return (
           <div className={PANEL_CLS}>
@@ -2580,11 +2996,11 @@ function ProvidersSection({
                   <HelpTip label="API Key 须与业务空间属同一地域" />
                   <Badge
                     tone={
-                      fullyConfigured
+                      fullyConfigured || audioReadyOnly
                         ? 'ok'
                         : keyCleared || epCleared
                           ? 'danger'
-                          : partialConfigured
+                          : missingKeyOnly
                             ? 'warn'
                             : 'neutral'
                     }
@@ -2593,13 +3009,15 @@ function ProvidersSection({
                       ? '已配置'
                       : keyCleared || epCleared
                         ? '待清除'
-                        : partialConfigured
-                          ? '配置不完整'
-                          : '未配置'}
+                        : audioReadyOnly
+                          ? '声音复刻已就绪'
+                          : missingKeyOnly
+                            ? '配置不完整'
+                            : '未配置'}
                   </Badge>
                 </div>
                 <div className="mt-0.5 text-[11px] text-fg-faint">
-                  Model Studio · HappyWan 视频生成
+                  Model Studio · Qwen3-TTS / CosyVoice 声音复刻（仅需 Key）与 HappyWan 视频生成
                 </div>
               </div>
 
@@ -2770,10 +3188,6 @@ function ProvidersSection({
                         setDashCheckError('请先填写阿里云百炼 API Key');
                         return;
                       }
-                      if (!dEp && (!epSt?.configured || epCleared)) {
-                        setDashCheckError('请先填写业务空间 ID 或专属域名');
-                        return;
-                      }
                       void runDashScopeCheck(dKey || undefined, dEp || undefined);
                     }}
                   >
@@ -2835,6 +3249,194 @@ function ProvidersSection({
           </div>
         );
       })()}
+
+      {/* Compact My Cloned Voices Management Card */}
+      <div className={PANEL_CLS}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border border-line bg-control text-accent">
+              <Mic className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[14px] font-semibold text-fg">我的复刻音色</h3>
+                <Badge tone={voiceClones.length > 0 ? 'accent' : 'neutral'} className="tabular-nums">
+                  {voiceClones.length}
+                </Badge>
+              </div>
+              <div className="text-[11px] text-fg-faint">
+                管理已缓存的高保真复刻音色；删除百炼音色将同步释放云端配额
+              </div>
+            </div>
+          </div>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={voiceClonesLoading}
+            icon={<RefreshCw className={`h-3.5 w-3.5 ${voiceClonesLoading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadVoiceClones()}
+          >
+            刷新
+          </Button>
+        </div>
+
+        {voiceClonesError && (
+          <div className="mt-3 flex items-center gap-1.5 text-[12px] text-danger">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>{voiceClonesError}</span>
+          </div>
+        )}
+
+        <div className="mt-3.5">
+          {voiceClonesLoading && voiceClones.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-6 text-[12px] text-fg-faint">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>加载复刻音色中...</span>
+            </div>
+          ) : voiceClones.length === 0 ? (
+            <div className="rounded-[10px] border border-dashed border-line bg-control/35 px-4 py-5 text-center text-[12px] text-fg-faint">
+              暂无复刻音色。可在画布音频工坊点击「选段复刻为我的音色」，或在角色资产卡中「从画布音频一键复刻」。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {voiceClones.map((rec) => {
+                const isPlaying = playingCloneId === rec.id;
+                const isConfirmingDel = confirmDeleteCloneId === rec.id;
+                const isDeleting = deletingCloneId === rec.id;
+                const isIcl = isVolcengineIcl20Model(rec.target_model);
+                const modelLabel = getShortNodeModelLabel('audio', rec.target_model);
+                const copyTarget = rec.id || rec.vendor_voice_id;
+                const statusTone =
+                  rec.status === 'ready'
+                    ? 'ok'
+                    : rec.status === 'failed'
+                      ? 'danger'
+                      : 'warn';
+                const statusLabel =
+                  rec.status === 'ready'
+                    ? '就绪'
+                    : rec.status === 'failed'
+                      ? '失败'
+                      : '复刻中';
+
+                return (
+                  <div
+                    key={rec.id}
+                    className="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] border border-line bg-control/50 px-3 py-2 text-[12px]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!rec.source_audio_url}
+                        onClick={() => toggleCloneAudition(rec)}
+                        title={
+                          rec.source_audio_url
+                            ? isPlaying
+                              ? '停止试听'
+                              : '试听参考音频'
+                            : '暂无可试听参考音频'
+                        }
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-panel text-fg-muted transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-3.5 w-3.5" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                        )}
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="max-w-[180px] truncate font-medium text-fg">
+                            {rec.name}
+                          </span>
+                          <Badge tone={statusTone}>{statusLabel}</Badge>
+                          <Badge tone="neutral">{modelLabel}</Badge>
+                          {typeof rec.source_duration_sec === 'number' &&
+                            rec.source_duration_sec > 0 && (
+                              <span className="font-mono text-[11px] text-fg-faint tabular-nums">
+                                {rec.source_duration_sec.toFixed(1)}s
+                              </span>
+                            )}
+                          {isIcl && typeof rec.train_count === 'number' && rec.train_count > 0 && (
+                            <span className="rounded-[5px] bg-warn/14 px-1.5 py-0.5 text-[10px] font-medium text-warn tabular-nums">
+                              已训练 {rec.train_count}/{rec.max_train_count ?? 10}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-fg-faint">
+                          {rec.id}
+                          {rec.vendor_voice_id && rec.vendor_voice_id !== rec.id
+                            ? ` · ${rec.vendor_voice_id}`
+                            : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <IconButton
+                        size="sm"
+                        title={`复制音色 ID (${copyTarget})`}
+                        onClick={() => {
+                          if (!copyTarget) return;
+                          void navigator.clipboard?.writeText(copyTarget).then(() => {
+                            setCopiedCloneId(rec.id);
+                            useRuntimeStore
+                              .getState()
+                              .showToast(`已复制音色 ID：${copyTarget}`, 'success');
+                            window.setTimeout(() => {
+                              setCopiedCloneId((prev) => (prev === rec.id ? null : prev));
+                            }, 1600);
+                          });
+                        }}
+                      >
+                        {copiedCloneId === rec.id ? (
+                          <Check className="h-3.5 w-3.5 text-ok" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </IconButton>
+
+                      {isConfirmingDel ? (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            loading={isDeleting}
+                            disabled={Boolean(deletingCloneId)}
+                            onClick={() => void handleDeleteVoiceClone(rec)}
+                          >
+                            确认删除
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteCloneId(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <IconButton
+                          size="sm"
+                          tone="danger"
+                          disabled={Boolean(deletingCloneId)}
+                          title="删除复刻音色并释放配额"
+                          onClick={() => setConfirmDeleteCloneId(rec.id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </IconButton>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="flex items-center gap-2 px-1 text-[12px] text-fg-faint">
         <KeyRound className="h-3.5 w-3.5 shrink-0" />

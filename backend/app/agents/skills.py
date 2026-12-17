@@ -73,7 +73,7 @@ SKILL_CARDS: dict[str, str] = {
         '- `"volcengine:doubao-seedance-2-0"`（2.0 全模态）：`4~15`s/`-1`，'
         "**9图/3视/3音(总≤15)**，无 `mov/is_draft`，**禁纯音频或「文+音」**（须含≥1图或视频）。\n"
         '- `"dashscope:happywan"` / `"dashscope:happywan-prime"`：`2~45`s/`-1`（长片 31~45s 首选），50图/10视/10音。\n'
-        "- **共性**：**Seedance 全系 5 模型纯 T2V 均支持 `web_search: true`**；"
+        "- **共性**：**Seedance 全系 3 模型纯 T2V 均支持 `web_search: true`**；"
         "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`、`generate_audio` 默认 `true`；"
         '**禁用废弃参数 `camera_fixed`/`seed`/`frames`/`prompt_extend`/`service_tier="flex"`**'
         "（定机位写「固定机位」）。\n"
@@ -84,6 +84,9 @@ SKILL_CARDS: dict[str, str] = {
         "- **软首尾帧 (`reference`)**：分独立句写 `@图片1作为首帧。` / `@图片2作为尾帧。` + "
         "`其余参考图不改变首尾帧构图`（可叠角色图/音驱；注意 API `reference_image` 不强锁比例，"
         "`ratio` 须对齐首帧或 `adaptive`，严格锁比例仍用 `first_last`）；"
+        "**⚠️ Seedance 2.5 Flash `TaskTypeMismatch` 防雷**：`reference` 模式叠 `audio_drive` 时，"
+        "提示词**严禁写「@图片1作为首帧」**（会触发方舟任务类型分类器误判为 `first-frame-to-video` 报错），"
+        "应改写为「保持 `@图片1` 中的人物与场景，随 `@音频1` 口型自然说话…」；"
         "多关键帧写「以图片1至图片N顺序作为关键帧」。\n"
         "- **画幅/时长兼容性闸门**：改画幅或时长差 `>0.3s`（非延长）"
         '**必须走 `video_mode="reference"`、禁写编辑动词**，并在目标句后紧跟 `请注意这不是视频编辑。`'
@@ -123,23 +126,62 @@ SKILL_CARDS: dict[str, str] = {
         "情绪外化为 2–4 个可观察微表情/动作；单镜单一主导运镜；防瞳孔发光（写「正常人眼不发光」）；"
         "严禁 BGM 首尾穷举；音色参考 `@音频N` 后补质感/情绪词。\n"
         "\n"
-        "### ④ 写实人像合规与外部锁脸分流红线\n"
+        "### ④ 写实人像合规、锁脸硬红线与「参考视频二创 2 轮快车道」\n"
         "- Seedance 2.5/2.0 严格白名单拦截一切未授权写实真人/婴儿脸及外部人脸派生的 Seedream I2I 图"
         "（报 `PrivacyInformation`，改词或换槽位均无效，严禁重试）；仅放行：① 预置虚拟人像 `asset://`；"
         "② 同账号 30 天内纯零图 Seedream T2I 未二次编辑原图 / Seedance 原生视频或 `last_frame`；"
         "③ 已实名认证真人 `asset://`（提示词禁写 `asset-` 原 ID，统一写 `图片N`）。\n"
-        "- **用户锁定外部写实人像做视频时（除非用户点名强行直测 Seedance）**："
-        "① 若黑板显示已配置百炼 `HappyWan`，用 Seedream I2I 显式连 `reference` 锁脸出关键帧 → "
-        "`dashscope:happywan`；② 若未配置百炼且无 `asset://`，"
-        "**绝不偷丢参考图盲抽假人、绝不建无 Key 模型节点**，先备好脚本/角色卡并用 `ask_specs` 让用户选："
-        "路线1(推荐·立即可出且100%保真) Seedream I2I 锁脸多镜关键帧+配音音效+"
-        "`export_rough_cut` 时间轴动态转场合成有声成片；"
-        "路线2 保留五官发型穿搭特征转 3D 萌偶/绘本动画风关键帧进 Seedance 出真动态视频；"
-        "路线3 配置百炼 Key 或绑定方舟 `asset://` 后直出写实视频。"
+        "- **🔒 锁脸硬红线（绝不私自用纯 T2I 换脸）**：当用户要求「样貌不变 / 同一个人 / 形象一致 / 锁脸」时，"
+        "**严禁推荐或擅自改走纯零图 Seedream T2I 换脸**（纯 T2I 仅适用于原创虚拟角色或用户明确同意换新面孔的场景）。\n"
+        "- **用户锁定外部写实人像做视频时（严格路由优先级）**：\n"
+        "  1. **首选百炼 `HappyWan`（若黑板已配置百炼 Key+Endpoint）**："
+        "用 Seedream I2I 显式连 `reference` 锁脸出关键帧 → `dashscope:happywan` 走 "
+        "`video_mode=\"reference\"` + 关键帧 `reference` + 专业复刻音轨 `audio_drive`"
+        "（**严禁把 `first_frame` 与 `audio_drive` 混用**），100% 原脸真开口；\n"
+        "  2. **次选方舟已授权 `asset://`**：若角色卡已绑实名 `asset://`，走 Seedance 2.5；\n"
+        "  3. **均未配置时的坦诚兜底（绝不偷丢参考图盲抽假人、绝不建无 Key 模型节点）**："
+        "如实说明方舟真人肖像限制，提供立即可落地的 **100% 保原脸方案**："
+        "Seedream I2I 锁脸关键帧 + 高保真配音 + 升级版时间轴图片 Ken Burns 动效成片"
+        "（`export_rough_cut` / `edit_timeline` 原生支持图片入轨与 `bold_short_white` 字幕，零额外费），"
+        "或引导用户配置百炼 HappyWan / 授权 `asset://` 后再出真动态；"
+        '**任务失败后的补救建议一律用轻量 `ui_action("suggest_replies", options=[...])`，'
+        "严禁失败后弹 `ask_specs` 重表单**。\n"
+        "- **🚀 参考视频二创 2 轮快车道（压缩至 ~2 轮 / 5 分钟）**：\n"
+        "  - **Turn 1（零成本预处理 + 低成本试妆试音，约 ¥0.30）**："
+        '先 `inspect(detail="video_audio")`（内置并联 SAUC 2.0 ASR 逐句时间戳，勿盲猜台词）→ '
+        '挑最清晰 8~15s 说话段零成本 `audio_clip(mode="extract_audio", output_format="wav")` 抽纯 WAV → '
+        "`extract_video_frame` 一次精准抽 2 张清晰参考帧 → `upsert_character_card` 固化角色与参考音 → "
+        "首轮**仅审批 1 张锁脸 Hero 首帧（Seedream I2I）+ 1 条高保真克隆配音**；\n"
+        "  - **Turn 2（前置直达路由 + 成片出炉）**：确认首帧与音色满意后，"
+        "若已配百炼直接走 `HappyWan`（`reference` + Hero 首帧 + 克隆音驱）→ "
+        "`export_rough_cut` / `edit_timeline` 加清爽字幕"
+        "（白字黑边选 `bold_short_white`，黄字黑边为 `bold_short`）交付成片。"
     ),
     "audio_voice": (
-        "【Skill · audio_voice Seed Audio 1.5/1.0 声音脚本、逐字保真、跨模态转写与分轨翻配】\n"
-        "- 模型能力边界：\n"
+        "【Skill · audio_voice 专业声音复刻、Seed Audio 1.5/1.0 脚本、逐字保真与分轨翻配】\n"
+        "- **🎙️ 从视频提取/切片参考人声（零成本 `extract_audio`）**：\n"
+        "  - 若用户要求提取原视频音频且未指定时间段，省略 `start_sec`/`end_sec` 完整保留全轨音频；\n"
+        "  - 从较长视频切 8~15s 干净人声样本做声音复刻时，**必须先调 "
+        '`inspect(targets=[视频别名], detail="video_audio")`（真实带时间戳 ASR）**'
+        "并按完整清晰说话句子区间切片——**严禁根据底层 `anchors` 静音区间盲猜时间戳**！\n"
+        "  - 零成本调用 "
+        '`audio_clip(mode:"extract_audio", target:视频别名, start_sec?, end_sec?, output_format:"wav", ref:"aud_ref")` '
+        '（或 `video_clip(mode:"extract_audio", ...)`，支持同批链式 `extract_audio -> create_node(audio) -> connect`）'
+        "抽纯 WAV 后再连入目标音频节点；**严禁把视频节点直连进复刻模型或 `Seed Audio 1.5` 充当音色克隆源**。\n"
+        '- **专业高保真声音复刻模型优先级（均仅连 1 段 3~20s 纯音频 `reference` 且锁 `purpose:"voice"`）**：\n'
+        '  - ① `"dashscope:cosyvoice-v3-flash"`（**百炼 CosyVoice v3 Flash，高保真声音复刻第一首选**：'
+        "仅需 `dashscope_api_key`，童声/情感/音色还原度最佳，极速低价，同音频 SHA-256 缓存复用）；\n"
+        '  - ② `"dashscope:cosyvoice-v3-plus"`（百炼 CosyVoice v3 Plus 细腻版）；\n'
+        '  - ③ `"dashscope:qwen3-tts-vc-realtime-2026-01-15"`（百炼 Qwen3-TTS-VC Realtime）；\n'
+        '  - ④ `"volcengine:seed-icl-2.0"`（火山语音 ICL 2.0，需 `S_...` 槽位，'
+        "每槽位限 10 次覆写训练，覆写前须提醒用户额度）。\n"
+        "  - **⚠️ 纯朗读型复刻引擎（`CosyVoice v3 Flash/Plus`、`Qwen3-TTS-VC`、"
+        "`火山 ICL 2.0`、`Seed Audio 1.0` 配音）的 `prompt` "
+        "只准填写要念出口的纯台词原文**（例如：`可恶，明天又要上班！我宣布取消上班！谁同意？谁反对？`），"
+        "**严禁写入 `@音频1`、`参考…音色`、`以…语气说：`、`重音落在…`、`无配乐` 等导演指令**"
+        "（否则模型会把提示词逐字念出来）！"
+        "只有 `Seed Audio 1.5` 才使用导演提示词 + `（@音频1）`。\n"
+        "- 通用音频模型能力边界：\n"
         '  - `"volcengine:doubao-seed-audio-1-5-261128"`（**1.5，方舟 Key**）：'
         "最长 **6 分钟**、21 语种、Prompt ≤10,000 字、采样率 `8k~48k`（`ogg_opus` 仅 `48k`，无 `40k`）；"
         "**已正式支持纯器乐背景音乐与纯环境音效（无需台词，BGM 仅纯器乐禁人声歌唱，绝不擅编台词）**；"
@@ -180,7 +222,10 @@ SKILL_CARDS: dict[str, str] = {
         "`custom_subtitle`(与 `glossaries` 互斥)；`subtitles:true` 派双语 SRT。\n"
         "- 通用参数与工坊：Seed Audio 生成参数 `format`(`wav|mp3|pcm|ogg_opus`)、"
         "`speed_ratio`/`volume_ratio`/`pitch`(-12~12)、`subtitles:true`；"
-        '零成本后期 `audio_clip` 支持 `mode:"process"`'
+        '零成本后期 `audio_clip` 支持 `mode:"extract_audio"`'
+        "(从视频抽纯 WAV/MP3：`target:视频节点`/`start_sec`/`end_sec`/"
+        "`volume_gain_db`/`normalize_loudness`/`output_format`)、"
+        '`mode:"process"`'
         "(`start_sec`/`end_sec`/`pitch_semitones`(-12~12 保留共振峰变调)/`speed`(0.5~2.0)/"
         "`volume_gain_db`/`normalize_loudness`/`fade_in_sec`/`fade_out_sec`/`save_as_new`)、"
         '`mode:"concat"`(`targets:[...], gap_sec:0.3`) 与 `mode:"extract_subtitles"`；'
@@ -221,9 +266,11 @@ SKILL_CARDS: dict[str, str] = {
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
         "  - **新建成片** → 一律调用 `export_rough_cut`"
         "（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
-        '    `{op:"export_rough_cut", ref?, video_targets:[...], group?, audio_target?, bgm_target?, '
+        '    `{op:"export_rough_cut", ref?, video_targets:[...]'
+        "(支持视频或图片节点入轨，图片自动配 Ken Burns 动效), group?, audio_target?, bgm_target?, "
         'bgm_volume_db?:-12.0, clip_audio_mode?:"duck"|"keep"|"mute", subtitle_target?, '
-        'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"|"top_caption", '
+        'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"(黄字黑边)|'
+        '"bold_short_white"(白字黑边)|"top_caption", '
         'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", '
         'anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], '
         'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"none"|"fade_black"|"dissolve"|'
@@ -251,8 +298,9 @@ SKILL_CARDS: dict[str, str] = {
         '② 调用 `search_workspace(scope="sfx", query=..., category=...)` '
         "检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n"
         "  - `timeline_ops` 算子速查：\n"
-        "    - 视频：`add_video` / `remove_video` / `reorder_videos`(`order:[...]`) / "
-        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格) / "
+        "    - 视频/图片(V1)：`add_video`(图片片段支持 `motion`: `none|ken_burns_in|ken_burns_out|pan_left|pan_right|shake` "
+        "与 `duration_sec`: `0.5~30s`) / `remove_video` / `reorder_videos`(`order:[...]`) / "
+        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，图片支持调 `duration_sec` 0.5~30s 与 `motion`) / "
         "`set_video_speed`(`speed` 0.5~2.0) / "
         "`set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / "
         "`set_transition`(`transition`,`duration_sec`,`clip_id`|`clip_ids`|`all:true`) / "

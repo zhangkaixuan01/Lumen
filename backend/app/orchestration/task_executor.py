@@ -13,12 +13,16 @@ from typing import Any
 
 import httpx
 from arq import Retry
-from sqlalchemy import func, select, text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
-from app.agents.ops.serializers import resolve_seed_audio_1_5_task
+from app.agents.ops.serializers import (
+    DEFAULT_NODE_MODELS,
+    normalize_node_model_spec,
+    resolve_seed_audio_1_5_task,
+)
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import (
@@ -44,6 +48,7 @@ from app.orchestration.lease import (
     _safe_publish,
 )
 from app.providers import ModelRegistry
+from app.providers.base import VendorPollingTimeoutError
 from app.storage import StorageProvider, get_storage_provider
 
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|412|413|422)\b")
@@ -61,6 +66,10 @@ async def _safe_set_task_cancelled(task_id: str) -> None:
 
 def _is_transient_generation_error(exc: Exception) -> bool:
     """Detect transient cloud/network/storage failures safe for ARQ in-place retry."""
+    if isinstance(exc, VendorPollingTimeoutError) or isinstance(
+        getattr(exc, "__cause__", None), VendorPollingTimeoutError
+    ):
+        return False
     if isinstance(exc, ValueError):
         return False
 
@@ -239,16 +248,44 @@ def _node_ts_tuple(nd: CanvasNode) -> tuple[str, str, int]:
     )
 
 
+def _resolve_task_provider_key(node_type: str, raw_model_spec: str | None) -> str:
+    """Resolve canonical provider namespace (e.g. `volcengine`, `dashscope`, `deepseek`) for concurrency pools."""
+    mod = str(node_type or "").strip().lower()
+    norm_spec, err = normalize_node_model_spec(mod, raw_model_spec)
+    eff_spec = norm_spec if (norm_spec and err is None) else None
+    if not eff_spec and raw_model_spec is not None:
+        raw_s = str(raw_model_spec).strip()
+        if raw_s and raw_s.lower() not in ("none", "null", "default", "auto"):
+            eff_spec = raw_s
+    if not eff_spec:
+        eff_spec = DEFAULT_NODE_MODELS.get(mod, "")
+    eff_low = str(eff_spec or "").strip().lower()
+    if ":" in eff_low:
+        prefix = eff_low.split(":", 1)[0].strip()
+        if prefix in ("bailian", "aliyun", "dashscope"):
+            return "dashscope"
+        if prefix:
+            return prefix
+    if any(k in eff_low for k in ("happywan", "qwen3-tts", "cosyvoice")):
+        return "dashscope"
+    if "deepseek" in eff_low:
+        return "deepseek"
+    if any(k in eff_low for k in ("seedance", "seedream", "doubao", "seed-audio", "seed-icl")):
+        return "volcengine"
+    return "default"
+
+
 async def _acquire_concurrency_claim_lock(
     scope_key: str,
     assigned_agent: str,
+    provider_key: str = "default",
 ) -> tuple[str, str] | None:
     """Acquire a short-lived Redis mutex serializing concurrency check + DB claim.
 
     Returns `(lock_key, token)` when acquired, `None` when Redis is unavailable (graceful fallback),
     or raises `Retry(defer=2)` if contended beyond brief local retries.
     """
-    lock_key = f"lumen:conc_claim:{scope_key}:{assigned_agent}"
+    lock_key = f"lumen:conc_claim:{scope_key}:{provider_key}:{assigned_agent}"
     token = str(uuid.uuid4())
     for attempt in range(5):
         try:
@@ -418,6 +455,11 @@ async def _cascade_cancel_dependents_and_sync_cost(
             ):
                 t.status = "cancelled"
                 t.error_message = f"{reason_prefix}，已自动取消下游任务"
+                t_pl = dict(t.result_payload or {})
+                if t_pl.get("awaiting_approval"):
+                    t_pl["awaiting_approval"] = False
+                    t.result_payload = t_pl
+                    flag_modified(t, "result_payload")
                 bad_ids.add(t.id)
                 cancelled_downstream.append(t)
                 changed = True
@@ -449,6 +491,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
 
     cost_payload: dict[str, Any] | None = None
     parent_tid: str | None = None
+    run_transition_event: CanvasEvent | None = None
     if parent_run is not None:
         st = dict(parent_run.state or {})
         cost_obj = RunCostTracker.from_dict(st.get("cost"))
@@ -456,6 +499,91 @@ async def _cascade_cancel_dependents_and_sync_cost(
         cost_obj.generation_cny = gen_cny
         cost_obj.reserved_cny = res_cny
         st["cost"] = cost_obj.to_dict()
+        # Authoritative pruning of `waiting_approval_task_ids` under `AgentRun FOR UPDATE`
+        # (removing ALL cascade-cancelled `bad_ids`, not just the root task) and safe exit
+        # from `waiting_approval` when zero approval tasks remain.
+        prev_wait_ids = [
+            str(wid)
+            for wid in list(st.get("waiting_approval_task_ids") or [])
+            if str(wid or "").strip()
+        ]
+        active_waiting_approval_set = {
+            t.id
+            for t in all_tasks
+            if t.id not in bad_ids
+            and t.status == "pending"
+            and bool((t.result_payload or {}).get("awaiting_approval"))
+        }
+        remaining_wait_ids = [
+            wid
+            for wid in prev_wait_ids
+            if wid not in bad_ids and wid in active_waiting_approval_set
+        ]
+        if bad_ids and (prev_wait_ids or parent_run.status == "waiting_approval"):
+            st["waiting_approval_task_ids"] = remaining_wait_ids
+            if (
+                parent_run.status == "waiting_approval"
+                and not remaining_wait_ids
+                and not active_waiting_approval_set
+            ):
+                st["approval_plan_note"] = ""
+                remaining_active_tasks = [
+                    t
+                    for t in all_tasks
+                    if t.id not in bad_ids and t.status in ("pending", "ready", "running")
+                ]
+                req_uid_tr = (st.get("run_config") or {}).get("requester_user_id")
+                if remaining_active_tasks:
+                    live_ids = [t.id for t in remaining_active_tasks]
+                    st["active_generation_task_ids"] = list(
+                        dict.fromkeys([*list(st.get("active_generation_task_ids") or []), *live_ids])
+                    )
+                    parent_run.status = "waiting_generation"
+                    run_transition_event = CanvasEvent(
+                        type="run.waiting_generation",
+                        canvas_id=canvas_id,
+                        run_id=run_id,
+                        thread_id=parent_run.thread_id,
+                        data={
+                            "run_id": run_id,
+                            "thread_id": parent_run.thread_id,
+                            "pending_task_ids": live_ids,
+                            "titles": [t.title for t in remaining_active_tasks],
+                        },
+                    )
+                else:
+                    has_completed_task = any(
+                        t.id not in bad_ids and t.status == "completed" for t in all_tasks
+                    )
+                    if has_completed_task:
+                        parent_run.status = "completed"
+                        run_transition_event = CanvasEvent(
+                            type="run.completed",
+                            canvas_id=canvas_id,
+                            run_id=run_id,
+                            thread_id=parent_run.thread_id,
+                            data={
+                                "status": "completed",
+                                "run_id": run_id,
+                                "thread_id": parent_run.thread_id,
+                                "requester_user_id": req_uid_tr,
+                            },
+                        )
+                    else:
+                        parent_run.status = "cancelled"
+                        run_transition_event = CanvasEvent(
+                            type="run.stopped",
+                            canvas_id=canvas_id,
+                            run_id=run_id,
+                            thread_id=parent_run.thread_id,
+                            data={
+                                "status": "cancelled",
+                                "run_id": run_id,
+                                "thread_id": parent_run.thread_id,
+                                "requester_user_id": req_uid_tr,
+                                "reason": "approval_tasks_cancelled",
+                            },
+                        )
         if prune_cancelled_changeset and bad_ids:
             if st.get("changeset"):
                 st["changeset"] = [
@@ -562,6 +690,8 @@ async def _cascade_cancel_dependents_and_sync_cost(
                 data={"run_id": run_id, **cost_payload},
             ),
         )
+    if run_transition_event is not None:
+        await _safe_publish(canvas_id, run_transition_event)
     return True
 
 
@@ -570,6 +700,7 @@ async def execute_generation_task(
     task_id: str,
     models: ModelRegistry | None = None,
     storage: StorageProvider | None = None,
+    job_try: int = 1,
 ) -> dict[str, Any]:
     """Execute one asynchronous generation `TaskItem` with atomic claim, fan-in DAG chaining & wake-up."""
     import app.orchestration.agent_runner as _ar
@@ -704,51 +835,119 @@ async def execute_generation_task(
 
         limit = USER_CONCURRENCY_LIMITS.get(node.node_type, 4)
         conc_scope = str(req_uid or task.canvas_id or "anon")
-        conc_lock = await _acquire_concurrency_claim_lock(conc_scope, task.assigned_agent)
+        raw_model_spec_pre = (node.config or {}).get("model") or payload.get("model_spec")
+        norm_spec_pre, norm_err_pre = normalize_node_model_spec(
+            node.node_type, raw_model_spec_pre
+        )
+        effective_model_spec_pre = (
+            norm_spec_pre
+            if (norm_spec_pre and norm_err_pre is None)
+            else (
+                str(raw_model_spec_pre).strip()
+                if raw_model_spec_pre is not None and str(raw_model_spec_pre).strip()
+                else DEFAULT_NODE_MODELS.get(node.node_type)
+            )
+        )
+        provider_key = _resolve_task_provider_key(node.node_type, raw_model_spec_pre)
+        conc_lock = await _acquire_concurrency_claim_lock(
+            conc_scope, task.assigned_agent, provider_key
+        )
+        started_at_iso = datetime.now(UTC).isoformat()
         try:
             is_pg_claim = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
             if is_pg_claim:
                 await db.execute(
                     text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-                    {"lock_key": f"lumen:conc:{conc_scope}:{task.assigned_agent}"},
+                    {"lock_key": f"lumen:conc:{conc_scope}:{provider_key}:{task.assigned_agent}"},
                 )
                 req_uid_expr = TaskItem.result_payload.op("->>")("requester_user_id")
-                user_running = int(
-                    (
-                        await db.scalar(
-                            select(func.count(TaskItem.id)).where(
-                                TaskItem.status == "running",
-                                TaskItem.assigned_agent == task.assigned_agent,
-                                req_uid_expr == str(req_uid)
-                                if req_uid is not None
-                                else req_uid_expr.is_(None),
-                            )
+                running_rows = (
+                    await db.execute(
+                        select(TaskItem.result_payload, TaskItem.target_node_id).where(
+                            TaskItem.status == "running",
+                            TaskItem.assigned_agent == task.assigned_agent,
+                            req_uid_expr == str(req_uid)
+                            if req_uid is not None
+                            else req_uid_expr.is_(None),
                         )
                     )
-                    or 0
-                )
+                ).all()
             else:
-                running_payloads = (
-                    await db.scalars(
-                        select(TaskItem.result_payload).where(
+                raw_running_rows = (
+                    await db.execute(
+                        select(TaskItem.result_payload, TaskItem.target_node_id).where(
                             TaskItem.status == "running",
                             TaskItem.assigned_agent == task.assigned_agent,
                         )
                     )
                 ).all()
-                user_running = sum(
-                    1
-                    for pl_r in running_payloads
+                running_rows = [
+                    (pl_r, tid_r)
+                    for pl_r, tid_r in raw_running_rows
                     if (pl_r or {}).get("requester_user_id") == req_uid
-                )
+                ]
+
+            legacy_node_ids = list(
+                {
+                    str(tid_r)
+                    for pl_r, tid_r in running_rows
+                    if tid_r
+                    and not str((pl_r or {}).get("provider_key") or "").strip()
+                    and not str((pl_r or {}).get("model_spec") or "").strip()
+                }
+            )
+            legacy_nodes_by_id: dict[str, CanvasNode] = {}
+            if legacy_node_ids:
+                legacy_nodes = (
+                    await db.scalars(
+                        select(CanvasNode).where(CanvasNode.id.in_(legacy_node_ids))
+                    )
+                ).all()
+                legacy_nodes_by_id = {n.id: n for n in legacy_nodes}
+
+            user_running = 0
+            for pl_r, tid_r in running_rows:
+                pl_dict = pl_r if isinstance(pl_r, dict) else {}
+                row_pk = str(pl_dict.get("provider_key") or "").strip().lower()
+                if not row_pk:
+                    row_mod = str(pl_dict.get("modality") or node.node_type or "").strip().lower()
+                    row_ms = pl_dict.get("model_spec")
+                    if not row_ms and tid_r and str(tid_r) in legacy_nodes_by_id:
+                        lnd = legacy_nodes_by_id[str(tid_r)]
+                        row_mod = str(lnd.node_type or row_mod).strip().lower()
+                        row_ms = (lnd.config or {}).get("model")
+                    row_pk = _resolve_task_provider_key(row_mod, row_ms)
+                if row_pk == provider_key:
+                    user_running += 1
+
             if user_running >= limit:
-                raise Retry(defer=4)
+                raise Retry(defer=min(20, 4 + max(1, int(job_try))))
+
+            fresh_claim_stmt = (
+                select(TaskItem)
+                .where(TaskItem.id == task_id)
+                .execution_options(populate_existing=True)
+            )
+            if is_pg_claim:
+                fresh_claim_stmt = fresh_claim_stmt.with_for_update()
+            fresh_claim_row = await db.scalar(fresh_claim_stmt)
+            if fresh_claim_row is None or fresh_claim_row.status not in ("pending", "ready"):
+                await db.rollback()
+                return {"status": "skipped", "task_id": task_id}
+
+            claim_payload = {
+                **dict(fresh_claim_row.result_payload or {}),
+                "provider_key": provider_key,
+                "started_at": started_at_iso,
+            }
+            if effective_model_spec_pre:
+                claim_payload["model_spec"] = effective_model_spec_pre
 
             # Atomic conditional claim (`pending`/`ready` -> `running`) under lock!
             claim = await db.execute(
                 update(TaskItem)
                 .where(TaskItem.id == task_id, TaskItem.status.in_(("pending", "ready")))
-                .values(status="running", progress=15)
+                .values(status="running", progress=15, result_payload=claim_payload)
             )
             await db.commit()
         finally:
@@ -832,6 +1031,8 @@ async def execute_generation_task(
                         "task_id": task.id,
                         "status": "running",
                         "progress": 15,
+                        "started_at": payload.get("started_at") or started_at_iso,
+                        "provider_key": provider_key,
                         "agent_name": payload.get("agent_name", "Agent"),
                         **({"graceful_landing": True} if payload.get("stop_after_land") else {}),
                     },
@@ -1122,6 +1323,7 @@ async def execute_generation_task(
                         **dict(fresh_task_est.result_payload or {}),
                         "estimated_cny": recomputed_est,
                         "model_spec": model_spec,
+                        "provider_key": _resolve_task_provider_key(node.node_type, model_spec),
                     }
                     fresh_task_est.result_payload = merged_est_pl
                     flag_modified(fresh_task_est, "result_payload")
@@ -1184,6 +1386,82 @@ async def execute_generation_task(
                         flag_modified(pt_row, "result_payload")
                         await pdb.commit()
 
+            last_prog_sync_mono = 0.0
+            last_prog_pct = 15
+            last_prog_stage = ""
+            task_started_at = str(payload.get("started_at") or started_at_iso)
+
+            async def _on_task_progress(pct: int, msg: str) -> None:
+                nonlocal last_prog_sync_mono, last_prog_pct, last_prog_stage
+                clean_pct = max(0, min(99, int(pct)))
+                clean_msg = str(msg or "").strip()[:240]
+                now_mono = time.monotonic()
+                stage_changed = bool(clean_msg) and clean_msg != last_prog_stage
+                should_sync = (
+                    last_prog_sync_mono == 0.0
+                    or (now_mono - last_prog_sync_mono) >= 5.0
+                    or abs(clean_pct - last_prog_pct) >= 5
+                    or stage_changed
+                )
+                if not should_sync:
+                    return
+                last_prog_sync_mono = now_mono
+                last_prog_pct = clean_pct
+                if clean_msg:
+                    last_prog_stage = clean_msg
+
+                is_gl_now = bool(payload.get("stop_after_land"))
+                eff_started_at = task_started_at
+                try:
+                    async with _fresh_db_scope(db) as pdb:
+                        p_stmt = (
+                            select(TaskItem)
+                            .where(TaskItem.id == task_id, TaskItem.status == "running")
+                            .execution_options(populate_existing=True)
+                        )
+                        if (
+                            pdb.bind is not None
+                            and getattr(pdb.bind.dialect, "name", "") == "postgresql"
+                        ):
+                            p_stmt = p_stmt.with_for_update()
+                        t_row_p = await pdb.scalar(p_stmt)
+                        if t_row_p is None:
+                            return
+                        pl_p = dict(t_row_p.result_payload or {})
+                        is_gl_now = bool(pl_p.get("stop_after_land"))
+                        if clean_msg:
+                            pl_p["stage"] = clean_msg
+                            pl_p["status_message"] = clean_msg
+                        if not pl_p.get("started_at"):
+                            pl_p["started_at"] = task_started_at
+                        eff_started_at = str(pl_p.get("started_at") or task_started_at)
+                        t_row_p.progress = clean_pct
+                        t_row_p.result_payload = pl_p
+                        flag_modified(t_row_p, "result_payload")
+                        await pdb.commit()
+                except Exception:
+                    eff_started_at = task_started_at
+
+                await _safe_publish(
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="task.item.updated",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=task.target_node_id,
+                        data={
+                            "task_id": task.id,
+                            "status": "running",
+                            "progress": clean_pct,
+                            "stage": clean_msg,
+                            "status_message": clean_msg,
+                            "started_at": eff_started_at,
+                            "agent_name": payload.get("agent_name", "Agent"),
+                            **({"graceful_landing": True} if is_gl_now else {}),
+                        },
+                    ),
+                )
+
             existing_provider_task_id = str(payload.get("provider_task_id") or "").strip() or None
 
             exec_kwargs: dict[str, Any] = {
@@ -1213,6 +1491,8 @@ async def execute_generation_task(
                     exec_kwargs["cancel_check"] = _task_cancel_check
                 if exec_var_kw or "on_provider_task_created" in exec_params:
                     exec_kwargs["on_provider_task_created"] = _persist_provider_task_id
+                if exec_var_kw or "on_progress" in exec_params:
+                    exec_kwargs["on_progress"] = _on_task_progress
                 if (exec_var_kw or "resume_provider_task_id" in exec_params) and (
                     existing_provider_task_id
                 ):
@@ -1428,14 +1708,24 @@ async def execute_generation_task(
                                     "after_version": lgrp_ver,
                                 }
                             )
+                updated_dubbed_vid_id = (
+                    str(output.get("updated_dubbed_video_node_id") or "").strip()
+                    if isinstance(output, dict)
+                    else ""
+                )
                 if isinstance(output, dict) and output.get("spawned_audio_derived_node_ids"):
                     for a_nid in list(output.get("spawned_audio_derived_node_ids") or []):
-                        a_nd = await db.get(CanvasNode, str(a_nid))
+                        a_nid_str = str(a_nid or "").strip()
+                        if not a_nid_str or (
+                            updated_dubbed_vid_id and a_nid_str == updated_dubbed_vid_id
+                        ):
+                            continue
+                        a_nd = await db.get(CanvasNode, a_nid_str)
                         a_ts = a_nd.updated_at.isoformat() if a_nd and a_nd.updated_at else ""
                         extra_sub_cs.append(
                             {
                                 "kind": "create_node",
-                                "node_id": str(a_nid),
+                                "node_id": a_nid_str,
                                 "title": a_nd.title if a_nd else "派生音频/视频",
                                 "after_updated_at": a_ts,
                                 "after_version": int(a_nd.version or 1) if a_nd else 1,
@@ -1443,6 +1733,63 @@ async def execute_generation_task(
                         )
                     for a_eid in list(output.get("spawned_audio_derived_edge_ids") or []):
                         extra_sub_cs.append({"kind": "create_edge", "edge_id": str(a_eid)})
+                if updated_dubbed_vid_id:
+                    dub_nd = await db.scalar(
+                        select(CanvasNode)
+                        .where(CanvasNode.id == updated_dubbed_vid_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if dub_nd is not None:
+                        dub_ts = dub_nd.updated_at.isoformat() if dub_nd.updated_at else ""
+                        dub_ver = int(dub_nd.version or 1)
+                        raw_dub_before_ver = (
+                            output.get("updated_dubbed_video_before_version")
+                            if isinstance(output, dict)
+                            else None
+                        )
+                        if raw_dub_before_ver is None and isinstance(output, dict):
+                            raw_dub_before_ver = output.get("_updated_dubbed_video_before_version")
+                        try:
+                            dub_before_ver = (
+                                int(raw_dub_before_ver)
+                                if raw_dub_before_ver is not None
+                                else max(1, dub_ver - 1)
+                            )
+                        except (TypeError, ValueError):
+                            dub_before_ver = max(1, dub_ver - 1)
+                        dub_before_status = (
+                            str(
+                                (
+                                    output.get("updated_dubbed_video_before_status")
+                                    or output.get("_updated_dubbed_video_before_status")
+                                    or "done"
+                                )
+                                if isinstance(output, dict)
+                                else "done"
+                            ).strip()
+                            or "done"
+                        )
+                        dub_before_vlen = (
+                            output.get("updated_dubbed_video_before_versions_len")
+                            if isinstance(output, dict)
+                            else None
+                        )
+                        extra_node_upds.append((dub_nd.id, dub_ts, dub_ver))
+                        dub_cs_entry: dict[str, Any] = {
+                            "kind": "generate",
+                            "node_id": dub_nd.id,
+                            "title": dub_nd.title or "配音视频",
+                            "before_version": dub_before_ver,
+                            "before_status": dub_before_status,
+                            "after_updated_at": dub_ts,
+                            "after_version": dub_ver,
+                        }
+                        if dub_before_vlen is not None:
+                            try:
+                                dub_cs_entry["before_versions_len"] = int(dub_before_vlen)
+                            except (TypeError, ValueError):
+                                pass
+                        extra_sub_cs.append(dub_cs_entry)
                 if isinstance(output, dict) and output.get("updated_audio_derived_group_id"):
                     agrp_nd = await db.scalar(
                         select(CanvasNode)

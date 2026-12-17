@@ -29,8 +29,10 @@ from app.core.config import Settings
 from app.providers.base import (
     MediaGenerationResult,
     ProgressCallback,
+    VendorPollingTimeoutError,
     VideoGenerationRequest,
     VideoGenProvider,
+    coerce_enum_str,
 )
 from app.services.usage_audit import notify_current_audit_vendor_ids
 
@@ -50,6 +52,23 @@ async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None
         from app.orchestration.direct_runner import ExecutionCancelledError
 
         raise ExecutionCancelledError("任务已手动停止，中止视频生成轮询")
+
+
+async def _safe_progress(
+    on_progress: ProgressCallback | None,
+    progress: int,
+    message: str,
+) -> None:
+    if on_progress is None:
+        return
+    try:
+        await on_progress(progress, message)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if any(cls.__name__ == "ExecutionCancelledError" for cls in type(exc).__mro__):
+            raise
+        logger.debug("on_progress callback failed (%s%% %s): %s", progress, message, exc)
 
 
 async def _sleep_with_cancel(
@@ -483,8 +502,9 @@ class DashScopeVideoProvider(VideoGenProvider):
             submit_request_id: str | None = None
             if clean_resume_id:
                 task_id = clean_resume_id
-                if on_progress:
-                    await on_progress(12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})...")
+                await _safe_progress(
+                    on_progress, 12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})..."
+                )
                 try:
                     await notify_current_audit_vendor_ids(vendor_task_id=task_id)
                 except Exception as audit_exc:
@@ -494,8 +514,9 @@ class DashScopeVideoProvider(VideoGenProvider):
                         audit_exc,
                     )
             else:
-                if on_progress:
-                    await on_progress(8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
+                await _safe_progress(
+                    on_progress, 8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务..."
+                )
                 try:
                     create_resp = await client.post(create_url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
@@ -558,6 +579,7 @@ class DashScopeVideoProvider(VideoGenProvider):
 
             deadline = time.monotonic() + timeout_seconds
             attempt = 0
+            running_attempts = 0
             consecutive_poll_errors = 0
             last_request_id: str | None = submit_request_id
             while time.monotonic() < deadline:
@@ -653,7 +675,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                 out = poll_body.get("output") if isinstance(poll_body, dict) else {}
                 if not isinstance(out, dict):
                     out = {}
-                status = str(out.get("task_status") or "").strip().upper()
+                status = coerce_enum_str(out.get("task_status")).upper()
 
                 if status == "SUCCEEDED":
                     video_url = str(out.get("video_url") or "").strip()
@@ -664,8 +686,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         raise _attach_vendor_ids(
                             err_no_url, task_id=task_id, request_id=eff_poll_req_id
                         )
-                    if on_progress:
-                        await on_progress(90, "视频生成完成，正在转存至对象存储...")
+                    await _safe_progress(on_progress, 90, "视频生成完成，正在转存至对象存储...")
 
                     last_frame_url = str(out.get("last_frame_url") or "").strip() or None
                     raw_meta: dict[str, Any] = {
@@ -707,11 +728,27 @@ class DashScopeVideoProvider(VideoGenProvider):
                     raise _attach_vendor_ids(err, task_id=task_id, request_id=eff_poll_req_id)
 
                 if on_progress:
-                    est_progress = min(85, 12 + attempt * 3)
-                    await on_progress(est_progress, f"阿里云百炼 HappyWan 视频生成中 ({status or 'PENDING'})...")
+                    if status in ("PENDING", "QUEUED", "SUBMITTED", ""):
+                        est_progress = min(25, 10 + attempt * 2)
+                        await _safe_progress(
+                            on_progress,
+                            est_progress,
+                            f"百炼排队中 ({status or 'PENDING'})...",
+                        )
+                    elif status == "RUNNING":
+                        running_attempts += 1
+                        est_progress = min(85, 25 + running_attempts * 3)
+                        await _safe_progress(on_progress, est_progress, "百炼渲染中...")
+                    else:
+                        est_progress = min(25, 10 + attempt * 2)
+                        await _safe_progress(
+                            on_progress, est_progress, f"百炼处理中 ({status})..."
+                        )
 
-            timeout_err = TimeoutError(
-                f"阿里云百炼 {req.model_id} 任务 {task_id} 超时（>{int(timeout_seconds)}s）"
+            timeout_err = VendorPollingTimeoutError(
+                f"阿里云百炼 {req.model_id} 任务 {task_id} 超时（>{int(timeout_seconds)}s）",
+                vendor_task_id=task_id,
+                elapsed_seconds=timeout_seconds,
             )
             raise _attach_vendor_ids(
                 timeout_err,
@@ -732,6 +769,15 @@ async def probe_dashscope_connection(
             "ok": False,
             "status": "auth_error",
             "detail": "请先填写阿里云百炼 API Key",
+            "resolved_base_url": "",
+            "checked_at": checked_at,
+            "console_url": BAILIAN_CONSOLE_URL,
+        }
+    if not clean_key.isascii() or any(ch in clean_key for ch in ("\r", "\n")):
+        return {
+            "ok": False,
+            "status": "auth_error",
+            "detail": "阿里云百炼 API Key 无效（仅支持 ASCII 字符，请勿包含中文或换行）",
             "resolved_base_url": "",
             "checked_at": checked_at,
             "console_url": BAILIAN_CONSOLE_URL,

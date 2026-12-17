@@ -24,6 +24,7 @@ from app.api.v1 import (
     shares,
     teams,
     timeline,
+    voice_clones,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -48,3 +49,4 @@ api_router.include_router(audit.router)
 api_router.include_router(admin_evals.router)
 api_router.include_router(sfx.router)
 api_router.include_router(timeline.router)
+api_router.include_router(voice_clones.router)

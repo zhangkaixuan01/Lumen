@@ -43,6 +43,15 @@ import {
   type ViewportSuggestion,
 } from '@/types/canvas';
 
+declare module '@/types/canvas' {
+  interface TaskBoardItem {
+    stage?: string;
+    statusMessage?: string;
+    startedAt?: string;
+    batchId?: number;
+  }
+}
+
 export interface RefPickSession {
   targetNodeId: string;
   targetTitle: string;
@@ -72,6 +81,8 @@ export interface NodeRuntimeInfo {
   status: NodeStatus;
   progress: number;
   message?: string;
+  stage?: string;
+  startedAt?: string;
   lockedByAgent?: boolean;
   gracefulLanding?: boolean;
 }
@@ -152,7 +163,7 @@ export interface ViewportFocusRequest {
 }
 
 export type ComposerBanner =
-  | { kind: 'delivered'; agentText: string }
+  | { kind: 'delivered'; agentText: string; expiresAt?: number }
   | { kind: 'waiting_approval'; runId: string; titles: string[] }
   | { kind: 'waiting_generation'; titles: string[] }
   | { kind: 'completed'; count: number; nodeId?: string }
@@ -178,12 +189,16 @@ export interface LastSubmittedPromptInfo {
   attachments?: MessageAttachmentItem[];
 }
 
-interface ProviderRuntimeStatus {
+export interface ProviderRuntimeStatus {
   loaded: boolean;
   deepseekEnabled: boolean;
   arkEnabled: boolean;
   speechEnabled: boolean;
   dashscopeEnabled: boolean;
+  dashscopeAudioEnabled?: boolean;
+  volcengineIclEnabled?: boolean;
+  volcengineIclTrainEnabled?: boolean;
+  volcengineIclSpeakerId?: string;
 }
 
 export type LibraryTab = 'assets' | 'templates' | 'history';
@@ -1329,6 +1344,7 @@ interface RuntimeStoreSingletonBag {
   latestStreamId: string | null;
   cursorFadeTimer: number | null;
   toastClearTimer: number | null;
+  composerBannerTimer: number | null;
   memoryBannerTimer: number | null;
   highlightClearTimer: number | null;
   collabExpiryTimer: number | null;
@@ -1346,6 +1362,7 @@ const runtimeBag = getOrCreateDevSingleton<RuntimeStoreSingletonBag>(
     latestStreamId: null,
     cursorFadeTimer: null,
     toastClearTimer: null,
+    composerBannerTimer: null,
     memoryBannerTimer: null,
     highlightClearTimer: null,
     collabExpiryTimer: null,
@@ -1576,12 +1593,18 @@ function scheduleCollabExpiry(
   }, delayMs);
 }
 
+function isLiveNodeStatus(status: NodeStatus | undefined): boolean {
+  return status === 'generating' || status === 'queued' || status === 'planning';
+}
+
 function isNodeRuntimeEqual(a: NodeRuntimeInfo | undefined, b: NodeRuntimeInfo): boolean {
   if (!a) return false;
   return (
     a.status === b.status &&
     a.progress === b.progress &&
     a.message === b.message &&
+    a.stage === b.stage &&
+    a.startedAt === b.startedAt &&
     Boolean(a.lockedByAgent) === Boolean(b.lockedByAgent) &&
     Boolean(a.gracefulLanding) === Boolean(b.gracefulLanding)
   );
@@ -1592,14 +1615,27 @@ function mergeNodeRuntimeInfo(
   patch: Partial<NodeRuntimeInfo>,
 ): NodeRuntimeInfo {
   const nextInfo: NodeRuntimeInfo = { ...prev, ...patch };
-  if (
-    nextInfo.status !== 'generating' ||
-    (prev.status !== 'generating' &&
-      patch.status === 'generating' &&
-      patch.gracefulLanding === undefined)
-  ) {
+  const prevIsLive = isLiveNodeStatus(prev.status);
+  const nextIsLive = isLiveNodeStatus(nextInfo.status);
+  const prevCanLand = prev.status === 'generating' || prev.status === 'queued';
+  const nextCanLand = nextInfo.status === 'generating' || nextInfo.status === 'queued';
+
+  if (!nextCanLand || (!prevCanLand && nextCanLand && patch.gracefulLanding === undefined)) {
     nextInfo.gracefulLanding = undefined;
   }
+
+  if (!nextIsLive) {
+    nextInfo.stage = undefined;
+    nextInfo.startedAt = undefined;
+  } else if (!prevIsLive) {
+    if (patch.startedAt === undefined) {
+      nextInfo.startedAt = undefined;
+    }
+    if (patch.stage === undefined) {
+      nextInfo.stage = undefined;
+    }
+  }
+
   return nextInfo;
 }
 
@@ -1921,6 +1957,64 @@ function mergeDefinedTaskBoardItem(
     (merged as unknown as Record<string, unknown>)[k] = v;
   }
   return merged;
+}
+
+function assignTaskBoardBatchIds(items: TaskBoardItem[]): TaskBoardItem[] {
+  if (items.length === 0) return items;
+  interface RunBatchCursor {
+    batchId: number;
+    nodeIdsInBatch: Set<string>;
+    hasCompletedInBatch: boolean;
+    hasActiveInBatch: boolean;
+  }
+  const cursors = new Map<string, RunBatchCursor>();
+  return items.map((tk) => {
+    if (!tk.runId || tk.supersededUnapproved) return tk;
+    const key = tk.runId;
+    let cur = cursors.get(key);
+    if (!cur) {
+      cur = {
+        batchId: tk.batchId ?? 1,
+        nodeIdsInBatch: new Set<string>(),
+        hasCompletedInBatch: false,
+        hasActiveInBatch: false,
+      };
+      cursors.set(key, cur);
+    }
+    const isActive =
+      tk.status === 'pending' ||
+      tk.status === 'ready' ||
+      tk.status === 'running' ||
+      Boolean(tk.awaitingApproval);
+    const isCompleted = tk.status === 'completed';
+
+    let assignedBatch = tk.batchId;
+    if (assignedBatch === undefined) {
+      const repeatsNode = Boolean(tk.targetNodeId && cur.nodeIdsInBatch.has(tk.targetNodeId));
+      const startsNewWaveAfterCompletion =
+        cur.hasCompletedInBatch && !cur.hasActiveInBatch && isActive;
+      if (repeatsNode || startsNewWaveAfterCompletion) {
+        cur.batchId += 1;
+        cur.nodeIdsInBatch = new Set<string>();
+        cur.hasCompletedInBatch = false;
+        cur.hasActiveInBatch = false;
+      }
+      assignedBatch = cur.batchId;
+    } else if (assignedBatch > cur.batchId) {
+      cur.batchId = assignedBatch;
+      cur.nodeIdsInBatch = new Set<string>();
+      cur.hasCompletedInBatch = false;
+      cur.hasActiveInBatch = false;
+    }
+
+    if (tk.targetNodeId && tk.status !== 'cancelled') {
+      cur.nodeIdsInBatch.add(tk.targetNodeId);
+    }
+    if (isCompleted) cur.hasCompletedInBatch = true;
+    if (isActive) cur.hasActiveInBatch = true;
+
+    return tk.batchId === assignedBatch ? tk : { ...tk, batchId: assignedBatch };
+  });
 }
 
 export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
@@ -2493,14 +2587,41 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         }
         return existing;
       });
+      // For brand-new tasks arriving for a run that already has completed tasks,
+      // stamp the next batchId across the whole incoming wave so multi-batch approvals stay grouped cleanly.
+      const nextBatchByRunId = new Map<string, number>();
       for (const newItem of incomingById.values()) {
-        next.push(newItem);
+        const rid = newItem.runId;
+        if (!rid || newItem.batchId !== undefined || newItem.supersededUnapproved) continue;
+        if (nextBatchByRunId.has(rid)) continue;
+        const existingRunTasks = next.filter((t) => t.runId === rid && !t.supersededUnapproved);
+        if (existingRunTasks.length > 0) {
+          const maxBatch = existingRunTasks.reduce((m, t) => Math.max(m, t.batchId ?? 1), 1);
+          const hasFinishedEarlier = existingRunTasks.some((t) => t.status === 'completed');
+          const overlapsNode = existingRunTasks.some(
+            (t) =>
+              t.targetNodeId &&
+              t.status !== 'cancelled' &&
+              Array.from(incomingById.values()).some(
+                (ni) => ni.runId === rid && ni.targetNodeId === t.targetNodeId,
+              ),
+          );
+          if (hasFinishedEarlier || overlapsNode) {
+            nextBatchByRunId.set(rid, maxBatch + 1);
+          }
+        }
       }
+      for (const newItem of incomingById.values()) {
+        const stampedBatch =
+          newItem.batchId ?? (newItem.runId ? nextBatchByRunId.get(newItem.runId) : undefined);
+        next.push(stampedBatch !== undefined ? { ...newItem, batchId: stampedBatch } : newItem);
+      }
+      const normalized = assignTaskBoardBatchIds(next);
       const awaitingApprovalNodeIds = computeAwaitingApprovalNodeIds(
-        next,
+        normalized,
         state.awaitingApprovalNodeIds,
       );
-      return { taskBoard: next, awaitingApprovalNodeIds };
+      return { taskBoard: normalized, awaitingApprovalNodeIds };
     }),
 
   updateTaskBoardItem: (taskId, patch) =>
@@ -2628,7 +2749,31 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     }
   },
 
-  setComposerBanner: (banner) => set({ composerBanner: banner }),
+  setComposerBanner: (banner) => {
+    if (runtimeBag.composerBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.composerBannerTimer);
+      runtimeBag.composerBannerTimer = null;
+    }
+    if (banner?.kind === 'delivered') {
+      const expiresAt = banner.expiresAt ?? Date.now() + 2500;
+      const nextBanner: ComposerBanner = { ...banner, expiresAt };
+      set({ composerBanner: nextBanner });
+      if (typeof window !== 'undefined') {
+        const remaining = Math.max(0, expiresAt - Date.now());
+        runtimeBag.composerBannerTimer = window.setTimeout(() => {
+          runtimeBag.composerBannerTimer = null;
+          set((state) =>
+            state.composerBanner?.kind === 'delivered' &&
+            state.composerBanner.expiresAt === expiresAt
+              ? { composerBanner: null }
+              : state,
+          );
+        }, remaining);
+      }
+      return;
+    }
+    set({ composerBanner: banner });
+  },
   setMemorySavedBanner: (banner) => {
     if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(runtimeBag.memoryBannerTimer);
@@ -4164,12 +4309,20 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         (snapshot.threads ?? [])[0];
       const fallbackThreadId = fallbackThread?.id ?? '';
 
+      const prevTaskById = new Map<string, TaskBoardItem>();
+      if (preserveTransientUi) {
+        for (const pt of prevState.taskBoard) {
+          prevTaskById.set(pt.id, pt);
+        }
+      }
+
       const gracefulLandingNodeIds = new Set<string>();
-      const taskBoard: TaskBoardItem[] = (snapshot.tasks || []).map((t) => {
+      const rawTaskBoard: TaskBoardItem[] = (snapshot.tasks || []).map((t) => {
         if (t.run_id && t.thread_id && !runIdToThreadId.has(t.run_id)) {
           runIdToThreadId.set(t.run_id, t.thread_id);
         }
-        const isTaskGracefulLanding = t.status === 'running' && Boolean(t.graceful_landing);
+        const isLiveStatus = t.status === 'running' || t.status === 'ready';
+        const isTaskGracefulLanding = isLiveStatus && Boolean(t.graceful_landing);
         if (isTaskGracefulLanding && t.target_node_id) {
           gracefulLandingNodeIds.add(t.target_node_id);
         }
@@ -4181,6 +4334,29 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           rawModality === 'audio'
             ? rawModality
             : undefined;
+        const rawExtra = t as Record<string, unknown>;
+        const prevTask = prevTaskById.get(t.id);
+        const snapStage =
+          typeof rawExtra.stage === 'string' && rawExtra.stage.trim()
+            ? rawExtra.stage.trim()
+            : typeof rawExtra.status_message === 'string' && rawExtra.status_message.trim()
+              ? rawExtra.status_message.trim()
+              : undefined;
+        const snapStatusMsg =
+          typeof rawExtra.status_message === 'string' && rawExtra.status_message.trim()
+            ? rawExtra.status_message.trim()
+            : snapStage;
+        const snapStartedAt =
+          typeof rawExtra.started_at === 'string' && rawExtra.started_at.trim()
+            ? rawExtra.started_at.trim()
+            : undefined;
+        const resolvedStage = isLiveStatus ? (snapStage ?? prevTask?.stage) : undefined;
+        const resolvedStatusMsg = isLiveStatus
+          ? (snapStatusMsg ?? prevTask?.statusMessage)
+          : undefined;
+        const resolvedStartedAt = isLiveStatus
+          ? (snapStartedAt ?? prevTask?.startedAt ?? (t.status === 'running' ? new Date().toISOString() : undefined))
+          : (snapStartedAt ?? prevTask?.startedAt);
         return {
           id: t.id,
           runId: t.run_id,
@@ -4192,7 +4368,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           progress: t.progress,
           awaitingApproval: t.status === 'pending' && Boolean(t.awaiting_approval),
           ...(t.superseded_unapproved ? { supersededUnapproved: true } : {}),
-          gracefulLanding: Boolean(t.graceful_landing),
+          gracefulLanding: isTaskGracefulLanding,
           estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,
           modality,
           modelSpec: typeof t.model_spec === 'string' && t.model_spec ? t.model_spec : undefined,
@@ -4201,8 +4377,13 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               ? (t.params as Record<string, unknown>)
               : undefined,
           dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
+          ...(resolvedStage ? { stage: resolvedStage } : {}),
+          ...(resolvedStatusMsg ? { statusMessage: resolvedStatusMsg } : {}),
+          ...(resolvedStartedAt ? { startedAt: resolvedStartedAt } : {}),
+          ...(prevTask?.batchId !== undefined ? { batchId: prevTask.batchId } : {}),
         };
       });
+      const taskBoard = assignTaskBoardBatchIds(rawTaskBoard);
 
       const activeRunsMap = new Map<string, RuntimeActiveRunSnapshot>();
       if (Array.isArray(snapshot.active_runs)) {
@@ -4544,6 +4725,16 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         prevState.awaitingApprovalNodeIds,
       );
 
+      const liveTaskByNodeId = new Map<string, TaskBoardItem>();
+      for (const tk of taskBoard) {
+        if (tk.targetNodeId && (tk.status === 'running' || tk.status === 'ready')) {
+          const existing = liveTaskByNodeId.get(tk.targetNodeId);
+          if (!existing || (existing.status !== 'running' && tk.status === 'running')) {
+            liveTaskByNodeId.set(tk.targetNodeId, tk);
+          }
+        }
+      }
+
       let nodeRuntime: Record<string, NodeRuntimeInfo>;
       if (initialNodeStatuses) {
         const draftNodeRuntime: Record<string, NodeRuntimeInfo> = {};
@@ -4552,6 +4743,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         let anyRuntimeChanged = prevKeys.length !== nextEntries.length;
         for (const [nid, st] of nextEntries) {
           const prevNode = prevState.nodeRuntime[nid];
+          const liveTask = liveTaskByNodeId.get(nid);
           const isActiveStatus = st === 'generating' || st === 'planning' || st === 'queued';
           const sameActiveStatus = Boolean(
             preserveTransientUi && prevNode && isActiveStatus && prevNode.status === st,
@@ -4564,13 +4756,27 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               prevNode.message,
           );
           const isGracefulLandingNode =
-            st === 'generating' &&
+            (st === 'generating' || st === 'queued') &&
             (gracefulLandingNodeIds.has(nid) ||
               Boolean(
                 preserveTransientUi &&
-                  prevNode?.status === 'generating' &&
+                  (prevNode?.status === 'generating' || prevNode?.status === 'queued') &&
                   prevNode.gracefulLanding,
               ));
+          const resolvedStage = isActiveStatus
+            ? ((sameActiveStatus ? prevNode?.stage : undefined) ?? liveTask?.stage)
+            : undefined;
+          const resolvedStartedAt = isActiveStatus
+            ? ((sameActiveStatus ? prevNode?.startedAt : undefined) ?? liveTask?.startedAt)
+            : undefined;
+          const resolvedMessage =
+            sameActiveStatus && prevNode?.message
+              ? prevNode.message
+              : isActiveStatus && (liveTask?.statusMessage ?? liveTask?.stage)
+                ? (liveTask?.statusMessage ?? liveTask?.stage)
+                : preserveFailedMessage && prevNode?.message
+                  ? prevNode.message
+                  : undefined;
           const candidate: NodeRuntimeInfo = {
             status: st,
             progress:
@@ -4580,14 +4786,14 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
                   ? 0
                   : sameActiveStatus && prevNode
                     ? Math.max(prevNode.progress, 15)
-                    : 15,
+                    : liveTask && typeof liveTask.progress === 'number' && liveTask.progress > 0
+                      ? liveTask.progress
+                      : 15,
             lockedByAgent: isActiveStatus,
             ...(isGracefulLandingNode ? { gracefulLanding: true } : {}),
-            ...(sameActiveStatus && prevNode?.message
-              ? { message: prevNode.message }
-              : preserveFailedMessage && prevNode?.message
-                ? { message: prevNode.message }
-                : {}),
+            ...(resolvedStage ? { stage: resolvedStage } : {}),
+            ...(resolvedStartedAt ? { startedAt: resolvedStartedAt } : {}),
+            ...(resolvedMessage ? { message: resolvedMessage } : {}),
           };
           if (prevNode && isNodeRuntimeEqual(prevNode, candidate)) {
             draftNodeRuntime[nid] = prevNode;
@@ -4601,7 +4807,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         let nextMap: Record<string, NodeRuntimeInfo> | null = null;
         for (const nid of gracefulLandingNodeIds) {
           const prevNode = prevState.nodeRuntime[nid];
-          if (prevNode && prevNode.status === 'generating' && !prevNode.gracefulLanding) {
+          if (
+            prevNode &&
+            (prevNode.status === 'generating' || prevNode.status === 'queued') &&
+            !prevNode.gracefulLanding
+          ) {
             if (!nextMap) nextMap = { ...prevState.nodeRuntime };
             nextMap[nid] = { ...prevNode, gracefulLanding: true };
           }
@@ -4666,7 +4876,13 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         prevState.composerBanner.kind !== 'waiting_approval' &&
         prevState.composerBanner.kind !== 'waiting_generation'
       ) {
-        composerBanner = prevState.composerBanner;
+        if (
+          prevState.composerBanner.kind !== 'delivered' ||
+          (typeof prevState.composerBanner.expiresAt === 'number' &&
+            prevState.composerBanner.expiresAt > Date.now())
+        ) {
+          composerBanner = prevState.composerBanner;
+        }
       }
 
       const confirmById = new Map<string, AgentConfirmItem>();
@@ -4714,6 +4930,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       }
 
       if (!preserveTransientUi) {
+        if (runtimeBag.composerBannerTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(runtimeBag.composerBannerTimer);
+          runtimeBag.composerBannerTimer = null;
+        }
         if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
           window.clearTimeout(runtimeBag.memoryBannerTimer);
           runtimeBag.memoryBannerTimer = null;
@@ -4899,6 +5119,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     clearAllFlashTimers();
     runtimeBag.lastCollaboratorCurrentUserId = null;
     runtimeBag.latestStreamId = null;
+    if (runtimeBag.composerBannerTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(runtimeBag.composerBannerTimer);
+      runtimeBag.composerBannerTimer = null;
+    }
     if (runtimeBag.memoryBannerTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(runtimeBag.memoryBannerTimer);
       runtimeBag.memoryBannerTimer = null;

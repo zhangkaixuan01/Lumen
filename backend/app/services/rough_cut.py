@@ -43,6 +43,7 @@ from app.services.image_studio import (
 )
 from app.services.timeline_spec import (
     MediaRefInfo,
+    TimelineBgmSpec,
     TimelineSpec,
     build_timeline_spec_from_legacy_request,
     bump_revision,
@@ -1172,7 +1173,12 @@ async def persist_timeline_render_result(
             for vid in video_src_ids:
                 vn = live_by_id.get(vid)
                 if vn is not None:
-                    cand_thumb = str((vn.output or {}).get("thumbnail_url") or "").strip()
+                    v_out = vn.output or {}
+                    cand_thumb = str(
+                        v_out.get("thumbnail_url")
+                        or (v_out.get("url") if vn.node_type == "image" else "")
+                        or ""
+                    ).strip()
                     if cand_thumb:
                         eff_thumb = cand_thumb
                         break
@@ -1416,8 +1422,8 @@ async def export_storyboard_rough_cut(
     video_nodes: list[CanvasNode] = []
     for vid in clean_vids:
         vnode = by_id.get(vid)
-        if vnode is None or vnode.node_type != "video":
-            raise HTTPException(status_code=400, detail="所选节点不存在或不是当前画布的视频节点")
+        if vnode is None or vnode.node_type not in ("video", "image"):
+            raise HTTPException(status_code=400, detail="所选节点不存在或不是当前画布的视频或图片节点")
         vout = dict(vnode.output or {})
         if not str(vout.get("url") or "").strip() or _is_svg_output(vout):
             raise HTTPException(status_code=400, detail=UNGENERATED_VIDEO_DETAIL)
@@ -1463,12 +1469,15 @@ async def export_storyboard_rough_cut(
 
     # Snapshot plain node attributes before loading media & releasing idle read transaction
     video_node_ids_ordered = [vn.id for vn in video_nodes]
-    video_meta_snapshots: list[tuple[str, str, int | None, float | None]] = [
+    video_meta_snapshots: list[tuple[str, str, str, int | None, float | None]] = [
         (
             vn.id,
+            vn.node_type,
             vn.title or "",
             _extract_node_active_version(vn.output),
-            _safe_finite_float((vn.output or {}).get("duration"), 0.0) or None,
+            None
+            if vn.node_type == "image"
+            else (_safe_finite_float((vn.output or {}).get("duration"), 0.0) or None),
         )
         for vn in video_nodes
     ]
@@ -1493,11 +1502,17 @@ async def export_storyboard_rough_cut(
         else None
     )
     subtitle_node_id_ref = subtitle_node.id if subtitle_node is not None else None
-    first_thumb_url = str((video_nodes[0].output or {}).get("thumbnail_url") or "")
+    first_v_out = video_nodes[0].output or {}
+    first_thumb_url = str(
+        first_v_out.get("thumbnail_url")
+        or (first_v_out.get("url") if video_nodes[0].node_type == "image" else "")
+        or ""
+    )
     fallback_pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in video_nodes) + 120.0
     fallback_pos_y = sum(float(v.position_y) for v in video_nodes) / len(video_nodes)
     node_ratio_hints: list[str] = []
     node_dim_hints: list[tuple[int, int]] = []
+    dim_hints_map: dict[str, tuple[int, int]] = {}
     for vn in video_nodes:
         v_out = dict(vn.output or {})
         v_params = dict((vn.config or {}).get("params") or {})
@@ -1507,7 +1522,9 @@ async def export_storyboard_rough_cut(
         ow = _safe_finite_float(v_out.get("width"), 0.0)
         oh = _safe_finite_float(v_out.get("height"), 0.0)
         if ow > 0 and oh > 0:
-            node_dim_hints.append((int(round(ow)), int(round(oh))))
+            dim_pair = (int(round(ow)), int(round(oh)))
+            node_dim_hints.append(dim_pair)
+            dim_hints_map[vn.id] = dim_pair
 
     bgm_url_clean = (
         str(eff_bgm_url).strip() if (bgm_node is None and eff_bgm_url and str(eff_bgm_url).strip()) else ""
@@ -1585,7 +1602,8 @@ async def export_storyboard_rough_cut(
                         clip_paths.append(media.local_path)
                     else:
                         assert media.data is not None
-                        ext = mimetypes.guess_extension(media.mime_type) or ".mp4"
+                        fallback_ext = ".png" if vnode.node_type == "image" else ".mp4"
+                        ext = mimetypes.guess_extension(media.mime_type) or fallback_ext
                         tmp_clip = tmpdir / f"src_clip_{idx:03d}{ext}"
                         await asyncio.to_thread(tmp_clip.write_bytes, media.data)
                         clip_paths.append(tmp_clip)
@@ -1655,21 +1673,35 @@ async def export_storyboard_rough_cut(
                 def _render_and_build_legacy_spec() -> tuple[bytes, float, int, int, str, TimelineSpec]:
                     ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
                     v_infos: list[MediaRefInfo] = []
-                    for (vid, vtitle, vver, vdur_hint), cp in zip(
+                    has_image_clips = False
+                    for (vid, vtype, vtitle, vver, vdur_hint), cp in zip(
                         video_meta_snapshots, clip_paths, strict=True
                     ):
-                        _, probed_d = _probe_clip_info_sync(ff_exe, cp)
-                        eff_d = probed_d if probed_d > 0 else vdur_hint
-                        v_infos.append(
-                            MediaRefInfo(
-                                node_id=vid,
-                                node_type="video",
-                                active_version=vver,
-                                duration_sec=eff_d,
-                                has_media=True,
-                                title=vtitle,
+                        if vtype == "image":
+                            has_image_clips = True
+                            v_infos.append(
+                                MediaRefInfo(
+                                    node_id=vid,
+                                    node_type="image",
+                                    active_version=vver,
+                                    duration_sec=None,
+                                    has_media=True,
+                                    title=vtitle,
+                                )
                             )
-                        )
+                        else:
+                            _, probed_d = _probe_clip_info_sync(ff_exe, cp)
+                            eff_d = probed_d if probed_d > 0 else vdur_hint
+                            v_infos.append(
+                                MediaRefInfo(
+                                    node_id=vid,
+                                    node_type="video",
+                                    active_version=vver,
+                                    duration_sec=eff_d,
+                                    has_media=True,
+                                    title=vtitle,
+                                )
+                            )
                     a_info: MediaRefInfo | None = None
                     if audio_meta_snapshot is not None and audio_path is not None:
                         aid, atitle, aver, adur_hint = audio_meta_snapshot
@@ -1694,6 +1726,54 @@ async def export_storyboard_rough_cut(
                             has_media=True,
                             title=btitle,
                         )
+                    built_spec = build_timeline_spec_from_legacy_request(
+                        payload,
+                        video_infos=v_infos,
+                        audio_info=a_info,
+                        bgm_info=b_info,
+                        subtitle_text=raw_sub_text,
+                        subtitle_node_id=subtitle_node_id_ref,
+                    )
+                    if has_image_clips:
+                        from app.services.timeline_renderer import render_timeline_media_sync
+
+                        media_paths_map: dict[str, Path] = {}
+                        for (vid, _vtype, _vt, _vv, _vd), cp in zip(
+                            video_meta_snapshots, clip_paths, strict=True
+                        ):
+                            media_paths_map[vid] = cp
+                        if a_info is not None and audio_path is not None:
+                            media_paths_map[a_info.node_id] = audio_path
+                        render_spec = built_spec
+                        if b_info is not None and bgm_path is not None:
+                            media_paths_map[b_info.node_id] = bgm_path
+                        elif bgm_path is not None:
+                            render_spec = built_spec.model_copy(deep=True)
+                            render_spec.bgm = TimelineBgmSpec(
+                                source_type="canvas_node",
+                                node_id="__legacy_bgm_url__",
+                                title="配乐",
+                                volume_db=max(-36.0, min(0.0, float(eff_bgm_vol_db))),
+                                fade_in_sec=0.0,
+                            )
+                            media_paths_map["__legacy_bgm_url__"] = bgm_path
+                        tl_res = render_timeline_media_sync(
+                            spec=render_spec,
+                            media_paths=media_paths_map,
+                            work_dir=tmpdir / "tl_work",
+                            quality="final",
+                            cancel_token=cancel_token,
+                            node_dim_hints=dim_hints_map,
+                        )
+                        return (
+                            tl_res.path.read_bytes(),
+                            tl_res.duration_sec,
+                            tl_res.width,
+                            tl_res.height,
+                            tl_res.ratio,
+                            built_spec,
+                        )
+
                     mp4_b, tot_d, tw, th, res_ratio = render_rough_cut_media_sync(
                         clip_paths=clip_paths,
                         audio_path=audio_path,
@@ -1707,14 +1787,6 @@ async def export_storyboard_rough_cut(
                         clip_audio_mode=payload.clip_audio_mode,
                         node_ratio_hints=node_ratio_hints,
                         node_dim_hints=node_dim_hints,
-                    )
-                    built_spec = build_timeline_spec_from_legacy_request(
-                        payload,
-                        video_infos=v_infos,
-                        audio_info=a_info,
-                        bgm_info=b_info,
-                        subtitle_text=raw_sub_text,
-                        subtitle_node_id=subtitle_node_id_ref,
                     )
                     return mp4_b, tot_d, tw, th, res_ratio, built_spec
 

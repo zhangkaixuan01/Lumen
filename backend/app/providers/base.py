@@ -5,9 +5,38 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Literal
 
 ProgressCallback = Callable[[int, str], Awaitable[None]]
+
+
+class VendorPollingTimeoutError(TimeoutError):
+    """Raised when an async vendor generation job exhausts its full polling deadline.
+
+    Distinct from transient HTTP/network `TimeoutError` so workers do NOT auto-retry
+    a long-running job (risking double-billing or queue starvation) while preserving
+    `vendor_task_id` for diagnostics or manual resume.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vendor_task_id: str | None = None,
+        elapsed_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.vendor_task_id = vendor_task_id
+        self.elapsed_seconds = elapsed_seconds
+
+
+def coerce_enum_str(val: Any) -> str:
+    """Safely coerce Enum (including Python 3.11+ `class X(str, Enum)`) or arbitrary value to stripped str."""
+    if isinstance(val, Enum):
+        raw = val.value
+        return str("" if raw is None else raw).strip()
+    return str(val or "").strip()
 
 
 @dataclass(frozen=True)

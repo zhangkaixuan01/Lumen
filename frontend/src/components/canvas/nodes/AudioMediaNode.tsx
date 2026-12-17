@@ -11,6 +11,7 @@ import {
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   Activity,
+  AlertTriangle,
   ArrowUp,
   Captions,
   Check,
@@ -23,8 +24,10 @@ import {
   Music,
   Pause,
   Play,
+  RefreshCw,
   Scissors,
   SlidersHorizontal,
+  Sparkles,
   Upload,
   Volume2,
   VolumeX,
@@ -35,6 +38,8 @@ import {
   saveNodeToAssetsApi,
   uploadAssetFile,
 } from '@/api';
+import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
+import { listVoiceClonesApi, type VoiceCloneRecord } from '@/api/voiceClones';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import {
   NodeRefPickOverlay,
@@ -73,6 +78,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
+import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, SegmentedControl, Slider, Switch } from '@/components/ui';
@@ -83,7 +89,14 @@ import {
   AUDIO_MODELS,
   AUDIO_PURPOSE_OPTIONS,
   AUDIO_VOICE_OPTIONS,
+  getAudioModelCapabilities,
+  getShortNodeModelLabel,
+  isCosyVoiceAudioModel,
+  isQwen3TtsVcModel,
   isSeedAudio15Model,
+  isVoiceCloneAudioModel,
+  isVolcengineIcl20Model,
+  resolveAudioPromptForModelSwitch,
   resolveCanonicalNodeModel,
   type AudioDialogueEnhancement,
   type AudioFormat,
@@ -91,7 +104,11 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
-import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE } from '@/lib/connectionValidator';
+import {
+  isDerivedEdge,
+  MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
+  MAX_AUDIO_REFS_FOR_VOICE_CLONE,
+} from '@/lib/connectionValidator';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
@@ -166,7 +183,11 @@ function resolveAudioPurposeFromParams(
   params?: Record<string, unknown>,
   model?: unknown,
 ): AudioPurpose {
-  const is15 = isSeedAudio15Model(resolveCanonicalNodeModel('audio', model));
+  const canonical = resolveCanonicalNodeModel('audio', model);
+  if (isVoiceCloneAudioModel(canonical)) {
+    return 'voice';
+  }
+  const is15 = isSeedAudio15Model(canonical);
   const rawPurpose = String(params?.purpose ?? '').trim().toLowerCase();
   const rawTask = String(params?.audio_task_type ?? '').trim().toLowerCase();
   const isSeparateToken = (v: string) =>
@@ -229,9 +250,21 @@ function validateCustomAudioVoiceId(raw: string): { valid: boolean; error?: stri
   if (/\s/.test(trimmed)) {
     return { valid: false, error: '音色 ID 不能包含空格或空白字符' };
   }
+  if (/^S_[A-Za-z0-9_-]{2,}$/.test(trimmed)) {
+    return { valid: true };
+  }
+  if (/^vcl_[A-Za-z0-9_-]{2,}$/.test(trimmed)) {
+    return { valid: true };
+  }
+  if (/^(qwen-tts-vc|cosyvoice)-[A-Za-z0-9_.-]{2,}$/i.test(trimmed)) {
+    return { valid: true };
+  }
   const match = /^(speaker|file):\/\/(.+)$/.exec(trimmed);
   if (!match || !match[2].trim()) {
-    return { valid: false, error: '必须以 speaker:// 或 file:// 开头且包含非空 ID' };
+    return {
+      valid: false,
+      error: '须以 speaker://、file://、S_...（火山 ICL 槽位）或 vcl_... 开头且包含非空 ID',
+    };
   }
   return { valid: true };
 }
@@ -596,7 +629,12 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [purpose, setPurpose] = useState<AudioPurpose>(() =>
     resolveAudioPurposeFromParams(data.params, data.model),
   );
-  const [voiceId, setVoiceId] = useState<string>(() => resolveAudioVoiceFromParams(data.params));
+  const [voiceId, setVoiceId] = useState<string>(() => {
+    const raw = resolveAudioVoiceFromParams(data.params);
+    return isVoiceCloneAudioModel(resolveCanonicalNodeModel('audio', data.model)) && raw === 'auto'
+      ? ''
+      : raw;
+  });
   const [audioFormat, setAudioFormat] = useState<AudioFormat>(
     (data.params?.format as AudioFormat | undefined) ?? 'wav',
   );
@@ -616,9 +654,29 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       .toLowerCase();
     return enh === 'low' || enh === 'medium' || enh === 'high' ? enh : 'off';
   });
-  const [includeVideo, setIncludeVideo] = useState<boolean>(
-    data.params?.include_video !== undefined ? Boolean(data.params.include_video) : true,
+  const [includeVideo, setIncludeVideo] = useState<boolean>(() => {
+    if (data.params?.include_video !== undefined) {
+      return Boolean(data.params.include_video);
+    }
+    return resolveAudioPurposeFromParams(data.params, data.model) === 'dubbing';
+  });
+  const [voiceCloneId, setVoiceCloneId] = useState<string>(() =>
+    String(data.params?.voice_clone_id ?? '').trim(),
   );
+  const [speakerSlotId, setSpeakerSlotId] = useState<string>(() =>
+    String(data.params?.speaker_id ?? '').trim(),
+  );
+  const [voiceClones, setVoiceClones] = useState<VoiceCloneRecord[]>([]);
+  const [voiceClonesLoading, setVoiceClonesLoading] = useState(false);
+  const voiceClonesLoadedRef = useRef(false);
+  const [iclOverwritePending, setIclOverwritePending] = useState<{
+    slotId: string;
+    existingName: string;
+    trainCount: number;
+    maxTrainCount: number;
+    remainingCount: number;
+  } | null>(null);
+  const activeAuditionId = useAudioPlaybackStore((s) => (s.isPlaying ? s.activeNodeId : null));
 
   // Popovers & menus
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -646,17 +704,37 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   );
 
   const isAudio15 = isSeedAudio15Model(selectedModel);
+  const isVoiceClone = isVoiceCloneAudioModel(selectedModel);
+  const audioCaps = getAudioModelCapabilities(selectedModel);
+  const isVolcIcl = isVolcengineIcl20Model(selectedModel);
+  const isQwen3Vc = isQwen3TtsVcModel(selectedModel);
+  const isCosyVoiceVc = isCosyVoiceAudioModel(selectedModel);
   const isSeparateMode = isAudio15 && purpose === 'separate';
   const isDubbingMode = isAudio15 && purpose === 'dubbing';
-  const activeAudioLeftItems = isSeparateMode
-    ? AUDIO_SEPARATE_LEFT_CONTEXT_ITEMS
-    : isDubbingMode
-      ? AUDIO_DUBBING_LEFT_CONTEXT_ITEMS
-      : isAudio15
-        ? AUDIO_SEED15_LEFT_CONTEXT_ITEMS
-        : purpose === 'voice'
-          ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS
-          : AUDIO_MUSIC_LEFT_CONTEXT_ITEMS;
+  const supportsFormatSelect = !isQwen3Vc;
+  const availableFormatOptions = isCosyVoiceVc
+    ? AUDIO_FORMAT_OPTIONS.filter((f) => f.id !== 'ogg_opus')
+    : AUDIO_FORMAT_OPTIONS;
+  const effectiveAudioFormat: AudioFormat = isQwen3Vc
+    ? 'wav'
+    : isCosyVoiceVc && audioFormat === 'ogg_opus'
+      ? 'wav'
+      : audioFormat;
+  const supportsSpeedSlider = !isSeparateMode && !isDubbingMode && !isQwen3Vc;
+  const supportsPitchSlider = !isSeparateMode && !isDubbingMode && !isQwen3Vc && !isVolcIcl;
+  const supportsVolumeSlider = !isSeparateMode && !isDubbingMode && !isQwen3Vc;
+  const hasAnyTuningSlider = supportsSpeedSlider || supportsPitchSlider || supportsVolumeSlider;
+  const activeAudioLeftItems = isVoiceClone
+    ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS
+    : isSeparateMode
+      ? AUDIO_SEPARATE_LEFT_CONTEXT_ITEMS
+      : isDubbingMode
+        ? AUDIO_DUBBING_LEFT_CONTEXT_ITEMS
+        : isAudio15
+          ? AUDIO_SEED15_LEFT_CONTEXT_ITEMS
+          : purpose === 'voice'
+            ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS
+            : AUDIO_MUSIC_LEFT_CONTEXT_ITEMS;
   const allowedAudioRefModalities = activeAudioLeftItems.map((it) => it.modality);
 
   const {
@@ -706,8 +784,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.model]);
 
   useEffect(() => {
-    setPurpose(resolveAudioPurposeFromParams(data.params, data.model));
-    setVoiceId(resolveAudioVoiceFromParams(data.params));
+    const nextPurpose = resolveAudioPurposeFromParams(data.params, data.model);
+    const canonM = resolveCanonicalNodeModel('audio', data.model);
+    const rawVoice = resolveAudioVoiceFromParams(data.params);
+    setPurpose(nextPurpose);
+    setVoiceId(isVoiceCloneAudioModel(canonM) && rawVoice === 'auto' ? '' : rawVoice);
+    setVoiceCloneId(String(data.params?.voice_clone_id ?? '').trim());
+    setSpeakerSlotId(String(data.params?.speaker_id ?? '').trim());
     setAudioFormat(
       AUDIO_FORMAT_OPTIONS.some((f) => f.id === data.params?.format)
         ? (data.params?.format as AudioFormat)
@@ -748,6 +831,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
     if (data.params?.include_video !== undefined) {
       setIncludeVideo(Boolean(data.params.include_video));
+    } else {
+      setIncludeVideo(nextPurpose === 'dubbing');
     }
   }, [data.params, data.model]);
 
@@ -760,6 +845,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setSettingsMenuOpen(false);
       setAtMatch(null);
       setPinMenuOpen(false);
+      setIclOverwritePending(null);
     }
   }, [isSingleSelected, data.locked, lockedByAgent, setAtMatch]);
 
@@ -864,6 +950,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       !refPick.active,
     160,
   );
+  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
+  const toolbarClampX = useClampedToolbarOffset(
+    bottomComposerPresence.mounted && !dragging,
+    bottomToolbarRef,
+  );
 
   useEffect(() => {
     if (!canEditAudioDictation || isLowDetail) {
@@ -871,24 +962,88 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
   }, [canEditAudioDictation, isLowDetail, stopDictation]);
 
+  const refreshVoiceClones = () => {
+    setVoiceClonesLoading(true);
+    void listVoiceClonesApi()
+      .then((list) => {
+        voiceClonesLoadedRef.current = true;
+        setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+      })
+      .catch(() => {
+        // Silent degrade if user hasn't enrolled any clones or backend endpoint unavailable
+      })
+      .finally(() => {
+        setVoiceClonesLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    if (!isVoiceClone) return;
+    if (!bottomComposerPresence.mounted && !voiceMenuOpen) return;
+    if (voiceClonesLoadedRef.current && !voiceMenuOpen) return;
+    let cancelled = false;
+    setVoiceClonesLoading(true);
+    void listVoiceClonesApi()
+      .then((list) => {
+        if (cancelled) return;
+        voiceClonesLoadedRef.current = true;
+        setVoiceClones(list.filter((r) => r.status !== 'deleted'));
+      })
+      .catch(() => {
+        // Ignore transient fetch errors
+      })
+      .finally(() => {
+        if (!cancelled) setVoiceClonesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVoiceClone, bottomComposerPresence.mounted, voiceMenuOpen]);
+
   const activeModelMeta =
     AUDIO_MODELS.find((m) => m.id === selectedModel) ??
     (isAudio15 ? AUDIO_MODELS[1] : AUDIO_MODELS[0]);
-  const availablePurposeOptions = isAudio15
-    ? AUDIO_PURPOSE_OPTIONS
-    : AUDIO_PURPOSE_OPTIONS.filter((opt) => !opt.onlySeedAudio15);
+  const availablePurposeOptions = isVoiceClone
+    ? AUDIO_PURPOSE_OPTIONS.filter((opt) => opt.id === 'voice')
+    : isAudio15
+      ? AUDIO_PURPOSE_OPTIONS
+      : AUDIO_PURPOSE_OPTIONS.filter((opt) => !opt.onlySeedAudio15);
   const activePurposeMeta =
     availablePurposeOptions.find((p) => p.id === purpose) ?? availablePurposeOptions[0];
   const ActivePurposeIcon = activePurposeMeta.Icon;
   const activeLangMeta =
     AUDIO_DUBBING_LANGUAGES.find((l) => l.code === targetLanguage) ?? AUDIO_DUBBING_LANGUAGES[0];
 
+  const activeCloneRecord = useMemo(() => {
+    if (!voiceCloneId && !voiceId) return null;
+    return (
+      voiceClones.find(
+        (vc) =>
+          (voiceCloneId && vc.id === voiceCloneId) ||
+          (voiceId && (vc.id === voiceId || vc.vendor_voice_id === voiceId)),
+      ) ?? null
+    );
+  }, [voiceClones, voiceCloneId, voiceId]);
+
   const activeVoiceMeta = AUDIO_VOICE_OPTIONS.find((v) => v.id === voiceId);
-  const activeVoiceLabel = activeVoiceMeta
-    ? activeVoiceMeta.id === 'auto'
-      ? '自动音色'
-      : activeVoiceMeta.label
-    : voiceId;
+  const hasCustomVcVoice = Boolean(
+    voiceId && !AUDIO_VOICE_OPTIONS.some((o) => o.id === voiceId),
+  );
+  const activeVoiceLabel = isVoiceClone
+    ? activeCloneRecord
+      ? activeCloneRecord.name
+      : speakerSlotId
+        ? speakerSlotId
+        : voiceCloneId
+          ? voiceCloneId
+          : hasCustomVcVoice
+            ? voiceId
+            : '我的复刻音色'
+    : activeVoiceMeta
+      ? activeVoiceMeta.id === 'auto'
+        ? '自动音色'
+        : activeVoiceMeta.label
+      : voiceId;
 
   const rawOutRec = (data.output ?? {}) as Record<string, unknown>;
   const activeTrackType = String(
@@ -917,22 +1072,38 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     hasUpstreamVideoRef,
     hasUpstreamAudioRef,
     upstreamAudioMaxDurationSec,
+    upstreamAudioInfo,
   } = useMemo(() => {
     void graphMetaVersion;
-    if (incomingEdges.length === 0) {
+    const activeIncomingEdges = incomingEdges.filter((e) => !isDerivedEdge(e));
+    if (activeIncomingEdges.length === 0) {
       return {
         hasUpstreamImageRef: false,
         hasUpstreamVideoRef: false,
         hasUpstreamAudioRef: false,
         upstreamAudioMaxDurationSec: 0,
+        upstreamAudioInfo: null as {
+          nodeId: string;
+          title: string;
+          url: string;
+          assetId?: string;
+          duration?: number;
+        } | null,
       };
     }
-    const neededIds = new Set(incomingEdges.map((e) => e.source));
+    const neededIds = new Set(activeIncomingEdges.map((e) => e.source));
     const nodes = useCanvasStore.getState().nodes;
     let hasImg = false;
     let hasVid = false;
     let hasAud = false;
     let maxDur = 0;
+    let firstAudInfo: {
+      nodeId: string;
+      title: string;
+      url: string;
+      assetId?: string;
+      duration?: number;
+    } | null = null;
     let matched = 0;
     for (let i = 0; i < nodes.length; i += 1) {
       const n = nodes[i];
@@ -943,9 +1114,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         else if (n.data.modality === 'video') hasVid = true;
         else if (n.data.modality === 'audio') {
           hasAud = true;
-          if (isSeparateMode) {
-            const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
-            if (Number.isFinite(d) && d > maxDur) maxDur = d;
+          const d = Number(n.data.output?.duration ?? n.data.params?.duration ?? 0);
+          if (Number.isFinite(d) && d > maxDur) maxDur = d;
+          if (!firstAudInfo) {
+            firstAudInfo = {
+              nodeId: n.id,
+              title: n.data.title || '参考音频',
+              url: n.data.output?.url || '',
+              assetId: n.data.output?.asset_id,
+              duration: Number.isFinite(d) && d > 0 ? d : undefined,
+            };
           }
         }
       }
@@ -956,8 +1134,77 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       hasUpstreamVideoRef: hasVid,
       hasUpstreamAudioRef: hasAud,
       upstreamAudioMaxDurationSec: isSeparateMode ? maxDur : 0,
+      upstreamAudioInfo: firstAudInfo,
     };
   }, [incomingEdges, graphMetaVersion, isSeparateMode]);
+
+  const defaultIclSpeakerId = useRuntimeStore(
+    (s) => s.providerStatus.volcengineIclSpeakerId?.trim() ?? '',
+  );
+  const effectiveIclTargetSlot = isVolcIcl
+    ? speakerSlotId.trim() ||
+      (activeCloneRecord?.provider === 'volcengine'
+        ? activeCloneRecord.vendor_voice_id?.trim() || ''
+        : '') ||
+      defaultIclSpeakerId
+    : '';
+
+  useEffect(() => {
+    setIclOverwritePending(null);
+  }, [selectedModel, speakerSlotId, voiceCloneId, upstreamAudioInfo?.nodeId, hasUpstreamAudioRef]);
+
+  const matchedCachedCloneForRef = useMemo(() => {
+    if (!isVoiceClone || !upstreamAudioInfo) return null;
+    const canonSel = resolveCanonicalNodeModel('audio', selectedModel);
+    return (
+      voiceClones.find((vc) => {
+        if (vc.status !== 'ready') return false;
+        const sameModel =
+          resolveCanonicalNodeModel('audio', vc.model_spec || vc.target_model) === canonSel;
+        if (!sameModel) return false;
+        if (
+          isVolcIcl &&
+          effectiveIclTargetSlot &&
+          vc.vendor_voice_id?.trim() !== effectiveIclTargetSlot
+        ) {
+          return false;
+        }
+        if (upstreamAudioInfo.assetId && vc.source_asset_id === upstreamAudioInfo.assetId) {
+          return true;
+        }
+        if (upstreamAudioInfo.url && vc.source_audio_url === upstreamAudioInfo.url) {
+          return true;
+        }
+        return false;
+      }) ?? null
+    );
+  }, [isVoiceClone, isVolcIcl, effectiveIclTargetSlot, upstreamAudioInfo, voiceClones, selectedModel]);
+
+  const { matchingVoiceClones, otherModelVoiceClones } = useMemo(() => {
+    if (!isVoiceClone) {
+      return {
+        matchingVoiceClones: voiceClones,
+        otherModelVoiceClones: [] as VoiceCloneRecord[],
+      };
+    }
+    const canonSel = resolveCanonicalNodeModel('audio', selectedModel);
+    const matching: VoiceCloneRecord[] = [];
+    const other: VoiceCloneRecord[] = [];
+    for (const vc of voiceClones) {
+      const vcCanon = resolveCanonicalNodeModel('audio', vc.model_spec || vc.target_model);
+      if (vcCanon === canonSel) {
+        matching.push(vc);
+      } else {
+        other.push(vc);
+      }
+    }
+    other.sort((a, b) => {
+      const aProv = a.provider === audioCaps.provider ? 0 : 1;
+      const bProv = b.provider === audioCaps.provider ? 0 : 1;
+      return aProv - bProv;
+    });
+    return { matchingVoiceClones: matching, otherModelVoiceClones: other };
+  }, [isVoiceClone, voiceClones, selectedModel, audioCaps.provider]);
   const isSpeedLockedByVideo = isAudio15 && hasUpstreamVideoRef && includeVideo;
   const isVoiceLockedByImage = isAudio15 && hasUpstreamImageRef && !isSeparateMode && !isDubbingMode;
 
@@ -968,30 +1215,36 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [isVoiceLockedByImage, voiceMenuOpen]);
 
   const isDefaultTuning =
-    (isSpeedLockedByVideo || speedRatio === 1.0) &&
-    pitch === 0 &&
-    volumeRatio === 1.0 &&
+    (!supportsSpeedSlider || isSpeedLockedByVideo || speedRatio === 1.0) &&
+    (!supportsPitchSlider || pitch === 0) &&
+    (!supportsVolumeSlider || volumeRatio === 1.0) &&
     !subtitlesOn &&
     (!isDubbingMode || dialogueEnhancement === 'off');
   const tuningSummary = isSeparateMode
-    ? audioFormat.toUpperCase()
-    : isDubbingMode
-      ? [
-          dialogueEnhancement !== 'off' ? `人声增强:${dialogueEnhancement}` : '',
-          includeVideo ? '含视频' : '',
-          subtitlesOn ? '双语字幕' : '',
-        ]
-          .filter(Boolean)
-          .join(' · ') || audioFormat.toUpperCase()
-      : isDefaultTuning
-        ? '自适应'
-        : [
-            !isSpeedLockedByVideo && speedRatio !== 1.0 ? `${speedRatio.toFixed(1)}x` : '',
-            pitch !== 0 ? `音调${pitch > 0 ? '+' : ''}${pitch}` : '',
-            subtitlesOn ? '字幕' : '',
+    ? effectiveAudioFormat.toUpperCase()
+    : isQwen3Vc
+      ? subtitlesOn
+        ? 'WAV · 字幕'
+        : 'WAV'
+      : isDubbingMode
+        ? [
+            dialogueEnhancement !== 'off' ? `人声增强:${dialogueEnhancement}` : '',
+            includeVideo ? '含视频' : '',
+            subtitlesOn ? '双语字幕' : '',
           ]
             .filter(Boolean)
-            .join(' · ') || audioFormat.toUpperCase();
+            .join(' · ') || effectiveAudioFormat.toUpperCase()
+        : isDefaultTuning
+          ? '自适应'
+          : [
+              supportsSpeedSlider && !isSpeedLockedByVideo && speedRatio !== 1.0
+                ? `${speedRatio.toFixed(1)}x`
+                : '',
+              supportsPitchSlider && pitch !== 0 ? `音调${pitch > 0 ? '+' : ''}${pitch}` : '',
+              subtitlesOn ? '字幕' : '',
+            ]
+              .filter(Boolean)
+              .join(' · ') || effectiveAudioFormat.toUpperCase();
 
   const rawSubtitleText =
     typeof (data.output as Record<string, unknown> | undefined)?.subtitle_text === 'string'
@@ -999,6 +1252,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       : '';
   const transcriptPreview = (
     rawSubtitleText ||
+    activeVerItem?.transcript ||
+    data.output?.transcript ||
     data.output?.text ||
     activeVerItem?.text ||
     data.prompt ||
@@ -1012,6 +1267,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     nextModel?: string;
     nextPurpose?: AudioPurpose;
     nextVoice?: string;
+    nextVoiceCloneId?: string | null;
+    nextVoiceRefAudioUrl?: string | null;
+    nextSpeakerId?: string | null;
     nextFormat?: AudioFormat;
     nextSpeed?: number;
     nextPitch?: number;
@@ -1026,9 +1284,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }): Record<string, unknown> => {
     const targetModel = opts.nextModel ?? selectedModel;
     const isNext15 = isSeedAudio15Model(targetModel);
+    const isNextVoiceClone = isVoiceCloneAudioModel(targetModel);
     const rawNextPurpose = opts.nextPurpose ?? purpose;
-    const effPurpose: AudioPurpose =
-      !isNext15 && (rawNextPurpose === 'dubbing' || rawNextPurpose === 'separate')
+    const effPurpose: AudioPurpose = isNextVoiceClone
+      ? 'voice'
+      : !isNext15 && (rawNextPurpose === 'dubbing' || rawNextPurpose === 'separate')
         ? 'voice'
         : rawNextPurpose;
     const effTaskType: 'dubbing' | 'separate' | 'generate' =
@@ -1038,7 +1298,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           ? 'separate'
           : 'generate';
     const effVoice = opts.nextVoice ?? voiceId;
-    const effFormat = opts.nextFormat ?? audioFormat;
+    const effVoiceCloneId =
+      opts.nextVoiceCloneId !== undefined ? (opts.nextVoiceCloneId ?? '') : voiceCloneId;
+    const effSpeakerId =
+      opts.nextSpeakerId !== undefined ? (opts.nextSpeakerId ?? '') : speakerSlotId;
+    const rawEffFormat = opts.nextFormat ?? audioFormat;
+    const effFormat: AudioFormat = isQwen3TtsVcModel(targetModel)
+      ? 'wav'
+      : isCosyVoiceAudioModel(targetModel) && rawEffFormat === 'ogg_opus'
+        ? 'wav'
+        : rawEffFormat;
     const effIncludeVideo = opts.nextIncludeVideo ?? includeVideo;
     const lockSpeed =
       opts.isRun &&
@@ -1071,6 +1340,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     delete nextParams.dubbing_config;
     delete nextParams.include_video;
     delete nextParams.audio_task_type;
+    delete nextParams.confirm_overwrite;
     if (opts.isRun) {
       delete nextParams.voice_id;
       delete nextParams.voice_type;
@@ -1086,39 +1356,144 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     nextParams.volume_ratio = effVolume;
     nextParams.subtitles = effSubtitles;
 
-    const suppressVoiceForTi2a = Boolean(
-      opts.isRun && isNext15 && effTaskType === 'generate' && opts.liveHasImageRef,
-    );
-    const isPureMusicOrSfx = effPurpose === 'music' || effPurpose === 'sfx';
-    if (opts.isRun) {
-      nextParams.is_uploaded = false;
+    if (isNextVoiceClone || !isNext15 || effTaskType === 'separate') {
+      delete nextParams.reference_videos;
+      delete nextParams.reference_video_url;
+    } else if (
+      effTaskType === 'dubbing' &&
+      Array.isArray(nextParams.reference_videos) &&
+      nextParams.reference_videos.length > 1
+    ) {
+      nextParams.reference_videos = nextParams.reference_videos.slice(0, 1);
+    }
+
+    if (
+      isNextVoiceClone ||
+      (!isNext15 && effPurpose === 'voice') ||
+      effTaskType === 'separate' ||
+      effTaskType === 'dubbing'
+    ) {
+      delete nextParams.reference_images;
+      delete nextParams.reference_image_url;
+      delete nextParams.image_url;
+    }
+
+    if (effTaskType === 'dubbing' || (!isNext15 && !isNextVoiceClone && effPurpose !== 'voice')) {
+      delete nextParams.reference_audios;
+      delete nextParams.reference_audio_urls;
+      delete nextParams.reference_audio_url;
+    } else if (isNextVoiceClone || effTaskType === 'separate') {
       if (
-        !suppressVoiceForTi2a &&
-        !isPureMusicOrSfx &&
-        effPurpose === 'voice' &&
-        effVoice &&
-        effVoice !== 'auto'
+        Array.isArray(nextParams.reference_audios) &&
+        nextParams.reference_audios.length > MAX_AUDIO_REFS_FOR_VOICE_CLONE
       ) {
-        nextParams.voice_id = effVoice;
+        nextParams.reference_audios = nextParams.reference_audios.slice(
+          0,
+          MAX_AUDIO_REFS_FOR_VOICE_CLONE,
+        );
       }
-    } else {
       if (
-        isPureMusicOrSfx ||
-        !effVoice ||
-        effVoice === 'auto' ||
-        isVoiceLockedByImage ||
-        opts.liveHasImageRef ||
-        opts.nextVoice !== undefined
+        Array.isArray(nextParams.reference_audio_urls) &&
+        nextParams.reference_audio_urls.length > MAX_AUDIO_REFS_FOR_VOICE_CLONE
       ) {
-        delete nextParams.voice_type;
-        delete nextParams.speaker;
-        delete nextParams.voice;
+        nextParams.reference_audio_urls = nextParams.reference_audio_urls.slice(
+          0,
+          MAX_AUDIO_REFS_FOR_VOICE_CLONE,
+        );
       }
-      if (isPureMusicOrSfx) {
+    } else if (!isNext15 && effPurpose === 'voice') {
+      if (
+        Array.isArray(nextParams.reference_audios) &&
+        nextParams.reference_audios.length > MAX_AUDIO_REFS_FOR_AUDIO_CLONE
+      ) {
+        nextParams.reference_audios = nextParams.reference_audios.slice(
+          0,
+          MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
+        );
+      }
+      if (
+        Array.isArray(nextParams.reference_audio_urls) &&
+        nextParams.reference_audio_urls.length > MAX_AUDIO_REFS_FOR_AUDIO_CLONE
+      ) {
+        nextParams.reference_audio_urls = nextParams.reference_audio_urls.slice(
+          0,
+          MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
+        );
+      }
+    }
+
+    if (isNextVoiceClone) {
+      delete nextParams.voice_type;
+      delete nextParams.speaker;
+      delete nextParams.voice;
+      if (effVoiceCloneId) {
+        nextParams.voice_clone_id = effVoiceCloneId;
+        delete nextParams.speaker_id;
         delete nextParams.voice_id;
       } else {
-        nextParams.voice_id = effVoice;
+        delete nextParams.voice_clone_id;
+        if (isVolcengineIcl20Model(targetModel) && effSpeakerId) {
+          nextParams.speaker_id = effSpeakerId;
+          delete nextParams.voice_id;
+        } else {
+          delete nextParams.speaker_id;
+          const isBuiltinPreset = AUDIO_VOICE_OPTIONS.some((o) => o.id === effVoice);
+          if (effVoice && !isBuiltinPreset && effVoice !== 'auto') {
+            nextParams.voice_id = effVoice;
+          } else {
+            delete nextParams.voice_id;
+          }
+        }
       }
+      if (opts.nextVoiceRefAudioUrl !== undefined) {
+        if (opts.nextVoiceRefAudioUrl) {
+          nextParams.voice_reference_audio_url = opts.nextVoiceRefAudioUrl;
+        } else {
+          delete nextParams.voice_reference_audio_url;
+        }
+      }
+    } else {
+      delete nextParams.voice_clone_id;
+      delete nextParams.speaker_id;
+      delete nextParams.voice_reference_audio_url;
+      const suppressVoiceForTi2a = Boolean(
+        opts.isRun && isNext15 && effTaskType === 'generate' && opts.liveHasImageRef,
+      );
+      const isPureMusicOrSfx = effPurpose === 'music' || effPurpose === 'sfx';
+      if (opts.isRun) {
+        nextParams.is_uploaded = false;
+        if (
+          !suppressVoiceForTi2a &&
+          !isPureMusicOrSfx &&
+          effPurpose === 'voice' &&
+          effVoice &&
+          effVoice !== 'auto'
+        ) {
+          nextParams.voice_id = effVoice;
+        }
+      } else {
+        if (
+          isPureMusicOrSfx ||
+          !effVoice ||
+          effVoice === 'auto' ||
+          isVoiceLockedByImage ||
+          opts.liveHasImageRef ||
+          opts.nextVoice !== undefined
+        ) {
+          delete nextParams.voice_type;
+          delete nextParams.speaker;
+          delete nextParams.voice;
+        }
+        if (isPureMusicOrSfx) {
+          delete nextParams.voice_id;
+        } else {
+          nextParams.voice_id = effVoice;
+        }
+      }
+    }
+
+    if (opts.isRun) {
+      nextParams.is_uploaded = false;
     }
 
     const effectiveHasVideoRef =
@@ -1146,14 +1521,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const cleanupIncompatibleIncomingEdges = (
-    nextIs15: boolean,
+    targetModel: string,
     nextPurpose: AudioPurpose,
     reasonKind: 'model' | 'purpose',
     targetLabel: string,
   ) => {
+    const nextIs15 = isSeedAudio15Model(targetModel);
+    const nextIsVoiceClone = isVoiceCloneAudioModel(targetModel);
     const state = useCanvasStore.getState();
     const nodeById = new Map(state.nodes.map((n) => [n.id, n]));
-    const incoming = state.edges.filter((e) => e.target === id);
+    const incoming = state.edges.filter((e) => e.target === id && !isDerivedEdge(e));
     if (incoming.length === 0) return;
 
     const toRemoveIds: string[] = [];
@@ -1165,6 +1542,21 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const src = nodeById.get(edge.source);
       if (!src || src.type !== 'mediaNode') continue;
       const srcMod = src.data.modality;
+
+      if (nextIsVoiceClone) {
+        if (srcMod === 'audio') {
+          if (keptAudCount >= MAX_AUDIO_REFS_FOR_VOICE_CLONE) {
+            toRemoveIds.push(edge.id);
+            removedKinds.add('多余音频');
+          } else {
+            keptAudCount += 1;
+          }
+        } else if (srcMod === 'video' || srcMod === 'image') {
+          toRemoveIds.push(edge.id);
+          removedKinds.add(srcMod === 'video' ? '视频' : '图片');
+        }
+        continue;
+      }
 
       if (nextIs15 && nextPurpose === 'dubbing') {
         if (srcMod === 'video') {
@@ -1235,6 +1627,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     patch: Partial<{
       purpose: AudioPurpose;
       voice_id: string;
+      voice_clone_id: string | null;
+      voice_reference_audio_url: string | null;
+      speaker_id: string | null;
       format: AudioFormat;
       speed_ratio: number;
       pitch: number;
@@ -1250,6 +1645,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         base: data.params ?? {},
         nextPurpose: patch.purpose,
         nextVoice: patch.voice_id,
+        nextVoiceCloneId: patch.voice_clone_id,
+        nextVoiceRefAudioUrl: patch.voice_reference_audio_url,
+        nextSpeakerId: patch.speaker_id,
         nextFormat: patch.format,
         nextSpeed: patch.speed_ratio,
         nextPitch: patch.pitch,
@@ -1300,28 +1698,48 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         curVersions.length,
       );
       const nextVer = maxVer + 1;
+      const hasPriorGeneratedVersions =
+        prevCount > curVersions.length ||
+        curVersions.some(
+          (v) =>
+            !(
+              v.prompt &&
+              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
+            ),
+        );
+      const mergedDuration =
+        probedDuration ??
+        (typeof uploaded.duration === 'number' &&
+        Number.isFinite(uploaded.duration) &&
+        uploaded.duration > 0
+          ? uploaded.duration
+          : undefined);
+      const uploadedPatch = buildUploadedNodeOutput(
+        {
+          ...uploaded,
+          ...(mergedDuration !== undefined ? { duration: mergedDuration } : {}),
+        },
+        {
+          file,
+          mimeType: file.type || uploaded.mime_type || 'audio/mpeg',
+          prompt: `本地上传: ${file.name}`,
+        },
+      );
+      const firstVer = uploadedPatch.versions[0];
       const newVerItem = {
+        ...firstVer,
         version: nextVer,
-        prompt: `本地上传: ${file.name}`,
-        created_at: new Date().toISOString(),
-        url: uploaded.url,
-        mime_type: file.type || 'audio/mpeg',
-        ...(probedDuration !== undefined ? { duration: probedDuration } : {}),
       };
       const nextOutput: Record<string, unknown> = {
         ...(curOutput ?? {}),
-        asset_id: uploaded.id,
-        url: uploaded.url,
-        mime_type: file.type || 'audio/mpeg',
+        ...uploadedPatch,
         active_version: nextVer,
         active_version_id: null,
         versions: [...curVersions, newVerItem],
         versions_count: Math.max(prevCount, curVersions.length) + 1,
         versions_max_version: nextVer,
       };
-      if (probedDuration !== undefined) {
-        nextOutput.duration = probedDuration;
-      } else {
+      if (uploadedPatch.duration === undefined) {
         delete nextOutput.duration;
       }
       updateNodeData(id, {
@@ -1329,9 +1747,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           data.title && data.title !== 'Audio' && data.title !== '音频'
             ? data.title
             : file.name.slice(0, 32),
+        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
         params: {
           ...(data.params ?? {}),
           is_uploaded: true,
+          source: 'upload',
         },
         output: nextOutput as LumenMediaNode['data']['output'],
       });
@@ -1381,13 +1801,20 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setCtxMenuPos(null);
     if (!audioUrl) return;
     const ext = resolveAudioFormatExt(audioUrl, data.output?.mime_type, audioFormat);
-    const a = document.createElement('a');
-    a.href = audioUrl;
-    a.download = `${data.title || 'audio'}_v${activeVersion || 1}.${ext}`;
-    a.click();
+    const baseName = `${data.title || 'audio'}_v${activeVersion || 1}`.replace(
+      /[\\/:*?"<>|]+/g,
+      '_',
+    );
+    const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    void downloadMediaFile(audioUrl, filename, {
+      assetId: data.output?.asset_id,
+      nodeId: id,
+    }).catch((err) => {
+      showToast(err instanceof Error ? err.message : '下载音频失败', 'warning');
+    });
   };
 
-  const handleRunGenerate = async () => {
+  const handleRunGenerate = async (runOpts?: { confirmOverwrite?: boolean }) => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
     stopDictation({ discardPending: true });
 
@@ -1396,13 +1823,21 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     let liveHasVideoRef = false;
     let liveHasAudioRef = false;
     let liveHasImageRef = false;
+    let liveUpstreamAudio: { assetId?: string; url: string } | null = null;
     for (const edge of edges) {
-      if (edge.target !== id) continue;
+      if (edge.target !== id || isDerivedEdge(edge)) continue;
       const src = nodeById.get(edge.source);
       if (src && src.type === 'mediaNode') {
         if (src.data.modality === 'video') liveHasVideoRef = true;
-        else if (src.data.modality === 'audio') liveHasAudioRef = true;
-        else if (src.data.modality === 'image') liveHasImageRef = true;
+        else if (src.data.modality === 'audio') {
+          liveHasAudioRef = true;
+          if (!liveUpstreamAudio) {
+            liveUpstreamAudio = {
+              assetId: src.data.output?.asset_id,
+              url: src.data.output?.url || '',
+            };
+          }
+        } else if (src.data.modality === 'image') liveHasImageRef = true;
       }
     }
 
@@ -1418,12 +1853,68 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const promptToRun = isDubbingMode ? '' : localPrompt.trim() || (data.prompt ?? '').trim();
     if (!isDubbingMode && !isSeparateMode && !promptToRun) return;
 
+    if (isVolcIcl && liveHasAudioRef && !runOpts?.confirmOverwrite) {
+      let clonesPool = voiceClones;
+      try {
+        const fetched = await listVoiceClonesApi();
+        clonesPool = fetched.filter((r) => r.status !== 'deleted');
+        voiceClonesLoadedRef.current = true;
+        setVoiceClones(clonesPool);
+      } catch {
+        // Proceed with currently loaded clones if list fetch fails
+      }
+      const matchedActiveClone = voiceCloneId
+        ? clonesPool.find((vc) => vc.id === voiceCloneId) ?? null
+        : null;
+      const targetSlot =
+        speakerSlotId.trim() ||
+        (matchedActiveClone?.provider === 'volcengine'
+          ? matchedActiveClone.vendor_voice_id?.trim() || ''
+          : '') ||
+        (useRuntimeStore.getState().providerStatus.volcengineIclSpeakerId?.trim() ?? '');
+      if (targetSlot) {
+        const occupied = clonesPool.find(
+          (vc) =>
+            vc.status === 'ready' &&
+            vc.provider === 'volcengine' &&
+            vc.vendor_voice_id?.trim() === targetSlot,
+        );
+        const isSameAudioCache =
+          occupied &&
+          liveUpstreamAudio &&
+          ((liveUpstreamAudio.assetId && occupied.source_asset_id === liveUpstreamAudio.assetId) ||
+            (liveUpstreamAudio.url && occupied.source_audio_url === liveUpstreamAudio.url));
+        if (occupied && !isSameAudioCache) {
+          const maxTrainCount =
+            typeof occupied.max_train_count === 'number' && occupied.max_train_count > 0
+              ? occupied.max_train_count
+              : 10;
+          const trainCount =
+            typeof occupied.train_count === 'number' && occupied.train_count >= 0
+              ? occupied.train_count
+              : 1;
+          setIclOverwritePending({
+            slotId: targetSlot,
+            existingName: occupied.name || '已训练音色',
+            trainCount,
+            maxTrainCount,
+            remainingCount: Math.max(0, maxTrainCount - trainCount),
+          });
+          return;
+        }
+      }
+    }
+
+    setIclOverwritePending(null);
     const cleanParams = buildCleanAudioParams({
       base: data.params ?? {},
       isRun: true,
       liveHasVideoRef,
       liveHasImageRef,
     });
+    const execParams: Record<string, unknown> = runOpts?.confirmOverwrite
+      ? { ...cleanParams, confirm_overwrite: true }
+      : cleanParams;
     setNodeRuntime(id, {
       status: 'generating',
       progress: 15,
@@ -1437,7 +1928,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         model: selectedModel,
         params: cleanParams,
       });
-      await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
+      await executeNodeDirect(id, promptToRun, selectedModel, execParams);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '生成失败';
       setNodeRuntime(id, {
@@ -1709,15 +2200,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             isUploadedAudio || Boolean(data.locked) || lockedByAgent || status === 'generating'
           }
           leftTitle={
-            isSeparateMode
-              ? '添加待分轨音频 · 拖拽手动连线'
-              : isDubbingMode
-                ? '添加待翻配视频 · 拖拽手动连线'
-                : isAudio15
-                  ? '添加参考音视频/图片 · 拖拽手动连线'
-                  : purpose === 'voice'
-                    ? '点击接入台词/音色克隆 · 拖拽手动连线'
-                    : '点击接入文本/看图配乐 · 拖拽手动连线'
+            isVoiceClone
+              ? '接入 3~20s 纯人声音频或台词文本 · 拖拽手动连线'
+              : isSeparateMode
+                ? '添加待分轨音频 · 拖拽手动连线'
+                : isDubbingMode
+                  ? '添加待翻配视频 · 拖拽手动连线'
+                  : isAudio15
+                    ? '添加参考音视频/图片 · 拖拽手动连线'
+                    : purpose === 'voice'
+                      ? '点击接入台词/音色克隆 · 拖拽手动连线'
+                      : '点击接入文本/看图配乐 · 拖拽手动连线'
           }
           rightTitle="点击衍生下游 · 拖拽手动连线"
         />
@@ -1810,7 +2303,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 audioUrl={audioUrl}
                 metaDuration={metaDuration}
                 isBusy={isBusy}
-                gracefulLanding={Boolean(status === 'generating' && runtime?.gracefulLanding)}
+                gracefulLanding={Boolean(
+                  (status === 'generating' || status === 'queued') && runtime?.gracefulLanding,
+                )}
                 gracefulLandingMessage={runtime?.message}
                 progress={progress}
               />
@@ -1832,7 +2327,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
 
               {isBusy &&
-                (status === 'generating' && runtime?.gracefulLanding ? (
+                ((status === 'generating' || status === 'queued') && runtime?.gracefulLanding ? (
                   <div
                     title={runtime?.message}
                     className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] border border-warn/35 bg-elevated/95 px-2 py-0.5 text-[11px] font-medium text-amber-800 shadow-lm-sm dark:text-warn"
@@ -1876,6 +2371,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           className="lumen-node-hover-ui nodrag nopan nowheel"
         >
         <div
+          ref={bottomToolbarRef}
+          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${
@@ -1906,21 +2403,130 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   initialSelectedIds: upstreamRefs
                     .filter((u) => allowedAudioRefModalities.includes(u.modality))
                     .map((u) => u.nodeId),
+                  ...(isSeparateMode || isDubbingMode ? { maxSelect: 1 } : {}),
                 });
               }}
               addButtonTitle={
-                isSeparateMode
-                  ? '添加待分轨音频（在画布中选择 1 段音频）'
-                  : isDubbingMode
-                    ? '添加待翻配视频（在画布中选择 1 段视频）'
-                    : isAudio15
-                      ? '添加参考音视频/图片或台词文本'
-                      : purpose === 'voice'
-                        ? '在画布中选择台词文本或参考音频（零样本音色克隆）'
-                        : '在画布中选择歌词/氛围文本或参考图片（看图配乐）'
+                isVoiceClone
+                  ? '在画布中选择 1 段 3~20s 纯人声音频（用于高保真声音复刻）或台词文本'
+                  : isSeparateMode
+                    ? '添加待分轨音频（在画布中选择 1 段音频）'
+                    : isDubbingMode
+                      ? '添加待翻配视频（在画布中选择 1 段视频）'
+                      : isAudio15
+                        ? '添加参考音视频/图片或台词文本'
+                        : purpose === 'voice'
+                          ? '在画布中选择台词文本或参考音频（零样本音色克隆）'
+                          : '在画布中选择歌词/氛围文本或参考图片（看图配乐）'
               }
               countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
             />
+
+            {/* Voice-Clone Reference Audio Info & Audition Banner */}
+            {isVoiceClone && (
+              upstreamAudioInfo ? (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-[8px] border border-line bg-panel/85 px-2.5 py-1.5 text-[11px]">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {upstreamAudioInfo.url && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          useAudioPlaybackStore
+                            .getState()
+                            .toggle(
+                              `vc-ref:${upstreamAudioInfo.nodeId}`,
+                              upstreamAudioInfo.url,
+                              upstreamAudioInfo.duration,
+                            )
+                        }
+                        title={
+                          activeAuditionId === `vc-ref:${upstreamAudioInfo.nodeId}`
+                            ? '暂停试听参考音频'
+                            : '试听已连参考音频'
+                        }
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-accent-soft text-accent transition-opacity hover:opacity-85 cursor-pointer"
+                      >
+                        {activeAuditionId === `vc-ref:${upstreamAudioInfo.nodeId}` ? (
+                          <Pause className="h-3 w-3" />
+                        ) : (
+                          <Play className="h-3 w-3 fill-current" />
+                        )}
+                      </button>
+                    )}
+                    <span className="truncate font-medium text-fg" title={upstreamAudioInfo.title}>
+                      参考音频：{upstreamAudioInfo.title}
+                    </span>
+                    {upstreamAudioInfo.duration !== undefined ? (
+                      upstreamAudioInfo.duration < 3 ? (
+                        <span className="shrink-0 rounded-[5px] bg-warn/14 px-1.5 py-0.5 text-[10px] font-medium text-warn tabular-nums">
+                          {upstreamAudioInfo.duration.toFixed(1)}s · 偏短(&lt;3s)
+                        </span>
+                      ) : upstreamAudioInfo.duration > 20 ? (
+                        <span className="shrink-0 rounded-[5px] bg-warn/14 px-1.5 py-0.5 text-[10px] font-medium text-warn tabular-nums">
+                          {upstreamAudioInfo.duration.toFixed(1)}s · 将自动裁至 12~18s
+                        </span>
+                      ) : (
+                        <span className="shrink-0 rounded-[5px] bg-ok/14 px-1.5 py-0.5 text-[10px] font-medium text-ok tabular-nums">
+                          {upstreamAudioInfo.duration.toFixed(1)}s · 3~20s 最佳
+                        </span>
+                      )
+                    ) : (
+                      <span className="shrink-0 text-[10px] text-fg-faint">建议 3~20s 清晰人声</span>
+                    )}
+                  </div>
+                  {matchedCachedCloneForRef ? (
+                    <span className="shrink-0 rounded-[5px] border border-ok/30 bg-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-ok">
+                      命中缓存 · 免重训
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-[10px] text-fg-faint">
+                      {isVolcIcl ? 'ICL 2.0 参考' : '高保真参考'}
+                    </span>
+                  )}
+                </div>
+              ) : !voiceCloneId && !speakerSlotId && !(voiceId && (voiceId.startsWith('S_') || voiceId.startsWith('vcl_'))) ? (
+                <div className="mb-2 rounded-[8px] border border-dashed border-line bg-panel/50 px-2.5 py-1.5 text-[11px] text-fg-faint">
+                  {isVolcIcl
+                    ? '请连入 3~20s 纯音频节点（视频请先「提取音轨」），或在下方选择「我的复刻音色」/ 填 S_... 槽位'
+                    : '请连入 1 段 3~20s 清晰人声音频（视频请先「提取音轨」），或在下方选择「我的复刻音色」'}
+                </div>
+              ) : null
+            )}
+
+            {/* Inline Volcengine ICL 2.0 Slot Overwrite Confirmation */}
+            {iclOverwritePending && (
+              <div className="mb-2 space-y-1.5 rounded-[8px] border border-warn/50 bg-warn/12 px-2.5 py-2 text-[11px]">
+                <div className="flex items-start gap-1.5 text-amber-900 dark:text-warn">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div className="leading-snug">
+                    <span className="font-semibold">
+                      确认覆写槽位 {iclOverwritePending.slotId}：
+                    </span>
+                    当前已绑定「{iclOverwritePending.existingName}」，已训练{' '}
+                    {iclOverwritePending.trainCount}/{iclOverwritePending.maxTrainCount} 次（剩余{' '}
+                    {iclOverwritePending.remainingCount} 次）。用新参考音频生成将消耗 1 次训练额度。
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setIclOverwritePending(null)}
+                    className="h-6 rounded-[6px] border border-line bg-panel px-2 text-[11px] font-medium text-fg-muted hover:text-fg disabled:opacity-40 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || iclOverwritePending.remainingCount <= 0}
+                    onClick={() => void handleRunGenerate({ confirmOverwrite: true })}
+                    className="h-6 rounded-[6px] bg-cta px-2.5 text-[11px] font-medium text-cta-fg hover:bg-cta-hover disabled:opacity-40 cursor-pointer"
+                  >
+                    确认覆写并生成
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="relative mb-2 flex items-start gap-2">
               <textarea
@@ -1954,25 +2560,27 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 rows={promptExpanded ? 10 : 3}
                 readOnly={isDubbingMode}
                 placeholder={
-                  isDubbingMode
-                    ? '视频翻配无需填写提示词：连入左侧源视频后，在下方选择目标语种即可自动翻译并克隆原声配音'
-                    : isSeparateMode
-                      ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐；留空默认拆分为人声/BGM/音效）'
-                      : isAudio15
-                        ? purpose === 'music'
-                          ? '描述纯器乐配乐的乐器编配、情绪节奏与氛围（最长 6 分钟，不支持人声歌唱，如：温暖疗愈的原声吉他与大提琴铺底）'
-                          : purpose === 'sfx'
-                            ? '描述纯环境与动作音效的材质、空间混响与动态变化（如：清晨林间微风拂过树叶，远处传来清脆鸟鸣与木屋推门声）'
-                            : hasUpstreamAudioRef
-                              ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白（@音频1）以温和语气说：“欢迎来到深空站。”'
-                              : hasUpstreamVideoRef
-                                ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声说：“别回头。”伴随轻缓脚步声与风声'
-                                : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白说：“故事从雨夜开始。”伴随细雨声'
-                        : purpose === 'voice'
-                          ? '输入配音台词，输入 @ 引用角色音色或参考音频'
-                          : purpose === 'sfx'
-                            ? '描述动作材质与听感音效（如：老式木门缓慢推开的吱呀声，伴随轻微风声）'
-                            : '描述乐器编配、情绪节奏与音乐风格（如：温暖治愈的吉他与钢琴轻音乐）'
+                  isVoiceClone
+                    ? '输入要合成的新台词文本（将使用上方参考人声或已选「我的复刻音色」高保真朗读，无需附带额外说明）'
+                    : isDubbingMode
+                      ? '视频翻配无需填写提示词：连入左侧源视频后，在下方选择目标语种即可自动翻译并克隆原声配音'
+                      : isSeparateMode
+                        ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐；留空默认拆分为人声/BGM/音效）'
+                        : isAudio15
+                          ? purpose === 'music'
+                            ? '描述纯器乐配乐的乐器编配、情绪节奏与氛围（最长 6 分钟，不支持人声歌唱，如：温暖疗愈的原声吉他与大提琴铺底）'
+                            : purpose === 'sfx'
+                              ? '描述纯环境与动作音效的材质、空间混响与动态变化（如：清晨林间微风拂过树叶，远处传来清脆鸟鸣与木屋推门声）'
+                              : hasUpstreamAudioRef
+                                ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白（@音频1）以温和语气说：“欢迎来到深空站。”'
+                                : hasUpstreamVideoRef
+                                  ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声说：“别回头。”伴随轻缓脚步声与风声'
+                                  : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白说：“故事从雨夜开始。”伴随细雨声'
+                          : purpose === 'voice'
+                            ? '输入配音台词，输入 @ 引用角色音色或参考音频'
+                            : purpose === 'sfx'
+                              ? '描述动作材质与听感音效（如：老式木门缓慢推开的吱呀声，伴随轻微风声）'
+                              : '描述乐器编配、情绪节奏与音乐风格（如：温暖治愈的吉他与钢琴轻音乐）'
                 }
                 className={`w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
                   isDubbingMode ? 'cursor-default opacity-75' : ''
@@ -2048,148 +2656,276 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 {modelMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[264px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                    className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
                   >
-                    {AUDIO_MODELS.map((m) => {
+                    {AUDIO_MODELS.map((m, idx) => {
                       const isSel = m.id === selectedModel;
+                      const prevModel = idx > 0 ? AUDIO_MODELS[idx - 1] : null;
+                      const showVoiceCloneDivider =
+                        Boolean(m.isVoiceClone) && !prevModel?.isVoiceClone;
                       return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => {
-                            const nextIs15 = isSeedAudio15Model(m.id);
-                            const nextPurpose: AudioPurpose =
-                              !nextIs15 && (purpose === 'separate' || purpose === 'dubbing')
+                        <div key={m.id}>
+                          {showVoiceCloneDivider && (
+                            <div className="my-1.5 flex items-center gap-1.5 border-t border-line px-2 pt-2 text-[10px] font-medium text-fg-faint">
+                              <Sparkles className="h-3 w-3 text-accent" />
+                              <span>专业声音复刻（高保真克隆）</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (m.id === selectedModel) {
+                                setModelMenuOpen(false);
+                                return;
+                              }
+                              const nextIs15 = isSeedAudio15Model(m.id);
+                              const nextIsVc = isVoiceCloneAudioModel(m.id);
+                              const involvesVc = isVoiceClone || nextIsVc;
+                              const nextPurpose: AudioPurpose = nextIsVc
                                 ? 'voice'
-                                : purpose;
-                            const nextVoice =
-                              !nextIs15 &&
-                              (voiceId.startsWith('speaker://') || voiceId.startsWith('file://'))
-                                ? 'auto'
-                                : undefined;
-                            setSelectedModel(m.id);
-                            setModelMenuOpen(false);
-                            if (nextPurpose !== purpose) {
-                              setPurpose(nextPurpose);
-                            }
-                            if (nextVoice) {
-                              setVoiceId(nextVoice);
-                              setCustomVoiceInput('');
-                            }
-                            if (!nextIs15) {
-                              setLangMenuOpen(false);
-                              cleanupIncompatibleIncomingEdges(false, nextPurpose, 'model', m.label);
-                            }
-                            const nextParams = buildCleanAudioParams({
-                              base: data.params ?? {},
-                              nextModel: m.id,
-                              nextPurpose,
-                              ...(nextVoice ? { nextVoice } : {}),
-                            });
-                            updateNodeData(id, {
-                              model: m.id,
-                              params: nextParams,
-                            });
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSel ? 'bg-control' : 'hover:bg-hover'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
-                              <Activity
-                                className="h-3.5 w-3.5 shrink-0 text-mod-audio"
-                                strokeWidth={1.75}
-                              />
-                              <span className="truncate">{m.label}</span>
+                                : !nextIs15 && (purpose === 'separate' || purpose === 'dubbing')
+                                  ? 'voice'
+                                  : purpose;
+                              const rawCurPrompt = promptDirtyRef.current
+                                ? localPromptRef.current
+                                : localPromptRef.current || (data.prompt ?? '');
+                              const promptSwitch = resolveAudioPromptForModelSwitch(
+                                id,
+                                m.id,
+                                nextPurpose,
+                                rawCurPrompt,
+                              );
+                              const nextPromptPatch =
+                                promptSwitch.action !== 'unchanged'
+                                  ? promptSwitch.nextPrompt
+                                  : undefined;
+                              if (nextPromptPatch !== undefined) {
+                                promptDirtyRef.current = false;
+                                localPromptRef.current = nextPromptPatch;
+                                setLocalPrompt(nextPromptPatch);
+                              }
+                              const nextVoice = involvesVc
+                                ? nextIsVc
+                                  ? ''
+                                  : 'auto'
+                                : !nextIs15 &&
+                                    (voiceId.startsWith('speaker://') ||
+                                      voiceId.startsWith('file://') ||
+                                      voiceId.startsWith('vcl_') ||
+                                      voiceId.startsWith('S_'))
+                                  ? 'auto'
+                                  : undefined;
+                              const nextFormat: AudioFormat | undefined = isQwen3TtsVcModel(m.id)
+                                ? 'wav'
+                                : isCosyVoiceAudioModel(m.id) && audioFormat === 'ogg_opus'
+                                  ? 'wav'
+                                  : undefined;
+                              setSelectedModel(m.id);
+                              setModelMenuOpen(false);
+                              setIclOverwritePending(null);
+                              if (nextPurpose !== purpose) {
+                                setPurpose(nextPurpose);
+                              }
+                              if (nextFormat !== undefined && nextFormat !== audioFormat) {
+                                setAudioFormat(nextFormat);
+                              }
+                              if (involvesVc) {
+                                setVoiceCloneId('');
+                                setSpeakerSlotId('');
+                                setVoiceId(nextIsVc ? '' : 'auto');
+                                setCustomVoiceInput('');
+                              } else if (nextVoice !== undefined) {
+                                setVoiceId(nextVoice);
+                                setCustomVoiceInput('');
+                              }
+                              if (!nextIs15) {
+                                setLangMenuOpen(false);
+                                cleanupIncompatibleIncomingEdges(m.id, nextPurpose, 'model', m.label);
+                              }
+                              const nextParams = buildCleanAudioParams({
+                                base: data.params ?? {},
+                                nextModel: m.id,
+                                nextPurpose,
+                                ...(nextFormat !== undefined ? { nextFormat } : {}),
+                                ...(nextVoice !== undefined ? { nextVoice } : {}),
+                                ...(involvesVc
+                                  ? {
+                                      nextVoiceCloneId: null,
+                                      nextSpeakerId: null,
+                                      nextVoiceRefAudioUrl: null,
+                                    }
+                                  : {}),
+                              });
+                              updateNodeData(id, {
+                                model: m.id,
+                                params: nextParams,
+                                ...(nextPromptPatch !== undefined
+                                  ? { prompt: nextPromptPatch }
+                                  : {}),
+                              });
+                              if (promptSwitch.action === 'extracted') {
+                                showToast(
+                                  '已自动提取纯朗读台词（复刻引擎会逐字朗读文本）',
+                                  'info',
+                                );
+                              } else if (promptSwitch.action === 'restored') {
+                                showToast('已恢复原导演提示词', 'info');
+                              }
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              isSel ? 'bg-control' : 'hover:bg-hover'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 text-[13px] font-medium text-fg">
+                                <Activity
+                                  className="h-3.5 w-3.5 shrink-0 text-mod-audio"
+                                  strokeWidth={1.75}
+                                />
+                                <span className="truncate">{m.label}</span>
+                                {m.recommended && (
+                                  <span className="shrink-0 rounded-[4px] bg-accent-soft px-1 py-0.5 text-[10px] font-medium text-accent">
+                                    推荐
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-1">
+                                {m.tags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
                             </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-1">
-                              {m.tags.map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint"
-                                >
-                                  {tag}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                          {isSel && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
-                        </button>
+                            {isSel && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
                 )}
               </div>
 
-              {/* Purpose Selector (音乐 / 语音 / 音效 + 1.5 分轨 / 视频翻配) */}
-              <div data-lumen-popover="purpose" className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPurposeMenuOpen((v) => !v);
-                    setModelMenuOpen(false);
-                    setVoiceMenuOpen(false);
-                    setLangMenuOpen(false);
-                    setSettingsMenuOpen(false);
-                  }}
-                  title="切换音频任务类型"
-                  className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
-                    purposeMenuOpen
-                      ? 'border-accent/40 bg-accent-soft text-accent'
-                      : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                  }`}
-                >
-                  <ActivePurposeIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{activePurposeMeta.label}</span>
-                </button>
-
-                {purposeMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[240px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+              {/* Purpose Selector (hidden for voice-clone models which are locked to voice cloning) */}
+              {!isVoiceClone && (
+                <div data-lumen-popover="purpose" className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPurposeMenuOpen((v) => !v);
+                      setModelMenuOpen(false);
+                      setVoiceMenuOpen(false);
+                      setLangMenuOpen(false);
+                      setSettingsMenuOpen(false);
+                    }}
+                    title="切换音频任务类型"
+                    className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                      purposeMenuOpen
+                        ? 'border-accent/40 bg-accent-soft text-accent'
+                        : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                    }`}
                   >
-                    {availablePurposeOptions.map((opt) => {
-                      const isSel = opt.id === purpose;
-                      const PIcon = opt.Icon;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            if (opt.id === 'dubbing') {
-                              stopDictation({ discardPending: true });
-                              setAtMatch(null);
-                            } else {
-                              setLangMenuOpen(false);
-                            }
-                            setPurpose(opt.id);
-                            setPurposeMenuOpen(false);
-                            cleanupIncompatibleIncomingEdges(isAudio15, opt.id, 'purpose', opt.label);
-                            syncAudioParams({ purpose: opt.id });
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSel ? 'bg-control' : 'hover:bg-hover'
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <PIcon className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                            <div className="min-w-0">
-                              <div className="text-[12px] font-medium text-fg">{opt.label}</div>
-                              <div className="truncate text-[11px] text-fg-faint">{opt.desc}</div>
+                    <ActivePurposeIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span>{activePurposeMeta.label}</span>
+                  </button>
+
+                  {purposeMenuOpen && (
+                    <div
+                      style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[240px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                    >
+                      {availablePurposeOptions.map((opt) => {
+                        const isSel = opt.id === purpose;
+                        const PIcon = opt.Icon;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              if (opt.id === 'dubbing') {
+                                stopDictation({ discardPending: true });
+                                setAtMatch(null);
+                              } else {
+                                setLangMenuOpen(false);
+                              }
+                              const nextIncVideo =
+                                opt.id === 'dubbing'
+                                  ? true
+                                  : purpose === 'dubbing'
+                                    ? false
+                                    : includeVideo;
+                              const rawCurPrompt = promptDirtyRef.current
+                                ? localPromptRef.current
+                                : localPromptRef.current || (data.prompt ?? '');
+                              const promptSwitch = resolveAudioPromptForModelSwitch(
+                                id,
+                                selectedModel,
+                                opt.id,
+                                rawCurPrompt,
+                              );
+                              const nextPromptPatch =
+                                promptSwitch.action !== 'unchanged'
+                                  ? promptSwitch.nextPrompt
+                                  : undefined;
+                              if (nextPromptPatch !== undefined) {
+                                promptDirtyRef.current = false;
+                                localPromptRef.current = nextPromptPatch;
+                                setLocalPrompt(nextPromptPatch);
+                              }
+                              setPurpose(opt.id);
+                              setIncludeVideo(nextIncVideo);
+                              setPurposeMenuOpen(false);
+                              cleanupIncompatibleIncomingEdges(
+                                selectedModel,
+                                opt.id,
+                                'purpose',
+                                opt.label,
+                              );
+                              if (nextPromptPatch !== undefined) {
+                                updateNodeData(id, {
+                                  prompt: nextPromptPatch,
+                                  params: buildCleanAudioParams({
+                                    base: data.params ?? {},
+                                    nextPurpose: opt.id,
+                                    nextIncludeVideo: nextIncVideo,
+                                  }),
+                                });
+                                showToast(
+                                  promptSwitch.action === 'restored'
+                                    ? '已恢复原导演提示词'
+                                    : '已自动提取纯朗读台词（复刻引擎会逐字朗读文本）',
+                                  'info',
+                                );
+                              } else {
+                                syncAudioParams({ purpose: opt.id, include_video: nextIncVideo });
+                              }
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              isSel ? 'bg-control' : 'hover:bg-hover'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <PIcon className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+                              <div className="min-w-0">
+                                <div className="text-[12px] font-medium text-fg">{opt.label}</div>
+                                <div className="truncate text-[11px] text-fg-faint">{opt.desc}</div>
+                              </div>
                             </div>
-                          </div>
-                          {isSel && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+                            {isSel && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Dubbing Target Language Selector (Seed Audio 1.5 视频翻配) */}
               {isDubbingMode && (
@@ -2246,8 +2982,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </div>
               )}
 
-              {/* Voice Preset Selector */}
-              {purpose === 'voice' && (
+              {/* Voice Preset / My Voice Clones Selector */}
+              {(purpose === 'voice' || isVoiceClone) && (
                 <div data-lumen-popover="voice" className="relative">
                   <button
                     type="button"
@@ -2257,9 +2993,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       setVoiceMenuOpen((v) => {
                         const nextOpen = !v;
                         if (nextOpen) {
-                          setCustomVoiceInput(
-                            AUDIO_VOICE_OPTIONS.some((o) => o.id === voiceId) ? '' : voiceId,
-                          );
+                          if (isVoiceClone) {
+                            setCustomVoiceInput(
+                              isVolcIcl
+                                ? speakerSlotId
+                                : voiceCloneId || (hasCustomVcVoice ? voiceId : ''),
+                            );
+                          } else {
+                            setCustomVoiceInput(
+                              AUDIO_VOICE_OPTIONS.some((o) => o.id === voiceId) ? '' : voiceId,
+                            );
+                          }
                         }
                         return nextOpen;
                       });
@@ -2271,7 +3015,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     title={
                       isVoiceLockedByImage
                         ? '已接入参考人物图（TI2A 模式），音色由画面自动匹配；如需手动选音色请先断开参考图'
-                        : `选择配音音色（当前：${voiceId}）`
+                        : isVoiceClone
+                          ? '选择我的复刻音色或填写自定义槽位 ID'
+                          : `选择配音音色（当前：${voiceId}）`
                     }
                     className={`inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] font-medium transition-colors ${
                       isVoiceLockedByImage
@@ -2282,7 +3028,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     }`}
                   >
                     <Mic className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                    <span className="max-w-[92px] truncate">
+                    <span className="max-w-[108px] truncate">
                       {isVoiceLockedByImage ? '参考图匹配' : activeVoiceLabel}
                     </span>
                   </button>
@@ -2290,96 +3036,561 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   {voiceMenuOpen && !isVoiceLockedByImage && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[264px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                      className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
                     >
-                      {AUDIO_VOICE_OPTIONS.map((vOpt) => {
-                        const isSel = vOpt.id === voiceId;
-                        return (
+                      {isVoiceClone ? (
+                        <>
+                          <div className="mb-1 flex items-center justify-between px-2 py-1">
+                            <span className="text-[11px] font-semibold text-fg">
+                              我的复刻音色
+                            </span>
+                            <button
+                              type="button"
+                              disabled={voiceClonesLoading}
+                              onClick={() => refreshVoiceClones()}
+                              title="刷新复刻音色列表"
+                              className="inline-flex h-5 w-5 items-center justify-center rounded-[5px] text-fg-faint hover:bg-control hover:text-fg disabled:opacity-40 cursor-pointer"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${voiceClonesLoading ? 'animate-spin' : ''}`}
+                              />
+                            </button>
+                          </div>
+
                           <button
-                            key={vOpt.id}
                             type="button"
                             onClick={() => {
-                              setVoiceId(vOpt.id);
-                              setCustomVoiceInput('');
+                              setVoiceCloneId('');
+                              setSpeakerSlotId('');
+                              setVoiceId('');
+                              setIclOverwritePending(null);
                               setVoiceMenuOpen(false);
-                              syncAudioParams({ voice_id: vOpt.id });
+                              syncAudioParams({
+                                voice_clone_id: null,
+                                speaker_id: null,
+                                voice_reference_audio_url: null,
+                                voice_id: '',
+                              });
                             }}
                             className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
-                              isSel ? 'bg-control' : 'hover:bg-hover'
+                              !voiceCloneId && !speakerSlotId && !hasCustomVcVoice
+                                ? 'bg-control'
+                                : 'hover:bg-hover'
                             }`}
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="text-[12px] font-medium text-fg">{vOpt.label}</div>
-                              <div className="truncate text-[11px] text-fg-faint">{vOpt.desc}</div>
+                              <div className="text-[12px] font-medium text-fg">
+                                使用连入参考音频实时复刻
+                              </div>
+                              <div className="truncate text-[10px] text-fg-faint">
+                                自动命中 SHA-256 缓存，相同参考音免重复注册
+                              </div>
                             </div>
-                            {isSel && (
-                              <Check
-                                className="h-3.5 w-3.5 shrink-0 text-accent"
-                                strokeWidth={2}
-                              />
+                            {!voiceCloneId && !speakerSlotId && !hasCustomVcVoice && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
                             )}
                           </button>
-                        );
-                      })}
 
-                      {isAudio15 &&
-                        (() => {
-                          const customVoiceCheck = validateCustomAudioVoiceId(customVoiceInput);
-                          const showCustomVoiceError =
-                            customVoiceInput.trim().length > 0 && !customVoiceCheck.valid;
-                          return (
-                            <div className="mt-1.5 border-t border-line px-1.5 pt-2 pb-1">
-                              <div className="mb-1 text-[10px] font-medium text-fg-faint">
-                                自定义音色 ID（支持 speaker:// 或 file://）
-                              </div>
-                              <div className="flex items-center gap-1">
-                                <input
-                                  type="text"
-                                  value={customVoiceInput}
-                                  onChange={(e) => setCustomVoiceInput(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Escape') return;
-                                    e.stopPropagation();
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      const trimmed = customVoiceInput.trim();
-                                      if (!validateCustomAudioVoiceId(trimmed).valid) return;
-                                      setVoiceId(trimmed);
-                                      setVoiceMenuOpen(false);
-                                      syncAudioParams({ voice_id: trimmed });
-                                    }
-                                  }}
-                                  placeholder="speaker://... 或 file://<FILE_ID>"
-                                  aria-invalid={showCustomVoiceError}
-                                  className={`h-7 min-w-0 flex-1 rounded-[6px] border bg-control px-2 font-mono text-[11px] text-fg placeholder:text-fg-faint outline-none ${
-                                    showCustomVoiceError
-                                      ? 'border-danger focus:border-danger'
-                                      : 'border-line focus:border-accent'
-                                  }`}
-                                />
-                                <button
-                                  type="button"
-                                  disabled={!customVoiceCheck.valid}
-                                  onClick={() => {
-                                    const trimmed = customVoiceInput.trim();
-                                    if (!validateCustomAudioVoiceId(trimmed).valid) return;
-                                    setVoiceId(trimmed);
-                                    setVoiceMenuOpen(false);
-                                    syncAudioParams({ voice_id: trimmed });
-                                  }}
-                                  className="h-7 shrink-0 rounded-[6px] border border-line bg-panel px-2 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                                >
-                                  应用
-                                </button>
-                              </div>
-                              {showCustomVoiceError && customVoiceCheck.error && (
-                                <p className="mt-1 text-[10px] leading-snug text-danger">
-                                  {customVoiceCheck.error}
-                                </p>
+                          <div className="my-1.5 border-t border-line" />
+
+                          {voiceClonesLoading &&
+                          matchingVoiceClones.length === 0 &&
+                          otherModelVoiceClones.length === 0 ? (
+                            <div className="flex items-center justify-center gap-1.5 py-4 text-[11px] text-fg-faint">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              <span>加载复刻音色中...</span>
+                            </div>
+                          ) : matchingVoiceClones.length === 0 &&
+                            otherModelVoiceClones.length === 0 ? (
+                            <div className="px-2.5 py-3 text-center text-[11px] leading-relaxed text-fg-faint">
+                              暂无已保存的复刻音色。可在音频工坊点击「选段复刻」，或连入纯音频直接生成自动缓存。
+                            </div>
+                          ) : (
+                            <div className="space-y-0.5">
+                              {matchingVoiceClones.length === 0 ? (
+                                <div className="px-2.5 py-2 text-center text-[11px] leading-relaxed text-fg-faint">
+                                  当前引擎（{activeModelMeta.label}）暂无已保存复刻音色
+                                </div>
+                              ) : (
+                                matchingVoiceClones.map((vc) => {
+                                  const isSel = voiceCloneId === vc.id;
+                                  const auditionKey = `vc-item:${vc.id}`;
+                                  const isAuditionPlaying = activeAuditionId === auditionKey;
+                                  const isReady = vc.status === 'ready';
+                                  const modelShort = getShortNodeModelLabel(
+                                    'audio',
+                                    vc.model_spec || vc.target_model,
+                                  );
+                                  return (
+                                    <div
+                                      key={vc.id}
+                                      className={`flex items-center gap-1.5 rounded-[8px] px-2 py-1.5 transition-colors ${
+                                        isSel ? 'bg-control' : 'hover:bg-hover'
+                                      }`}
+                                    >
+                                      {vc.source_audio_url ? (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            useAudioPlaybackStore
+                                              .getState()
+                                              .toggle(
+                                                auditionKey,
+                                                vc.source_audio_url!,
+                                                vc.source_duration_sec ?? undefined,
+                                              );
+                                          }}
+                                          title={isAuditionPlaying ? '停止试听' : '试听参考音'}
+                                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-panel text-fg-muted transition-colors hover:border-accent/40 hover:text-accent cursor-pointer"
+                                        >
+                                          {isAuditionPlaying ? (
+                                            <Pause className="h-3 w-3" />
+                                          ) : (
+                                            <Play className="h-3 w-3 fill-current" />
+                                          )}
+                                        </button>
+                                      ) : (
+                                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-panel text-fg-faint">
+                                          <Mic className="h-3 w-3" />
+                                        </span>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        disabled={!isReady}
+                                        onClick={() => {
+                                          setVoiceCloneId(vc.id);
+                                          setSpeakerSlotId('');
+                                          setVoiceId('');
+                                          setIclOverwritePending(null);
+                                          setVoiceMenuOpen(false);
+                                          syncAudioParams({
+                                            voice_clone_id: vc.id,
+                                            speaker_id: null,
+                                            voice_id: '',
+                                            voice_reference_audio_url: vc.source_audio_url ?? null,
+                                          });
+                                        }}
+                                        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="truncate text-[12px] font-medium text-fg">
+                                            {vc.name}
+                                          </div>
+                                          <div className="truncate text-[10px] text-fg-faint tabular-nums">
+                                            {modelShort}
+                                            {typeof vc.source_duration_sec === 'number' &&
+                                            vc.source_duration_sec > 0
+                                              ? ` · ${vc.source_duration_sec.toFixed(1)}s`
+                                              : ''}
+                                            {!isReady ? ` · ${vc.status}` : ''}
+                                          </div>
+                                        </div>
+                                        {isSel && (
+                                          <Check
+                                            className="h-3.5 w-3.5 shrink-0 text-accent"
+                                            strokeWidth={2}
+                                          />
+                                        )}
+                                      </button>
+                                    </div>
+                                  );
+                                })
+                              )}
+
+                              {otherModelVoiceClones.length > 0 && (
+                                <>
+                                  <div className="mt-1.5 border-t border-line px-2 pt-1.5 pb-0.5 text-[10px] font-medium text-fg-faint">
+                                    其他模型音色（点击自动切换引擎）
+                                  </div>
+                                  {otherModelVoiceClones.map((vc) => {
+                                    const targetVcModel = resolveCanonicalNodeModel(
+                                      'audio',
+                                      vc.model_spec || vc.target_model,
+                                    );
+                                    const targetModelMeta = AUDIO_MODELS.find(
+                                      (m) => m.id === targetVcModel && m.isVoiceClone,
+                                    );
+                                    const canSwitchModel =
+                                      vc.status === 'ready' && Boolean(targetModelMeta);
+                                    const auditionKey = `vc-item:${vc.id}`;
+                                    const isAuditionPlaying = activeAuditionId === auditionKey;
+                                    const modelShort = getShortNodeModelLabel(
+                                      'audio',
+                                      targetVcModel,
+                                    );
+                                    return (
+                                      <div
+                                        key={vc.id}
+                                        className="flex items-center gap-1.5 rounded-[8px] px-2 py-1.5 opacity-75 transition-opacity hover:bg-hover hover:opacity-100"
+                                      >
+                                        {vc.source_audio_url ? (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              useAudioPlaybackStore
+                                                .getState()
+                                                .toggle(
+                                                  auditionKey,
+                                                  vc.source_audio_url!,
+                                                  vc.source_duration_sec ?? undefined,
+                                                );
+                                            }}
+                                            title={isAuditionPlaying ? '停止试听' : '试听参考音'}
+                                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-panel text-fg-muted transition-colors hover:border-accent/40 hover:text-accent cursor-pointer"
+                                          >
+                                            {isAuditionPlaying ? (
+                                              <Pause className="h-3 w-3" />
+                                            ) : (
+                                              <Play className="h-3 w-3 fill-current" />
+                                            )}
+                                          </button>
+                                        ) : (
+                                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-panel text-fg-faint">
+                                            <Mic className="h-3 w-3" />
+                                          </span>
+                                        )}
+
+                                        <button
+                                          type="button"
+                                          disabled={!canSwitchModel}
+                                          title={
+                                            canSwitchModel
+                                              ? `切换引擎至 ${targetModelMeta!.label} 并绑定该音色`
+                                              : '该音色暂不可用'
+                                          }
+                                          onClick={() => {
+                                            if (!targetModelMeta) return;
+                                            const nextFmt: AudioFormat | undefined =
+                                              isQwen3TtsVcModel(targetVcModel)
+                                                ? 'wav'
+                                                : isCosyVoiceAudioModel(targetVcModel) &&
+                                                    audioFormat === 'ogg_opus'
+                                                  ? 'wav'
+                                                  : undefined;
+                                            const rawCurPrompt = promptDirtyRef.current
+                                              ? localPromptRef.current
+                                              : localPromptRef.current || (data.prompt ?? '');
+                                            const promptSwitch = resolveAudioPromptForModelSwitch(
+                                              id,
+                                              targetVcModel,
+                                              'voice',
+                                              rawCurPrompt,
+                                            );
+                                            const nextPromptPatch =
+                                              promptSwitch.action !== 'unchanged'
+                                                ? promptSwitch.nextPrompt
+                                                : undefined;
+                                            if (nextPromptPatch !== undefined) {
+                                              promptDirtyRef.current = false;
+                                              localPromptRef.current = nextPromptPatch;
+                                              setLocalPrompt(nextPromptPatch);
+                                            }
+                                            setSelectedModel(targetVcModel);
+                                            setPurpose('voice');
+                                            if (nextFmt !== undefined && nextFmt !== audioFormat) {
+                                              setAudioFormat(nextFmt);
+                                            }
+                                            setVoiceCloneId(vc.id);
+                                            setSpeakerSlotId('');
+                                            setVoiceId('');
+                                            setCustomVoiceInput('');
+                                            setIclOverwritePending(null);
+                                            setVoiceMenuOpen(false);
+                                            cleanupIncompatibleIncomingEdges(
+                                              targetVcModel,
+                                              'voice',
+                                              'model',
+                                              targetModelMeta.label,
+                                            );
+                                            const nextParams = buildCleanAudioParams({
+                                              base: data.params ?? {},
+                                              nextModel: targetVcModel,
+                                              nextPurpose: 'voice',
+                                              ...(nextFmt !== undefined
+                                                ? { nextFormat: nextFmt }
+                                                : {}),
+                                              nextVoiceCloneId: vc.id,
+                                              nextSpeakerId: null,
+                                              nextVoice: '',
+                                              nextVoiceRefAudioUrl: vc.source_audio_url ?? null,
+                                            });
+                                            updateNodeData(id, {
+                                              model: targetVcModel,
+                                              params: nextParams,
+                                              ...(nextPromptPatch !== undefined
+                                                ? { prompt: nextPromptPatch }
+                                                : {}),
+                                            });
+                                            showToast(
+                                              promptSwitch.action === 'extracted'
+                                                ? `已自动切换至 ${targetModelMeta.label} 并绑定音色「${vc.name}」 · 已自动提取纯朗读台词（复刻引擎会逐字朗读文本）`
+                                                : `已自动切换至 ${targetModelMeta.label} 并绑定音色「${vc.name}」`,
+                                              'info',
+                                            );
+                                          }}
+                                          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                                        >
+                                          <div className="min-w-0">
+                                            <div className="truncate text-[12px] font-medium text-fg">
+                                              {vc.name}
+                                            </div>
+                                            <div className="truncate text-[10px] text-fg-faint tabular-nums">
+                                              {modelShort}
+                                              {typeof vc.source_duration_sec === 'number' &&
+                                              vc.source_duration_sec > 0
+                                                ? ` · ${vc.source_duration_sec.toFixed(1)}s`
+                                                : ''}
+                                              {vc.status !== 'ready' ? ` · ${vc.status}` : ''}
+                                            </div>
+                                          </div>
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </>
                               )}
                             </div>
-                          );
-                        })()}
+                          )}
+
+                          {/* Optional Volcengine ICL 2.0 S_... Speaker Slot or custom vcl_... ID */}
+                          {(() => {
+                            const customVoiceCheck = validateCustomAudioVoiceId(customVoiceInput);
+                            const showCustomVoiceError =
+                              customVoiceInput.trim().length > 0 && !customVoiceCheck.valid;
+                            return (
+                              <div className="mt-1.5 border-t border-line px-1.5 pt-2 pb-1">
+                                <div className="mb-1 text-[10px] font-medium text-fg-faint">
+                                  {isVolcIcl
+                                    ? '指定火山 ICL 2.0 槽位 ID（S_...，留空用设置默认值）'
+                                    : '手动输入复刻音色 ID（vcl_...）'}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    value={customVoiceInput}
+                                    onChange={(e) => setCustomVoiceInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Escape') return;
+                                      e.stopPropagation();
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        const trimmed = customVoiceInput.trim();
+                                        if (!trimmed) {
+                                          if (isVolcIcl) {
+                                            setSpeakerSlotId('');
+                                            syncAudioParams({ speaker_id: null });
+                                          } else {
+                                            setVoiceCloneId('');
+                                            syncAudioParams({ voice_clone_id: null });
+                                          }
+                                          setVoiceMenuOpen(false);
+                                          return;
+                                        }
+                                        if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                        if (isVolcIcl && trimmed.startsWith('S_')) {
+                                          setVoiceCloneId('');
+                                          setSpeakerSlotId(trimmed);
+                                          setVoiceId('');
+                                          syncAudioParams({
+                                            voice_clone_id: null,
+                                            voice_reference_audio_url: null,
+                                            speaker_id: trimmed,
+                                            voice_id: '',
+                                          });
+                                        } else if (trimmed.startsWith('vcl_')) {
+                                          setVoiceCloneId(trimmed);
+                                          setSpeakerSlotId('');
+                                          setVoiceId('');
+                                          syncAudioParams({
+                                            voice_clone_id: trimmed,
+                                            speaker_id: null,
+                                            voice_id: '',
+                                          });
+                                        } else {
+                                          setVoiceCloneId('');
+                                          setSpeakerSlotId('');
+                                          setVoiceId(trimmed);
+                                          syncAudioParams({
+                                            voice_clone_id: null,
+                                            speaker_id: null,
+                                            voice_id: trimmed,
+                                          });
+                                        }
+                                        setVoiceMenuOpen(false);
+                                      }
+                                    }}
+                                    placeholder={isVolcIcl ? 'S_xxxxxxxx' : 'vcl_...'}
+                                    aria-invalid={showCustomVoiceError}
+                                    className={`h-7 min-w-0 flex-1 rounded-[6px] border bg-control px-2 font-mono text-[11px] text-fg placeholder:text-fg-faint outline-none ${
+                                      showCustomVoiceError
+                                        ? 'border-danger focus:border-danger'
+                                        : 'border-line focus:border-accent'
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      customVoiceInput.trim().length > 0 && !customVoiceCheck.valid
+                                    }
+                                    onClick={() => {
+                                      const trimmed = customVoiceInput.trim();
+                                      if (!trimmed) {
+                                        if (isVolcIcl) {
+                                          setSpeakerSlotId('');
+                                          syncAudioParams({ speaker_id: null });
+                                        } else {
+                                          setVoiceCloneId('');
+                                          syncAudioParams({ voice_clone_id: null });
+                                        }
+                                        setVoiceMenuOpen(false);
+                                        return;
+                                      }
+                                      if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                      if (isVolcIcl && trimmed.startsWith('S_')) {
+                                        setVoiceCloneId('');
+                                        setSpeakerSlotId(trimmed);
+                                        setVoiceId('');
+                                        syncAudioParams({
+                                          voice_clone_id: null,
+                                          voice_reference_audio_url: null,
+                                          speaker_id: trimmed,
+                                          voice_id: '',
+                                        });
+                                      } else if (trimmed.startsWith('vcl_')) {
+                                        setVoiceCloneId(trimmed);
+                                        setSpeakerSlotId('');
+                                        setVoiceId('');
+                                        syncAudioParams({
+                                          voice_clone_id: trimmed,
+                                          speaker_id: null,
+                                          voice_id: '',
+                                        });
+                                      } else {
+                                        setVoiceCloneId('');
+                                        setSpeakerSlotId('');
+                                        setVoiceId(trimmed);
+                                        syncAudioParams({
+                                          voice_clone_id: null,
+                                          speaker_id: null,
+                                          voice_id: trimmed,
+                                        });
+                                      }
+                                      setVoiceMenuOpen(false);
+                                    }}
+                                    className="h-7 shrink-0 rounded-[6px] border border-line bg-panel px-2 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                                  >
+                                    {customVoiceInput.trim() ? '应用' : '清空'}
+                                  </button>
+                                </div>
+                                {showCustomVoiceError && customVoiceCheck.error && (
+                                  <p className="mt-1 text-[10px] leading-snug text-danger">
+                                    {customVoiceCheck.error}
+                                  </p>
+                                )}
+                                {isVolcIcl && (
+                                  <p className="mt-1 text-[10px] leading-snug text-warn">
+                                    提示：每个 S_... 槽位限 10 次覆写训练，相同参考音自动复用缓存。
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </>
+                      ) : (
+                        <>
+                          {AUDIO_VOICE_OPTIONS.map((vOpt) => {
+                            const isSel = vOpt.id === voiceId;
+                            return (
+                              <button
+                                key={vOpt.id}
+                                type="button"
+                                onClick={() => {
+                                  setVoiceId(vOpt.id);
+                                  setCustomVoiceInput('');
+                                  setVoiceMenuOpen(false);
+                                  syncAudioParams({ voice_id: vOpt.id });
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                                  isSel ? 'bg-control' : 'hover:bg-hover'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[12px] font-medium text-fg">{vOpt.label}</div>
+                                  <div className="truncate text-[11px] text-fg-faint">{vOpt.desc}</div>
+                                </div>
+                                {isSel && (
+                                  <Check
+                                    className="h-3.5 w-3.5 shrink-0 text-accent"
+                                    strokeWidth={2}
+                                  />
+                                )}
+                              </button>
+                            );
+                          })}
+
+                          {isAudio15 &&
+                            (() => {
+                              const customVoiceCheck = validateCustomAudioVoiceId(customVoiceInput);
+                              const showCustomVoiceError =
+                                customVoiceInput.trim().length > 0 && !customVoiceCheck.valid;
+                              return (
+                                <div className="mt-1.5 border-t border-line px-1.5 pt-2 pb-1">
+                                  <div className="mb-1 text-[10px] font-medium text-fg-faint">
+                                    自定义音色 ID（speaker://、file://、S_... 或 vcl_...）
+                                  </div>
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      value={customVoiceInput}
+                                      onChange={(e) => setCustomVoiceInput(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Escape') return;
+                                        e.stopPropagation();
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          const trimmed = customVoiceInput.trim();
+                                          if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                          setVoiceId(trimmed);
+                                          setVoiceMenuOpen(false);
+                                          syncAudioParams({ voice_id: trimmed });
+                                        }
+                                      }}
+                                      placeholder="speaker://... / S_... / vcl_..."
+                                      aria-invalid={showCustomVoiceError}
+                                      className={`h-7 min-w-0 flex-1 rounded-[6px] border bg-control px-2 font-mono text-[11px] text-fg placeholder:text-fg-faint outline-none ${
+                                        showCustomVoiceError
+                                          ? 'border-danger focus:border-danger'
+                                          : 'border-line focus:border-accent'
+                                      }`}
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={!customVoiceCheck.valid}
+                                      onClick={() => {
+                                        const trimmed = customVoiceInput.trim();
+                                        if (!validateCustomAudioVoiceId(trimmed).valid) return;
+                                        setVoiceId(trimmed);
+                                        setVoiceMenuOpen(false);
+                                        syncAudioParams({ voice_id: trimmed });
+                                      }}
+                                      className="h-7 shrink-0 rounded-[6px] border border-line bg-panel px-2 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                                    >
+                                      应用
+                                    </button>
+                                  </div>
+                                  {showCustomVoiceError && customVoiceCheck.error && (
+                                    <p className="mt-1 text-[10px] leading-snug text-danger">
+                                      {customVoiceCheck.error}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2412,112 +3623,136 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
                     className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[min(360px,calc(var(--lumen-stage-h,100vh)-180px))] w-[268px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 shadow-lm-lg"
                   >
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-fg-faint">输出格式</span>
+                    {supportsFormatSelect ? (
+                      <div>
+                        <div className="mb-1.5 flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-fg-faint">输出格式</span>
+                          {!isDefaultTuning && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSpeedRatio(1.0);
+                                setPitch(0);
+                                setVolumeRatio(1.0);
+                                setSubtitlesOn(false);
+                                setDialogueEnhancement('off');
+                                syncAudioParams({
+                                  speed_ratio: 1.0,
+                                  pitch: 0,
+                                  volume_ratio: 1.0,
+                                  subtitles: false,
+                                  dialogue_enhancement: 'off',
+                                });
+                              }}
+                              className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+                            >
+                              重置参数
+                            </button>
+                          )}
+                        </div>
+                        <SegmentedControl<AudioFormat>
+                          size="sm"
+                          fullWidth
+                          value={effectiveAudioFormat}
+                          onChange={(val) => {
+                            setAudioFormat(val);
+                            syncAudioParams({ format: val });
+                          }}
+                          options={availableFormatOptions.map((f) => ({
+                            value: f.id,
+                            label: f.label,
+                          }))}
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between text-[11px] text-fg-faint">
+                        <span>输出格式：WAV（Qwen3-TTS 固定）</span>
                         {!isDefaultTuning && (
                           <button
                             type="button"
                             onClick={() => {
-                              setSpeedRatio(1.0);
-                              setPitch(0);
-                              setVolumeRatio(1.0);
                               setSubtitlesOn(false);
-                              setDialogueEnhancement('off');
-                              syncAudioParams({
-                                speed_ratio: 1.0,
-                                pitch: 0,
-                                volume_ratio: 1.0,
-                                subtitles: false,
-                                dialogue_enhancement: 'off',
-                              });
+                              syncAudioParams({ subtitles: false });
                             }}
-                            className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+                            className="font-medium text-accent hover:underline cursor-pointer"
                           >
                             重置参数
                           </button>
                         )}
                       </div>
-                      <SegmentedControl<AudioFormat>
-                        size="sm"
-                        fullWidth
-                        value={audioFormat}
-                        onChange={(val) => {
-                          setAudioFormat(val);
-                          syncAudioParams({ format: val });
-                        }}
-                        options={AUDIO_FORMAT_OPTIONS.map((f) => ({
-                          value: f.id,
-                          label: f.label,
-                        }))}
-                      />
-                    </div>
+                    )}
 
-                    {!isSeparateMode && !isDubbingMode && (
+                    {hasAnyTuningSlider && (
                       <div className="space-y-2.5">
-                        <div
-                          title={isSpeedLockedByVideo ? '同步输出视频时语速自动锁定原速' : undefined}
-                          className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}
-                        >
-                          <div className="flex items-center justify-between text-[12px]">
-                            <span className="text-fg-muted">语速</span>
-                            <span className="font-medium tabular-nums text-fg">
-                              {isSpeedLockedByVideo ? '1.0x (原速)' : `${speedRatio.toFixed(1)}x`}
-                            </span>
+                        {supportsSpeedSlider && (
+                          <div
+                            title={isSpeedLockedByVideo ? '同步输出视频时语速自动锁定原速' : undefined}
+                            className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}
+                          >
+                            <div className="flex items-center justify-between text-[12px]">
+                              <span className="text-fg-muted">语速</span>
+                              <span className="font-medium tabular-nums text-fg">
+                                {isSpeedLockedByVideo ? '1.0x (原速)' : `${speedRatio.toFixed(1)}x`}
+                              </span>
+                            </div>
+                            <Slider
+                              min={0.5}
+                              max={2.0}
+                              step={0.1}
+                              value={isSpeedLockedByVideo ? 1.0 : speedRatio}
+                              disabled={isSpeedLockedByVideo}
+                              ariaLabel="语速"
+                              onChange={(val) => {
+                                setSpeedRatio(val);
+                                syncAudioParams({ speed_ratio: val });
+                              }}
+                            />
                           </div>
-                          <Slider
-                            min={0.5}
-                            max={2.0}
-                            step={0.1}
-                            value={isSpeedLockedByVideo ? 1.0 : speedRatio}
-                            disabled={isSpeedLockedByVideo}
-                            ariaLabel="语速"
-                            onChange={(val) => {
-                              setSpeedRatio(val);
-                              syncAudioParams({ speed_ratio: val });
-                            }}
-                          />
-                        </div>
+                        )}
 
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[12px]">
-                            <span className="text-fg-muted">声调</span>
-                            <span className="font-medium tabular-nums text-fg">
-                              {pitch > 0 ? `+${pitch}` : pitch}
-                            </span>
+                        {supportsPitchSlider && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[12px]">
+                              <span className="text-fg-muted">声调</span>
+                              <span className="font-medium tabular-nums text-fg">
+                                {pitch > 0 ? `+${pitch}` : pitch}
+                              </span>
+                            </div>
+                            <Slider
+                              min={-12}
+                              max={12}
+                              step={1}
+                              value={pitch}
+                              ariaLabel="声调"
+                              onChange={(val) => {
+                                setPitch(val);
+                                syncAudioParams({ pitch: val });
+                              }}
+                            />
                           </div>
-                          <Slider
-                            min={-12}
-                            max={12}
-                            step={1}
-                            value={pitch}
-                            ariaLabel="声调"
-                            onChange={(val) => {
-                              setPitch(val);
-                              syncAudioParams({ pitch: val });
-                            }}
-                          />
-                        </div>
+                        )}
 
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[12px]">
-                            <span className="text-fg-muted">音量</span>
-                            <span className="font-medium tabular-nums text-fg">
-                              {volumeRatio.toFixed(1)}x
-                            </span>
+                        {supportsVolumeSlider && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[12px]">
+                              <span className="text-fg-muted">音量</span>
+                              <span className="font-medium tabular-nums text-fg">
+                                {volumeRatio.toFixed(1)}x
+                              </span>
+                            </div>
+                            <Slider
+                              min={0.5}
+                              max={2.0}
+                              step={0.1}
+                              value={volumeRatio}
+                              ariaLabel="音量"
+                              onChange={(val) => {
+                                setVolumeRatio(val);
+                                syncAudioParams({ volume_ratio: val });
+                              }}
+                            />
                           </div>
-                          <Slider
-                            min={0.5}
-                            max={2.0}
-                            step={0.1}
-                            value={volumeRatio}
-                            ariaLabel="音量"
-                            onChange={(val) => {
-                              setVolumeRatio(val);
-                              syncAudioParams({ volume_ratio: val });
-                            }}
-                          />
-                        </div>
+                        )}
                       </div>
                     )}
 

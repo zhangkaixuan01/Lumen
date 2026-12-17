@@ -110,6 +110,9 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "layer_description",
     "bounding_box",
     "text_recognition",
+    "source",
+    "generation_provider",
+    "voice_clone_id",
 )
 
 
@@ -129,6 +132,15 @@ def normalize_pin_colors(raw_colors: Any) -> tuple[list[str], list[str]]:
         else:
             invalid.append(tok)
     return valid, invalid
+
+
+def _is_derived_provenance_edge(ce: Any) -> bool:
+    """Return True when `ce` is a non-input provenance edge (`edge_meta.relation == 'derived'`)."""
+    edge_meta = getattr(ce, "edge_meta", None)
+    return (
+        isinstance(edge_meta, dict)
+        and str(edge_meta.get("relation") or "").strip().lower() == "derived"
+    )
 
 
 def normalize_edge_slot(raw_slot: Any) -> tuple[str | None, str | None]:
@@ -162,6 +174,10 @@ NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
     "audio": (
         ("volcengine:seed-audio-1.0", "Seed Audio 1.0"),
         ("volcengine:doubao-seed-audio-1-5-261128", "Seed Audio 1.5"),
+        ("dashscope:cosyvoice-v3-flash", "CosyVoice v3 Flash"),
+        ("dashscope:cosyvoice-v3-plus", "CosyVoice v3 Plus"),
+        ("dashscope:qwen3-tts-vc-realtime-2026-01-15", "Qwen3-TTS-VC"),
+        ("volcengine:seed-icl-2.0", "火山 ICL 2.0"),
         ("deepseek:deepseek-tts", "DeepSeek TTS"),
     ),
     "text": (
@@ -370,6 +386,17 @@ _NEGATED_AUDIO_1_5_RE = re.compile(
     r"(?:不要用?|不用|别用|勿用|非)\s*(?:doubao-)?(?:seed[-\s]*audio[-\s]*1[.-]5|音频\s*1\.5|1\.5)",
     re.IGNORECASE,
 )
+_NEGATED_VOICE_CLONE_MODEL_RE = re.compile(
+    r"(?:不要用?|不用|别用|勿用|非)\s*(?:阿里云)?(?:"
+    r"cosyvoice(?:[-\s]*v?3)?(?:[-\s]*(?:plus|flash))?"
+    r"|qwen3?[-\s]*tts(?:[-\s]*vc)?(?:[-\s]*realtime)?"
+    r"|seed[-\s]*icl(?:[-\s]*2\.0)?"
+    r"|火山\s*icl(?:[-\s]*2\.0)?"
+    r"|icl[-\s]*2\.0"
+    r"|百炼"
+    r")",
+    re.IGNORECASE,
+)
 _EXPLICIT_BARE_AUDIO_1_0_RE = re.compile(
     r"(?<![0-9a-z.])(?<!语速)(?<!倍速)(?<!音量)1\.0(?!\s*[秒s倍])(?![0-9a-z.])",
     re.IGNORECASE,
@@ -413,6 +440,11 @@ _SPOKEN_DIALOGUE_CUES = (
     "voiceover",
     "narration",
     "dialogue",
+)
+_NEGATED_SPOKEN_DIALOGUE_RE = re.compile(
+    r"(?:无|没有|不含|不带|不加|不要)\s*(?:对白|人声|旁白|配音|台词|独白|朗读)"
+    r"|\b(?:no|without)\s+(?:vocals?|voiceover|narration|dialogue|speech)\b",
+    re.IGNORECASE,
 )
 _QUOTED_DIALOGUE_RE = re.compile(r'[“"「『][^”"」』]{2,}[”"」』]')
 
@@ -694,7 +726,15 @@ def can_downgrade_audio_model(
         )
     )
     eff_aud = max(int(ref_audio_count or 0), len(p_auds))
-    if eff_aud > 3:
+    is_target_vc = is_voice_clone_audio_model(eff_t)
+    if is_target_vc:
+        if raw_purpose in ("music", "sfx"):
+            reasons.append(f"{target_label} 仅支持人声声音复刻（voice），不支持纯音乐/音效生成")
+        if eff_aud > 1:
+            reasons.append(
+                f"{target_label} 每次仅支持 1 段参考音频（当前 {eff_aud} 段），请保留最清晰的 1 段人声"
+            )
+    elif eff_aud > 3:
         reasons.append(
             f"参考音频数量超出 {target_label} 上限（最多 3 段，当前 {eff_aud} 段），请保持 Seed Audio 1.5"
         )
@@ -718,7 +758,9 @@ def can_downgrade_audio_model(
         )
     )
     eff_img = max(int(ref_image_count or 0), len(p_imgs))
-    if raw_purpose not in ("music", "sfx") and eff_img > 0:
+    if is_target_vc and eff_img > 0:
+        reasons.append(f"{target_label} 仅支持参考音频声音复刻，不支持参考图片输入")
+    elif raw_purpose not in ("music", "sfx") and eff_img > 0:
         reasons.append(
             f"{target_label} 不支持看图配音（TI2A，voice + 参考图），请保持 Seed Audio 1.5 或将用途切为 music"
         )
@@ -977,8 +1019,10 @@ def resolve_smart_default_node_model(
     is_refining_existing_output: bool = False,
     remaining_budget_cny: float | None = None,
     dashscope_enabled: bool | None = None,
+    dashscope_audio_enabled: bool | None = None,
     ark_enabled: bool | None = None,
     speech_enabled: bool | None = None,
+    volcengine_icl_enabled: bool | None = None,
 ) -> str:
     """Resolve the optimal default `<provider>:<model_id>` when a node has no user-pinned model."""
     from app.core.pricing import estimate_generation_cost_cny
@@ -993,16 +1037,97 @@ def resolve_smart_default_node_model(
         purpose_a = raw_task_a or raw_purpose
         u_aud_10 = _NEGATED_AUDIO_1_0_RE.sub("", u_low)
         u_aud_15 = _NEGATED_AUDIO_1_5_RE.sub("", u_low)
+        u_vc_clean = _NEGATED_VOICE_CLONE_MODEL_RE.sub("", u_low)
+
+        ref_img_items = list(
+            dict.fromkeys(
+                [
+                    *_as_str_list(p.get("reference_images")),
+                    *_as_str_list(p.get("reference_image_url")),
+                    *_as_str_list(p.get("image_url")),
+                ]
+            )
+        )
+        eff_img_ref_cnt = max(int(upstream_image_ref_count or 0), len(ref_img_items))
+
+        ref_vid_items = list(
+            dict.fromkeys(
+                [
+                    *_as_str_list(p.get("reference_videos")),
+                    *_as_str_list(p.get("reference_video_url")),
+                ]
+            )
+        )
+        eff_vid_ref_cnt = max(int(upstream_video_ref_count or 0), len(ref_vid_items))
+
+        ref_aud_items = list(
+            dict.fromkeys(
+                [
+                    *_as_str_list(p.get("reference_audios")),
+                    *_as_str_list(p.get("reference_audio_url")),
+                    *_as_str_list(p.get("reference_audio_urls")),
+                ]
+            )
+        )
+        if ref_aud_items:
+            param_aud_cnt = len(ref_aud_items)
+        elif str(p.get("voice_reference_audio_url") or "").strip():
+            param_aud_cnt = 1
+        else:
+            param_aud_cnt = 0
+        eff_aud_ref_cnt = max(int(upstream_audio_ref_count or 0), param_aud_cnt)
+
+        uri_candidates = [
+            *(
+                str(p.get(k) or "").strip()
+                for k in (
+                    "voice_id",
+                    "speaker_id",
+                    "voice_type",
+                    "speaker",
+                    "voice",
+                    "voice_reference_audio_url",
+                )
+            ),
+            *ref_aud_items,
+        ]
+        has_1_5_exclusive_uri = any(
+            u.lower().startswith(("speaker://", "file://")) for u in uri_candidates if u
+        )
+        dub_cfg = p.get("dubbing_config")
+        has_non_empty_dub_cfg = (
+            (isinstance(dub_cfg, dict) and len(dub_cfg) > 0)
+            or (isinstance(dub_cfg, str) and bool(dub_cfg.strip()))
+            or (bool(dub_cfg) and not isinstance(dub_cfg, (dict, str)))
+        )
+        has_explicit_voice_purpose = (
+            purpose_a in ("voice", "tts", "speech", "narration", "dialogue")
+            or raw_purpose in ("voice", "tts", "speech", "narration", "dialogue")
+        )
 
         node_requires_1_5 = (
             purpose_a in ("separate", "split", "stem", "stems", "dubbing", "dub", "translate_dub")
+            or raw_purpose in ("separate", "split", "stem", "stems", "dubbing", "dub", "translate_dub")
             or has_multimodal_video_ref
-            or bool(p.get("reference_video_url") or p.get("reference_videos") or p.get("dubbing_config"))
+            or eff_vid_ref_cnt > 0
+            or eff_aud_ref_cnt > 3
+            or has_1_5_exclusive_uri
+            or (eff_img_ref_cnt > 0 and has_explicit_voice_purpose)
+            or (has_non_empty_dub_cfg and raw_task_a != "generate")
         )
         if node_requires_1_5:
             return "volcengine:doubao-seed-audio-1-5-261128"
 
-        if any(
+        node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
+        dur_hint_a = (
+            node_dur_hint
+            if node_dur_hint > 0
+            else _extract_audio_duration_hint_sec(p, u_low)
+        )
+        if dur_hint_a > 120.0:
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
+        explicit_1_0 = any(
             k in u_aud_10
             for k in (
                 "seed-audio-1.0",
@@ -1014,10 +1139,8 @@ def resolve_smart_default_node_model(
                 "audio 1.0",
                 "audio-1.0",
             )
-        ) or bool(_EXPLICIT_BARE_AUDIO_1_0_RE.search(u_aud_10)):
-            return "volcengine:seed-audio-1.0"
-
-        if any(
+        ) or bool(_EXPLICIT_BARE_AUDIO_1_0_RE.search(u_aud_10))
+        explicit_1_5 = any(
             k in u_aud_15
             for k in (
                 "seed-audio-1.5",
@@ -1030,34 +1153,26 @@ def resolve_smart_default_node_model(
                 "doubao-seed-audio-1.5",
                 "1-5-261128",
             )
-        ):
-            return "volcengine:doubao-seed-audio-1-5-261128"
-
-        node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
-        dur_hint_a = (
-            node_dur_hint
-            if node_dur_hint > 0
-            else _extract_audio_duration_hint_sec(p, u_low)
         )
-        if dur_hint_a > 120.0:
-            return "volcengine:doubao-seed-audio-1-5-261128"
-
-        if ark_enabled is True and speech_enabled is False:
-            return "volcengine:doubao-seed-audio-1-5-261128"
 
         # When Speech Key is available (or unspecified) and user didn't pick 1.5, keep <=120s pure
-        # BGM/SFX nodes on Seed Audio 1.0 for lower cost (Choice A), while mixed turns still allow
-        # non-BGM voice/dubbing nodes to hit 1.5 below.
+        # BGM/SFX nodes on Seed Audio 1.0 for lower cost (or 1.5 when Ark-only without Speech Key).
         has_quoted_dialogue = bool(_QUOTED_DIALOGUE_RE.search(prompt or ""))
         has_audio_ref = bool(
-            p.get("reference_audio_urls")
+            ref_aud_items
+            or p.get("reference_audio_url")
+            or p.get("reference_audio_urls")
             or p.get("reference_audios")
-            or p.get("voice_id")
-            or p.get("voice_type")
-            or p.get("speaker")
-            or upstream_audio_ref_count > 0
+            or str(p.get("voice_reference_audio_url") or "").strip()
+            or str(p.get("voice_clone_id") or "").strip()
+            or str(p.get("voice_id") or "").strip()
+            or str(p.get("speaker_id") or "").strip()
+            or str(p.get("voice_type") or "").strip()
+            or str(p.get("speaker") or "").strip()
+            or eff_aud_ref_cnt > 0
         )
         node_tp_low = f"{title or ''} {prompt or ''}".strip().lower()
+        node_tp_dialogue_clean = _NEGATED_SPOKEN_DIALOGUE_RE.sub("", node_tp_low)
         is_pure_bgm_or_sfx_node = (
             raw_purpose in ("music", "sfx")
             or (
@@ -1066,30 +1181,155 @@ def resolve_smart_default_node_model(
                 and not has_quoted_dialogue
                 and bool(node_tp_low)
                 and any(k in node_tp_low for k in _PURE_MUSIC_SFX_NODE_KEYWORDS)
-                and not any(k in node_tp_low for k in _SPOKEN_DIALOGUE_CUES)
+                and not any(k in node_tp_dialogue_clean for k in _SPOKEN_DIALOGUE_CUES)
             )
         )
         if is_pure_bgm_or_sfx_node and not (raw_purpose in ("music", "sfx") and has_quoted_dialogue):
+            if (explicit_1_5 and not explicit_1_0) or (
+                ark_enabled is True and speech_enabled is False and not explicit_1_0
+            ):
+                return "volcengine:doubao-seed-audio-1-5-261128"
             return "volcengine:seed-audio-1.0"
 
-        if any(
-            k in u_low
-            for k in (
-                "音频分轨",
-                "人声分离",
-                "分轨",
-                "拆轨",
-                "分离人声",
-                "提取伴奏",
-                "视频翻配",
-                "多语种翻配",
-                "翻配",
-                "视频配音",
-                "转英文配音",
-                "视频翻译配音",
+        raw_vid_tok = str(p.get("voice_id") or "").strip()
+        raw_spk_tok = str(p.get("speaker_id") or "").strip()
+        s_slot_prefixed = (
+            str(p.get("speaker_id") or p.get("voice_id") or "").strip().startswith("S_")
+            or raw_vid_tok.startswith("S_")
+        )
+        has_vc_binding = bool(
+            str(p.get("voice_clone_id") or "").strip()
+            or str(p.get("voice_id") or p.get("speaker_id") or "").strip().startswith(
+                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "S_")
             )
+            or raw_spk_tok.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "S_"))
+        )
+
+        _sep_dub_strict_kws = (
+            "音频分轨",
+            "人声分离",
+            "分轨",
+            "拆轨",
+            "分离人声",
+            "提取伴奏",
+            "视频翻配",
+            "多语种翻配",
+            "翻配",
+            "转英文配音",
+            "视频翻译配音",
+        )
+        _has_turn_vc_kw = "cosyvoice" in u_vc_clean or any(
+            k in u_vc_clean
+            for k in (
+                "qwen3-tts",
+                "qwen-tts",
+                "qwen3_tts",
+                "qwen_tts",
+                "qwen-vc",
+                "seed-icl",
+                "seed_icl",
+                "icl 2.0",
+                "icl-2.0",
+                "icl2.0",
+            )
+        )
+        if (
+            purpose_a in ("", "generate")
+            and raw_purpose in ("", "generate")
+            and not has_explicit_voice_purpose
+            and not has_vc_binding
+            and not explicit_1_0
         ):
+            node_targets_sep_or_dub = bool(node_tp_low) and (
+                any(k in node_tp_low for k in _sep_dub_strict_kws)
+                or ("视频配音" in node_tp_low and not has_quoted_dialogue)
+            )
+            user_targets_sep_or_dub = (not node_tp_low or not has_quoted_dialogue) and (
+                (
+                    any(k in u_low for k in _sep_dub_strict_kws)
+                    and not (bool(node_tp_low) and _has_turn_vc_kw)
+                )
+                or ("视频配音" in u_low and not _has_turn_vc_kw and eff_aud_ref_cnt == 0)
+            )
+            if node_targets_sep_or_dub or user_targets_sep_or_dub:
+                return "volcengine:doubao-seed-audio-1-5-261128"
+
+        can_use_turn_vc_model = (
+            (not is_pure_bgm_or_sfx_node)
+            and eff_img_ref_cnt == 0
+            and eff_vid_ref_cnt == 0
+            and eff_aud_ref_cnt <= 1
+        )
+        if can_use_turn_vc_model:
+            if "cosyvoice" in u_vc_clean:
+                if "plus" in u_vc_clean:
+                    return "dashscope:cosyvoice-v3-plus"
+                return "dashscope:cosyvoice-v3-flash"
+
+            if any(
+                k in u_vc_clean
+                for k in (
+                    "qwen3-tts",
+                    "qwen-tts",
+                    "qwen3_tts",
+                    "qwen_tts",
+                    "qwen-vc",
+                )
+            ):
+                return "dashscope:qwen3-tts-vc-realtime-2026-01-15"
+
+            if any(
+                k in u_vc_clean
+                for k in (
+                    "seed-icl",
+                    "seed_icl",
+                    "icl 2.0",
+                    "icl-2.0",
+                    "icl2.0",
+                )
+            ):
+                return "volcengine:seed-icl-2.0"
+
+        if explicit_1_0:
+            return "volcengine:seed-audio-1.0"
+
+        if explicit_1_5:
             return "volcengine:doubao-seed-audio-1-5-261128"
+
+        is_single_ref_voice_clone = (
+            (not is_pure_bgm_or_sfx_node)
+            and purpose_a in ("", "generate", "voice", "tts", "speech", "narration", "dialogue")
+            and eff_img_ref_cnt == 0
+            and eff_vid_ref_cnt == 0
+            and not has_multimodal_video_ref
+            and ((eff_aud_ref_cnt == 1) or (eff_aud_ref_cnt == 0 and has_vc_binding))
+        )
+        if is_single_ref_voice_clone:
+            negated_bailian = bool(_NEGATED_HAPPYWAN_RE.search(u_low)) or any(
+                k in u_low
+                for k in (
+                    "不要cosyvoice",
+                    "不用cosyvoice",
+                    "别用cosyvoice",
+                    "不要百炼",
+                    "不用百炼",
+                    "别用百炼",
+                )
+            )
+            if (
+                dashscope_audio_enabled is True
+                and not negated_bailian
+                and not s_slot_prefixed
+            ):
+                return "dashscope:cosyvoice-v3-flash"
+            if volcengine_icl_enabled is True and (
+                s_slot_prefixed or (not dashscope_audio_enabled) or negated_bailian
+            ):
+                return "volcengine:seed-icl-2.0"
+
+        if ark_enabled is True and speech_enabled is False:
+            return "volcengine:doubao-seed-audio-1-5-261128"
+
         return DEFAULT_NODE_MODELS["audio"]
 
     if mod not in ("image", "video"):
@@ -1261,6 +1501,303 @@ def resolve_smart_default_node_model(
 
     return chosen
 
+
+def resolve_audio_smart_default_with_cards(
+    *,
+    media_tier: str | None = "auto",
+    user_text: str = "",
+    title: str = "",
+    prompt: str = "",
+    params: dict[str, Any] | None = None,
+    batch_modality_count: int = 1,
+    batch_has_video: bool = False,
+    has_inpaint_mask: bool = False,
+    upstream_image_ref_count: int = 0,
+    upstream_video_ref_count: int = 0,
+    upstream_audio_ref_count: int = 0,
+    has_multimodal_video_ref: bool = False,
+    has_explicit_characters: bool = False,
+    is_refining_existing_output: bool = False,
+    remaining_budget_cny: float | None = None,
+    dashscope_enabled: bool | None = None,
+    dashscope_audio_enabled: bool | None = None,
+    ark_enabled: bool | None = None,
+    speech_enabled: bool | None = None,
+    volcengine_icl_enabled: bool | None = None,
+    character_cards: list[dict[str, Any]] | None = None,
+    explicit_character_ids: list[str] | None = None,
+) -> str:
+    """Resolve smart default audio model including 0-ref Character-Card voice-clone / multi-speaker routing."""
+    from app.agents.character_cards import match_character_cards_in_prompt
+    from app.providers.volcengine.audio import is_seed_audio_1_5_model
+
+    p = dict(params) if isinstance(params, dict) else {}
+    raw_purpose = str(p.get("purpose") or "").strip().lower()
+    raw_task_a = str(p.get("audio_task_type") or "").strip().lower()
+    purpose_a = raw_task_a or raw_purpose
+    non_voice_p = (
+        "music",
+        "sfx",
+        "bgm",
+        "sound_effect",
+        "separate",
+        "split",
+        "stem",
+        "stems",
+        "dubbing",
+        "dub",
+        "translate_dub",
+    )
+
+    ref_img_items = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_images")),
+                *_as_str_list(p.get("reference_image_url")),
+                *_as_str_list(p.get("image_url")),
+            ]
+        )
+    )
+    eff_img_cnt = max(int(upstream_image_ref_count or 0), len(ref_img_items))
+    ref_vid_items = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_videos")),
+                *_as_str_list(p.get("reference_video_url")),
+            ]
+        )
+    )
+    eff_vid_cnt = max(int(upstream_video_ref_count or 0), len(ref_vid_items))
+    ref_aud_items = list(
+        dict.fromkeys(
+            [
+                *_as_str_list(p.get("reference_audios")),
+                *_as_str_list(p.get("reference_audio_url")),
+                *_as_str_list(p.get("reference_audio_urls")),
+            ]
+        )
+    )
+    param_aud_cnt = (
+        len(ref_aud_items)
+        if ref_aud_items
+        else (1 if str(p.get("voice_reference_audio_url") or "").strip() else 0)
+    )
+    eff_aud_cnt = max(int(upstream_audio_ref_count or 0), param_aud_cnt)
+
+    node_tp_low = f"{title or ''} {prompt or ''}".strip().lower()
+    node_tp_dialogue_clean = _NEGATED_SPOKEN_DIALOGUE_RE.sub("", node_tp_low)
+    has_quoted_dialogue = bool(_QUOTED_DIALOGUE_RE.search(prompt or ""))
+    is_pure_bgm_or_sfx = raw_purpose in ("music", "sfx", "bgm", "sound_effect") or (
+        purpose_a in ("", "generate")
+        and eff_aud_cnt == 0
+        and not has_quoted_dialogue
+        and bool(node_tp_low)
+        and any(k in node_tp_low for k in _PURE_MUSIC_SFX_NODE_KEYWORDS)
+        and not any(k in node_tp_dialogue_clean for k in _SPOKEN_DIALOGUE_CUES)
+    )
+
+    eff_params_for_routing = p
+    eff_aud_cnt_for_routing = upstream_audio_ref_count
+    eff_icl_enabled = volcengine_icl_enabled
+
+    if (
+        character_cards
+        and raw_purpose not in non_voice_p
+        and raw_task_a not in non_voice_p
+        and not is_pure_bgm_or_sfx
+        and eff_img_cnt == 0
+        and eff_vid_cnt == 0
+        and eff_aud_cnt == 0
+        and not has_multimodal_video_ref
+        and not str(p.get("voice_clone_id") or "").strip()
+        and not str(p.get("speaker_id") or "").strip()
+    ):
+        matched_cards = match_character_cards_in_prompt(
+            prompt or "",
+            character_cards,
+            explicit_ids=explicit_character_ids or None,
+            order_by_appearance=True,
+        )
+        seen_card_keys: set[str] = set()
+        voice_bound_cards: list[dict[str, Any]] = []
+        vc_bound_cards: list[dict[str, Any]] = []
+        for mc in matched_cards:
+            if not isinstance(mc, dict):
+                continue
+            cid_k = str(mc.get("id") or "").strip()
+            cname_k = str(mc.get("name") or "").strip().lstrip("@").strip().lower()
+            dedup_k = cid_k or cname_k
+            if not dedup_k or dedup_k in seen_card_keys:
+                continue
+            seen_card_keys.add(dedup_k)
+
+            c_vcl = str(mc.get("voice_clone_id") or "").strip()
+            c_vref = str(mc.get("voice_reference_audio_url") or "").strip()
+            c_vms = str(mc.get("voice_model_spec") or "").strip()
+            c_vid = str(mc.get("voice_id") or "").strip()
+            has_vc = bool(
+                c_vcl
+                or c_vref
+                or (c_vms and is_voice_clone_audio_model(c_vms))
+                or c_vid.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "S_"))
+            )
+            has_any_v = bool(has_vc or (c_vid and c_vid.lower() != "auto"))
+            if has_any_v:
+                voice_bound_cards.append(mc)
+            if has_vc:
+                vc_bound_cards.append(mc)
+
+        raw_param_vid = str(
+            p.get("voice_id") or p.get("voice_type") or p.get("speaker") or p.get("voice") or ""
+        ).strip()
+        has_param_vid = bool(raw_param_vid and raw_param_vid.lower() != "auto")
+
+        u_low = _extract_latest_turn_text(user_text).lower()
+        u_aud_10 = _NEGATED_AUDIO_1_0_RE.sub("", u_low)
+        u_aud_15 = _NEGATED_AUDIO_1_5_RE.sub("", u_low)
+        u_vc_clean = _NEGATED_VOICE_CLONE_MODEL_RE.sub("", u_low)
+        explicit_1_0 = any(
+            k in u_aud_10
+            for k in (
+                "seed-audio-1.0",
+                "seed-audio-1-0",
+                "seedaudio1.0",
+                "seed audio 1.0",
+                "音频1.0",
+                "音频 1.0",
+                "audio 1.0",
+                "audio-1.0",
+            )
+        ) or bool(_EXPLICIT_BARE_AUDIO_1_0_RE.search(u_aud_10))
+        explicit_1_5 = any(
+            k in u_aud_15
+            for k in (
+                "seed-audio-1.5",
+                "seed-audio-1-5",
+                "seedaudio1.5",
+                "seed audio 1.5",
+                "音频1.5",
+                "音频 1.5",
+                "doubao-seed-audio-1-5",
+                "doubao-seed-audio-1.5",
+                "1-5-261128",
+            )
+        )
+        explicit_turn_vc = "cosyvoice" in u_vc_clean or any(
+            k in u_vc_clean
+            for k in (
+                "qwen3-tts",
+                "qwen-tts",
+                "qwen3_tts",
+                "qwen_tts",
+                "qwen-vc",
+                "seed-icl",
+                "seed_icl",
+                "icl 2.0",
+                "icl-2.0",
+                "icl2.0",
+            )
+        )
+
+        if len(voice_bound_cards) >= 2 and not has_param_vid:
+            eff_aud_cnt_for_routing = max(2, len(voice_bound_cards))
+            if ark_enabled is True and not (explicit_1_0 and eff_aud_cnt_for_routing <= 3):
+                return "volcengine:doubao-seed-audio-1-5-261128"
+        elif len(voice_bound_cards) == 1 and len(vc_bound_cards) == 1:
+            card = vc_bound_cards[0]
+            c_vcl = str(card.get("voice_clone_id") or "").strip()
+            c_vref = str(card.get("voice_reference_audio_url") or "").strip()
+            c_vid = str(card.get("voice_id") or "").strip()
+            c_vms_raw = str(card.get("voice_model_spec") or "").strip()
+            allowed_vids = {v for v in (c_vid, c_vcl) if v}
+            if not has_param_vid or raw_param_vid in allowed_vids:
+                norm_c_vms, c_vms_err = (
+                    normalize_node_model_spec("audio", c_vms_raw) if c_vms_raw else (None, None)
+                )
+                node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
+                dur_hint_a = (
+                    node_dur_hint
+                    if node_dur_hint > 0
+                    else _extract_audio_duration_hint_sec(p, u_low)
+                )
+                negated_bailian = bool(_NEGATED_HAPPYWAN_RE.search(u_low)) or any(
+                    k in u_low
+                    for k in (
+                        "不要cosyvoice",
+                        "不用cosyvoice",
+                        "别用cosyvoice",
+                        "不要百炼",
+                        "不用百炼",
+                        "别用百炼",
+                    )
+                )
+                card_has_s_slot = c_vid.startswith("S_")
+                card_icl_ok = bool(
+                    volcengine_icl_enabled is True
+                    or (speech_enabled is True and card_has_s_slot)
+                )
+                if norm_c_vms and c_vms_err is None:
+                    vms_provider_ok = (
+                        (
+                            norm_c_vms.startswith("dashscope:")
+                            and dashscope_audio_enabled is True
+                            and not negated_bailian
+                        )
+                        or (norm_c_vms == "volcengine:seed-icl-2.0" and card_icl_ok)
+                        or (is_seed_audio_1_5_model(norm_c_vms) and ark_enabled is True)
+                    )
+                    if (
+                        vms_provider_ok
+                        and dur_hint_a <= 120.0
+                        and not explicit_1_0
+                        and not explicit_1_5
+                        and not explicit_turn_vc
+                    ):
+                        return norm_c_vms
+
+                params_copy = dict(p)
+                if c_vcl:
+                    params_copy.setdefault("voice_clone_id", c_vcl)
+                if c_vref:
+                    params_copy.setdefault("voice_reference_audio_url", c_vref)
+                if card_has_s_slot:
+                    params_copy.setdefault("speaker_id", c_vid)
+                    params_copy.setdefault("voice_id", c_vid)
+                elif c_vid.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-")):
+                    params_copy.setdefault("voice_id", c_vid)
+                elif norm_c_vms and is_voice_clone_audio_model(norm_c_vms):
+                    if norm_c_vms == "volcengine:seed-icl-2.0":
+                        params_copy.setdefault("speaker_id", "S_card_bound")
+                    else:
+                        params_copy.setdefault("voice_clone_id", "vcl_card_bound")
+                eff_params_for_routing = params_copy
+                if card_icl_ok and eff_icl_enabled is not True:
+                    eff_icl_enabled = True
+
+    return resolve_smart_default_node_model(
+        "audio",
+        media_tier=media_tier,
+        user_text=user_text,
+        title=title,
+        prompt=prompt,
+        params=eff_params_for_routing,
+        batch_modality_count=batch_modality_count,
+        batch_has_video=batch_has_video,
+        has_inpaint_mask=has_inpaint_mask,
+        upstream_image_ref_count=upstream_image_ref_count,
+        upstream_video_ref_count=upstream_video_ref_count,
+        upstream_audio_ref_count=eff_aud_cnt_for_routing,
+        has_multimodal_video_ref=has_multimodal_video_ref,
+        has_explicit_characters=has_explicit_characters,
+        is_refining_existing_output=is_refining_existing_output,
+        remaining_budget_cny=remaining_budget_cny,
+        dashscope_enabled=dashscope_enabled,
+        dashscope_audio_enabled=dashscope_audio_enabled,
+        ark_enabled=ark_enabled,
+        speech_enabled=speech_enabled,
+        volcengine_icl_enabled=eff_icl_enabled,
+    )
+
 _ALL_MODEL_LABELS: dict[str, str] = {
     spec: label
     for items in NODE_MODEL_CATALOG.values()
@@ -1345,6 +1882,43 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
         "audio-1.5": "volcengine:doubao-seed-audio-1-5-261128",
         "audio-1-5": "volcengine:doubao-seed-audio-1-5-261128",
         "1.5": "volcengine:doubao-seed-audio-1-5-261128",
+        "qwen3-tts-vc": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen3-tts-vc-2026-01-22": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "dashscope:qwen3-tts-vc-2026-01-22": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen3-tts-vc-realtime": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen3-tts-vc-realtime-2026-01-15": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "dashscope:qwen3-tts-vc-realtime": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen-tts-vc": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen3-tts": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "qwen-vc": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "dashscope-qwen3-tts-vc": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "dashscope-qwen3-tts-vc-realtime": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "bailian:qwen3-tts-vc": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "bailian:qwen3-tts-vc-2026-01-22": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "bailian:qwen3-tts-vc-realtime": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "bailian:qwen3-tts-vc-realtime-2026-01-15": "dashscope:qwen3-tts-vc-realtime-2026-01-15",
+        "cosyvoice-v3-plus": "dashscope:cosyvoice-v3-plus",
+        "cosyvoice3-plus": "dashscope:cosyvoice-v3-plus",
+        "cosyvoice-plus": "dashscope:cosyvoice-v3-plus",
+        "bailian:cosyvoice-v3-plus": "dashscope:cosyvoice-v3-plus",
+        "cosyvoice": "dashscope:cosyvoice-v3-flash",
+        "cosyvoice-v3": "dashscope:cosyvoice-v3-flash",
+        "cosyvoice3": "dashscope:cosyvoice-v3-flash",
+        "cosyvoice-v3-flash": "dashscope:cosyvoice-v3-flash",
+        "cosyvoice3-flash": "dashscope:cosyvoice-v3-flash",
+        "cosyvoice-flash": "dashscope:cosyvoice-v3-flash",
+        "bailian:cosyvoice": "dashscope:cosyvoice-v3-flash",
+        "bailian:cosyvoice-v3": "dashscope:cosyvoice-v3-flash",
+        "bailian:cosyvoice-v3-flash": "dashscope:cosyvoice-v3-flash",
+        "seed-icl-2.0": "volcengine:seed-icl-2.0",
+        "seed-icl-2-0": "volcengine:seed-icl-2.0",
+        "seed-icl": "volcengine:seed-icl-2.0",
+        "icl-2.0": "volcengine:seed-icl-2.0",
+        "icl-2-0": "volcengine:seed-icl-2.0",
+        "icl2.0": "volcengine:seed-icl-2.0",
+        "icl2": "volcengine:seed-icl-2.0",
+        "volcengine:seed-icl-2-0": "volcengine:seed-icl-2.0",
+        "volcengine:icl-2.0": "volcengine:seed-icl-2.0",
         "deepseek-tts": "deepseek:deepseek-tts",
         "tts": "volcengine:seed-audio-1.0",
     },
@@ -1372,9 +1946,39 @@ _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
 _ALLOWED_PROVIDER_PREFIXES_BY_MODALITY: dict[str, set[str]] = {
     "image": {"volcengine"},
     "video": {"volcengine", "dashscope"},
-    "audio": {"volcengine", "deepseek"},
+    "audio": {"volcengine", "deepseek", "dashscope"},
     "text": {"deepseek", "volcengine", "openai"},
 }
+
+
+def is_voice_clone_audio_model(
+    model_spec_or_provider: Any,
+    model_id: str | None = None,
+) -> bool:
+    """Return True if the audio model/provider pair is a dedicated professional voice-cloning engine.
+
+    Accepts either a single canonical/shorthand spec (`"dashscope:qwen3-tts-vc-realtime-2026-01-15"`,
+    `"volcengine:seed-icl-2.0"`, `"cosyvoice-v3-flash"`) or `(provider_or_name, model_id)`.
+    """
+    from app.providers.dashscope.audio import is_dashscope_voice_clone_model
+    from app.providers.volcengine.audio import is_seed_icl_2_0_model
+
+    if model_id is not None:
+        prov_name = (
+            str(getattr(model_spec_or_provider, "provider_name", model_spec_or_provider) or "")
+            .strip()
+            .lower()
+        )
+        mid = str(model_id or "").strip()
+        if not mid:
+            return False
+        spec = f"{prov_name}:{mid}" if (prov_name and ":" not in mid) else mid
+        return is_dashscope_voice_clone_model(spec) or is_seed_icl_2_0_model(spec)
+
+    spec = str(model_spec_or_provider or "").strip()
+    if not spec:
+        return False
+    return is_dashscope_voice_clone_model(spec) or is_seed_icl_2_0_model(spec)
 
 
 def get_default_node_model_spec(modality: str) -> str:

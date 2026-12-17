@@ -239,14 +239,41 @@ function wakeUpFromWaitingGeneration(
   isCurrentUser = true,
 ) {
   if (isRunTerminated(runId)) return;
+  const liveRuntime = useRuntimeStore.getState();
   if (runId) {
-    const curThreadRun = threadId ? runtime.activeRunsByThread[threadId] : undefined;
+    const curThreadRun = threadId ? liveRuntime.activeRunsByThread[threadId] : undefined;
     if (
-      runtime.activeRunId !== runId ||
-      runtime.activeRunStatus !== 'running' ||
+      curThreadRun?.status === 'waiting_approval' ||
+      (liveRuntime.activeRunStatus === 'waiting_approval' &&
+        (!liveRuntime.activeRunId || liveRuntime.activeRunId === runId))
+    ) {
+      return;
+    }
+    const preserveGlobalIfOtherLive =
+      !isCurrentUser ||
+      (liveRuntime.activeRunStatus === 'waiting_approval' &&
+        Boolean(liveRuntime.activeRunId) &&
+        liveRuntime.activeRunId !== runId);
+    const willKeepOtherLiveGlobal =
+      preserveGlobalIfOtherLive &&
+      Boolean(liveRuntime.activeRunId) &&
+      liveRuntime.activeRunId !== runId &&
+      Boolean(
+        liveRuntime.activeRunStatus &&
+          liveRuntime.activeRunStatus !== 'completed' &&
+          liveRuntime.activeRunStatus !== 'failed' &&
+          liveRuntime.activeRunStatus !== 'cancelled' &&
+          liveRuntime.activeRunStatus !== 'stopped',
+      );
+    if (
+      (!willKeepOtherLiveGlobal &&
+        (liveRuntime.activeRunId !== runId || liveRuntime.activeRunStatus !== 'running')) ||
+      curThreadRun?.runId !== runId ||
       curThreadRun?.status !== 'running'
     ) {
-      runtime.setActiveRun(runId, 'running', threadId || undefined);
+      runtime.setActiveRun(runId, 'running', threadId || undefined, undefined, {
+        preserveGlobalIfOtherLive,
+      });
     }
   }
   if (isCurrentUser && useRuntimeStore.getState().composerBanner?.kind === 'waiting_generation') {
@@ -269,6 +296,19 @@ function mapRawTaskBoardItem(
       ? rawModality
       : undefined;
   const resolvedStatus = (t.status as TaskBoardItem['status']) ?? 'pending';
+  const isLiveTask = resolvedStatus === 'running' || resolvedStatus === 'ready';
+  const rawStage =
+    typeof t.stage === 'string' && t.stage.trim()
+      ? t.stage.trim()
+      : typeof t.status_message === 'string' && t.status_message.trim()
+        ? t.status_message.trim()
+        : undefined;
+  const rawStatusMsg =
+    typeof t.status_message === 'string' && t.status_message.trim()
+      ? t.status_message.trim()
+      : rawStage;
+  const rawStartedAt =
+    typeof t.started_at === 'string' && t.started_at.trim() ? t.started_at.trim() : undefined;
   const item: TaskBoardItem = {
     id: String(t.id ?? t.task_id ?? ''),
     title: String(t.title ?? ''),
@@ -278,9 +318,10 @@ function mapRawTaskBoardItem(
       resolvedStatus === 'pending' &&
       Boolean(defaultAwaitingApproval || t.awaiting_approval || t.awaitingApproval),
     ...(t.superseded_unapproved === true ? { supersededUnapproved: true } : {}),
-    ...(t.graceful_landing === true && resolvedStatus === 'running'
-      ? { gracefulLanding: true }
-      : {}),
+    ...(t.graceful_landing === true && isLiveTask ? { gracefulLanding: true } : {}),
+    ...(isLiveTask && rawStage ? { stage: rawStage } : {}),
+    ...(isLiveTask && rawStatusMsg ? { statusMessage: rawStatusMsg } : {}),
+    ...(rawStartedAt ? { startedAt: rawStartedAt } : {}),
   };
   const resolvedRunId =
     typeof t.run_id === 'string' && t.run_id ? t.run_id : (fallbackRunId ?? undefined);
@@ -716,8 +757,12 @@ export function useCanvasStream(canvasId: string) {
       }, Math.max(delayMs, cooldownRemaining));
     };
 
-    const initialLastEventId = getLatestStreamId();
-    const unsubscribe = subscribeCanvasEvents(
+    let unsubscribe: (() => void) | null = null;
+    let connectDelayTimer: number | null = null;
+    const startEventStream = () => {
+      if (disposed || !isCanvasStillActive()) return;
+      const initialLastEventId = getLatestStreamId();
+      unsubscribe = subscribeCanvasEvents(
       originCanvasId,
       (evt) => {
         if (!isCanvasStillActive()) return;
@@ -763,7 +808,10 @@ export function useCanvasStream(canvasId: string) {
                         : 15,
                 lockedByAgent: isActiveSt,
                 ...(st === 'done' || st === 'idle' ? { message: '' } : {}),
-                ...(st !== 'generating' ? { gracefulLanding: undefined } : {}),
+                ...(!isActiveSt ? { stage: undefined, startedAt: undefined } : {}),
+                ...(st !== 'generating' && st !== 'queued'
+                  ? { gracefulLanding: undefined }
+                  : {}),
               };
             } else if (out?.url || out?.text) {
               runtimePatches[nid] = {
@@ -771,6 +819,8 @@ export function useCanvasStream(canvasId: string) {
                 progress: 100,
                 lockedByAgent: false,
                 message: '',
+                stage: undefined,
+                startedAt: undefined,
                 gracefulLanding: undefined,
               };
             }
@@ -1461,7 +1511,14 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'task.item.updated') {
           const taskId = String(evt.data.task_id ?? evt.data.id ?? '');
           if (taskId) {
+            const existingTask = runtime.taskBoard.find((t) => t.id === taskId);
             const status = evt.data.status as TaskBoardItem['status'] | undefined;
+            const effectiveStatus = status ?? existingTask?.status;
+            const isTerminal =
+              effectiveStatus === 'completed' ||
+              effectiveStatus === 'failed' ||
+              effectiveStatus === 'cancelled';
+            const isLive = effectiveStatus === 'running' || effectiveStatus === 'ready';
             const rawModality = evt.data.modality;
             const modality: NodeModality | undefined =
               rawModality === 'text' ||
@@ -1470,13 +1527,41 @@ export function useCanvasStream(canvasId: string) {
               rawModality === 'audio'
                 ? rawModality
                 : undefined;
+            const rawStage =
+              typeof evt.data.stage === 'string' && evt.data.stage.trim()
+                ? evt.data.stage.trim()
+                : typeof evt.data.status_message === 'string' && evt.data.status_message.trim()
+                  ? evt.data.status_message.trim()
+                  : undefined;
+            const rawStatusMsg =
+              typeof evt.data.status_message === 'string' && evt.data.status_message.trim()
+                ? evt.data.status_message.trim()
+                : rawStage;
+            const rawStartedAt =
+              typeof evt.data.started_at === 'string' && evt.data.started_at.trim()
+                ? evt.data.started_at.trim()
+                : undefined;
+            const effectiveStartedAt =
+              rawStartedAt ??
+              existingTask?.startedAt ??
+              (effectiveStatus === 'running'
+                ? evt.timestamp || new Date().toISOString()
+                : undefined);
+            const nextProgress =
+              typeof evt.data.progress === 'number'
+                ? evt.data.progress
+                : status === 'completed'
+                  ? 100
+                  : undefined;
+            const nextGracefulLanding = isTerminal
+              ? false
+              : typeof evt.data.graceful_landing === 'boolean'
+                ? isLive && evt.data.graceful_landing
+                : undefined;
+
             runtime.updateTaskBoardItem(taskId, {
               ...(status ? { status } : {}),
-              ...(typeof evt.data.progress === 'number'
-                ? { progress: evt.data.progress }
-                : status === 'completed'
-                  ? { progress: 100 }
-                  : {}),
+              ...(nextProgress !== undefined ? { progress: nextProgress } : {}),
               ...(status && status !== 'pending'
                 ? { awaitingApproval: false }
                 : 'awaiting_approval' in evt.data
@@ -1485,11 +1570,16 @@ export function useCanvasStream(canvasId: string) {
               ...('superseded_unapproved' in evt.data
                 ? { supersededUnapproved: Boolean(evt.data.superseded_unapproved) }
                 : {}),
-              ...(status && status !== 'running'
-                ? { gracefulLanding: false }
-                : typeof evt.data.graceful_landing === 'boolean'
-                  ? { gracefulLanding: evt.data.graceful_landing }
-                  : {}),
+              ...(nextGracefulLanding !== undefined
+                ? { gracefulLanding: nextGracefulLanding }
+                : {}),
+              ...(isTerminal
+                ? { stage: '', statusMessage: '' }
+                : {
+                    ...(rawStage ? { stage: rawStage } : {}),
+                    ...(rawStatusMsg ? { statusMessage: rawStatusMsg } : {}),
+                  }),
+              ...(effectiveStartedAt ? { startedAt: effectiveStartedAt } : {}),
               ...(typeof evt.data.estimated_cny === 'number'
                 ? { estimatedCny: evt.data.estimated_cny }
                 : {}),
@@ -1501,21 +1591,133 @@ export function useCanvasStream(canvasId: string) {
                 ? { dependsOn: evt.data.depends_on.map(String) }
                 : {}),
             });
+
+            // Cross-sync target canvas node runtime so node card & TaskBoard never disagree
+            const targetNodeId =
+              (typeof evt.node_id === 'string' && evt.node_id) || existingTask?.targetNodeId;
+            if (targetNodeId) {
+              const prevNodeRt = runtime.nodeRuntime[targetNodeId];
+              if (isLive) {
+                const syncedNodeStatus: NodeStatus =
+                  effectiveStatus === 'running' ? 'generating' : 'queued';
+                const syncedStage = rawStage ?? prevNodeRt?.stage;
+                const syncedMessage = rawStatusMsg ?? rawStage ?? prevNodeRt?.message;
+                const syncedProgress =
+                  nextProgress !== undefined
+                    ? nextProgress
+                    : (prevNodeRt?.progress ?? existingTask?.progress ?? 0);
+                runtime.setNodeRuntime(targetNodeId, {
+                  status: syncedNodeStatus,
+                  progress: syncedProgress,
+                  ...(syncedMessage !== undefined ? { message: syncedMessage } : {}),
+                  ...(syncedStage !== undefined ? { stage: syncedStage } : {}),
+                  ...(effectiveStartedAt ? { startedAt: effectiveStartedAt } : {}),
+                  lockedByAgent: true,
+                  ...(nextGracefulLanding !== undefined
+                    ? { gracefulLanding: nextGracefulLanding || undefined }
+                    : {}),
+                });
+              } else if (
+                status === 'cancelled' &&
+                prevNodeRt &&
+                (prevNodeRt.status === 'generating' ||
+                  prevNodeRt.status === 'queued' ||
+                  prevNodeRt.gracefulLanding)
+              ) {
+                const targetCanvasNode = canvasStore.nodes.find(
+                  (n) => n.id === targetNodeId && n.type === 'mediaNode',
+                );
+                const hasExistingOutput = Boolean(
+                  targetCanvasNode &&
+                    targetCanvasNode.type === 'mediaNode' &&
+                    (targetCanvasNode.data.output?.url ||
+                      (typeof targetCanvasNode.data.output?.text === 'string' &&
+                        targetCanvasNode.data.output.text.trim().length > 0)),
+                );
+                const nextStatus: NodeStatus = hasExistingOutput ? 'done' : 'idle';
+                runtime.setNodeRuntime(targetNodeId, {
+                  status: nextStatus,
+                  progress: nextStatus === 'done' ? 100 : 0,
+                  lockedByAgent: false,
+                  gracefulLanding: undefined,
+                  stage: undefined,
+                  startedAt: undefined,
+                  message: '',
+                });
+              }
+            }
           }
         } else if (evt.type === 'node.status' && evt.node_id) {
           const st = (evt.data.status as NodeStatus) ?? 'generating';
+          const prevNodeRt = runtime.nodeRuntime[evt.node_id];
+          const isNodeLive = st === 'generating' || st === 'queued';
+          const prevWasLive =
+            prevNodeRt?.status === 'generating' ||
+            prevNodeRt?.status === 'queued' ||
+            prevNodeRt?.status === 'planning';
+          const hasExplicitProgress = typeof evt.data.progress === 'number';
+          const progressNum = hasExplicitProgress
+            ? Number(evt.data.progress)
+            : st === 'done'
+              ? 100
+              : isNodeLive && prevWasLive
+                ? (prevNodeRt?.progress ?? 0)
+                : 0;
+          const rawMsg =
+            (evt.data.message as string | undefined) ?? (evt.data.error as string | undefined);
+          const rawStage =
+            typeof evt.data.stage === 'string' && evt.data.stage.trim()
+              ? evt.data.stage.trim()
+              : typeof rawMsg === 'string' && rawMsg.trim() && isNodeLive
+                ? rawMsg.trim()
+                : undefined;
+          const rawStartedAt =
+            typeof evt.data.started_at === 'string' && evt.data.started_at.trim()
+              ? evt.data.started_at.trim()
+              : isNodeLive
+                ? ((prevWasLive ? prevNodeRt?.startedAt : undefined) ??
+                  (st === 'generating' ? evt.timestamp || new Date().toISOString() : undefined))
+                : undefined;
+
           runtime.setNodeRuntime(evt.node_id, {
             status: st,
-            progress: Number(evt.data.progress ?? 0),
-            message:
-              (evt.data.message as string | undefined) ?? (evt.data.error as string | undefined),
+            progress: progressNum,
+            message: rawMsg,
+            ...(isNodeLive
+              ? {
+                  ...(rawStage ? { stage: rawStage } : {}),
+                  ...(rawStartedAt ? { startedAt: rawStartedAt } : {}),
+                }
+              : { stage: undefined, startedAt: undefined }),
             lockedByAgent: st === 'generating' || st === 'planning' || st === 'queued',
-            ...(st !== 'generating'
+            ...(!isNodeLive
               ? { gracefulLanding: undefined }
               : typeof evt.data.graceful_landing === 'boolean'
                 ? { gracefulLanding: evt.data.graceful_landing || undefined }
                 : {}),
           });
+
+          // Cross-sync live TaskBoard items targeting this node so TaskBoard & canvas card stay aligned
+          const liveTasksForNode = runtime.taskBoard.filter(
+            (t) =>
+              t.targetNodeId === evt.node_id &&
+              (t.status === 'running' || t.status === 'ready') &&
+              (!evt.run_id || !t.runId || t.runId === evt.run_id),
+          );
+          for (const tk of liveTasksForNode) {
+            if (isNodeLive) {
+              runtime.updateTaskBoardItem(tk.id, {
+                ...(hasExplicitProgress ? { progress: progressNum } : {}),
+                ...(rawStage ? { stage: rawStage, statusMessage: rawStage } : {}),
+                ...(rawStartedAt && !tk.startedAt ? { startedAt: rawStartedAt } : {}),
+                ...(typeof evt.data.graceful_landing === 'boolean'
+                  ? { gracefulLanding: evt.data.graceful_landing }
+                  : {}),
+              });
+            } else if (evt.data.graceful_landing === false) {
+              runtime.updateTaskBoardItem(tk.id, { gracefulLanding: false });
+            }
+          }
         } else if (evt.type === 'node.output' && evt.node_id) {
           if (reconcileInFlight) {
             sseTouchedNodeIds.add(evt.node_id);
@@ -1550,6 +1752,8 @@ export function useCanvasStream(canvasId: string) {
             status: 'done',
             progress: 100,
             message: '',
+            stage: undefined,
+            startedAt: undefined,
             lockedByAgent: false,
             gracefulLanding: undefined,
           });
@@ -1604,6 +1808,9 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
           if (isRunTerminated(evt.run_id)) return;
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          if (threadId) {
+            flushBufferedDeltas(threadId, evt.run_id);
+          }
           const rawApprovalTasks = Array.isArray(evt.data.tasks)
             ? (evt.data.tasks as Record<string, unknown>[])
             : Array.isArray(evt.data.pending_tasks)
@@ -2266,6 +2473,18 @@ export function useCanvasStream(canvasId: string) {
         shouldReconnect: () => !useAuthStore.getState().user?.must_change_password,
       },
     );
+    };
+
+    // Defer initial SSE connection slightly so route stabilization / StrictMode double-mount
+    // doesn't open and immediately abort a handshake (reducing transient net::ERR_ABORTED).
+    if (typeof window !== 'undefined') {
+      connectDelayTimer = window.setTimeout(() => {
+        connectDelayTimer = null;
+        startEventStream();
+      }, 60);
+    } else {
+      startEventStream();
+    }
 
     const handleVisibilityChange = () => {
       if (typeof document === 'undefined') return;
@@ -2302,6 +2521,10 @@ export function useCanvasStream(canvasId: string) {
 
     return () => {
       disposed = true;
+      if (connectDelayTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(connectDelayTimer);
+        connectDelayTimer = null;
+      }
       cancelScheduledDeltaFlush();
       deltaBufferByThread.clear();
       clearReconcileTimer();
@@ -2312,7 +2535,8 @@ export function useCanvasStream(canvasId: string) {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('lumen:canvas-reconcile', handleReconcileRequest);
       }
-      unsubscribe();
+      unsubscribe?.();
+      unsubscribe = null;
     };
   }, [canvasId, authToken]);
 }

@@ -1,13 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import '@/styles/canvas-flow.css';
-import { Check, ChevronDown, PanelLeftOpen, Plus, Search } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Eye,
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { fetchFolders } from '@/api';
 import { InfiniteCanvas } from '@/components/canvas/InfiniteCanvas';
+import { getModalityIcon } from '@/components/canvas/nodes/shared/nodeConstants';
 import { MainChatDrawer } from '@/components/chat/MainChatDrawer';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
-import { IconButton } from '@/components/ui';
+import { Button, IconButton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { abortAllWavesForCanvas } from '@/lib/groupWaveManager';
 import { useI18n } from '@/lib/i18n';
@@ -29,7 +40,408 @@ import {
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
-import type { FolderItem } from '@/types/canvas';
+import type { FolderItem, LumenMediaNode, NodeModality } from '@/types/canvas';
+
+type DraftCleanupReason = 'failed' | 'empty' | 'orphan';
+
+interface DraftCandidateItem {
+  id: string;
+  title: string;
+  modality: NodeModality;
+  reason: DraftCleanupReason;
+  reasonLabel: string;
+}
+
+function extractTimelineReferencedNodeIds(spec: Record<string, unknown>): string[] {
+  const refs: string[] = [];
+  const collectList = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (item && typeof item === 'object') {
+        const nid = (item as Record<string, unknown>).node_id;
+        if (typeof nid === 'string' && nid.trim()) refs.push(nid.trim());
+      }
+    }
+  };
+  collectList(spec.video_clips);
+  collectList(spec.voice_clips);
+  collectList(spec.sfx_clips);
+  if (spec.bgm && typeof spec.bgm === 'object') {
+    const nid = (spec.bgm as Record<string, unknown>).node_id;
+    if (typeof nid === 'string' && nid.trim()) refs.push(nid.trim());
+  }
+  if (spec.subtitle && typeof spec.subtitle === 'object') {
+    const sid = (spec.subtitle as Record<string, unknown>).source_node_id;
+    if (typeof sid === 'string' && sid.trim()) refs.push(sid.trim());
+  }
+  return refs;
+}
+
+function DraftCleanupToolbarButton() {
+  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
+  const removeNodes = useCanvasStore((s) => s.removeNodes);
+
+  const nodeRuntime = useRuntimeStore((s) => s.nodeRuntime);
+  const awaitingApprovalNodeIds = useRuntimeStore((s) => s.awaitingApprovalNodeIds);
+  const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const showToast = useRuntimeStore((s) => s.showToast);
+
+  const [open, setOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const { totalMediaCount, candidates } = useMemo(() => {
+    void graphMetaVersion;
+    const { nodes, edges } = useCanvasStore.getState();
+    const mediaNodes = nodes.filter(
+      (n): n is LumenMediaNode => n.type === 'mediaNode' && !n.hidden,
+    );
+    if (mediaNodes.length === 0) {
+      return { totalMediaCount: 0, candidates: [] as DraftCandidateItem[] };
+    }
+
+    const incomingMap = new Map<string, string[]>();
+    const outgoingCount = new Map<string, number>();
+    for (const e of edges) {
+      outgoingCount.set(e.source, (outgoingCount.get(e.source) ?? 0) + 1);
+      const list = incomingMap.get(e.target) ?? [];
+      list.push(e.source);
+      incomingMap.set(e.target, list);
+    }
+
+    const timelineNodeIds = new Set<string>();
+    const protectedIds = new Set<string>();
+
+    const markAncestors = (seedId: string) => {
+      const stack = [seedId];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (protectedIds.has(cur)) continue;
+        protectedIds.add(cur);
+        const parents = incomingMap.get(cur);
+        if (parents) {
+          for (const p of parents) {
+            if (!protectedIds.has(p)) stack.push(p);
+          }
+        }
+      }
+    };
+
+    for (const n of mediaNodes) {
+      const outSpec = (n.data.output as Record<string, unknown> | undefined)?.timeline_spec;
+      const spec =
+        (n.data.timelineSpec && typeof n.data.timelineSpec === 'object'
+          ? n.data.timelineSpec
+          : null) ??
+        (n.data.params?.timeline_spec && typeof n.data.params.timeline_spec === 'object'
+          ? (n.data.params.timeline_spec as Record<string, unknown>)
+          : null) ??
+        (outSpec && typeof outSpec === 'object' ? (outSpec as Record<string, unknown>) : null);
+      if (spec && Array.isArray(spec.video_clips)) {
+        timelineNodeIds.add(n.id);
+        markAncestors(n.id);
+        for (const refId of extractTimelineReferencedNodeIds(spec)) {
+          markAncestors(refId);
+        }
+      } else if (Boolean(outSpec)) {
+        timelineNodeIds.add(n.id);
+        markAncestors(n.id);
+      }
+    }
+
+    const hasDeliverableGraph = timelineNodeIds.size > 0;
+    const found: DraftCandidateItem[] = [];
+
+    for (const n of mediaNodes) {
+      if (n.data.locked) continue;
+      const rt = nodeRuntime[n.id];
+      const isBusy =
+        rt?.status === 'generating' ||
+        rt?.status === 'queued' ||
+        rt?.status === 'planning' ||
+        rt?.status === 'needs_review' ||
+        Boolean(awaitingApprovalNodeIds[n.id]) ||
+        Boolean(rt?.lockedByAgent) ||
+        Boolean(rt?.gracefulLanding);
+      if (isBusy) continue;
+      if (timelineNodeIds.has(n.id)) continue;
+
+      const out = n.data.output;
+      const rawOut = out as Record<string, unknown> | undefined;
+      const hasMediaOutput = Boolean(
+        out?.url ||
+          out?.thumbnail_url ||
+          (typeof out?.text === 'string' && out.text.trim().length > 0),
+      );
+      const isUploaded = Boolean(
+        n.data.params?.is_uploaded ||
+          n.data.params?.source === 'upload' ||
+          rawOut?.source === 'upload' ||
+          rawOut?.is_uploaded,
+      );
+      const hasPins = Boolean(
+        (n.data.pinColors && n.data.pinColors.length > 0) || n.data.pinColor,
+      );
+
+      if (rt?.status === 'failed' || (Boolean(out?.error) && !hasMediaOutput)) {
+        found.push({
+          id: n.id,
+          title: n.data.title || '未命名节点',
+          modality: n.data.modality,
+          reason: 'failed',
+          reasonLabel: '失败',
+        });
+        continue;
+      }
+
+      if (!hasMediaOutput) {
+        found.push({
+          id: n.id,
+          title: n.data.title || '未命名节点',
+          modality: n.data.modality,
+          reason: 'empty',
+          reasonLabel: '空壳',
+        });
+        continue;
+      }
+
+      const inDeg = incomingMap.get(n.id)?.length ?? 0;
+      const outDeg = outgoingCount.get(n.id) ?? 0;
+      const isOrphanScratch =
+        !protectedIds.has(n.id) &&
+        !hasPins &&
+        !isUploaded &&
+        (hasDeliverableGraph ? outDeg === 0 : inDeg === 0 && outDeg === 0 && mediaNodes.length > 1);
+
+      if (isOrphanScratch) {
+        found.push({
+          id: n.id,
+          title: n.data.title || '未命名节点',
+          modality: n.data.modality,
+          reason: 'orphan',
+          reasonLabel: '未引用',
+        });
+      }
+    }
+
+    const order: Record<DraftCleanupReason, number> = { failed: 0, empty: 1, orphan: 2 };
+    found.sort((a, b) => order[a.reason] - order[b.reason]);
+
+    return { totalMediaCount: mediaNodes.length, candidates: found };
+  }, [awaitingApprovalNodeIds, graphMetaVersion, nodeRuntime]);
+
+  useEscapeLayer(
+    open,
+    () => {
+      setOpen(false);
+      return true;
+    },
+    LAYERS.INLINE_POPOVER,
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (popoverRef.current && target && !popoverRef.current.contains(target)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [open]);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [activeCanvasId]);
+
+  const handleToggleOpen = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const primary = candidates
+      .filter((c) => c.reason === 'failed' || c.reason === 'empty')
+      .map((c) => c.id);
+    setSelectedIds(primary.length > 0 ? primary : candidates.map((c) => c.id));
+    setOpen(true);
+  };
+
+  if (!canEditActiveCanvas || !activeCanvasId || totalMediaCount === 0) {
+    return null;
+  }
+
+  const candidateIdSet = new Set(candidates.map((c) => c.id));
+  const validSelectedIds = selectedIds.filter((id) => candidateIdSet.has(id));
+  const allSelected = candidates.length > 0 && validSelectedIds.length === candidates.length;
+
+  const handleToggleItem = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const handleConfirmDelete = () => {
+    if (validSelectedIds.length === 0) return;
+    const count = validSelectedIds.length;
+    removeNodes(validSelectedIds);
+    setOpen(false);
+    setSelectedIds([]);
+    showToast(`已清理 ${count} 个废弃草稿（可按 Ctrl+Z 撤销）`, 'success');
+  };
+
+  return (
+    <div
+      ref={popoverRef}
+      style={{ zIndex: open ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
+      className="pointer-events-auto absolute bottom-3 left-3 select-none"
+    >
+      <button
+        type="button"
+        onClick={handleToggleOpen}
+        title="扫描并清理失败、空壳或未被引用的废弃草稿节点（支持 Ctrl+Z 撤销）"
+        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium shadow-lm-md backdrop-blur-xl transition-colors cursor-pointer ${
+          open
+            ? 'border-accent/45 bg-elevated text-fg'
+            : candidates.length > 0
+              ? 'border-line-strong/80 bg-elevated/90 text-fg-muted hover:border-line-strong hover:bg-elevated hover:text-fg'
+              : 'border-line-strong/60 bg-elevated/80 text-fg-faint hover:bg-elevated hover:text-fg-muted'
+        }`}
+      >
+        <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+        <span>清理废弃草稿</span>
+        {candidates.length > 0 && (
+          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-warn/18 px-1 text-[10px] font-semibold tabular-nums text-amber-800 dark:text-warn">
+            {candidates.length}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div
+          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+          className="lumen-anim-popover-up-left absolute bottom-10 left-0 flex w-[310px] max-w-[calc(var(--lumen-stage-w,100vw)-24px)] flex-col rounded-[12px] border border-line-strong bg-elevated p-2.5 text-[12px] text-fg shadow-lm-lg"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <div className="flex items-center gap-1.5 font-semibold text-fg">
+              <Sparkles className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} />
+              <span>清理废弃草稿</span>
+              <span className="text-[11px] font-normal text-fg-faint tabular-nums">
+                ({candidates.length})
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              {candidates.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedIds(allSelected ? [] : candidates.map((c) => c.id))
+                  }
+                  className="rounded-[6px] px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                >
+                  {allSelected ? '取消全选' : '全选'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                aria-label="关闭清理草稿面板"
+                className="flex h-6 w-6 items-center justify-center rounded-[6px] text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {candidates.length === 0 ? (
+            <div className="rounded-[8px] border border-line bg-panel/70 px-3 py-5 text-center text-[12px] text-fg-faint">
+              画布很整洁，暂未发现失败、空壳或未引用的草稿节点
+            </div>
+          ) : (
+            <>
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                {candidates.map((item) => {
+                  const checked = validSelectedIds.includes(item.id);
+                  const ModIcon = getModalityIcon(item.modality);
+                  const badgeCls =
+                    item.reason === 'failed'
+                      ? 'border-danger/25 bg-danger/12 text-danger'
+                      : item.reason === 'empty'
+                        ? 'border-warn/30 bg-warn/12 text-amber-800 dark:text-warn'
+                        : 'border-line bg-control text-fg-muted';
+                  return (
+                    <div
+                      key={item.id}
+                      className={`flex items-center gap-2 rounded-[8px] border px-2 py-1.5 transition-colors ${
+                        checked
+                          ? 'border-accent/35 bg-accent-soft/35'
+                          : 'border-transparent hover:bg-hover'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleToggleItem(item.id)}
+                        className="h-3.5 w-3.5 shrink-0 accent-[var(--lm-accent)] cursor-pointer"
+                      />
+                      <ModIcon
+                        className="h-3.5 w-3.5 shrink-0 text-fg-muted"
+                        strokeWidth={1.75}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleToggleItem(item.id)}
+                        title={item.title}
+                        className="min-w-0 flex-1 truncate text-left font-medium text-fg cursor-pointer"
+                      >
+                        {item.title}
+                      </button>
+                      <span
+                        className={`shrink-0 rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${badgeCls}`}
+                      >
+                        {item.reasonLabel}
+                      </span>
+                      <button
+                        type="button"
+                        title="在画布上定位查看此节点"
+                        onClick={() =>
+                          requestViewportFocus({
+                            nodeIds: [item.id],
+                            highlight: true,
+                            ts: Date.now(),
+                          })
+                        }
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-fg-faint transition-colors hover:bg-panel hover:text-fg cursor-pointer"
+                      >
+                        <Eye className="h-3 w-3" strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2">
+                <span className="text-[11px] text-fg-faint">支持 Ctrl+Z 撤销</span>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={validSelectedIds.length === 0}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={handleConfirmDelete}
+                  className="!h-7 !px-2.5 !text-[11px]"
+                >
+                  删除所选 ({validSelectedIds.length})
+                </Button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * Top-left Collapsed Navigation Bar — rendered strictly when `sidebarCollapsed === true`
@@ -205,7 +617,7 @@ function CollapsedTopNavBar() {
               setRenaming(false);
             }
           }}
-          className="h-6 w-24 rounded-[6px] border border-accent bg-panel px-2 text-[12px] font-medium text-fg outline-none"
+          className="h-6 w-44 rounded-[6px] border border-accent bg-panel px-2 text-[12px] font-medium text-fg outline-none"
         />
       ) : (
         <button
@@ -242,7 +654,7 @@ function CollapsedTopNavBar() {
                 ? '单击切换或新建项目 · 双击重命名画布'
                 : '单击切换或新建项目（当前画布只读）'
           }
-          className="inline-flex h-6 max-w-[108px] items-center gap-1 rounded-full px-2 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
+          className="inline-flex h-6 max-w-[220px] sm:max-w-[260px] items-center gap-1 rounded-full px-2 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
         >
           <span className="truncate">{headerEntityTitle}</span>
           <ChevronDown className="h-3 w-3 shrink-0 text-fg-faint" />
@@ -584,6 +996,7 @@ export function CanvasWorkspaceShell() {
         <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
           <InfiniteCanvas />
         </ErrorBoundary>
+        <DraftCleanupToolbarButton />
       </div>
 
       {/* 5. Right 1px/4px resize splitter (shown when receptionOpen) */}

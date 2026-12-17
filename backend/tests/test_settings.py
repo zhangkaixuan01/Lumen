@@ -92,6 +92,9 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
                 "deepseek_api_key",
                 "volcengine_ark_api_key",
                 "volcengine_speech_api_key",
+                "volcengine_speech_app_id",
+                "volcengine_speech_access_token",
+                "volcengine_icl_speaker_id",
                 "dashscope_api_key",
                 "dashscope_endpoint",
             }
@@ -100,6 +103,8 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
                 and data["ark_enabled"] is True
                 and data["speech_enabled"] is True
                 and data["dashscope_enabled"] is False
+                and data["volcengine_icl_enabled"] is True
+                and data["volcengine_icl_train_enabled"] is False
             )
             assert data["fields"]["deepseek_api_key"]["configured"] is True
             assert ds_secret not in data["fields"]["deepseek_api_key"]["value"]
@@ -136,7 +141,59 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
             assert bob_state["ark_enabled"] is False
             assert bob_state["speech_enabled"] is False
             assert bob_state["dashscope_enabled"] is False
+            assert bob_state["volcengine_icl_enabled"] is False
+            assert bob_state["volcengine_icl_train_enabled"] is False
             assert bob_state["fields"]["volcengine_ark_api_key"]["configured"] is False
+
+            # Configuring speech app_id + access_token enables volcengine_icl_train_enabled
+            icl_train_upd = await client.put(
+                "/api/v1/settings/providers",
+                json={
+                    "volcengine_speech_app_id": "app-bob-1",
+                    "volcengine_speech_access_token": "tok-bob-secret",
+                },
+                headers=bob,
+            )
+            assert icl_train_upd.status_code == 200
+            icl_train_data = icl_train_upd.json()
+            assert icl_train_data["speech_enabled"] is True
+            assert icl_train_data["volcengine_icl_enabled"] is True
+            assert icl_train_data["volcengine_icl_train_enabled"] is True
+            # Reset Bob's speech creds so Bob stays unconfigured for the isolation assertions below
+            await client.put(
+                "/api/v1/settings/providers",
+                json={
+                    "volcengine_speech_app_id": "",
+                    "volcengine_speech_access_token": "",
+                },
+                headers=bob,
+            )
+
+            # Key-only DashScope connectivity test (no endpoint) uses probe_dashscope_audio_connection
+            audio_probe_calls: list[str] = []
+
+            async def _fake_audio_probe(api_key: str) -> tuple[bool, str]:
+                audio_probe_calls.append(api_key)
+                return (
+                    True,
+                    "百炼 API Key 连通正常（声音复刻可用；如需 HappyWan 视频需再配置专属部署 URL）",
+                )
+
+            monkeypatch.setattr(
+                "app.api.v1.settings.probe_dashscope_audio_connection", _fake_audio_probe
+            )
+            key_only_check = await client.post(
+                "/api/v1/settings/providers/dashscope/check",
+                json={"api_key": "sk-bob-audio-only"},
+                headers=bob,
+            )
+            assert key_only_check.status_code == 200
+            kc_body = key_only_check.json()
+            assert kc_body["ok"] is True
+            assert kc_body["status"] == "available"
+            assert "声音复刻可用" in kc_body["detail"]
+            assert kc_body["resolved_base_url"] == "https://dashscope.aliyuncs.com"
+            assert audio_probe_calls == ["sk-bob-audio-only"]
 
             # Alice creates a team canvas with an image node and an audio node
             cvs_res = await client.post(

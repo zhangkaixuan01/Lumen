@@ -38,6 +38,7 @@ import {
   buildMediaInfo,
   isCanvasTextNodeWithContent,
   isPlayableCanvasAudioNode,
+  isPlayableCanvasImageNode,
   isPlayableCanvasVideoNode,
   orderVideoNodesTopologically,
   probeMediaDurationSec,
@@ -127,6 +128,8 @@ export function TimelineStudioModal() {
 
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const imageARef = useRef<HTMLImageElement | null>(null);
+  const imageBRef = useRef<HTMLImageElement | null>(null);
   const flashOverlayRef = useRef<HTMLDivElement | null>(null);
   const backdropPointerDownRef = useRef(false);
   const latestNodeIdRef = useRef<string | null>(null);
@@ -271,6 +274,7 @@ export function TimelineStudioModal() {
     const toProbe: { id: string; url: string; kind: 'video' | 'audio' }[] = [];
     let extraCount = 0;
     for (const n of prioritized) {
+      if (n.data.modality === 'image') continue;
       const isReferenced = specNodeIds.has(n.id);
       if (!isReferenced && extraCount >= 20) continue;
       const url = n.data.output?.url || '';
@@ -303,7 +307,7 @@ export function TimelineStudioModal() {
     state.backfillDurations((cur) => {
       let changed = false;
       const nextVideos = cur.video_clips.map((c) => {
-        if (c.source_duration_sec !== null || !c.node_id) return c;
+        if (c.media_type === 'image' || c.source_duration_sec !== null || !c.node_id) return c;
         const realDur = measuredDurations[c.node_id];
         if (!Number.isFinite(realDur)) return c;
         const roundedDur = round3(realDur);
@@ -407,13 +411,15 @@ export function TimelineStudioModal() {
   /* -------------------------- Playback, Anchors & Context -------------------------- */
 
   const playback = useTimelinePlayback({
-    enabled: storyboardOpen && state.loaded,
+    enabled: storyboardOpen && state.loaded && !(isNarrowScreen && !narrowDismissed),
     spec: state.spec,
     layout: state.layout,
     resolveMedia,
     trackMix: state.trackMix,
     videoARef,
     videoBRef,
+    imageARef,
+    imageBRef,
     flashOverlayRef,
     loop,
   });
@@ -423,12 +429,15 @@ export function TimelineStudioModal() {
     const list: { nodeId: string; url: string }[] = [];
     const push = (nodeId: string | null | undefined) => {
       if (!nodeId || seen.has(nodeId)) return;
-      const url = resolveMedia(nodeId)?.url || '';
-      if (!url) return;
+      const info = resolveMedia(nodeId);
+      if (!info || !info.url || info.modality === 'image') return;
       seen.add(nodeId);
-      list.push({ nodeId, url });
+      list.push({ nodeId, url: info.url });
     };
-    state.spec.video_clips.forEach((c) => push(c.node_id));
+    state.spec.video_clips.forEach((c) => {
+      if (c.media_type === 'image') return;
+      push(c.node_id);
+    });
     state.spec.voice_clips.forEach((c) => push(c.node_id));
     state.spec.sfx_clips.forEach((c) => {
       if (c.source_type === 'canvas_node') push(c.node_id);
@@ -594,7 +603,9 @@ export function TimelineStudioModal() {
     } else {
       // Smart initial timeline from canvas graph (exclude existing timeline composition nodes when unselected)
       const hasRawShots = cs.nodes.some(
-        (n) => isPlayableCanvasVideoNode(n) && !extractRawTimelineSpec(n),
+        (n) =>
+          (isPlayableCanvasVideoNode(n) || isPlayableCanvasImageNode(n)) &&
+          !extractRawTimelineSpec(n),
       );
       const candidateNodes =
         initialNodeIds.length === 0 && hasRawShots
@@ -1343,6 +1354,8 @@ export function TimelineStudioModal() {
                 <PreviewStage
                   videoARef={videoARef}
                   videoBRef={videoBRef}
+                  imageARef={imageARef}
+                  imageBRef={imageBRef}
                   flashOverlayRef={flashOverlayRef}
                   loop={loop}
                   setLoop={setLoop}

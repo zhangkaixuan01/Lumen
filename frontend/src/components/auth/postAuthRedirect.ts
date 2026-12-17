@@ -1,4 +1,4 @@
-import { fetchProviderSettingsApi } from '@/lib/api';
+import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/lib/api';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -53,14 +53,9 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       let deepseekEnabled = true;
       try {
         const prov = await fetchProviderSettingsApi();
-        deepseekEnabled = Boolean(prov.deepseek_enabled);
-        useRuntimeStore.getState().setProviderStatus({
-          loaded: true,
-          deepseekEnabled,
-          arkEnabled: Boolean(prov.ark_enabled),
-          speechEnabled: Boolean(prov.speech_enabled),
-          dashscopeEnabled: Boolean(prov.dashscope_enabled),
-        });
+        const mapped = mapProviderSettingsToRuntimeStatus(prov);
+        deepseekEnabled = mapped.deepseekEnabled;
+        useRuntimeStore.getState().setProviderStatus(mapped);
       } catch {
         deepseekEnabled = true;
       }

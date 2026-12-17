@@ -1,3 +1,4 @@
+import { buildUploadedNodeOutput } from '@/api/library';
 import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
 import {
   resolveEffectiveGenerationMode,
@@ -128,24 +129,12 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         const newId = useCanvasStore.getState().addNode(modality, pos, {
           title: cleanTitle,
           executionMode: 'manual',
-          params: { is_uploaded: true },
-          output: {
-            asset_id: asset.id,
-            url: asset.url,
-            thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: resolvedMime,
-            active_version: 1,
-            versions: [
-              {
-                version: 1,
-                prompt: cleanTitle,
-                created_at: new Date().toISOString(),
-                url: asset.url,
-                thumbnail_url: asset.thumbnail_url || asset.url,
-                mime_type: resolvedMime,
-              },
-            ],
-          },
+          params: { is_uploaded: true, source: 'upload' },
+          output: buildUploadedNodeOutput(asset, {
+            file,
+            mimeType: resolvedMime,
+            prompt: cleanTitle,
+          }),
         });
         if (newId) {
           setNodeRuntime(newId, { status: 'done', progress: 100 });

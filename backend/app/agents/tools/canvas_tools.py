@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import inspect as py_inspect
+import logging
 import math
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -70,6 +73,10 @@ _SRT_CUE_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
 _IN_FLIGHT_CARD_STATUSES = frozenset({"queued", "generating", "planning", "needs_review"})
+_UI_ACTION_STEP_PREFIX = "正在准备界面快捷操作"
+_VIDEO_ASR_TIMEOUT_SEC = 15.0
+_VIDEO_ASR_MAX_SEC = 90
+logger = logging.getLogger(__name__)
 
 
 class SpecOptionItem(BaseModel):
@@ -562,6 +569,275 @@ audio_clip|image_process|image_studio_prompt|rename_canvas（详参load_skill）
             deps.canvas_ops_idle_event.set()
 
 
+def _has_volcengine_speech_creds(settings: Any) -> bool:
+    return bool(
+        getattr(settings, "volcengine_speech_api_key", None)
+        or (
+            getattr(settings, "volcengine_speech_app_id", None)
+            and getattr(settings, "volcengine_speech_access_token", None)
+        )
+    )
+
+
+def _format_asr_ts(sec: float) -> str:
+    s = max(0.0, float(sec))
+    mins = int(s // 60)
+    rem = s - mins * 60
+    return f"{mins:02d}:{rem:05.2f}" if mins > 0 else f"{rem:.2f}s"
+
+
+def _extract_pcm_16k_from_video_sync(
+    video_path: Path,
+    pcm_path: Path,
+    max_sec: int = _VIDEO_ASR_MAX_SEC,
+    *,
+    cancel_token: Any = None,
+) -> bool:
+    import imageio_ffmpeg
+
+    from app.services.image_studio import run_ffmpeg_killable
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-i",
+        str(video_path.resolve()),
+        "-t",
+        str(max_sec),
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        str(pcm_path.resolve()),
+    ]
+    proc = run_ffmpeg_killable(
+        cmd, cwd=str(pcm_path.parent), timeout=12, cancel_token=cancel_token
+    )
+    return proc.returncode == 0 and pcm_path.is_file() and pcm_path.stat().st_size > 0
+
+
+def _extract_mp3_16k_from_video_sync(
+    video_path: Path,
+    mp3_path: Path,
+    max_sec: int = _VIDEO_ASR_MAX_SEC,
+    *,
+    cancel_token: Any = None,
+) -> bool:
+    import imageio_ffmpeg
+
+    from app.services.image_studio import run_ffmpeg_killable
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-i",
+        str(video_path.resolve()),
+        "-t",
+        str(max_sec),
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "64k",
+        str(mp3_path.resolve()),
+    ]
+    proc = run_ffmpeg_killable(
+        cmd, cwd=str(mp3_path.parent), timeout=12, cancel_token=cancel_token
+    )
+    return proc.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0
+
+
+async def _run_video_audio_asr_extract(
+    *,
+    deps: AgentDeps,
+    video_media: LoadedMedia | None,
+    has_audio_track: bool | None = None,
+) -> str:
+    """Extract timestamped spoken dialogue from a pre-loaded local video file (SAUC 2.0 first, Ark lite fallback).
+
+    Strictly lock-free & DB-free so it can run safely inside `asyncio.gather` alongside VLM review.
+    """
+    if has_audio_track is False:
+        return ""
+    if video_media is None or (video_media.local_path is None and not video_media.data):
+        return ""
+
+    settings = getattr(deps.models, "settings", None)
+    has_speech = _has_volcengine_speech_creds(settings)
+    has_ark = bool(getattr(settings, "volcengine_ark_api_key", None))
+    if not has_speech and not has_ark:
+        return ""
+
+    from app.services.image_studio import (
+        SubprocessCancelToken,
+        activate_subprocess_cancel_token,
+        reset_subprocess_cancel_token,
+    )
+
+    cancel_token = SubprocessCancelToken()
+
+    def _extract_audio_bytes_sync(kind: Literal["pcm", "mp3"]) -> bytes | None:
+        ctx_tok = activate_subprocess_cancel_token(cancel_token)
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="lumen_va_asr_", ignore_cleanup_errors=True
+            ) as td_str:
+                td = Path(td_str)
+                src_video_path: Path | None = None
+                if video_media.local_path is not None and video_media.local_path.is_file():
+                    src_video_path = video_media.local_path
+                elif video_media.data:
+                    src_video_path = td / "input_video.mp4"
+                    src_video_path.write_bytes(video_media.data)
+                if src_video_path is None or not src_video_path.is_file():
+                    return None
+                if kind == "pcm":
+                    out_p = td / "track_16k.pcm"
+                    ok = _extract_pcm_16k_from_video_sync(
+                        src_video_path, out_p, cancel_token=cancel_token
+                    )
+                else:
+                    out_p = td / "track_16k.mp3"
+                    ok = _extract_mp3_16k_from_video_sync(
+                        src_video_path, out_p, cancel_token=cancel_token
+                    )
+                if not ok:
+                    return None
+                return out_p.read_bytes()
+        finally:
+            reset_subprocess_cancel_token(ctx_tok)
+
+    async def _run_inner() -> str:
+        # Path 1: Preferred SAUC 2.0 WebSocket ASR via speech API key or app_id + access_token
+        if has_speech:
+            try:
+                pcm_bytes = await asyncio.to_thread(_extract_audio_bytes_sync, "pcm")
+                if pcm_bytes:
+                    aud_prov, _ = deps.models.resolve_audio("volcengine:seed-audio-1.0")
+                    if hasattr(aud_prov, "stream_transcribe"):
+
+                        async def _pcm_iter(raw: bytes = pcm_bytes) -> AsyncIterator[bytes]:
+                            step = 6400  # 200ms @ 16kHz 16-bit mono PCM
+                            for off in range(0, len(raw), step):
+                                yield raw[off : off + step]
+
+                        final_text = ""
+                        latest_utterances: list[dict[str, Any]] = []
+                        async for chunk in aud_prov.stream_transcribe(
+                            _pcm_iter(),
+                            audio_format="pcm",
+                            sample_rate=16000,
+                        ):
+                            if getattr(chunk, "text", None):
+                                final_text = str(chunk.text).strip()
+                            utts = getattr(chunk, "utterances", None)
+                            if isinstance(utts, list) and utts:
+                                latest_utterances = [u for u in utts if isinstance(u, dict)]
+
+                        lines_out: list[str] = []
+                        for utt in latest_utterances:
+                            u_txt = str(utt.get("text") or "").strip()
+                            if not u_txt:
+                                continue
+                            raw_st = utt.get("start_time")
+                            raw_et = utt.get("end_time")
+                            try:
+                                st_s = float(raw_st) / 1000.0 if raw_st is not None else None
+                                et_s = float(raw_et) / 1000.0 if raw_et is not None else None
+                            except (TypeError, ValueError):
+                                st_s, et_s = None, None
+                            if st_s is not None and et_s is not None and et_s > st_s:
+                                lines_out.append(
+                                    f"[{_format_asr_ts(st_s)}–{_format_asr_ts(et_s)}] {u_txt}"
+                                )
+                            else:
+                                lines_out.append(u_txt)
+                        if lines_out:
+                            return "\n".join(lines_out)
+                        if final_text:
+                            return final_text
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("video_audio SAUC 2.0 ASR failed; will fallback if Ark available: %s", exc)
+
+        # Path 2: Fallback audio-only transcription via Ark `doubao-seed-2-1-lite`
+        if has_ark:
+            try:
+                from app.providers import TextGenerationRequest
+
+                mp3_bytes = await asyncio.to_thread(_extract_audio_bytes_sync, "mp3")
+                if not mp3_bytes or len(mp3_bytes) > 18 * 1024 * 1024:
+                    return ""
+                data_uri = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
+                aud_spec = deps.models.default_spec("audio_understanding")
+                if not aud_spec.startswith("volcengine:"):
+                    aud_spec = "volcengine:doubao-seed-2-1-lite-260915"
+                llm_prov, llm_id = deps.models.resolve_llm(aud_spec)
+                asr_prompt = (
+                    "请逐句精准听写这段音频中的真实人声台词（不要猜测或脑补，不要描述画面），"
+                    "每句一行按 `[开始秒s–结束秒s] 原话台词` 输出（例如 `[1.20s–4.50s] 我不想上班`）；"
+                    "若纯音乐/纯环境音无人声，只输出空字符串。"
+                )
+                res = await llm_prov.generate_text(
+                    TextGenerationRequest(
+                        model_id=llm_id,
+                        prompt=asr_prompt,
+                        audio_urls=[data_uri],
+                        thinking_enabled=False,
+                        params={"max_tokens": 800, "temperature": 0.0},
+                    )
+                )
+                raw_ans = str(getattr(res, "text", "") or "").strip()
+                if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
+                    return raw_ans
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("video_audio Ark lite ASR fallback failed: %s", exc)
+        return ""
+
+    async def _reap_ffmpeg() -> None:
+        if cancel_token.has_active_procs():
+            try:
+                await asyncio.shield(
+                    asyncio.to_thread(cancel_token.cancel_and_kill_all, 2.0)
+                )
+            except BaseException:
+                cancel_token.cancel_and_kill_all(0.2)
+        else:
+            cancel_token.cancel_and_kill_all(0.2)
+
+    try:
+        return (await asyncio.wait_for(_run_inner(), timeout=_VIDEO_ASR_TIMEOUT_SEC)).strip()
+    except TimeoutError:
+        await _reap_ffmpeg()
+        logger.warning("video_audio ASR timed out after %.1fs", _VIDEO_ASR_TIMEOUT_SEC)
+        return ""
+    except asyncio.CancelledError:
+        cancel_token.cancel_and_kill_all(0.2)
+        raise
+    except Exception as exc:
+        await _reap_ffmpeg()
+        logger.warning("video_audio ASR unexpected error: %s", exc)
+        return ""
+
+
 async def _run_native_video_audio_review(
     *,
     nd: CanvasNode,
@@ -573,10 +849,17 @@ async def _run_native_video_audio_review(
     is_historical: bool = False,
     dur_sec: float | None = None,
     preauthorized_keys: set[str] | None = None,
+    shared_media: LoadedMedia | None = None,
+    include_asr: bool = True,
+    has_audio_track: bool | None = None,
 ) -> str:
-    """Thin wrapper over `perception._run_ark_video_stream_understanding` with SSRF/S3/transcode guards."""
-    if not getattr(deps.models.settings, "volcengine_ark_api_key", None):
+    """Native video+audio VLM review + parallel SAUC 2.0 / Ark-lite ASR without sharing `db` across tasks."""
+    settings = getattr(deps.models, "settings", None)
+    has_ark = bool(getattr(settings, "volcengine_ark_api_key", None))
+    has_speech = _has_volcengine_speech_creds(settings)
+    if not has_ark and not (include_asr and has_speech):
         return ""
+
     eff_meta = (
         dict(v_meta)
         if isinstance(v_meta, dict)
@@ -602,36 +885,87 @@ async def _run_native_video_audio_review(
             except (TypeError, ValueError):
                 eff_dur = None
 
+    # Pre-authorize & load the video to a shared local temp file BEFORE launching parallel tasks
+    # (never share SQLAlchemy `db` AsyncSession across `asyncio.gather`!).
+    owned_media: LoadedMedia | None = None
+    eff_media = shared_media
+    want_asr = bool(include_asr and has_audio_track is not False and (has_speech or has_ark))
+    need_preload = eff_media is None and (want_asr or (has_ark and not is_ext_pub))
+    if need_preload:
+        try:
+            owned_media = await load_node_media(
+                nd,
+                deps.storage,
+                target_url=v_url,
+                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                db=db,
+                requester_user_id=deps.requester_user_id,
+                preauthorized_keys=preauthorized_keys,
+                allow_temp_file=True,
+            )
+            eff_media = owned_media
+        except Exception as exc:
+            logger.warning("video_audio preload failed for node=%s: %s", nd.id, exc)
+            eff_media = None
+
     clean_q = (question or "").strip()
     va_prompt = (
         f"导演审片重点核查问题：{clean_q}\n{VIDEO_PERCEPTION_PROMPT}"
         if clean_q
         else VIDEO_PERCEPTION_PROMPT
     )
-    ans = await _run_ark_video_stream_understanding(
-        models=deps.models,
-        url=v_url,
-        out=eff_meta,
-        media=None,
-        is_external_public=is_ext_pub,
-        prompt=va_prompt,
-        dur_sec=eff_dur,
-        prefer_lite=False,
-        timeout_sec=45.0,
-        node=nd,
-        user_id=deps.requester_user_id,
-        load_media_cb=lambda: load_node_media(
-            nd,
-            deps.storage,
-            target_url=v_url,
-            max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-            db=db,
-            requester_user_id=deps.requester_user_id,
-            preauthorized_keys=preauthorized_keys,
-            allow_temp_file=True,
-        ),
-    )
-    return ans[:1200]
+
+    async def _vlm_task() -> str:
+        if not has_ark:
+            return ""
+        try:
+            return (
+                await _run_ark_video_stream_understanding(
+                    models=deps.models,
+                    url=v_url,
+                    out=eff_meta,
+                    media=eff_media,
+                    is_external_public=is_ext_pub,
+                    prompt=va_prompt,
+                    dur_sec=eff_dur,
+                    prefer_lite=False,
+                    timeout_sec=45.0,
+                    node=nd,
+                    user_id=deps.requester_user_id,
+                    load_media_cb=None,
+                )
+            ).strip()
+        except Exception as exc:
+            logger.warning("video_audio VLM review failed for node=%s: %s", nd.id, exc)
+            return ""
+
+    async def _asr_task() -> str:
+        if not want_asr:
+            return ""
+        return await _run_video_audio_asr_extract(
+            deps=deps,
+            video_media=eff_media,
+            has_audio_track=has_audio_track,
+        )
+
+    try:
+        if want_asr:
+            vlm_ans, asr_ans = await asyncio.gather(_vlm_task(), _asr_task())
+        else:
+            vlm_ans, asr_ans = await _vlm_task(), ""
+    finally:
+        if owned_media is not None:
+            owned_media.cleanup()
+
+    vlm_clip = vlm_ans[:1200] if vlm_ans else ""
+    asr_clip = asr_ans[:1200] if asr_ans else ""
+    if vlm_clip and asr_clip:
+        return f"[音画审片]\n{vlm_clip}\n\n[ASR 逐句台词时间戳]\n{asr_clip}"
+    if vlm_clip:
+        return f"[音画审片]\n{vlm_clip}" if want_asr else vlm_clip
+    if asr_clip:
+        return f"[ASR 逐句台词时间戳]\n{asr_clip}"
+    return ""
 
 
 async def inspect(
@@ -951,6 +1285,7 @@ async def inspect(
                             v_meta=v_meta,
                             is_historical=is_hist,
                             preauthorized_keys=node_preauth,
+                            include_asr=False,
                         ),
                     )
                 if not sheet_png:
@@ -1084,23 +1419,82 @@ async def inspect(
                         preauthorized_keys=node_preauth,
                     )
                 dur_s = probed.get("duration_sec")
-                has_aud_track = bool(probed.get("has_audio"))
+                has_aud_track: bool | None = (
+                    bool(probed.get("has_audio")) if dur_s is not None else None
+                )
                 eff_dur_s = (
                     float(dur_s)
                     if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool) and dur_s > 0
                     else None
                 )
-                track_meta = (
-                    f"时长 {eff_dur_s:.2f}s · {'含内嵌音轨' if has_aud_track else '静音/无音轨'}"
-                    if eff_dur_s is not None
-                    else ("含内嵌音轨" if has_aud_track else "音轨状态未知")
-                )
+                if eff_dur_s is not None:
+                    aud_lbl = (
+                        "含内嵌音轨"
+                        if has_aud_track
+                        else ("静音/无音轨" if has_aud_track is False else "音轨状态未知")
+                    )
+                    track_meta = f"时长 {eff_dur_s:.2f}s · {aud_lbl}"
+                else:
+                    track_meta = "含内嵌音轨" if has_aud_track else "音轨状态未知"
 
                 sheet_png: bytes | None = None
-                async with va_sem:
-                    if want_vis_sheet:
-                        native_va, sheet_png = await asyncio.gather(
-                            _run_native_video_audio_review(
+                native_va = ""
+                shared_va_media: LoadedMedia | None = None
+                try:
+                    try:
+                        async with va_sem:
+                            shared_va_media = await load_node_media(
+                                nd,
+                                deps.storage,
+                                target_url=v_url,
+                                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                db=None,
+                                requester_user_id=deps.requester_user_id,
+                                preauthorized_keys=node_preauth,
+                                allow_temp_file=True,
+                            )
+                    except Exception:
+                        shared_va_media = None
+
+                    kfs_src: str | Path = (
+                        shared_va_media.local_path
+                        if (
+                            shared_va_media is not None
+                            and shared_va_media.local_path is not None
+                            and shared_va_media.local_path.is_file()
+                        )
+                        else v_url
+                    )
+                    async with va_sem:
+                        if want_vis_sheet:
+                            native_va, sheet_png = await asyncio.gather(
+                                _run_native_video_audio_review(
+                                    nd=nd,
+                                    v_url=v_url,
+                                    question=question,
+                                    deps=deps,
+                                    db=None,
+                                    v_meta=v_meta,
+                                    is_historical=is_hist,
+                                    dur_sec=eff_dur_s,
+                                    preauthorized_keys=node_preauth,
+                                    shared_media=shared_va_media,
+                                    include_asr=True,
+                                    has_audio_track=has_aud_track,
+                                ),
+                                build_video_keyframes_sheet(
+                                    kfs_src,
+                                    num_frames=5,
+                                    storage=deps.storage,
+                                    node=nd,
+                                    db=None,
+                                    requester_user_id=deps.requester_user_id,
+                                    preauthorized_keys=node_preauth,
+                                    duration_sec=eff_dur_s,
+                                ),
+                            )
+                        else:
+                            native_va = await _run_native_video_audio_review(
                                 nd=nd,
                                 v_url=v_url,
                                 question=question,
@@ -1110,30 +1504,24 @@ async def inspect(
                                 is_historical=is_hist,
                                 dur_sec=eff_dur_s,
                                 preauthorized_keys=node_preauth,
-                            ),
-                            build_video_keyframes_sheet(
-                                v_url,
-                                num_frames=5,
-                                storage=deps.storage,
-                                node=nd,
-                                db=None,
-                                requester_user_id=deps.requester_user_id,
-                                preauthorized_keys=node_preauth,
-                                duration_sec=eff_dur_s,
-                            ),
-                        )
-                    else:
-                        native_va = await _run_native_video_audio_review(
-                            nd=nd,
-                            v_url=v_url,
-                            question=question,
-                            deps=deps,
-                            db=None,
-                            v_meta=v_meta,
-                            is_historical=is_hist,
-                            dur_sec=eff_dur_s,
-                            preauthorized_keys=node_preauth,
-                        )
+                                shared_media=shared_va_media,
+                                include_asr=True,
+                                has_audio_track=has_aud_track,
+                            )
+                            if not supports_vis and not native_va:
+                                sheet_png = await build_video_keyframes_sheet(
+                                    kfs_src,
+                                    num_frames=5,
+                                    storage=deps.storage,
+                                    node=nd,
+                                    db=None,
+                                    requester_user_id=deps.requester_user_id,
+                                    preauthorized_keys=node_preauth,
+                                    duration_sec=eff_dur_s,
+                                )
+                finally:
+                    if shared_va_media is not None:
+                        shared_va_media.cleanup()
 
                 attached_bin: BinaryContent | None = None
                 vlm_fallback_ans = ""
@@ -1144,17 +1532,6 @@ async def inspect(
                     if nm in DEEPSEEK_SUPPORTED_IMAGE_MIMES and len(nb) <= MAX_DEEPSEEK_VISION_BYTES:
                         attached_bin = BinaryContent(data=nb, media_type=nm)
                 elif not supports_vis and not native_va:
-                    async with va_sem:
-                        sheet_png = await build_video_keyframes_sheet(
-                            v_url,
-                            num_frames=5,
-                            storage=deps.storage,
-                            node=nd,
-                            db=None,
-                            requester_user_id=deps.requester_user_id,
-                            preauthorized_keys=node_preauth,
-                            duration_sec=eff_dur_s,
-                        )
                     if sheet_png:
                         nb, nm, _tw, _th = await asyncio.to_thread(
                             _normalize_image_for_deepseek_vision, sheet_png, "image/png"
@@ -1991,6 +2368,100 @@ async def _expand_and_gate_card_targets(
     return final_ids, unready_labels
 
 
+async def _dedupe_ui_action_step_locked(deps: AgentDeps, tc_id: str | None) -> None:
+    """Locked core for finalizing & collapsing consecutive duplicate `正在准备界面快捷操作` steps."""
+    steps = getattr(deps, "steps", None)
+    active_map = getattr(deps, "active_tool_step_ids", None)
+    if not isinstance(steps, list):
+        return
+    popped_sid: int | None = None
+    if isinstance(active_map, dict) and tc_id and tc_id in active_map:
+        popped_sid = active_map.pop(tc_id)
+    remaining_sids: set[int] = (
+        {int(v) for v in active_map.values() if v is not None}
+        if isinstance(active_map, dict)
+        else set()
+    )
+
+    def _is_ui_prep_step(st: dict[str, Any]) -> bool:
+        return (
+            str(st.get("tool") or "") == "ui_action"
+            and str(st.get("summary") or "").startswith(_UI_ACTION_STEP_PREFIX)
+        )
+
+    deduped: list[dict[str, Any]] = []
+    dropped_running_steps: list[dict[str, Any]] = []
+    for st in steps:
+        st_sid = int(st.get("step") or -1)
+        if (
+            deduped
+            and _is_ui_prep_step(st)
+            and _is_ui_prep_step(deduped[-1])
+            and st_sid not in remaining_sids
+        ):
+            if str(st.get("status") or "") == "running" and st_sid > 0:
+                dropped_running_steps.append(dict(st))
+            prev_sid = int(deduped[-1].get("step") or -1)
+            if prev_sid not in remaining_sids:
+                deduped[-1] = {
+                    **deduped[-1],
+                    "status": "done",
+                    "summary": _UI_ACTION_STEP_PREFIX,
+                }
+            continue
+        deduped.append(st)
+    if len(deduped) != len(steps):
+        steps[:] = deduped
+
+    # Emit terminal `"done"` SSE events for any dropped duplicate running step IDs so the
+    # frontend clears their spinners without re-appending them into `deps.steps`.
+    for dropped_st in dropped_running_steps:
+        dropped_sid = int(dropped_st.get("step") or -1)
+        if dropped_sid <= 0:
+            continue
+        done_item = {
+            "step": dropped_sid,
+            "tool": "ui_action",
+            "summary": _UI_ACTION_STEP_PREFIX,
+            "node_ids": list(dropped_st.get("node_ids") or []),
+            "status": "done",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        await _safe_publish(
+            deps.canvas_id,
+            CanvasEvent(
+                type="agent.step",
+                canvas_id=deps.canvas_id,
+                run_id=deps.run_id or None,
+                thread_id=deps.thread_id,
+                data={"run_id": deps.run_id, **done_item, "cursor_pos": None},
+            ),
+        )
+
+    if (
+        popped_sid is not None
+        and popped_sid not in remaining_sids
+        and any(int(st.get("step") or -1) == popped_sid for st in steps)
+    ):
+        await emit_step(
+            deps,
+            tool="ui_action",
+            summary=_UI_ACTION_STEP_PREFIX,
+            status="done",
+            step_id=popped_sid,
+        )
+
+
+async def _dedupe_ui_action_step(deps: AgentDeps, tc_id: str | None) -> None:
+    """Finalize and collapse consecutive duplicate `正在准备界面快捷操作` progress steps within a turn."""
+    op_lock = getattr(deps, "op_lock", None)
+    if op_lock is not None:
+        async with op_lock:
+            await _dedupe_ui_action_step_locked(deps, tc_id)
+    else:
+        await _dedupe_ui_action_step_locked(deps, tc_id)
+
+
 async def ui_action(
     ctx: RunContext[AgentDeps],
     kind: Literal[
@@ -2020,13 +2491,48 @@ async def ui_action(
     - download_zip / open_preview / open_settings: 在消息下方附带可点击的动作按钮
     """
     deps = ctx.deps
+    tc_id = getattr(ctx, "tool_call_id", None)
     # Yield one tick so any parallel `canvas_ops` in the same model turn registers first!
     await asyncio.sleep(0)
     if getattr(deps, "canvas_ops_in_flight", 0) > 0:
         idle_ev = getattr(deps, "canvas_ops_idle_event", None)
         if idle_ev is not None:
             await idle_ev.wait()
-    async with deps.op_lock:
+    try:
+        async with deps.op_lock:
+            return await _execute_ui_action_locked(
+                deps=deps,
+                kind=kind,
+                targets=targets,
+                options=options,
+                questions=questions,
+                label=label,
+                highlight=highlight,
+            )
+    finally:
+        await _dedupe_ui_action_step(deps, tc_id)
+
+
+async def _execute_ui_action_locked(
+    *,
+    deps: AgentDeps,
+    kind: Literal[
+        "focus_viewport",
+        "suggest_replies",
+        "ask_specs",
+        "present_deliverables",
+        "compare_candidates",
+        "download_zip",
+        "open_preview",
+        "open_settings",
+    ],
+    targets: list[str] | None = None,
+    options: list[str] | None = None,
+    questions: list[SpecQuestionItem] | None = None,
+    label: str = "",
+    highlight: bool = True,
+) -> str:
+    if True:
         questions_sig = (
             [q.model_dump() if isinstance(q, BaseModel) else q for q in questions]
             if questions is not None

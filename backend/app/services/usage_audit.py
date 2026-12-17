@@ -54,7 +54,7 @@ _INLINE_DATA_URI_RE = re.compile(
     r"data:([a-z0-9.+-]+/[a-z0-9.+-]+)(?:;[a-z0-9._+-]+=[a-z0-9._+-]+)*;base64,[A-Za-z0-9+/=\s]{64,}",
     re.IGNORECASE,
 )
-_BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_BEARER_TOKEN_RE = re.compile(r"\b(Bearer(?:\s+|;))([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE)
 _BASIC_AUTH_RE = re.compile(r"(Basic\s+)[A-Za-z0-9+/=]{8,}", re.IGNORECASE)
 _RAW_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}")
 _X_API_KEY_HDR_RE = re.compile(r"(X-Api-Key\s*:\s*)\S+", re.IGNORECASE)
@@ -374,7 +374,7 @@ def resolve_key_source(
             ):
                 return "byok"
             return "platform"
-        if cat == "audio":
+        if cat in ("audio", "voice_enroll"):
             from app.providers.volcengine.audio import is_seed_audio_1_5_model
 
             if is_seed_audio_1_5_model(model_id):
@@ -570,9 +570,22 @@ def _split_model_spec(provider: str | None, model_id: str | None) -> tuple[str, 
         low_m = raw_m.lower()
         if "deepseek" in low_m:
             raw_p = "deepseek"
-        elif "happywan" in low_m or "happy-wan" in low_m:
+        elif any(
+            k in low_m
+            for k in (
+                "happywan",
+                "happy-wan",
+                "qwen3-tts",
+                "qwen-tts",
+                "cosyvoice",
+                "voice-enrollment",
+            )
+        ):
             raw_p = "dashscope"
-        elif any(k in low_m for k in ("doubao", "seedream", "seedance", "seed-audio", "ep-")):
+        elif any(
+            k in low_m
+            for k in ("doubao", "seedream", "seedance", "seed-audio", "seed-icl", "icl-2", "ep-")
+        ):
             raw_p = "volcengine"
         else:
             raw_p = "unknown"

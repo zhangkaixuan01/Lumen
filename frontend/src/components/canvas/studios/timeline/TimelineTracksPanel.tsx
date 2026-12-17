@@ -35,7 +35,7 @@ import { Button, Chip, IconButton, Slider, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import { buildDropAction } from './dropActions';
+import { buildDropAction, type StudioDragPayload } from './dropActions';
 import {
   addCueAt,
   moveItemStart,
@@ -65,10 +65,10 @@ import {
 } from './timelineMath';
 import {
   TIMELINE_DND_MIME,
-  type TimelineDragPayload,
   useTimelineStudio,
 } from './TimelineStudioContext';
 import {
+  IMAGE_MOTION_OPTIONS,
   TIMELINE_LIMITS,
   type TimelineSfxClip,
   type TimelineSubtitleCue,
@@ -277,6 +277,7 @@ type DragSession =
   | {
       kind: 'video-trim-in' | 'video-trim-out';
       clipId: string;
+      isImage?: boolean;
       startX: number;
       origIn: number;
       origOut: number;
@@ -661,6 +662,18 @@ export function TimelineTracksPanel() {
             effDt = sn.t - cur.origEndSec;
             guide = sn.target;
           }
+          if (cur.isImage) {
+            const newOut = round3(
+              clamp(
+                cur.origOut + effDt,
+                TIMELINE_LIMITS.IMAGE_DURATION[0],
+                TIMELINE_LIMITS.IMAGE_DURATION[1],
+              ),
+            );
+            setSnapGuideSec(guide);
+            setDragPreview({ kind: 'video-trim', clipId: cur.clipId, in_sec: 0, out_sec: newOut });
+            return;
+          }
           const maxOut =
             cur.sourceDuration && cur.sourceDuration > 0
               ? cur.sourceDuration
@@ -898,8 +911,11 @@ export function TimelineTracksPanel() {
         if (!preview) return;
 
         if (preview.kind === 'video-trim') {
+          const trimIsImage =
+            (cur.kind === 'video-trim-in' || cur.kind === 'video-trim-out') && Boolean(cur.isImage);
           runAction((s) => ({
             spec: updateVideoClip(s, preview.clipId, {
+              ...(trimIsImage ? { media_type: 'image' as const } : {}),
               in_sec: preview.in_sec,
               out_sec: preview.out_sec,
             }),
@@ -1012,9 +1028,9 @@ export function TimelineTracksPanel() {
     const raw = e.dataTransfer.getData(TIMELINE_DND_MIME);
     if (!raw) return;
     e.preventDefault();
-    let payload: TimelineDragPayload;
+    let payload: StudioDragPayload;
     try {
-      payload = JSON.parse(raw) as TimelineDragPayload;
+      payload = JSON.parse(raw) as StudioDragPayload;
     } catch {
       return;
     }
@@ -1179,6 +1195,10 @@ export function TimelineTracksPanel() {
     const holdRatio = clip.hold_sec > 0 && effDur > 0 ? clamp(clip.hold_sec / effDur, 0, 0.92) : 0;
 
     const info = resolveMedia(clip.node_id);
+    const isImage = clip.media_type === 'image' || info?.modality === 'image';
+    const motionLabel = isImage
+      ? (IMAGE_MOTION_OPTIONS.find((m) => m.value === (clip.motion ?? 'ken_burns_in'))?.label ?? '缓推')
+      : null;
     const poster = info?.posterUrl || '';
     const status = mediaStatus[clip.clip_id] ?? 'ok';
     const isSelected = selection?.kind === 'video' && selection.id === clip.clip_id;
@@ -1235,7 +1255,7 @@ export function TimelineTracksPanel() {
             poster
               ? 'opacity-72'
               : 'bg-[linear-gradient(135deg,#171a22_0%,#222634_50%,#171a22_100%)]'
-          } ${clip.muted ? 'grayscale-[45%]' : ''}`}
+          } ${!isImage && clip.muted ? 'grayscale-[45%]' : ''}`}
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/65 via-black/15 to-black/65" />
 
@@ -1283,12 +1303,17 @@ export function TimelineTracksPanel() {
         {/* Bottom meta badges */}
         <div className="pointer-events-none absolute right-2 bottom-1 left-2 z-[2] flex items-center gap-1 text-[10px] text-white/80 tabular-nums">
           <span>{formatSec(effDur)}</span>
-          {Math.abs((clip.speed || 1) - 1) > 0.01 && (
+          {isImage && motionLabel && (
+            <span className="rounded-[4px] bg-black/70 px-1 py-0.2 text-[9px] font-medium text-white/90">
+              图 · {motionLabel}
+            </span>
+          )}
+          {!isImage && Math.abs((clip.speed || 1) - 1) > 0.01 && (
             <span className="rounded-[4px] bg-accent/85 px-1 py-0.2 font-semibold text-white">
               {round2(clip.speed)}x
             </span>
           )}
-          {clip.muted && (
+          {!isImage && clip.muted && (
             <span className="inline-flex items-center rounded-[4px] bg-black/70 px-1 py-0.5 text-white/75">
               <VolumeX className="h-2.5 w-2.5" />
             </span>
@@ -1296,37 +1321,40 @@ export function TimelineTracksPanel() {
         </div>
 
         {/* Left & Right trim handles */}
+        {!isImage && (
+          <div
+            title="拖动裁切入点 (in_sec)"
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              setSelection({ kind: 'video', id: clip.clip_id });
+              startDragSession({
+                kind: 'video-trim-in',
+                clipId: clip.clip_id,
+                isImage: false,
+                startX: e.clientX,
+                origIn: clip.in_sec,
+                origOut: clip.out_sec,
+                speed: clip.speed || 1,
+                sourceDuration: clip.source_duration_sec ?? info?.durationSec ?? null,
+                origStartSec: baseLay.start_sec,
+                origEndSec: baseLay.end_sec,
+                snapTargets: collectSnapTargets(
+                  spec,
+                  layout,
+                  playback.getTime(),
+                  markers,
+                  new Set([clip.clip_id]),
+                ),
+              });
+            }}
+            className="absolute inset-y-0 left-0 z-[4] flex w-2.5 cursor-ew-resize items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover/vclip:opacity-100 hover:!bg-accent/80"
+          >
+            <span className="h-4 w-0.5 rounded-full bg-white/90" />
+          </div>
+        )}
         <div
-          title="拖动裁切入点 (in_sec)"
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.stopPropagation();
-            setSelection({ kind: 'video', id: clip.clip_id });
-            startDragSession({
-              kind: 'video-trim-in',
-              clipId: clip.clip_id,
-              startX: e.clientX,
-              origIn: clip.in_sec,
-              origOut: clip.out_sec,
-              speed: clip.speed || 1,
-              sourceDuration: clip.source_duration_sec ?? info?.durationSec ?? null,
-              origStartSec: baseLay.start_sec,
-              origEndSec: baseLay.end_sec,
-              snapTargets: collectSnapTargets(
-                spec,
-                layout,
-                playback.getTime(),
-                markers,
-                new Set([clip.clip_id]),
-              ),
-            });
-          }}
-          className="absolute inset-y-0 left-0 z-[4] flex w-2.5 cursor-ew-resize items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover/vclip:opacity-100 hover:!bg-accent/80"
-        >
-          <span className="h-4 w-0.5 rounded-full bg-white/90" />
-        </div>
-        <div
-          title="拖动裁切出点 (out_sec)"
+          title={isImage ? '拖动调整图片停留时长 (0.4s ~ 30s)' : '拖动裁切出点 (out_sec)'}
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             e.stopPropagation();
@@ -1334,11 +1362,12 @@ export function TimelineTracksPanel() {
             startDragSession({
               kind: 'video-trim-out',
               clipId: clip.clip_id,
+              isImage,
               startX: e.clientX,
-              origIn: clip.in_sec,
+              origIn: isImage ? 0 : clip.in_sec,
               origOut: clip.out_sec,
-              speed: clip.speed || 1,
-              sourceDuration: clip.source_duration_sec ?? info?.durationSec ?? null,
+              speed: isImage ? 1 : clip.speed || 1,
+              sourceDuration: isImage ? null : (clip.source_duration_sec ?? info?.durationSec ?? null),
               origStartSec: baseLay.start_sec,
               origEndSec: baseLay.end_sec,
               snapTargets: collectSnapTargets(
@@ -2320,7 +2349,7 @@ export function TimelineTracksPanel() {
 
               {spec.video_clips.length === 0 && (
                 <div className="pointer-events-none flex h-full items-center pl-3 text-[11px] text-white/35">
-                  将左侧「画布视频」拖入 V1 主轨道
+                  将左侧「视频」或「图片」拖入 V1 主轨道
                 </div>
               )}
             </div>

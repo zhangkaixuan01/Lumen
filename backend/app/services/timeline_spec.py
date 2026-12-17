@@ -38,10 +38,34 @@ XFADE_TRANSITIONS: frozenset[str] = frozenset(
     {"dissolve", "fadewhite", "wipeleft", "slideleft", "circleopen"}
 )
 ALL_TRANSITIONS: frozenset[str] = frozenset({"none", "fade_black", *XFADE_TRANSITIONS})
-SubtitlePreset = Literal["cinema_clean", "classic_box", "bold_short", "top_caption"]
+SubtitlePreset = Literal[
+    "cinema_clean", "classic_box", "bold_short", "bold_short_white", "top_caption"
+]
 SUBTITLE_PRESETS: frozenset[str] = frozenset(
-    {"cinema_clean", "classic_box", "bold_short", "top_caption"}
+    {"cinema_clean", "classic_box", "bold_short", "bold_short_white", "top_caption"}
 )
+TimelineImageMotion = Literal[
+    "none", "ken_burns_in", "ken_burns_out", "pan_left", "pan_right", "shake"
+]
+IMAGE_MOTIONS: frozenset[str] = frozenset(
+    {"none", "ken_burns_in", "ken_burns_out", "pan_left", "pan_right", "shake"}
+)
+IMAGE_CLIP_DUR: tuple[float, float] = (0.4, 30.0)
+DEFAULT_IMAGE_CLIP_SEC = 3.0
+
+_SUBTITLE_PRESET_DISPLAY_COLORS: dict[str, str] = {
+    "cinema_clean": "白字柔描边 (#FFFFFF)",
+    "classic_box": "白字半透明黑底框 (#FFFFFF)",
+    "bold_short": "黄字黑边 (#FFF038)",
+    "bold_short_white": "白字黑边 (#FFFFFF)",
+    "top_caption": "顶部白字描边 (#FFFFFF)",
+}
+
+
+def subtitle_preset_display_color(preset: str) -> str:
+    """Return honest Chinese color & style description for a `SubtitlePreset` (prevents Agent color hallucinations)."""
+    key = str(preset or "").strip().lower()
+    return _SUBTITLE_PRESET_DISPLAY_COLORS.get(key, _SUBTITLE_PRESET_DISPLAY_COLORS["cinema_clean"])
 
 MAX_VIDEO_CLIPS = 24
 MAX_VOICE_CLIPS = 24
@@ -201,6 +225,8 @@ class TimelineTransition(_TLModel):
 class TimelineVideoClip(_TLModel):
     clip_id: str = Field(..., min_length=1, max_length=64)
     node_id: str = Field(..., min_length=1, max_length=128)
+    media_type: Literal["video", "image"] = "video"
+    motion: TimelineImageMotion = "ken_burns_in"
     source_version: int | None = None
     source_duration_sec: float | None = None
     title: str = ""
@@ -211,6 +237,18 @@ class TimelineVideoClip(_TLModel):
     volume_db: float = 0.0
     muted: bool = False
     transition_in: TimelineTransition = Field(default_factory=TimelineTransition)
+
+    @field_validator("media_type", mode="before")
+    @classmethod
+    def _v_media_type(cls, v: Any) -> str:
+        s = str(v or "video").strip().lower()
+        return "image" if s == "image" else "video"
+
+    @field_validator("motion", mode="before")
+    @classmethod
+    def _v_motion(cls, v: Any) -> str:
+        s = str(v or "ken_burns_in").strip().lower()
+        return s if s in IMAGE_MOTIONS else "ken_burns_in"
 
     @field_validator("transition_in", mode="before")
     @classmethod
@@ -391,6 +429,7 @@ class MediaRef:
     node_id: str | None
     sfx_id: str | None
     role: Literal["video", "voice", "sfx", "bgm"]
+    node_type: str | None = None
 
 
 @dataclass
@@ -648,9 +687,6 @@ def split_video_clip(
     play = clip_play_duration(clip)
     if local >= play - 1e-6:
         raise ValueError(f"切分点 {at:.2f}s 位于片段 {clip_id} 的尾帧定格段，无法切分")
-    src = clip.in_sec + local * clip.speed
-    if src < clip.in_sec + MIN_SOURCE_SPAN - 1e-6 or src > clip.out_sec - MIN_SOURCE_SPAN + 1e-6:
-        raise ValueError(f"切分点 {at:.2f}s 距离片段 {clip_id} 的边界过近（需 ≥0.1s 素材）")
     existing = _all_ids(resolved)
     if new_clip_id:
         new_id = str(new_clip_id).strip()
@@ -658,17 +694,42 @@ def split_video_clip(
             raise ValueError(f"新片段 ID {new_clip_id} 已存在或无效")
     else:
         new_id = _next_id("v", existing)
-    first = clip.model_copy(update={"out_sec": _r3(src), "hold_sec": 0.0}, deep=True)
-    second = clip.model_copy(
-        update={
-            "clip_id": new_id,
-            "in_sec": _r3(src),
-            "hold_sec": clip.hold_sec,
-            "transition_in": TimelineTransition(),
-            "title": _clean_str(f"{clip.title or clip_id}·后段", 200),
-        },
-        deep=True,
-    )
+    if clip.media_type == "image":
+        first_dur = local
+        second_dur = play - local
+        if first_dur < IMAGE_CLIP_DUR[0] - 1e-6 or second_dur < IMAGE_CLIP_DUR[0] - 1e-6:
+            raise ValueError(
+                f"切分点 {at:.2f}s 距离图片片段 {clip_id} 的边界过近（每段需 ≥{IMAGE_CLIP_DUR[0]:g}s）"
+            )
+        first = clip.model_copy(
+            update={"in_sec": 0.0, "out_sec": _r3(first_dur), "hold_sec": 0.0}, deep=True
+        )
+        second = clip.model_copy(
+            update={
+                "clip_id": new_id,
+                "in_sec": 0.0,
+                "out_sec": _r3(second_dur),
+                "hold_sec": clip.hold_sec,
+                "transition_in": TimelineTransition(),
+                "title": _clean_str(f"{clip.title or clip_id}·后段", 200),
+            },
+            deep=True,
+        )
+    else:
+        src = clip.in_sec + local * clip.speed
+        if src < clip.in_sec + MIN_SOURCE_SPAN - 1e-6 or src > clip.out_sec - MIN_SOURCE_SPAN + 1e-6:
+            raise ValueError(f"切分点 {at:.2f}s 距离片段 {clip_id} 的边界过近（需 ≥0.1s 素材）")
+        first = clip.model_copy(update={"out_sec": _r3(src), "hold_sec": 0.0}, deep=True)
+        second = clip.model_copy(
+            update={
+                "clip_id": new_id,
+                "in_sec": _r3(src),
+                "hold_sec": clip.hold_sec,
+                "transition_in": TimelineTransition(),
+                "title": _clean_str(f"{clip.title or clip_id}·后段", 200),
+            },
+            deep=True,
+        )
     resolved.video_clips[idx] = first
     resolved.video_clips.insert(idx + 1, second)
     for item in [*resolved.voice_clips, *resolved.sfx_clips]:
@@ -707,6 +768,20 @@ def _clamp_field(obj: Any, attr: str, lo: float, hi: float, label: str, warnings
 
 
 def _clamp_source_span(obj: Any, label: str, warnings: list[str]) -> None:
+    if getattr(obj, "media_type", "video") == "image":
+        if obj.in_sec < 0:
+            warnings.append(f"{label} 入点为负数，已改为 0")
+            obj.in_sec = 0.0
+        span = float(obj.out_sec) - float(obj.in_sec)
+        if span < IMAGE_CLIP_DUR[0] - 1e-6:
+            warnings.append(f"{label} 图片停留时长过短，已调整为至少 {IMAGE_CLIP_DUR[0]:g}s")
+            obj.out_sec = obj.in_sec + IMAGE_CLIP_DUR[0]
+        elif span > IMAGE_CLIP_DUR[1] + 1e-6:
+            warnings.append(f"{label} 图片停留时长超过 {IMAGE_CLIP_DUR[1]:g}s，已截断")
+            obj.out_sec = obj.in_sec + IMAGE_CLIP_DUR[1]
+        obj.in_sec = _r3(obj.in_sec)
+        obj.out_sec = _r3(obj.out_sec)
+        return
     src_dur = _positive_or_none(obj.source_duration_sec)
     if obj.in_sec < 0:
         warnings.append(f"{label} 入点为负数，已改为 0")
@@ -801,8 +876,13 @@ def normalize_timeline_spec(raw: dict | TimelineSpec) -> tuple[TimelineSpec, lis
 
     for idx, clip in enumerate(spec.video_clips):
         clip.clip_id = _uniq(clip.clip_id, "v")
-        label = f"视频片段 {clip.clip_id}"
-        _clamp_field(clip, "speed", *SPEED, label, warnings)
+        label = f"图片片段 {clip.clip_id}" if clip.media_type == "image" else f"视频片段 {clip.clip_id}"
+        if clip.media_type == "image":
+            if abs(float(clip.speed) - 1.0) > 1e-6:
+                warnings.append(f"{label} 为图片素材，倍速已保持为 1x")
+            clip.speed = 1.0
+        else:
+            _clamp_field(clip, "speed", *SPEED, label, warnings)
         _clamp_field(clip, "volume_db", *VOLUME_DB, label, warnings)
         _clamp_field(clip, "hold_sec", *HOLD, label, warnings)
         clip.hold_sec = _r3(clip.hold_sec)
@@ -889,7 +969,7 @@ def normalize_timeline_spec(raw: dict | TimelineSpec) -> tuple[TimelineSpec, lis
 # ---------------------------------------------------------------------------
 
 _ROLE_EXPECTED_TYPES: dict[str, frozenset[str]] = {
-    "video": frozenset({"video"}),
+    "video": frozenset({"video", "image"}),
     "voice": frozenset({"audio"}),
     "sfx": frozenset({"audio"}),
     "bgm": frozenset({"audio"}),
@@ -939,9 +1019,19 @@ def validate_media_refs(spec: TimelineSpec, refs: Mapping[str, MediaRefInfo]) ->
             report.offline.append(label_id)
             report.warnings.append(f"{label_id} 引用的节点类型为 {info.node_type}，与轨道类型不符")
             continue
+        if role == "video":
+            if info.node_type:
+                is_image_clip = info.node_type == "image"
+            else:
+                is_image_clip = getattr(item, "media_type", "video") == "image"
+        else:
+            is_image_clip = False
         src_ver = getattr(item, "source_version", None)
         if info.active_version is not None and src_ver is not None and info.active_version != src_ver:
             report.updated.append(label_id)
+        if is_image_clip:
+            # Image clips have synthetic display durations (0.4~30s); never clamp against image2 0.04s probe!
+            continue
         dur = _positive_or_none(info.duration_sec)
         out_sec = getattr(item, "out_sec", None)
         if dur is not None and out_sec is not None and out_sec > dur + 0.05:
@@ -964,11 +1054,41 @@ def clamp_to_media(
     update `source_version` / `source_duration_sec` ("重新对齐")."""
     new = spec.model_copy(deep=True)
     warnings: list[str] = []
-    for label_id, _role, item in _iter_media_items(new):
+    for label_id, role, item in _iter_media_items(new):
         key = _item_key(item)
         info = refs.get(key) if key else None
         if info is None or not info.has_media:
             continue
+        if role == "video":
+            if info.node_type:
+                is_image_clip = info.node_type == "image"
+            else:
+                is_image_clip = getattr(item, "media_type", "video") == "image"
+        else:
+            is_image_clip = False
+        if is_image_clip:
+            if getattr(item, "media_type", "video") != "image":
+                item.media_type = "image"
+            if item.in_sec < 0:
+                item.in_sec = 0.0
+            span = float(item.out_sec) - float(item.in_sec)
+            if span < IMAGE_CLIP_DUR[0] - 1e-6:
+                warnings.append(f"{label_id} 图片停留时长过短，已调整为 {IMAGE_CLIP_DUR[0]:g}s")
+                item.out_sec = _r3(item.in_sec + IMAGE_CLIP_DUR[0])
+            elif span > IMAGE_CLIP_DUR[1] + 1e-6:
+                warnings.append(f"{label_id} 图片停留时长超过 {IMAGE_CLIP_DUR[1]:g}s，已截断")
+                item.out_sec = _r3(item.in_sec + IMAGE_CLIP_DUR[1])
+            item.in_sec = _r3(item.in_sec)
+            item.out_sec = _r3(item.out_sec)
+            if refresh_snapshot and info.active_version is not None:
+                item.source_version = info.active_version
+            continue
+        if (
+            role == "video"
+            and info.node_type == "video"
+            and getattr(item, "media_type", "video") != "video"
+        ):
+            item.media_type = "video"
         dur = _positive_or_none(info.duration_sec)
         if label_id == "bgm":
             if dur is not None and item.in_sec >= dur - 0.1:
@@ -996,27 +1116,33 @@ def collect_timeline_media_refs(spec: TimelineSpec) -> list[MediaRef]:
     out: list[MediaRef] = []
     seen: set[str] = set()
 
-    def _add(key: str | None, node_id: str | None, sfx_id: str | None, role: Any) -> None:
+    def _add(
+        key: str | None,
+        node_id: str | None,
+        sfx_id: str | None,
+        role: Any,
+        node_type: str | None = None,
+    ) -> None:
         if not key or key in seen:
             return
         seen.add(key)
-        out.append(MediaRef(key=key, node_id=node_id, sfx_id=sfx_id, role=role))
+        out.append(MediaRef(key=key, node_id=node_id, sfx_id=sfx_id, role=role, node_type=node_type))
 
     for c in spec.video_clips:
-        _add(c.node_id, c.node_id, None, "video")
+        _add(c.node_id, c.node_id, None, "video", "image" if c.media_type == "image" else "video")
     for c in spec.voice_clips:
-        _add(c.node_id, c.node_id, None, "voice")
+        _add(c.node_id, c.node_id, None, "voice", "audio")
     for c in spec.sfx_clips:
         if c.source_type == "builtin_sfx":
-            _add(c.sfx_id, None, c.sfx_id, "sfx")
+            _add(c.sfx_id, None, c.sfx_id, "sfx", "audio")
         else:
-            _add(c.node_id, c.node_id, None, "sfx")
+            _add(c.node_id, c.node_id, None, "sfx", "audio")
     if spec.bgm is not None:
         b = spec.bgm
         if b.source_type == "builtin_sfx":
-            _add(b.sfx_id, None, b.sfx_id, "bgm")
+            _add(b.sfx_id, None, b.sfx_id, "bgm", "audio")
         else:
-            _add(b.node_id, b.node_id, None, "bgm")
+            _add(b.node_id, b.node_id, None, "bgm", "audio")
     return out
 
 
@@ -1197,9 +1323,10 @@ def _resolve_node(ctx: _OpCtx, ref: str, expect: str) -> MediaRefInfo:
     info = _safe_call(ctx.node_resolver, ref)
     if not isinstance(info, MediaRefInfo):
         raise ValueError(f"找不到画布节点「{ref}」")
-    if info.node_type and info.node_type != expect:
-        expect_label = "视频" if expect == "video" else "音频"
-        raise ValueError(f"节点「{info.title or ref}」类型为 {info.node_type}，需要{expect_label}节点")
+    allowed = _ROLE_EXPECTED_TYPES.get(expect, frozenset({expect}))
+    if info.node_type and info.node_type not in allowed:
+        expect_label = "视频节点（或图片节点）" if expect == "video" else "音频节点"
+        raise ValueError(f"节点「{info.title or ref}」类型为 {info.node_type}，需要{expect_label}")
     if not info.has_media:
         raise ValueError(f"节点「{info.title or ref}」尚未生成可用媒体")
     return info
@@ -1308,15 +1435,55 @@ def _op_add_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     if len(ctx.spec.video_clips) >= MAX_VIDEO_CLIPS:
         raise ValueError(f"视频片段数量已达上限（{MAX_VIDEO_CLIPS}）")
     info = _resolve_node(ctx, ref, "video")
+    tr = _parse_transition(op.get("transition"), _op_num(op, "transition_sec", "transition_duration_sec"))
+    cid = _new_clip_id(ctx, op, "v")
+    idx = _insert_index(ctx, op, len(ctx.spec.video_clips))
+    title = _op_str(op, "title") or info.title or f"镜头 {idx + 1}"
+    if info.node_type == "image":
+        raw_motion = _op_str(op, "motion")
+        if raw_motion is not None and raw_motion not in IMAGE_MOTIONS:
+            raise ValueError(
+                f"不支持的图片动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
+            )
+        motion: TimelineImageMotion = (raw_motion or "ken_burns_in")  # type: ignore[assignment]
+        req_dur = _op_num(op, "duration_sec", "out_sec", default=DEFAULT_IMAGE_CLIP_SEC)
+        eff_dur = _clamp(
+            float(req_dur if req_dur is not None else DEFAULT_IMAGE_CLIP_SEC),
+            *IMAGE_CLIP_DUR,
+        )
+        if req_dur is not None and abs(eff_dur - float(req_dur)) > 1e-6:
+            lo_d, hi_d = IMAGE_CLIP_DUR
+            ctx.warnings.append(
+                f"图片片段 {cid} 停留时长 {float(req_dur):g}s 超出范围 "
+                f"[{lo_d:g}, {hi_d:g}]，已钳制为 {eff_dur:g}s"
+            )
+        clip = TimelineVideoClip(
+            clip_id=cid,
+            node_id=info.node_id,
+            media_type="image",
+            motion=motion,
+            source_version=info.active_version,
+            source_duration_sec=None,
+            title=title,
+            in_sec=0.0,
+            out_sec=_r3(eff_dur),
+            speed=1.0,
+            hold_sec=_op_num(op, "hold_sec", default=0.0) or 0.0,
+            volume_db=0.0,
+            muted=True,
+            transition_in=tr,
+        )
+        ctx.spec.video_clips.insert(idx, clip)
+        ctx.summary.append(
+            f"新增图片片段 {cid}（{clip.title} · {eff_dur:g}s · 动效 {motion}）于第 {idx + 1} 位"
+        )
+        return
+
     dur = _positive_or_none(info.duration_sec)
     if dur is None:
         ctx.warnings.append(f"视频节点「{info.title or ref}」时长未知，按 4.0s 估算")
     in_s = _op_num(op, "in_sec", default=0.0) or 0.0
     out_s = _op_num(op, "out_sec", default=dur if dur is not None else 4.0)
-    tr = _parse_transition(op.get("transition"), _op_num(op, "transition_sec", "transition_duration_sec"))
-    cid = _new_clip_id(ctx, op, "v")
-    idx = _insert_index(ctx, op, len(ctx.spec.video_clips))
-    title = _op_str(op, "title") or info.title or f"镜头 {idx + 1}"
     clip = TimelineVideoClip(
         clip_id=cid,
         node_id=info.node_id,
@@ -1374,32 +1541,65 @@ def _op_reorder_videos(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
 def _op_trim_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     idx = _video_idx(ctx, _op_video_ref(op))
     clip = ctx.spec.video_clips[idx]
-    before = (clip.in_sec, clip.out_sec, clip.hold_sec)
+    before = (clip.in_sec, clip.out_sec, clip.hold_sec, clip.motion)
     in_s = _op_num(op, "in_sec")
     out_s = _op_num(op, "out_sec")
     dur = _op_num(op, "duration_sec")
     hold = _op_num(op, "hold_sec")
-    if in_s is None and out_s is None and dur is None and hold is None:
-        raise ValueError("trim_video 需要 in_sec / out_sec / duration_sec / hold_sec 之一")
-    if in_s is not None:
-        clip.in_sec = max(0.0, in_s)
-    if out_s is not None:
-        clip.out_sec = out_s
-    elif dur is not None:
-        clip.out_sec = clip.in_sec + max(MIN_SOURCE_SPAN, dur) * clip.speed
-    if hold is not None:
-        clip.hold_sec = hold
-    src_dur = _positive_or_none(clip.source_duration_sec)
-    if src_dur is not None and clip.out_sec > src_dur + 1e-3:
-        ctx.warnings.append(f"{clip.clip_id} 出点超过素材时长 {src_dur:.2f}s，已截断")
-        clip.out_sec = src_dur
-    if clip.out_sec < clip.in_sec + MIN_SOURCE_SPAN:
-        raise ValueError(f"{clip.clip_id} 出点必须比入点至少晚 {MIN_SOURCE_SPAN:g}s")
+    raw_motion = _op_str(op, "motion")
+    if in_s is None and out_s is None and dur is None and hold is None and raw_motion is None:
+        raise ValueError("trim_video 需要 in_sec / out_sec / duration_sec / hold_sec / motion 之一")
+    if raw_motion is not None:
+        if raw_motion not in IMAGE_MOTIONS:
+            raise ValueError(
+                f"不支持的图片动效「{raw_motion}」（可选：{'/'.join(sorted(IMAGE_MOTIONS))}）"
+            )
+        clip.motion = raw_motion  # type: ignore[assignment]
+    if clip.media_type == "image":
+        if in_s is not None:
+            clip.in_sec = max(0.0, in_s)
+        if dur is not None:
+            target_dur = _clamp(dur, *IMAGE_CLIP_DUR)
+            if abs(target_dur - dur) > 1e-6:
+                lo_d, hi_d = IMAGE_CLIP_DUR
+                ctx.warnings.append(
+                    f"{clip.clip_id} 图片停留时长 {dur:g}s 超出范围 "
+                    f"[{lo_d:g}, {hi_d:g}]，已钳制为 {target_dur:g}s"
+                )
+            clip.out_sec = _r3(clip.in_sec + target_dur)
+        elif out_s is not None:
+            req_span = out_s - clip.in_sec
+            target_dur = _clamp(req_span, *IMAGE_CLIP_DUR)
+            if abs(target_dur - req_span) > 1e-6:
+                lo_d, hi_d = IMAGE_CLIP_DUR
+                ctx.warnings.append(
+                    f"{clip.clip_id} 图片停留时长超出范围 [{lo_d:g}, {hi_d:g}]，已钳制为 {target_dur:g}s"
+                )
+            clip.out_sec = _r3(clip.in_sec + target_dur)
+        if hold is not None:
+            clip.hold_sec = hold
+    else:
+        if in_s is not None:
+            clip.in_sec = max(0.0, in_s)
+        if out_s is not None:
+            clip.out_sec = out_s
+        elif dur is not None:
+            clip.out_sec = clip.in_sec + max(MIN_SOURCE_SPAN, dur) * clip.speed
+        if hold is not None:
+            clip.hold_sec = hold
+        src_dur = _positive_or_none(clip.source_duration_sec)
+        if src_dur is not None and clip.out_sec > src_dur + 1e-3:
+            ctx.warnings.append(f"{clip.clip_id} 出点超过素材时长 {src_dur:.2f}s，已截断")
+            clip.out_sec = src_dur
+        if clip.out_sec < clip.in_sec + MIN_SOURCE_SPAN:
+            raise ValueError(f"{clip.clip_id} 出点必须比入点至少晚 {MIN_SOURCE_SPAN:g}s")
     parts = []
     if abs(before[0] - clip.in_sec) > 1e-6 or abs(before[1] - clip.out_sec) > 1e-6:
         parts.append(f"入出点 {before[0]:.2f}-{before[1]:.2f}s → {clip.in_sec:.2f}-{clip.out_sec:.2f}s")
     if abs(before[2] - clip.hold_sec) > 1e-6:
         parts.append(f"定格 {before[2]:.2f}→{clip.hold_sec:.2f}s")
+    if before[3] != clip.motion:
+        parts.append(f"动效 {before[3]}→{clip.motion}")
     ctx.summary.append(f"裁剪 {clip.clip_id}：" + ("；".join(parts) or "无变化"))
 
 
@@ -1846,6 +2046,24 @@ def _op_fit_video_to_voice(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
             continue
         required = max(v.anchor_offset_sec + _audio_len(v) for v in voices) + padding
         required = max(required, MIN_CLIP_SEC)
+        if clip.media_type == "image":
+            old_dur = max(0.0, clip.out_sec - clip.in_sec)
+            want_dur = _clamp(required, *IMAGE_CLIP_DUR)
+            if required > IMAGE_CLIP_DUR[1] + 1e-6:
+                ctx.warnings.append(
+                    f"{clip.clip_id} 图片停留时长所需 {required:.2f}s 超过上限 {IMAGE_CLIP_DUR[1]:g}s，已钳制"
+                )
+            clip.in_sec = 0.0
+            clip.out_sec = _r3(want_dur)
+            clip.hold_sec = 0.0
+            diff_txt = (
+                f"停留时长 {old_dur:.2f}→{want_dur:.2f}s"
+                if abs(old_dur - want_dur) > 1e-6
+                else "已满足，无需调整"
+            )
+            ctx.summary.append(f"{clip.clip_id} 图片适配配音时长 {required:.2f}s：{diff_txt}")
+            touched += 1
+            continue
         src_span = clip.out_sec - clip.in_sec
         old_speed, old_hold = clip.speed, clip.hold_sec
         if mode == "speed":
@@ -2014,7 +2232,7 @@ def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         if preset not in SUBTITLE_PRESETS:
             raise ValueError(f"不支持的字幕样式「{preset}」（可选：{'/'.join(sorted(SUBTITLE_PRESETS))}）")
         sub.style_preset = preset  # type: ignore[assignment]
-        parts.append(f"样式 {preset}")
+        parts.append(f"样式 {preset}（{subtitle_preset_display_color(preset)}）")
     if "source_node_id" in op:
         sub.source_node_id = _op_str(op, "source_node_id")
     layout = compute_timeline_layout(ctx.spec)
@@ -2416,19 +2634,39 @@ def build_initial_timeline_spec(
     tr = _parse_transition(transition or "none", None)
     clips: list[TimelineVideoClip] = []
     for i, info in enumerate(video):
-        dur = _positive_or_none(info.duration_sec)
-        clips.append(
-            TimelineVideoClip(
-                clip_id=f"v_{i + 1:02d}",
-                node_id=info.node_id,
-                source_version=info.active_version,
-                source_duration_sec=dur,
-                title=info.title or f"镜头 {i + 1}",
-                in_sec=0.0,
-                out_sec=max(MIN_SOURCE_SPAN, dur if dur is not None else 4.0),
-                transition_in=tr.model_copy() if i > 0 else TimelineTransition(),
+        if info.node_type == "image":
+            dur = _positive_or_none(info.duration_sec)
+            eff_img_dur = _clamp(dur if dur is not None else DEFAULT_IMAGE_CLIP_SEC, *IMAGE_CLIP_DUR)
+            clips.append(
+                TimelineVideoClip(
+                    clip_id=f"v_{i + 1:02d}",
+                    node_id=info.node_id,
+                    media_type="image",
+                    motion="ken_burns_in",
+                    source_version=info.active_version,
+                    source_duration_sec=None,
+                    title=info.title or f"画面 {i + 1}",
+                    in_sec=0.0,
+                    out_sec=_r3(eff_img_dur),
+                    speed=1.0,
+                    muted=True,
+                    transition_in=tr.model_copy() if i > 0 else TimelineTransition(),
+                )
             )
-        )
+        else:
+            dur = _positive_or_none(info.duration_sec)
+            clips.append(
+                TimelineVideoClip(
+                    clip_id=f"v_{i + 1:02d}",
+                    node_id=info.node_id,
+                    source_version=info.active_version,
+                    source_duration_sec=dur,
+                    title=info.title or f"镜头 {i + 1}",
+                    in_sec=0.0,
+                    out_sec=max(MIN_SOURCE_SPAN, dur if dur is not None else 4.0),
+                    transition_in=tr.model_copy() if i > 0 else TimelineTransition(),
+                )
+            )
     voices: list[TimelineVoiceClip] = []
     vo_n = 0
     for i, clip in enumerate(clips):
@@ -2453,7 +2691,12 @@ def build_initial_timeline_spec(
             )
         )
         if vdur is not None and vdur > play:
-            clip.hold_sec = _r3(min(HOLD[1], vdur - play))
+            if clip.media_type == "image":
+                clip.out_sec = _r3(min(IMAGE_CLIP_DUR[1], vdur))
+                if vdur > IMAGE_CLIP_DUR[1]:
+                    clip.hold_sec = _r3(min(HOLD[1], vdur - IMAGE_CLIP_DUR[1]))
+            else:
+                clip.hold_sec = _r3(min(HOLD[1], vdur - play))
     if global_voice is not None and global_voice.node_id:
         gdur = _positive_or_none(global_voice.duration_sec)
         vo_n += 1
@@ -2475,7 +2718,16 @@ def build_initial_timeline_spec(
         )
         if gdur is not None and gdur > total + 1e-3:
             last = clips[-1]
-            last.hold_sec = _r3(min(HOLD[1], last.hold_sec + (gdur - total)))
+            delta = gdur - total
+            if last.media_type == "image":
+                cur_span = max(0.0, last.out_sec - last.in_sec)
+                new_span = min(IMAGE_CLIP_DUR[1], cur_span + delta)
+                last.out_sec = _r3(last.in_sec + new_span)
+                rem_delta = delta - (new_span - cur_span)
+                if rem_delta > 1e-3:
+                    last.hold_sec = _r3(min(HOLD[1], last.hold_sec + rem_delta))
+            else:
+                last.hold_sec = _r3(min(HOLD[1], last.hold_sec + delta))
     bgm_spec: TimelineBgmSpec | None = None
     if bgm is not None and bgm.node_id:
         vol = bgm_volume_db if _is_finite_number(bgm_volume_db) else -12.0
@@ -2614,6 +2866,7 @@ def export_timeline_to_fcpxml(
         },
     )
     asset_ids: dict[str, str] = {}
+    image_node_ids = {c.node_id for c in spec.video_clips if c.media_type == "image"}
     next_r = 2
     for ref in collect_timeline_media_refs(spec):
         m = media.get(ref.key)
@@ -2622,21 +2875,38 @@ def export_timeline_to_fcpxml(
         rid = f"r{next_r}"
         next_r += 1
         is_video = ref.role == "video"
-        dur = _positive_or_none(m.get("duration_sec")) or total
-        has_audio = bool(m.get("has_audio", True)) if is_video else True
-        attrs = {
-            "id": rid,
-            "name": _clean_str(m.get("name") or str(m.get("rel_path")).rsplit("/", 1)[-1], 200) or rid,
-            "start": "0s",
-            "duration": rt(dur),
-            "hasVideo": "1" if is_video else "0",
-            "hasAudio": "1" if has_audio else "0",
-        }
-        if is_video:
-            attrs["format"] = "r1"
-            attrs["videoSources"] = "1"
-        if has_audio:
-            attrs.update({"audioSources": "1", "audioChannels": "2", "audioRate": "48000"})
+        is_image = is_video and (
+            ref.key in image_node_ids
+            or ref.node_type == "image"
+            or str(m.get("media_type") or m.get("node_type") or "").strip().lower() == "image"
+        )
+        if is_image:
+            attrs = {
+                "id": rid,
+                "name": _clean_str(m.get("name") or str(m.get("rel_path")).rsplit("/", 1)[-1], 200) or rid,
+                "start": "0s",
+                "duration": "0s",
+                "hasVideo": "1",
+                "hasAudio": "0",
+                "format": "r1",
+                "videoSources": "1",
+            }
+        else:
+            dur = _positive_or_none(m.get("duration_sec")) or total
+            has_audio = bool(m.get("has_audio", True)) if is_video else True
+            attrs = {
+                "id": rid,
+                "name": _clean_str(m.get("name") or str(m.get("rel_path")).rsplit("/", 1)[-1], 200) or rid,
+                "start": "0s",
+                "duration": rt(dur),
+                "hasVideo": "1" if is_video else "0",
+                "hasAudio": "1" if has_audio else "0",
+            }
+            if is_video:
+                attrs["format"] = "r1"
+                attrs["videoSources"] = "1"
+            if has_audio:
+                attrs.update({"audioSources": "1", "audioChannels": "2", "audioRate": "48000"})
         asset = ET.SubElement(resources, "asset", attrs)
         ET.SubElement(asset, "media-rep", {"kind": "original-media", "src": str(m["rel_path"])})
         asset_ids[ref.key] = rid
@@ -2691,6 +2961,22 @@ def export_timeline_to_fcpxml(
                 },
             )
             spine_items.append(_SpineItem(el, seg_start, seg_end, 0.0))
+            continue
+        if clip.media_type == "image":
+            local_start = 0.0
+            el = ET.SubElement(
+                spine,
+                "asset-clip",
+                {
+                    "ref": rid,
+                    "name": title,
+                    "offset": rt(seg_start),
+                    "start": "0s",
+                    "duration": rt(seg_end - seg_start),
+                    "tcFormat": "NDF",
+                },
+            )
+            spine_items.append(_SpineItem(el, seg_start, seg_end, local_start))
             continue
         local_start = q(clip.in_sec / clip.speed + (seg_start - cl.start_sec))
         el = ET.SubElement(
@@ -2830,10 +3116,15 @@ def summarize_timeline_for_agent(
         tr = (
             f"{cl.transition_type} {cl.transition_sec:.2f}s" if cl.transition_type != "none" else "无"
         )
-        audio = " 静音" if c.muted else (f" 原声{c.volume_db:+g}dB" if c.volume_db else "")
+        if c.media_type == "image":
+            img_tag = f" [图:{c.motion}]"
+            audio = ""
+        else:
+            img_tag = ""
+            audio = " 静音" if c.muted else (f" 原声{c.volume_db:+g}dB" if c.volume_db else "")
         lines.append(
             f"{c.clip_id} | {_short(c.title, 16)} | {cl.start_sec:.2f}-{cl.end_sec:.2f} | "
-            f"{c.in_sec:.2f}-{c.out_sec:.2f} | {c.speed:g}x | {c.hold_sec:.2f} | {tr}{audio}{flags(c.clip_id)}"
+            f"{c.in_sec:.2f}-{c.out_sec:.2f} | {c.speed:g}x | {c.hold_sec:.2f} | {tr}{img_tag}{audio}{flags(c.clip_id)}"
         )
     if spec.voice_clips:
         lines.append(f"配音轨（{len(spec.voice_clips)}）clip_id | 标题 | 时间轴 | 锚定 | 源入出 | 音量")
@@ -2869,7 +3160,8 @@ def summarize_timeline_for_agent(
             f"{c.start_sec:.1f}s {_short(c.text, 12)}" for c in sub.cues[:3]
         )
         lines.append(
-            f"字幕：{len(sub.cues)} 条 · {sub.style_preset} · {'启用' if sub.enabled else '关闭'} · {preview}"
+            f"字幕：{len(sub.cues)} 条 · {sub.style_preset}（{subtitle_preset_display_color(sub.style_preset)}） · "
+            f"{'启用' if sub.enabled else '关闭'} · {preview}"
         )
     else:
         lines.append("字幕：无")
@@ -2919,6 +3211,8 @@ __all__ = [
     "FADE",
     "FPS_ALLOWED",
     "HOLD",
+    "IMAGE_CLIP_DUR",
+    "IMAGE_MOTIONS",
     "LIMITS",
     "MAX_SFX_CLIPS",
     "MAX_SPEC_BYTES",
@@ -2928,6 +3222,7 @@ __all__ = [
     "MAX_VOICE_CLIPS",
     "SFX_LANES",
     "SPEED",
+    "SUBTITLE_PRESETS",
     "SUPPORTED_CANVAS_RATIOS",
     "TIMELINE_OP_TYPES",
     "VOLUME_DB",
@@ -2939,6 +3234,7 @@ __all__ = [
     "SfxRefInfo",
     "SubtitlePreset",
     "TimelineBgmSpec",
+    "TimelineImageMotion",
     "TimelineLayout",
     "TimelineOpsResult",
     "TimelineSfxClip",
@@ -2970,6 +3266,7 @@ __all__ = [
     "spec_to_storage_dict",
     "split_video_clip",
     "strip_timeline_snapshots",
+    "subtitle_preset_display_color",
     "summarize_timeline_for_agent",
     "timeline_brief_marker",
     "validate_media_refs",

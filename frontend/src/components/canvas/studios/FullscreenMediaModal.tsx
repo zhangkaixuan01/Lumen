@@ -9,6 +9,7 @@ import {
   Camera,
   Captions,
   Check,
+  Clapperboard,
   Columns2,
   Copy,
   Crop,
@@ -41,6 +42,7 @@ import {
   type SegmentedOption,
 } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { downloadMediaFile } from '@/api/library';
 import { executeNodeDirect, triggerReceptionRun } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
@@ -74,6 +76,7 @@ export function FullscreenMediaModal() {
   const openImageStudio = useRuntimeStore((s) => s.openImageStudio);
   const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
   const openAudioStudio = useRuntimeStore((s) => s.openAudioStudio);
+  const openStoryboardPlayer = useRuntimeStore((s) => s.openStoryboardPlayer);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const showToast = useRuntimeStore((s) => s.showToast);
@@ -95,6 +98,7 @@ export function FullscreenMediaModal() {
   const [comparingPrev, setComparingPrev] = useState(false);
   const [followUpText, setFollowUpText] = useState('');
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // Multi-version Compare Mode state
@@ -385,6 +389,61 @@ export function FullscreenMediaModal() {
 
   const isRealVideo =
     node.data.modality === 'video' && isVideoResource(displayUrl, activeMeta?.mime_type);
+
+  const rawTimelineSpec =
+    (node.data.timelineSpec && typeof node.data.timelineSpec === 'object'
+      ? node.data.timelineSpec
+      : null) ??
+    (node.data.params?.timeline_spec && typeof node.data.params.timeline_spec === 'object'
+      ? (node.data.params.timeline_spec as Record<string, unknown>)
+      : null) ??
+    ((node.data.output as Record<string, unknown> | undefined)?.timeline_spec &&
+    typeof (node.data.output as Record<string, unknown>).timeline_spec === 'object'
+      ? ((node.data.output as Record<string, unknown>).timeline_spec as Record<string, unknown>)
+      : null);
+  const hasTimelineSpec =
+    node.data.modality === 'video' &&
+    Boolean(rawTimelineSpec && Array.isArray(rawTimelineSpec.video_clips));
+
+  const handleDownloadMedia = async () => {
+    if (!displayUrl || downloading) return;
+    const mime = (activeMeta?.mime_type || '').toLowerCase();
+    const ext =
+      node.data.modality === 'video'
+        ? mime.includes('webm')
+          ? 'webm'
+          : mime.includes('quicktime') || /\.mov(\?|$)/i.test(displayUrl)
+            ? 'mov'
+            : 'mp4'
+        : node.data.modality === 'audio'
+          ? mime.includes('wav') || /\.wav(\?|$)/i.test(displayUrl)
+            ? 'wav'
+            : mime.includes('ogg')
+              ? 'ogg'
+              : 'mp3'
+          : mime.includes('webp')
+            ? 'webp'
+            : mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g(\?|$)/i.test(displayUrl)
+              ? 'jpg'
+              : 'png';
+    const verNum = comparingPrev && prevVer ? prevVer.version : activeVerNum || 1;
+    const baseName = `${node.data.title || node.data.modality}_v${verNum}`.replace(
+      /[\\/:*?"<>|]+/g,
+      '_',
+    );
+    const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    setDownloading(true);
+    try {
+      await downloadMediaFile(displayUrl, filename, {
+        assetId: comparingPrev && prevVer ? undefined : node.data.output?.asset_id,
+        nodeId: node.id,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '下载文件失败', 'warning');
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const activeLoupeViewMode: LoupeViewMode = !isComparing
     ? 'single'
@@ -704,14 +763,19 @@ export function FullscreenMediaModal() {
           )}
 
           {displayUrl && (
-            <a
-              href={displayUrl}
-              download={`${node.data.title}_v${activeVerNum}`}
-              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg transition-colors hover:border-line-strong hover:bg-hover"
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownloadMedia()}
+              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium whitespace-nowrap text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-60 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>下载</span>
-            </a>
+              {downloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>{downloading ? '下载中…' : '下载'}</span>
+            </button>
           )}
 
           <IconButton
@@ -1250,6 +1314,19 @@ export function FullscreenMediaModal() {
 
                     {node.data.modality === 'video' && (
                       <>
+                        {hasTimelineSpec && (
+                          <Chip
+                            active
+                            onClick={() => {
+                              openFullscreenNode(null);
+                              openStoryboardPlayer({ timelineNodeId: node.id });
+                            }}
+                            className="hover:bg-accent hover:text-accent-fg"
+                          >
+                            <Clapperboard className="h-3.5 w-3.5" />
+                            <span>时间轴精修</span>
+                          </Chip>
+                        )}
                         <Chip
                           onClick={() => {
                             openFullscreenNode(null);

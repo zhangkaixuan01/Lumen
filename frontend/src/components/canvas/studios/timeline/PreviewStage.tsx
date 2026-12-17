@@ -36,6 +36,7 @@ const PRESET_WRAP_CLS: Record<TimelineSubtitlePreset, string> = {
   cinema_clean: 'inset-x-[6%] bottom-[7%] justify-center',
   classic_box: 'inset-x-[6%] bottom-[6%] justify-center',
   bold_short: 'inset-x-[5%] bottom-[18%] justify-center',
+  bold_short_white: 'inset-x-[5%] bottom-[18%] justify-center',
   top_caption: 'inset-x-[6%] top-[6%] justify-center',
 };
 
@@ -60,6 +61,16 @@ function presetTextStyle(preset: TimelineSubtitlePreset, stageH: number): React.
         textShadow: '0 2px 0 rgba(0,0,0,0.6)',
         letterSpacing: '0.02em',
       };
+    case 'bold_short_white':
+      return {
+        fontSize: base * 1.35,
+        color: '#FFFFFF',
+        fontWeight: 800,
+        WebkitTextStroke: `${Math.max(1.2, base * 0.09)}px #000000`,
+        paintOrder: 'stroke fill',
+        textShadow: '0 2px 4px rgba(0,0,0,0.85), 0 0 2px #000000',
+        letterSpacing: '0.02em',
+      };
     case 'top_caption':
       return {
         fontSize: base * 0.9,
@@ -80,12 +91,22 @@ function presetTextStyle(preset: TimelineSubtitlePreset, stageH: number): React.
 export interface PreviewStageProps {
   videoARef: RefObject<HTMLVideoElement | null>;
   videoBRef: RefObject<HTMLVideoElement | null>;
+  imageARef?: RefObject<HTMLImageElement | null>;
+  imageBRef?: RefObject<HTMLImageElement | null>;
   flashOverlayRef: RefObject<HTMLDivElement | null>;
   loop: boolean;
   setLoop: (v: boolean) => void;
 }
 
-export function PreviewStage({ videoARef, videoBRef, flashOverlayRef, loop, setLoop }: PreviewStageProps) {
+export function PreviewStage({
+  videoARef,
+  videoBRef,
+  imageARef,
+  imageBRef,
+  flashOverlayRef,
+  loop,
+  setLoop,
+}: PreviewStageProps) {
   const studio = useTimelineStudio();
   const { state, playback, previewRatio, canvasId, isAuthenticated } = studio;
   const { spec, layout } = state;
@@ -291,6 +312,20 @@ export function PreviewStage({ videoARef, videoBRef, flashOverlayRef, loop, setL
             muted
             className="absolute inset-0 h-full w-full object-contain will-change-[opacity,transform]"
           />
+          <img
+            ref={imageARef}
+            alt=""
+            draggable={false}
+            style={{ opacity: 0 }}
+            className="pointer-events-none absolute inset-0 h-full w-full object-cover will-change-[opacity,transform]"
+          />
+          <img
+            ref={imageBRef}
+            alt=""
+            draggable={false}
+            style={{ opacity: 0 }}
+            className="pointer-events-none absolute inset-0 h-full w-full object-cover will-change-[opacity,transform]"
+          />
           <div
             ref={flashOverlayRef}
             className="pointer-events-none absolute inset-0 z-[3] bg-white"
@@ -299,7 +334,7 @@ export function PreviewStage({ videoARef, videoBRef, flashOverlayRef, loop, setL
           {spec.video_clips.length === 0 && (
             <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-2 text-white/55">
               <Sparkles className="h-6 w-6" />
-              <span className="text-[12px]">从左侧素材栏把视频拖到 V1 轨道开始剪辑</span>
+              <span className="text-[12px]">从左侧素材栏把视频或图片拖到 V1 轨道开始剪辑</span>
             </div>
           )}
           {subsVisible && (

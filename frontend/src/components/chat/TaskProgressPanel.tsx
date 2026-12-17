@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -13,6 +13,7 @@ import {
   Eye,
   Loader2,
   Plug,
+  RefreshCw,
   Settings,
   Sparkles,
   Square,
@@ -20,6 +21,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { cancelTaskItemApi, forceStopRunApi } from '@/api/canvasElements';
 import {
   InlineWaitingApprovalBanner,
   type SelectiveApproveOptions,
@@ -29,8 +31,10 @@ import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCa
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import type { StreamingThreadState } from '@/store/useChatStreamStore';
 import {
+  type NodeRuntimeInfo,
   type QueuedSteerItem,
   type SettingsSection,
   useRuntimeStore,
@@ -41,8 +45,71 @@ import type {
   EntityLinkItem,
   FloatingAgentReplyState,
   LumenNode,
+  NodeStatus,
   TaskBoardItem,
 } from '@/types/canvas';
+
+const VALID_TERMINAL_NODE_STATUSES = new Set<NodeStatus>([
+  'idle',
+  'done',
+  'failed',
+  'needs_review',
+]);
+
+function inferResetNodeStatusFromCanvas(nodeId: string): 'done' | 'idle' {
+  const node = useCanvasStore
+    .getState()
+    .nodes.find((n) => n.id === nodeId && n.type === 'mediaNode');
+  if (!node || node.type !== 'mediaNode') return 'idle';
+  const out = node.data.output;
+  const hasOutput = Boolean(
+    out?.url || (typeof out?.text === 'string' && out.text.trim().length > 0),
+  );
+  return hasOutput ? 'done' : 'idle';
+}
+
+function formatElapsedMmSs(elapsedSec: number): string {
+  const safe = Math.max(0, Math.floor(elapsedSec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function parseIsoMs(raw?: string): number | null {
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function resolveStageText(
+  task: TaskBoardItem,
+  nodeRt: NodeRuntimeInfo | undefined,
+  effectiveProgress: number,
+): string {
+  const isNodeLive = nodeRt?.status === 'generating' || nodeRt?.status === 'queued';
+  const raw =
+    task.stage?.trim() ||
+    task.statusMessage?.trim() ||
+    (isNodeLive ? nodeRt?.stage?.trim() || nodeRt?.message?.trim() : '') ||
+    '';
+  if (raw) {
+    return raw.length > 18 ? `${raw.slice(0, 18)}…` : raw;
+  }
+  if (task.status === 'ready') return '排队中';
+  if (task.status === 'running') {
+    return effectiveProgress <= 25 ? '排队中' : '渲染中';
+  }
+  return '';
+}
+
+function isVideoTaskItem(task: TaskBoardItem): boolean {
+  if (task.modality === 'video') return true;
+  if (!task.targetNodeId) return false;
+  const found = useCanvasStore
+    .getState()
+    .nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode');
+  return Boolean(found && found.type === 'mediaNode' && found.data.modality === 'video');
+}
 
 export const ClientActionButtons = memo(function ClientActionButtons({
   actions,
@@ -187,12 +254,37 @@ export function LiveStreamProgressCard({
     [activeStream?.clientActions],
   );
 
+  const visibleLiveSteps = useMemo(() => {
+    const raw = activeStream?.steps ?? [];
+    if (raw.length <= 1) return raw;
+    const deduped: typeof raw = [];
+    for (const st of raw) {
+      const prev = deduped[deduped.length - 1];
+      const curSummary = (st.summary ?? '').trim();
+      const prevSummary = prev ? (prev.summary ?? '').trim() : '';
+      if (
+        prev &&
+        curSummary === '正在准备界面快捷操作' &&
+        prevSummary === '正在准备界面快捷操作'
+      ) {
+        const mergedNodeIds = Array.from(new Set([...prev.nodeIds, ...st.nodeIds]));
+        deduped[deduped.length - 1] = {
+          ...st,
+          nodeIds: mergedNodeIds,
+        };
+      } else {
+        deduped.push(st);
+      }
+    }
+    return deduped;
+  }, [activeStream?.steps]);
+
   const steerReplyText =
     visibleQueuedSteers.length > 0
       ? visibleQueuedSteers[visibleQueuedSteers.length - 1].content
       : null;
-  const activeRunningStep = activeStream?.steps.length
-    ? [...activeStream.steps].reverse().find((s) => s.status === 'running')
+  const activeRunningStep = visibleLiveSteps.length
+    ? [...visibleLiveSteps].reverse().find((s) => s.status === 'running')
     : undefined;
   return (
     <div className="lumen-anim-msg space-y-3">
@@ -285,9 +377,9 @@ export function LiveStreamProgressCard({
       )}
 
       {/* Live Animated agent.step Checklist */}
-      {activeStream && activeStream.steps.length > 0 && (
+      {visibleLiveSteps.length > 0 && (
         <div className="space-y-1.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-          {activeStream.steps.map((st, sIdx) => {
+          {visibleLiveSteps.map((st, sIdx) => {
             const isRunning = st.status === 'running';
             const isMcpStep =
               st.tool === 'mcp_call' ||
@@ -517,6 +609,8 @@ export function LiveStreamProgressCard({
 export const TaskBoardPanel = memo(function TaskBoardPanel({
   title,
   tasks,
+  backgroundLandingTasks,
+  canvasId,
   isRunBusy,
   threadRunStatus,
   threadRunId,
@@ -524,12 +618,15 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   rejectingRunId,
   onStopRun,
   onSelectTask,
+  onSwitchEngineRetry,
   onApproveRun,
   onRejectRun,
   readOnly = false,
 }: {
   title: string;
   tasks: TaskBoardItem[];
+  backgroundLandingTasks?: TaskBoardItem[];
+  canvasId?: string | null;
   isRunBusy: boolean;
   threadRunStatus: string | null;
   threadRunId: string | null;
@@ -537,35 +634,459 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   rejectingRunId: string | null;
   onStopRun: () => void;
   onSelectTask: (task: TaskBoardItem) => void;
+  onSwitchEngineRetry?: (task: TaskBoardItem) => void;
   onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
   onRejectRun: (runId: string) => void;
   readOnly?: boolean;
 }) {
-  const completedCount = tasks.filter((t) => t.status === 'completed').length;
-  const nonCancelledCount = tasks.filter((t) => t.status !== 'cancelled').length;
-  const displayDenominator = nonCancelledCount > 0 ? nonCancelledCount : tasks.length;
-  const isWaitingApproval = Boolean(threadRunStatus === 'waiting_approval' && threadRunId);
-  const progressListTasks = isWaitingApproval
-    ? tasks.filter(
-        (t) =>
-          !(
-            (t.awaitingApproval || t.status === 'pending') &&
-            (!t.runId || t.runId === threadRunId)
-          ),
-      )
-    : tasks;
+  const nodeRuntime = useRuntimeStore((s) => s.nodeRuntime);
+  const storeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const effectiveCanvasId = canvasId ?? storeCanvasId;
 
-  if (isWaitingApproval && threadRunId && progressListTasks.length === 0) {
+  const { activeTasks, bgLandingTasks } = useMemo(() => {
+    if (backgroundLandingTasks !== undefined) {
+      return {
+        activeTasks: tasks,
+        bgLandingTasks: backgroundLandingTasks,
+      };
+    }
+    const active: TaskBoardItem[] = [];
+    const bgLanding: TaskBoardItem[] = [];
+    for (const tk of tasks) {
+      const isLiveLanding =
+        Boolean(tk.gracefulLanding) && (tk.status === 'running' || tk.status === 'ready');
+      const isFromOlderRun = Boolean(
+        tk.runId && (!isRunBusy || (threadRunId && tk.runId !== threadRunId)),
+      );
+      if (isLiveLanding && isFromOlderRun) {
+        bgLanding.push(tk);
+      } else {
+        active.push(tk);
+      }
+    }
+    return { activeTasks: active, bgLandingTasks: bgLanding };
+  }, [backgroundLandingTasks, isRunBusy, tasks, threadRunId]);
+
+  const isWaitingApproval = Boolean(threadRunStatus === 'waiting_approval' && threadRunId);
+  const progressListTasks = useMemo(
+    () =>
+      isWaitingApproval
+        ? activeTasks.filter(
+            (t) =>
+              !(
+                (t.awaitingApproval || t.status === 'pending') &&
+                (!t.runId || t.runId === threadRunId)
+              ),
+          )
+        : activeTasks,
+    [activeTasks, isWaitingApproval, threadRunId],
+  );
+
+  // Group active run tasks by batchId so multi-batch approvals never regress 5/5 -> 2/5
+  const taskBatches = useMemo(() => {
+    const map = new Map<number, TaskBoardItem[]>();
+    for (const tk of progressListTasks) {
+      const bId = tk.batchId ?? 1;
+      const list = map.get(bId);
+      if (list) list.push(tk);
+      else map.set(bId, [tk]);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([batchId, items]) => {
+        const completed = items.filter((t) => t.status === 'completed').length;
+        const nonCancelled = items.filter((t) => t.status !== 'cancelled').length;
+        const denom = nonCancelled > 0 ? nonCancelled : items.length;
+        return { batchId, items, completed, denom };
+      });
+  }, [progressListTasks]);
+
+  const hasMultiBatches = taskBatches.length > 1;
+  const headerProgressStats = useMemo(() => {
+    if (hasMultiBatches) {
+      const latest = taskBatches[taskBatches.length - 1];
+      return {
+        label: `批次 ${latest.batchId}`,
+        completed: latest.completed,
+        denom: latest.denom,
+      };
+    }
+    const completed = activeTasks.filter((t) => t.status === 'completed').length;
+    const nonCancelled = activeTasks.filter((t) => t.status !== 'cancelled').length;
+    return {
+      label: '',
+      completed,
+      denom: nonCancelled > 0 ? nonCancelled : activeTasks.length,
+    };
+  }, [activeTasks, hasMultiBatches, taskBatches]);
+
+  const hasAnyLiveTimerTask = useMemo(
+    () =>
+      progressListTasks.some((t) => t.status === 'running' || t.status === 'ready') ||
+      bgLandingTasks.some((t) => t.status === 'running' || t.status === 'ready'),
+    [bgLandingTasks, progressListTasks],
+  );
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!hasAnyLiveTimerTask || typeof window === 'undefined') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasAnyLiveTimerTask]);
+
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
+  const [forceStoppingBg, setForceStoppingBg] = useState(false);
+  const [expandedPastBatches, setExpandedPastBatches] = useState<Record<number, boolean>>({});
+  const [bgLandingOpen, setBgLandingOpen] = useState<boolean>(
+    () => progressListTasks.length === 0 && !isWaitingApproval,
+  );
+
+  // Auto-open background landing section when it is the only thing shown
+  useEffect(() => {
+    if (progressListTasks.length === 0 && !isWaitingApproval && bgLandingTasks.length > 0) {
+      setBgLandingOpen(true);
+    }
+  }, [bgLandingTasks.length, isWaitingApproval, progressListTasks.length]);
+
+  const bgLandingRunIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          bgLandingTasks
+            .map((t) => t.runId)
+            .filter((rid): rid is string => typeof rid === 'string' && rid.length > 0),
+        ),
+      ),
+    [bgLandingTasks],
+  );
+
+  const handleForceAbandonAllBg = useCallback(async () => {
+    if (readOnly || !effectiveCanvasId || forceStoppingBg || bgLandingRunIds.length === 0) {
+      return;
+    }
+    setForceStoppingBg(true);
+    const rt = useRuntimeStore.getState();
+    const tasksSnapshot = bgLandingTasks;
+    const runIdsSnapshot = bgLandingRunIds;
+    try {
+      const results = await Promise.allSettled(
+        runIdsSnapshot.map((rid) => forceStopRunApi(effectiveCanvasId, rid)),
+      );
+      const succeededRunIds = new Set<string>();
+      let firstError: string | null = null;
+      let abandonedCount = 0;
+
+      results.forEach((res, idx) => {
+        const rid = runIdsSnapshot[idx];
+        if (res.status === 'fulfilled') {
+          succeededRunIds.add(rid);
+          if (typeof res.value.abandoned_count === 'number' && res.value.abandoned_count > 0) {
+            abandonedCount += res.value.abandoned_count;
+          }
+        } else if (!firstError) {
+          firstError =
+            res.reason instanceof Error ? res.reason.message : '强制放弃后台收尾任务失败';
+        }
+      });
+
+      if (succeededRunIds.size > 0) {
+        let localResetCount = 0;
+        for (const tk of tasksSnapshot) {
+          if (!tk.runId || !succeededRunIds.has(tk.runId)) continue;
+          localResetCount += 1;
+          rt.updateTaskBoardItem(tk.id, {
+            status: 'cancelled',
+            gracefulLanding: false,
+            stage: '',
+            statusMessage: '',
+          });
+          if (tk.targetNodeId) {
+            const curNodeRt = rt.nodeRuntime[tk.targetNodeId];
+            if (
+              curNodeRt &&
+              (curNodeRt.gracefulLanding ||
+                curNodeRt.status === 'generating' ||
+                curNodeRt.status === 'queued')
+            ) {
+              const nextStatus = inferResetNodeStatusFromCanvas(tk.targetNodeId);
+              rt.setNodeRuntime(tk.targetNodeId, {
+                status: nextStatus,
+                progress: nextStatus === 'done' ? 100 : 0,
+                lockedByAgent: false,
+                gracefulLanding: undefined,
+                stage: undefined,
+                startedAt: undefined,
+                message: '',
+              });
+            }
+          }
+        }
+        const totalAbandoned = Math.max(abandonedCount, localResetCount);
+        if (firstError) {
+          rt.showToast(
+            `已强制放弃 ${totalAbandoned} 项后台任务，部分任务处理失败：${firstError}`,
+            'warning',
+          );
+        } else {
+          rt.showToast(`已强制放弃全部 ${totalAbandoned} 项后台收尾任务`, 'info');
+        }
+      } else if (firstError) {
+        rt.showToast(firstError, 'warning');
+      }
+    } catch (err) {
+      rt.showToast(err instanceof Error ? err.message : '强制放弃后台收尾任务失败', 'warning');
+    } finally {
+      setForceStoppingBg(false);
+    }
+  }, [bgLandingRunIds, bgLandingTasks, effectiveCanvasId, forceStoppingBg, readOnly]);
+
+  const handleAbandonTask = useCallback(
+    async (task: TaskBoardItem) => {
+      if (readOnly || !effectiveCanvasId || !task.runId || cancellingIds[task.id]) return;
+      setCancellingIds((prev) => ({ ...prev, [task.id]: true }));
+      const rt = useRuntimeStore.getState();
+      try {
+        const res = await cancelTaskItemApi(effectiveCanvasId, task.runId, task.id);
+        const resolvedTaskStatus: TaskBoardItem['status'] =
+          res.status === 'completed' || res.status === 'failed' || res.status === 'cancelled'
+            ? res.status
+            : 'cancelled';
+        rt.updateTaskBoardItem(task.id, {
+          status: resolvedTaskStatus,
+          ...(resolvedTaskStatus === 'completed' ? { progress: 100 } : {}),
+          gracefulLanding: false,
+          stage: '',
+          statusMessage: '',
+        });
+        const targetNodeId = task.targetNodeId || res.node_id || undefined;
+        if (targetNodeId) {
+          const curNodeRt = rt.nodeRuntime[targetNodeId];
+          if (
+            curNodeRt &&
+            (curNodeRt.gracefulLanding ||
+              curNodeRt.status === 'generating' ||
+              curNodeRt.status === 'queued')
+          ) {
+            const rawNodeStatus =
+              typeof res.node_status === 'string' ? (res.node_status as NodeStatus) : undefined;
+            const nextStatus: NodeStatus =
+              rawNodeStatus && VALID_TERMINAL_NODE_STATUSES.has(rawNodeStatus)
+                ? rawNodeStatus
+                : resolvedTaskStatus === 'completed'
+                  ? 'done'
+                  : resolvedTaskStatus === 'failed'
+                    ? 'failed'
+                    : inferResetNodeStatusFromCanvas(targetNodeId);
+            rt.setNodeRuntime(targetNodeId, {
+              status: nextStatus,
+              progress: nextStatus === 'done' ? 100 : 0,
+              lockedByAgent: false,
+              gracefulLanding: undefined,
+              stage: undefined,
+              startedAt: undefined,
+              message: '',
+            });
+          }
+        }
+        rt.showToast(
+          res.already_terminal && resolvedTaskStatus === 'completed'
+            ? `「${task.title}」刚刚已完成生成`
+            : `已放弃「${task.title}」的生成任务`,
+          res.already_terminal && resolvedTaskStatus === 'completed' ? 'success' : 'info',
+        );
+      } catch (err) {
+        rt.showToast(err instanceof Error ? err.message : '放弃该生成任务失败', 'warning');
+      } finally {
+        setCancellingIds((prev) => {
+          if (!prev[task.id]) return prev;
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+    },
+    [cancellingIds, effectiveCanvasId, readOnly],
+  );
+
+  const renderTaskRow = (task: TaskBoardItem, isInBgSection = false) => {
+    const isCompleted = task.status === 'completed';
+    const isRunning = task.status === 'running';
+    const isReady = task.status === 'ready';
+    const isLive = isRunning || isReady;
+    const isFailed = task.status === 'failed';
+    const isGracefulLanding = isLive && Boolean(task.gracefulLanding);
+
+    const nodeRt = task.targetNodeId ? nodeRuntime[task.targetNodeId] : undefined;
+    const isNodeLive = nodeRt?.status === 'generating' || nodeRt?.status === 'queued';
+    const effectiveProgress =
+      isLive && isNodeLive && typeof nodeRt?.progress === 'number' && nodeRt.progress > task.progress
+        ? nodeRt.progress
+        : task.progress;
+    const stageText = isLive ? resolveStageText(task, nodeRt, effectiveProgress) : '';
+    const startedMs =
+      parseIsoMs(task.startedAt) ?? (isNodeLive ? parseIsoMs(nodeRt?.startedAt) : null);
+    const elapsedSec =
+      isLive && startedMs !== null ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
+    const elapsedLabel = isLive && startedMs !== null ? formatElapsedMmSs(elapsedSec) : null;
+
+    const canAbandon =
+      !readOnly &&
+      Boolean(effectiveCanvasId && task.runId) &&
+      (isRunning || isReady || isGracefulLanding);
+    const isCancelling = Boolean(cancellingIds[task.id]);
+    const showSwitchEngine =
+      !readOnly && isLive && elapsedSec >= 180 && isVideoTaskItem(task);
+
+    return (
+      <div
+        key={task.id}
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectTask(task)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectTask(task);
+          }
+        }}
+        className="flex w-full flex-col gap-1 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-control cursor-pointer"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {isCompleted ? (
+              <Check className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2} />
+            ) : isLive ? (
+              <Loader2
+                className={`h-3.5 w-3.5 shrink-0 animate-spin ${
+                  isGracefulLanding || isInBgSection ? 'text-warn' : 'text-accent'
+                }`}
+              />
+            ) : isFailed ? (
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={1.75} />
+            ) : (
+              <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                <span className="h-1.5 w-1.5 rounded-full bg-line-strong" />
+              </span>
+            )}
+            <span
+              title={task.title}
+              className={`truncate ${
+                isLive
+                  ? 'font-medium text-fg'
+                  : isCompleted
+                    ? 'text-fg-muted'
+                    : 'text-fg-faint'
+              }`}
+            >
+              {task.title}
+            </span>
+          </div>
+
+          <div className="ml-1 flex shrink-0 items-center gap-1.5">
+            {isLive && stageText && (
+              <span
+                className={`max-w-[96px] truncate rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${
+                  isGracefulLanding || isInBgSection
+                    ? 'border-warn/30 bg-warn/10 text-amber-800 dark:text-warn'
+                    : 'border-line bg-control text-fg-muted'
+                }`}
+              >
+                {stageText}
+              </span>
+            )}
+            {elapsedLabel && (
+              <span
+                title="已等待/渲染耗时"
+                className="font-mono text-[10.5px] text-fg-faint tabular-nums"
+              >
+                {elapsedLabel}
+              </span>
+            )}
+            <span
+              className={`font-mono text-[11px] tabular-nums ${
+                isGracefulLanding || isInBgSection ? 'text-warn' : 'text-fg-faint'
+              }`}
+            >
+              {isCompleted
+                ? '完成'
+                : isFailed
+                  ? '失败'
+                  : task.status === 'cancelled'
+                    ? '已跳过'
+                    : `${Math.round(effectiveProgress)}%`}
+            </span>
+          </div>
+        </div>
+
+        {(isGracefulLanding || canAbandon || showSwitchEngine) && (
+          <div className="flex flex-wrap items-center justify-end gap-1.5 pl-5.5">
+            {isGracefulLanding && !isInBgSection && (
+              <span className="mr-auto rounded-[5px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn">
+                收尾落盘中
+              </span>
+            )}
+            {showSwitchEngine && (
+              <button
+                type="button"
+                title="排队或渲染已超过 3 分钟，可定位节点切换备用视频引擎重试"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onSwitchEngineRetry) {
+                    onSwitchEngineRetry(task);
+                  } else {
+                    onSelectTask(task);
+                  }
+                }}
+                className="inline-flex h-5 items-center gap-1 rounded-[5px] border border-accent/35 bg-accent-soft px-1.5 text-[10.5px] font-medium text-accent transition-colors hover:bg-accent/18 cursor-pointer"
+              >
+                <RefreshCw className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+                <span>切引擎重试</span>
+              </button>
+            )}
+            {canAbandon && (
+              <button
+                type="button"
+                disabled={isCancelling}
+                title="立即强制放弃该生成轮询并释放并发槽位"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleAbandonTask(task);
+                }}
+                className="inline-flex h-5 items-center gap-1 rounded-[5px] border border-danger/30 bg-danger/8 px-1.5 text-[10.5px] font-medium text-danger transition-colors hover:bg-danger/16 disabled:opacity-50 cursor-pointer"
+              >
+                {isCancelling ? (
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                ) : (
+                  <X className="h-2.5 w-2.5 shrink-0" strokeWidth={2.2} />
+                )}
+                <span>放弃</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  if (
+    isWaitingApproval &&
+    threadRunId &&
+    progressListTasks.length === 0 &&
+    bgLandingTasks.length === 0
+  ) {
     return (
       <InlineWaitingApprovalBanner
         runId={threadRunId}
-        tasks={tasks}
+        tasks={activeTasks}
         approvingRunId={approvingRunId}
         rejectingRunId={rejectingRunId}
         onApprove={onApproveRun}
         onReject={onRejectRun}
         onFocusNode={(nid) => {
-          const matched = tasks.find((t) => t.targetNodeId === nid);
+          const matched = activeTasks.find((t) => t.targetNodeId === nid);
           if (matched) onSelectTask(matched);
         }}
         readOnly={readOnly}
@@ -574,110 +1095,180 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     );
   }
 
+  const hasActiveSection = progressListTasks.length > 0 || (isWaitingApproval && Boolean(threadRunId));
+
   return (
     <div className="lumen-anim-msg rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="text-[12px] font-semibold text-fg">{title}</span>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-[12px] text-fg-faint tabular-nums">
-            {completedCount} / {displayDenominator}
-          </span>
-          {isRunBusy && !readOnly && (
-            <button
-              type="button"
-              onClick={onStopRun}
-              className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
-            >
-              <Square className="h-2.5 w-2.5 fill-current" />
-              <span>停止</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {progressListTasks.length > 0 && (
-        <div className="space-y-1">
-          {progressListTasks.map((task) => {
-            const isCompleted = task.status === 'completed';
-            const isRunning = task.status === 'running';
-            const isFailed = task.status === 'failed';
-            const isGracefulLanding = isRunning && Boolean(task.gracefulLanding);
-            return (
+      {hasActiveSection && (
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="text-[12px] font-semibold text-fg">{title}</span>
+            {headerProgressStats.label && (
+              <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.2 text-[10.5px] font-medium text-fg-muted">
+                {headerProgressStats.label}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {headerProgressStats.denom > 0 && (
+              <span className="font-mono text-[12px] text-fg-faint tabular-nums">
+                {headerProgressStats.completed} / {headerProgressStats.denom}
+              </span>
+            )}
+            {isRunBusy && !readOnly && (
               <button
-                key={task.id}
                 type="button"
-                onClick={() => onSelectTask(task)}
-                className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-control cursor-pointer"
+                onClick={onStopRun}
+                className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  {isCompleted ? (
-                    <Check className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={2} />
-                  ) : isRunning ? (
-                    <Loader2
-                      className={`h-3.5 w-3.5 shrink-0 animate-spin ${
-                        isGracefulLanding ? 'text-warn' : 'text-accent'
-                      }`}
-                    />
-                  ) : isFailed ? (
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" strokeWidth={1.75} />
-                  ) : (
-                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                      <span className="h-1.5 w-1.5 rounded-full bg-line-strong" />
-                    </span>
-                  )}
-                  <span
-                    className={`truncate ${
-                      isRunning
-                        ? 'font-medium text-fg'
-                        : isCompleted
-                          ? 'text-fg-muted'
-                          : 'text-fg-faint'
-                    }`}
-                  >
-                    {task.title}
-                  </span>
-                </div>
-                <div className="ml-2 flex shrink-0 items-center gap-1.5">
-                  {isGracefulLanding && (
-                    <span className="rounded-[5px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn">
-                      收尾落盘中
-                    </span>
-                  )}
-                  <span
-                    className={`font-mono text-[11px] tabular-nums ${
-                      isGracefulLanding ? 'text-warn' : 'text-fg-faint'
-                    }`}
-                  >
-                    {isCompleted
-                      ? '完成'
-                      : isFailed
-                        ? '失败'
-                        : task.status === 'cancelled'
-                          ? '已跳过'
-                          : `${task.progress}%`}
-                  </span>
-                </div>
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>停止</span>
               </button>
-            );
-          })}
+            )}
+          </div>
         </div>
       )}
+
+      {progressListTasks.length > 0 &&
+        (hasMultiBatches ? (
+          <div className="space-y-2">
+            {taskBatches.map((batch, bIdx) => {
+              const isLatestBatch = bIdx === taskBatches.length - 1;
+              const isExpanded = isLatestBatch || Boolean(expandedPastBatches[batch.batchId]);
+              const allBatchDone = batch.denom > 0 && batch.completed >= batch.denom;
+              return (
+                <div
+                  key={`batch_${batch.batchId}`}
+                  className={
+                    isLatestBatch
+                      ? 'space-y-1'
+                      : 'rounded-[8px] border border-line/80 bg-control/45 px-2 py-1'
+                  }
+                >
+                  {!isLatestBatch ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedPastBatches((prev) => ({
+                          ...prev,
+                          [batch.batchId]: !prev[batch.batchId],
+                        }))
+                      }
+                      className="flex w-full items-center justify-between gap-2 py-0.5 text-left text-[11px] text-fg-muted hover:text-fg cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {isExpanded ? (
+                          <ChevronDown className="h-3 w-3 shrink-0" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3 shrink-0" />
+                        )}
+                        {allBatchDone && (
+                          <Check className="h-3 w-3 shrink-0 text-ok" strokeWidth={2.2} />
+                        )}
+                        <span className="font-medium">
+                          批次 {batch.batchId}
+                          {allBatchDone ? ' · 已完成' : ''}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[11px] text-fg-faint tabular-nums">
+                        {batch.completed} / {batch.denom}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center justify-between px-1 text-[10.5px] font-medium text-fg-faint">
+                      <span>批次 {batch.batchId}（当前）</span>
+                      <span className="font-mono tabular-nums">
+                        {batch.completed} / {batch.denom}
+                      </span>
+                    </div>
+                  )}
+                  {isExpanded && (
+                    <div className={isLatestBatch ? 'space-y-1' : 'mt-1 space-y-1'}>
+                      {batch.items.map((task) => renderTaskRow(task, false))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {progressListTasks.map((task) => renderTaskRow(task, false))}
+          </div>
+        ))}
 
       {isWaitingApproval && threadRunId && (
         <InlineWaitingApprovalBanner
           runId={threadRunId}
-          tasks={tasks}
+          tasks={activeTasks}
           approvingRunId={approvingRunId}
           rejectingRunId={rejectingRunId}
           onApprove={onApproveRun}
           onReject={onRejectRun}
           onFocusNode={(nid) => {
-            const matched = tasks.find((t) => t.targetNodeId === nid);
+            const matched = activeTasks.find((t) => t.targetNodeId === nid);
             if (matched) onSelectTask(matched);
           }}
           readOnly={readOnly}
           className={progressListTasks.length > 0 ? 'mt-2.5' : ''}
         />
+      )}
+
+      {/* Isolated Secondary Section for Historical Graceful-Landing Tasks */}
+      {bgLandingTasks.length > 0 && (
+        <div
+          className={
+            hasActiveSection
+              ? 'mt-2.5 rounded-[8px] border border-warn/30 bg-warn/6 p-2'
+              : 'space-y-1.5'
+          }
+        >
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setBgLandingOpen((v) => !v)}
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left text-[11.5px] font-medium text-amber-800 dark:text-warn cursor-pointer"
+            >
+              <span className="inline-flex shrink-0 items-center gap-1.5">
+                {bgLandingOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                <span>后台收尾中 ({bgLandingTasks.length})</span>
+              </span>
+              <span className="truncate text-[10.5px] font-normal text-fg-faint">
+                历史轮次任务 · 不计入本轮进度
+              </span>
+            </button>
+            {!readOnly && effectiveCanvasId && bgLandingRunIds.length > 0 && (
+              <button
+                type="button"
+                disabled={forceStoppingBg}
+                title="强制放弃全部后台收尾中的历史生成任务并立即释放并发槽位"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleForceAbandonAllBg();
+                }}
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-danger/35 bg-danger/10 px-1.5 text-[10.5px] font-medium text-danger transition-colors hover:bg-danger/18 disabled:opacity-50 cursor-pointer"
+              >
+                {forceStoppingBg ? (
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                ) : (
+                  <X className="h-2.5 w-2.5 shrink-0" strokeWidth={2.2} />
+                )}
+                <span>强制放弃全部</span>
+              </button>
+            )}
+          </div>
+
+          {bgLandingOpen && (
+            <div className="mt-1.5 space-y-1">
+              {bgLandingTasks.map((task) => renderTaskRow(task, true))}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

@@ -27,12 +27,14 @@ from app.agents.deps import AgentDeps, normalize_generation_mode
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.serializers import (
+    _is_derived_provenance_edge,
     _node_snapshot,
     _safe_float,
     _safe_int,
     enforce_economy_tier_model_guard,
     normalize_edge_slot,
     normalize_node_model_spec,
+    resolve_audio_smart_default_with_cards,
     resolve_seed_audio_1_5_task,
     resolve_smart_default_node_model,
     sync_video_mode_params,
@@ -68,6 +70,7 @@ from app.storage.base import cleanup_orphan_storage_keys
 
 MAX_GENERATE_BATCH_ITEMS = 24
 MAX_NODE_AESTHETIC_REROLLS = 2
+MAX_TURN_AUDIO_VOICE_DISPATCHES = 2
 
 
 def _modality_lacks_any_provider_key(modality: str, m_settings: Any) -> bool:
@@ -78,6 +81,7 @@ def _modality_lacks_any_provider_key(modality: str, m_settings: Any) -> bool:
         getattr(m_settings, "dashscope_api_key", None)
         and getattr(m_settings, "dashscope_base_url", None)
     )
+    has_dashscope_audio = bool(getattr(m_settings, "dashscope_api_key", None))
     has_speech = bool(
         getattr(m_settings, "volcengine_speech_api_key", None)
         or (
@@ -91,7 +95,7 @@ def _modality_lacks_any_provider_key(modality: str, m_settings: Any) -> bool:
     if mod == "video":
         return not has_ark and not has_dashscope
     if mod == "audio":
-        return not (has_ark or has_speech or has_deepseek)
+        return not (has_ark or has_speech or has_dashscope_audio or has_deepseek)
     if mod == "text":
         return not (has_ark or has_deepseek)
     return False
@@ -101,10 +105,7 @@ def _has_any_media_provider_key(m_settings: Any) -> bool:
     """True when at least one multimodal media provider credential is configured."""
     return bool(
         getattr(m_settings, "volcengine_ark_api_key", None)
-        or (
-            getattr(m_settings, "dashscope_api_key", None)
-            and getattr(m_settings, "dashscope_base_url", None)
-        )
+        or getattr(m_settings, "dashscope_api_key", None)
         or getattr(m_settings, "volcengine_speech_api_key", None)
         or (
             getattr(m_settings, "volcengine_speech_app_id", None)
@@ -203,6 +204,13 @@ async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any
         if fld is not None:
             folder_cards = list((fld.settings or {}).get("character_cards") or [])
     fresh_cards = merge_character_cards(folder_cards, canvas_cards, include_scope=True)
+    if (
+        not fresh_cards
+        and fallback_cards
+        and "character_cards" not in (cvs.settings or {})
+        and not folder_cards
+    ):
+        return fallback_cards
     deps.character_cards = fresh_cards
     return fresh_cards
 
@@ -777,9 +785,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 `volcengine:doubao-seedance-2-5-flash`(极速 4~30s/-1、10图/5视/5音、仅480p/720p) | \
 `volcengine:doubao-seedance-2-0`(全模态 4~15s/-1、9图/3视/3音) | \
 `dashscope:happywan`(百炼 2~45s 长视频) | \
-`dashscope:happywan-prime`(百炼优速)；audio 用 `volcengine:doubao-seed-audio-1-5-261128`(\
-Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟 Key) | \
-`volcengine:seed-audio-1.0`(2min 经典纯配乐/音效/配音，走豆包语音 Key)。
+`dashscope:happywan-prime`(百炼优速)；audio 用 \
+`dashscope:cosyvoice-v3-flash`(百炼高保真声音复刻首选，仅需百炼 Key，连 1 段纯音频 reference，prompt 仅填纯朗读台词) | \
+`dashscope:cosyvoice-v3-plus`(百炼复刻细腻版) | \
+`dashscope:qwen3-tts-vc-realtime-2026-01-15`(百炼 Qwen3-TTS 复刻) | \
+`volcengine:seed-icl-2.0`(火山 ICL 2.0 复刻，需 S_ 槽位) | \
+`volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/纯配乐与音效/多人对话/分轨/翻配，走方舟 Key) | \
+`volcengine:seed-audio-1.0`(2min 经典配乐/音效/配音，走豆包语音 Key)。
         - 手动模式（manual）：只写入提示词与参数，不执行生成；
         - 生成前确认模式（smart，默认）：每次付费媒体生成都会先挂起等待用户审批，\
 用户可在审批卡中自由勾选全部、部分或单个节点，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；
@@ -937,6 +949,8 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
             ).all()
         )
         for ce in cvs_edges_all:
+            if _is_derived_provenance_edge(ce):
+                continue
             upstream_by_target.setdefault(ce.target_node_id, set()).add(ce.source_node_id)
             ce_meta = ce.edge_meta if isinstance(getattr(ce, "edge_meta", None), dict) else {}
             ce_slot = str(ce_meta.get("slot") or "").strip().lower()
@@ -982,11 +996,22 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
         eff_char_cards = (
             await _load_effective_character_cards(deps)
             if (
-                explicit_cids
+                not getattr(deps, "character_cards", None)
+                or explicit_cids
                 or any(
-                    raw.get("character_ids")
+                    "@" in str(raw.get("prompt") or "")
+                    or "@" in str((nd_chk.config or {}).get("prompt") or "")
+                    or raw.get("character_ids")
                     or (isinstance(raw.get("params"), dict) and raw["params"].get("character_ids"))
-                    for raw, _ in resolved_items
+                    or (
+                        isinstance((nd_chk.config or {}).get("params"), dict)
+                        and ((nd_chk.config or {})["params"]).get("character_ids")
+                    )
+                    or (
+                        isinstance((nd_chk.config or {}).get("params"), dict)
+                        and ((nd_chk.config or {})["params"]).get("_explicit_character_ids")
+                    )
+                    for raw, nd_chk in resolved_items
                 )
             )
             else list(getattr(deps, "character_cards", None) or [])
@@ -1096,6 +1121,13 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                     matched_char_ref_cnt += max(len(new_u), len(new_s))
             eff_ref_img_cnt = max(ref_img_cnt, matched_char_ref_cnt)
 
+            locked_models_map = getattr(deps, "approval_user_locked_models", None) or {}
+            if nd_it.id in locked_models_map and str(locked_models_map[nd_it.id] or "").strip():
+                norm_usr_lock, _ = normalize_node_model_spec(
+                    nd_it.node_type, locked_models_map[nd_it.id]
+                )
+                return norm_usr_lock or str(locked_models_map[nd_it.id]).strip(), False
+
             if raw_it.get("model"):
                 norm_exp, _ = normalize_node_model_spec(nd_it.node_type, raw_it.get("model"))
                 cand_exp = norm_exp or str(raw_it["model"]).strip()
@@ -1141,6 +1173,9 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 if m_settings is not None
                 else None
             )
+            has_dashscope_audio_cfg = (
+                bool(m_settings.dashscope_api_key) if m_settings is not None else None
+            )
             has_ark_cfg = (
                 bool(m_settings.volcengine_ark_api_key) if m_settings is not None else None
             )
@@ -1155,29 +1190,65 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 if m_settings is not None
                 else None
             )
-            chosen_m = resolve_smart_default_node_model(
-                nd_it.node_type,
-                media_tier=eff_tier,
-                user_text=eff_user_txt,
-                title=nd_it.title or "",
-                prompt=eff_prompt,
-                params=merged_p_it,
-                batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
-                batch_has_video=batch_has_video,
-                has_inpaint_mask=bool(ep_mask_it),
-                upstream_image_ref_count=eff_ref_img_cnt,
-                upstream_video_ref_count=ref_vid_cnt,
-                upstream_audio_ref_count=ref_aud_cnt,
-                has_multimodal_video_ref=has_mm_vid_ref,
-                has_explicit_characters=bool(
-                    item_has_explicit_chars or matched_char_ref_cnt > 0
-                ),
-                is_refining_existing_output=is_refining,
-                remaining_budget_cny=remaining_budget_cny,
-                dashscope_enabled=has_dashscope_cfg,
-                ark_enabled=has_ark_cfg,
-                speech_enabled=has_speech_cfg,
+            has_volc_icl_cfg = (
+                bool(has_speech_cfg and getattr(m_settings, "volcengine_icl_speaker_id", None))
+                if m_settings is not None
+                else None
             )
+            if nd_it.node_type == "audio":
+                eff_aud_prompt_for_route = _compute_effective_prompt(
+                    raw_it, nd_it, eff_params=merged_p_it
+                )
+                chosen_m = resolve_audio_smart_default_with_cards(
+                    media_tier=eff_tier,
+                    user_text=eff_user_txt,
+                    title=nd_it.title or "",
+                    prompt=eff_aud_prompt_for_route,
+                    params=merged_p_it,
+                    batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
+                    batch_has_video=batch_has_video,
+                    has_inpaint_mask=bool(ep_mask_it),
+                    upstream_image_ref_count=eff_ref_img_cnt,
+                    upstream_video_ref_count=ref_vid_cnt,
+                    upstream_audio_ref_count=ref_aud_cnt,
+                    has_multimodal_video_ref=has_mm_vid_ref,
+                    has_explicit_characters=bool(item_has_explicit_chars),
+                    is_refining_existing_output=is_refining,
+                    remaining_budget_cny=remaining_budget_cny,
+                    dashscope_enabled=has_dashscope_cfg,
+                    dashscope_audio_enabled=has_dashscope_audio_cfg,
+                    ark_enabled=has_ark_cfg,
+                    speech_enabled=has_speech_cfg,
+                    volcengine_icl_enabled=has_volc_icl_cfg,
+                    character_cards=eff_char_cards,
+                    explicit_character_ids=explicit_char_ids,
+                )
+            else:
+                chosen_m = resolve_smart_default_node_model(
+                    nd_it.node_type,
+                    media_tier=eff_tier,
+                    user_text=eff_user_txt,
+                    title=nd_it.title or "",
+                    prompt=eff_prompt,
+                    params=merged_p_it,
+                    batch_modality_count=batch_mod_counts.get(nd_it.node_type, 1),
+                    batch_has_video=batch_has_video,
+                    has_inpaint_mask=bool(ep_mask_it),
+                    upstream_image_ref_count=eff_ref_img_cnt,
+                    upstream_video_ref_count=ref_vid_cnt,
+                    upstream_audio_ref_count=ref_aud_cnt,
+                    has_multimodal_video_ref=has_mm_vid_ref,
+                    has_explicit_characters=bool(
+                        item_has_explicit_chars or matched_char_ref_cnt > 0
+                    ),
+                    is_refining_existing_output=is_refining,
+                    remaining_budget_cny=remaining_budget_cny,
+                    dashscope_enabled=has_dashscope_cfg,
+                    dashscope_audio_enabled=has_dashscope_audio_cfg,
+                    ark_enabled=has_ark_cfg,
+                    speech_enabled=has_speech_cfg,
+                    volcengine_icl_enabled=has_volc_icl_cfg,
+                )
             return chosen_m, True
 
         eff_gen_mode = normalize_generation_mode(getattr(deps, "generation_mode", "smart"))
@@ -1222,25 +1293,29 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                         uploaded_keys_out=manual_mask_keys,
                     )
                     if nd.node_type == "audio":
+                        pre_manual_prompt = _compute_effective_prompt(
+                            raw, nd, eff_params=merged_manual_p
+                        )
+                        item_manual_cids = _resolve_item_character_ids(
+                            raw_item=raw,
+                            nd=nd,
+                            prompt_val=pre_manual_prompt,
+                            params_val=merged_manual_p,
+                            explicit_cids=explicit_cids,
+                            cards=eff_char_cards,
+                            batch_len=len(resolved_items),
+                        )
                         manual_m, manual_is_auto = _resolve_item_effective_model(
                             raw,
                             nd,
                             merged_manual_p,
                             ep_manual,
-                            item_has_explicit_chars=False,
+                            item_has_explicit_chars=bool(item_manual_cids),
+                            explicit_char_ids=item_manual_cids,
                             remaining_budget_cny=deps.cost.remaining_cny,
                         )
                         eff_manual_prompt = _compute_effective_prompt(
                             raw, nd, eff_model=manual_m, eff_params=merged_manual_p
-                        )
-                        item_manual_cids = _resolve_item_character_ids(
-                            raw_item=raw,
-                            nd=nd,
-                            prompt_val=eff_manual_prompt,
-                            params_val=merged_manual_p,
-                            explicit_cids=explicit_cids,
-                            cards=eff_char_cards,
-                            batch_len=len(resolved_items),
                         )
                     else:
                         eff_manual_prompt = _compute_effective_prompt(
@@ -1275,7 +1350,9 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                         cfg["prompt"] = eff_manual_prompt
                     if manual_m:
                         cfg["model"] = manual_m
-                        if manual_is_auto:
+                        if nd.id in (getattr(deps, "approval_user_locked_models", None) or {}):
+                            cfg["model_source"] = "user"
+                        elif manual_is_auto:
                             cfg["model_source"] = "auto"
                         elif bool(str(raw.get("model") or "").strip()):
                             cfg["model_source"] = "agent"
@@ -1456,25 +1533,27 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                     else None
                 )
                 if nd.node_type == "audio":
+                    pre_prompt_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
+                    item_cids_i = _resolve_item_character_ids(
+                        raw_item=raw,
+                        nd=nd,
+                        prompt_val=pre_prompt_i,
+                        params_val=merged_p,
+                        explicit_cids=explicit_cids,
+                        cards=eff_char_cards,
+                        batch_len=len(resolved_items),
+                    )
                     model_cand, model_is_auto = _resolve_item_effective_model(
                         raw,
                         nd,
                         merged_p,
                         ep_inpaint,
-                        item_has_explicit_chars=False,
+                        item_has_explicit_chars=bool(item_cids_i),
+                        explicit_char_ids=item_cids_i,
                         remaining_budget_cny=rem_bgt,
                     )
                     prompt_val_i = _compute_effective_prompt(
                         raw, nd, eff_model=model_cand, eff_params=merged_p
-                    )
-                    item_cids_i = _resolve_item_character_ids(
-                        raw_item=raw,
-                        nd=nd,
-                        prompt_val=prompt_val_i,
-                        params_val=merged_p,
-                        explicit_cids=explicit_cids,
-                        cards=eff_char_cards,
-                        batch_len=len(resolved_items),
                     )
                 else:
                     prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
@@ -1501,11 +1580,62 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 merged_params_list.append(merged_p)
                 ephemeral_inpaint_list.append(ep_inpaint)
                 resolved_models_list.append((model_cand, model_is_auto))
-                est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, merged_p)
+                pricing_p_i = (
+                    {**merged_p, "prompt": prompt_val_i}
+                    if nd.node_type == "audio"
+                    else merged_p
+                )
+                est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, pricing_p_i)
                 if unpriced:
                     batch_has_unpriced = True
                 per_item_est.append(est)
                 batch_est += est
+
+            non_voice_tokens = (
+                "separate",
+                "split",
+                "stem",
+                "stems",
+                "dubbing",
+                "dub",
+                "translate_dub",
+                "music",
+                "sfx",
+                "bgm",
+                "sound_effect",
+            )
+            voice_audio_task_indices: list[int] = []
+            for it_idx, ((_raw_v, nd_v), (m_v, _), p_v) in enumerate(
+                zip(resolved_items, resolved_models_list, merged_params_list, strict=False)
+            ):
+                if nd_v.node_type != "audio":
+                    continue
+                t15_v = resolve_seed_audio_1_5_task(m_v, p_v)
+                raw_task_v = str(p_v.get("audio_task_type") or "").strip().lower()
+                raw_purp_v = str(p_v.get("purpose") or "").strip().lower()
+                if (
+                    t15_v not in ("separate", "dubbing")
+                    and raw_task_v not in non_voice_tokens
+                    and raw_purp_v not in non_voice_tokens
+                ):
+                    voice_audio_task_indices.append(it_idx)
+            is_single_audio_voice_dispatch = len(voice_audio_task_indices) == 1
+            counted_voice_item_idx = (
+                voice_audio_task_indices[0] if is_single_audio_voice_dispatch else -1
+            )
+
+            if (
+                is_single_audio_voice_dispatch
+                and int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
+                >= MAX_TURN_AUDIO_VOICE_DISPATCHES
+            ):
+                if inherited_mask_keys:
+                    await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                return (
+                    "已触发单轮人声配音重抽止损上限（同一轮对话最多连续派发 2 次配音生成）："
+                    "请立即停止改模型或新建节点反复重抽，直接向用户汇报当前已生成的音频版本"
+                    "（或用零成本 audio_clip 裁剪/保调变速提供候选）交由用户试听拍板。"
+                )
 
             # Fail-closed: under default `smart` ("confirm before generate") — or any
             # non-`auto` mode — EVERY paid generation batch pauses in `waiting_approval`
@@ -1592,11 +1722,14 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                     for (raw_chk, nd), (eff_m, model_is_auto) in zip(
                         resolved_items, resolved_models_list, strict=False
                     ):
-                        is_agent_explicit_model = bool(
-                            str(raw_chk.get("model") or "").strip()
-                        ) or (
-                            (nd.config or {}).get("model_source") == "agent"
-                            and not model_is_auto
+                        is_agent_explicit_model = nd.id not in (
+                            getattr(deps, "approval_user_locked_models", None) or {}
+                        ) and (
+                            bool(str(raw_chk.get("model") or "").strip())
+                            or (
+                                (nd.config or {}).get("model_source") == "agent"
+                                and not model_is_auto
+                            )
                         )
                         if not is_agent_explicit_model:
                             continue
@@ -1662,13 +1795,16 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
         new_gen_changesets: list[dict[str, Any]] = []
 
         try:
-            existing_edges_all = list(cvs_edges_all)
+            existing_edges_all = [e for e in cvs_edges_all if not _is_derived_provenance_edge(e)]
+            all_raw_edge_pairs: set[tuple[str, str]] = {
+                (e.source_node_id, e.target_node_id) for e in cvs_edges_all
+            }
             edge_pairs: set[tuple[str, str]] = {
                 (e.source_node_id, e.target_node_id) for e in existing_edges_all
             }
 
             task_changeset_by_id: dict[str, dict[str, Any]] = {}
-            for (
+            for item_idx, (
                 (_raw, nd),
                 est,
                 params_val,
@@ -1676,15 +1812,17 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 (model_val, model_is_auto),
                 prompt_val,
                 item_cids,
-            ) in zip(
-                resolved_items,
-                per_item_est,
-                merged_params_list,
-                ephemeral_inpaint_list,
-                resolved_models_list,
-                item_prompts_list,
-                item_cids_list,
-                strict=False,
+            ) in enumerate(
+                zip(
+                    resolved_items,
+                    per_item_est,
+                    merged_params_list,
+                    ephemeral_inpaint_list,
+                    resolved_models_list,
+                    item_prompts_list,
+                    item_cids_list,
+                    strict=False,
+                )
             ):
                 before_cfg_snap = copy.deepcopy(dict(nd.config or {}))
                 before_vers_len = len(list((nd.output or {}).get("versions") or []))
@@ -1709,7 +1847,9 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 cfg["params"] = persisted_p
                 if model_val:
                     cfg["model"] = model_val
-                    if model_is_auto:
+                    if nd.id in (getattr(deps, "approval_user_locked_models", None) or {}):
+                        cfg["model_source"] = "user"
+                    elif model_is_auto:
                         cfg["model_source"] = "auto"
                     elif bool(str(_raw.get("model") or "").strip()):
                         cfg["model_source"] = "agent"
@@ -1739,6 +1879,8 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                 }
                 if nd.id in pending_reroll_increments:
                     task_payload["is_aesthetic_reroll"] = True
+                if item_idx == counted_voice_item_idx:
+                    task_payload["counted_turn_audio_voice_dispatch"] = True
                 if ep_inpaint:
                     task_payload["ephemeral_inpaint"] = ep_inpaint
                 if item_cids:
@@ -1817,7 +1959,10 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                         dep_ids.append(node_to_task[dep_nid].id)
                     elif dep_nid in existing_active_by_node:
                         dep_ids.append(existing_active_by_node[dep_nid])
-                    if (dep_nid, nd.id) not in edge_pairs:
+                    if (dep_nid, nd.id) not in edge_pairs and (
+                        dep_nid,
+                        nd.id,
+                    ) not in all_raw_edge_pairs:
                         dep_node_obj = upstream_nodes_by_id.get(dep_nid) or await db.get(
                             CanvasNode, dep_nid
                         )
@@ -1873,6 +2018,7 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                                 )
                                 db.add(auto_ed)
                                 edge_pairs.add((dep_nid, nd.id))
+                                all_raw_edge_pairs.add((dep_nid, nd.id))
                                 existing_edges_all.append(auto_ed)
                                 auto_created_edges.append(auto_ed)
                                 t_pl = dict(task.result_payload or {})
@@ -1979,7 +2125,10 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                                 covered_char_urls.add(u_s)
                                 cand_char_src_nodes.append(src_cn)
                         for src_cn in cand_char_src_nodes:
-                            if (src_cn.id, nd.id) in edge_pairs:
+                            if (src_cn.id, nd.id) in edge_pairs or (
+                                src_cn.id,
+                                nd.id,
+                            ) in all_raw_edge_pairs:
                                 continue
                             val_char = validate_agent_connection(
                                 source=src_cn,
@@ -2007,6 +2156,7 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                             )
                             db.add(char_ed)
                             edge_pairs.add((src_cn.id, nd.id))
+                            all_raw_edge_pairs.add((src_cn.id, nd.id))
                             existing_edges_all.append(char_ed)
                             auto_created_edges.append(char_ed)
                             t_pl_c = dict(task.result_payload or {})
@@ -2092,6 +2242,7 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
 
         prev_has_unpriced = bool(deps.cost.has_unpriced)
         prev_reroll_counts = dict(deps.node_aesthetic_reroll_counts)
+        prev_turn_voice_dispatches = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
         prev_changeset_len = len(deps.changeset)
         est_by_task_id = {
             t.id: est for t, est in zip(created_tasks, per_item_est, strict=False)
@@ -2106,6 +2257,8 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
             deps.cost.reserved_cny = round(deps.cost.reserved_cny + batch_est, 6)
             for r_nid, r_cnt in pending_reroll_increments.items():
                 deps.node_aesthetic_reroll_counts[r_nid] = r_cnt
+        if is_single_audio_voice_dispatch:
+            deps.turn_audio_voice_dispatches = prev_turn_voice_dispatches + 1
         deps.dispatched_generation_batches += 1
 
         for gc in new_gen_changesets:
@@ -2386,6 +2539,7 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                             0, deps.dispatched_generation_batches - 1
                         )
                         deps.node_aesthetic_reroll_counts = dict(prev_reroll_counts)
+                        deps.turn_audio_voice_dispatches = prev_turn_voice_dispatches
                         del deps.changeset[prev_changeset_len:]
                     else:
                         surviving_nids = {
@@ -2393,6 +2547,11 @@ Seed Audio 1.5 6min/纯音乐与音效/音视频参考/分轨/翻配，走方舟
                             for tid, nid in created_task_meta
                             if tid not in actually_failed_ids and nid
                         }
+                        if (
+                            0 <= counted_voice_item_idx < len(created_tasks)
+                            and created_tasks[counted_voice_item_idx].id in actually_failed_ids
+                        ):
+                            deps.turn_audio_voice_dispatches = prev_turn_voice_dispatches
                         for r_nid in pending_reroll_increments:
                             if r_nid not in surviving_nids:
                                 if r_nid in prev_reroll_counts:
@@ -2713,6 +2872,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         running_n = 0
         refund = 0.0
         unapproved_refund = 0.0
+        voice_dispatch_refund_cnt = 0
         cancelled_tids: set[str] = set()
         auto_edge_ids_to_rollback: set[str] = set()
         restored_nodes_sse: list[CanvasNode] = []
@@ -2788,6 +2948,11 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     was_awaiting = bool(pl.get("awaiting_approval"))
                     if was_awaiting:
                         pl["awaiting_approval"] = False
+                    had_counted_voice_dispatch = (
+                        pl.get("counted_turn_audio_voice_dispatch") is True
+                    )
+                    if had_counted_voice_dispatch:
+                        pl["counted_turn_audio_voice_dispatch"] = False
                     item_refund = 0.0
                     item_unapproved_refund = 0.0
                     if not was_awaiting and not pl.get("refunded"):
@@ -2817,6 +2982,10 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                         if fresh_st == "running":
                             running_n += 1
                         continue
+                    r.result_payload = pl
+                    flag_modified(r, "result_payload")
+                    if had_counted_voice_dispatch:
+                        voice_dispatch_refund_cnt += 1
                     cancelled_n += 1
                     cancelled_tids.add(r.id)
                     cancelled_task_objs.append(r)
@@ -2983,6 +3152,9 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             )
         if refund > 0:
             deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - refund), 6)
+        if voice_dispatch_refund_cnt > 0:
+            cur_vd = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
+            deps.turn_audio_voice_dispatches = max(0, cur_vd - voice_dispatch_refund_cnt)
 
         for ev in buffered_sse_events:
             await _safe_publish(deps.canvas_id, ev)

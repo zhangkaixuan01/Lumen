@@ -42,6 +42,7 @@ import {
 } from 'lucide-react';
 import {
   approveRunGenerationsApi,
+  buildUploadedNodeOutput,
   compactThreadMemoryApi,
   confirmAgentActionApi,
   deleteQueuedSteerApi,
@@ -382,6 +383,7 @@ interface DrawerComposerBridge {
   consumeUploadedFiles: (sentIds: Set<string>) => void;
   resetAfterComposerSend: () => void;
   stopDictation: (opts?: { discardPending?: boolean }) => void;
+  setInputDraft: (text: string) => void;
   focusTextarea: () => void;
 }
 
@@ -1467,6 +1469,10 @@ const DrawerComposer = memo(function DrawerComposer({
       setCompactSettingsOpen(false);
     },
     stopDictation,
+    setInputDraft: (text: string) => {
+      resetPromptHistory();
+      setInput(text);
+    },
     focusTextarea: () => {
       requestAnimationFrame(() => {
         const el = textareaRef.current;
@@ -2600,6 +2606,7 @@ export function MainChatDrawer({
   const [busySteerId, setBusySteerId] = useState<string | null>(null);
 
   const composerBridgeRef = useRef<DrawerComposerBridge | null>(null);
+  const composerContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
   const isProgrammaticScrollRef = useRef(false);
@@ -2796,8 +2803,13 @@ export function MainChatDrawer({
       threadRunStatus === 'waiting_approval');
   const isLiveRunBusy = Boolean(hasActiveStreamForThread || isRunBusy);
 
-  const visibleTaskBoard = useMemo(() => {
-    if (!currentThread) return [];
+  const { activeRunTaskBoard, backgroundLandingTaskBoard } = useMemo(() => {
+    if (!currentThread) {
+      return {
+        activeRunTaskBoard: [] as TaskBoardItem[],
+        backgroundLandingTaskBoard: [] as TaskBoardItem[],
+      };
+    }
     const knownRunIds = new Set<string>();
     if (threadRunId) knownRunIds.add(threadRunId);
     for (const m of messages) {
@@ -2815,10 +2827,12 @@ export function MainChatDrawer({
               tk.threadId === currentThread.id ||
               Boolean(tk.runId && knownRunIds.has(tk.runId)),
           );
+    const isGracefulLandingLive = (tk: TaskBoardItem) =>
+      Boolean(tk.gracefulLanding) && (tk.status === 'running' || tk.status === 'ready');
     const isTaskLive = (tk: TaskBoardItem) =>
       tk.status === 'running' ||
       tk.status === 'ready' ||
-      Boolean(tk.gracefulLanding) ||
+      isGracefulLandingLive(tk) ||
       (!tk.runId && tk.status === 'pending');
     const activeWorkScoped = threadScoped.filter(
       (tk) =>
@@ -2830,7 +2844,7 @@ export function MainChatDrawer({
     const chosenIdxByNodeKey = new Map<string, number>();
     activeWorkScoped.forEach((tk, idx) => {
       if (!tk.targetNodeId) return;
-      const key = `${tk.runId ?? '__manual__'}::${tk.targetNodeId}`;
+      const key = `${tk.runId ?? '__manual__'}::b${tk.batchId ?? 1}::${tk.targetNodeId}`;
       const prevIdx = chosenIdxByNodeKey.get(key);
       if (prevIdx === undefined) {
         chosenIdxByNodeKey.set(key, idx);
@@ -2847,26 +2861,47 @@ export function MainChatDrawer({
       }
       chosenIdxByNodeKey.set(key, idx);
     });
-    return activeWorkScoped.filter((tk, idx) => {
+    const deduped = activeWorkScoped.filter((tk, idx) => {
       if (!tk.targetNodeId) return true;
-      return chosenIdxByNodeKey.get(`${tk.runId ?? '__manual__'}::${tk.targetNodeId}`) === idx;
+      return (
+        chosenIdxByNodeKey.get(
+          `${tk.runId ?? '__manual__'}::b${tk.batchId ?? 1}::${tk.targetNodeId}`,
+        ) === idx
+      );
     });
+
+    const activeRunTasks: TaskBoardItem[] = [];
+    const bgLandingTasks: TaskBoardItem[] = [];
+    for (const tk of deduped) {
+      const isHistoricalLanding =
+        isGracefulLandingLive(tk) &&
+        Boolean(tk.runId) &&
+        (!isLiveRunBusy || (Boolean(threadRunId) && tk.runId !== threadRunId));
+      if (isHistoricalLanding) {
+        bgLandingTasks.push(tk);
+      } else {
+        activeRunTasks.push(tk);
+      }
+    }
+    return {
+      activeRunTaskBoard: activeRunTasks,
+      backgroundLandingTaskBoard: bgLandingTasks,
+    };
   }, [currentThread, isLiveRunBusy, messages, taskBoard, threadRunId]);
 
   const hasActiveOrPendingBoardTasks = useMemo(
     () =>
-      visibleTaskBoard.some(
+      activeRunTaskBoard.some(
         (tk) =>
           tk.status === 'running' ||
           tk.status === 'ready' ||
-          Boolean(tk.gracefulLanding) ||
           (tk.status === 'pending' && (!tk.runId || isLiveRunBusy)),
-      ),
-    [isLiveRunBusy, visibleTaskBoard],
+      ) || backgroundLandingTaskBoard.length > 0,
+    [activeRunTaskBoard, backgroundLandingTaskBoard.length, isLiveRunBusy],
   );
 
   const showTaskBoardInCurrent = Boolean(
-    visibleTaskBoard.length > 0 &&
+    (activeRunTaskBoard.length > 0 || backgroundLandingTaskBoard.length > 0) &&
       (isLiveRunBusy || hasActiveOrPendingBoardTasks) &&
       (currentThread?.role === 'reception_desk' ||
         (currentThread?.role === 'general' && messages.length > 0)),
@@ -3094,6 +3129,55 @@ export function MainChatDrawer({
       updateShowScrollToBottom,
     ],
   );
+
+  // Keep feed pinned to bottom when the composer grows (e.g. auto-attaching a clicked canvas node)
+  // so bottom confirmation / approval buttons are never pushed below the fold.
+  useEffect(() => {
+    const composerEl = composerContainerRef.current;
+    if (!composerEl || typeof ResizeObserver === 'undefined') return;
+    let lastHeight = composerEl.getBoundingClientRect().height;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextHeight = entry.contentRect.height;
+      const grew = nextHeight > lastHeight + 0.5;
+      lastHeight = nextHeight;
+      if (!grew || !receptionOpenRef.current || !autoFollowRef.current) return;
+      const sc = scrollContainerRef.current;
+      if (!sc) return;
+      const token = beginProgrammaticScroll();
+      sc.scrollTop = sc.scrollHeight;
+      lastScrollTopRef.current = sc.scrollTop;
+      lastMaxScrollTopRef.current = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      updateShowScrollToBottom(false);
+      window.requestAnimationFrame(() => {
+        endProgrammaticScroll(token);
+      });
+    });
+    ro.observe(composerEl);
+    return () => ro.disconnect();
+  }, [beginProgrammaticScroll, endProgrammaticScroll, updateShowScrollToBottom]);
+
+  // Auto-dismiss transient 'delivered' composer banner after 2500ms
+  const composerBanner = useRuntimeStore((s) => s.composerBanner);
+  useEffect(() => {
+    if (composerBanner?.kind !== 'delivered') return;
+    const target = composerBanner;
+    const delayMs =
+      typeof target.expiresAt === 'number'
+        ? Math.max(0, target.expiresAt - Date.now())
+        : 2500;
+    const timer = window.setTimeout(() => {
+      const cur = useRuntimeStore.getState().composerBanner;
+      if (
+        cur === target ||
+        (cur?.kind === 'delivered' && cur.agentText === target.agentText)
+      ) {
+        useRuntimeStore.getState().setComposerBanner(null);
+      }
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [composerBanner]);
 
   const handleAutoFollowContentGrowth = useCallback(() => {
     if (!receptionOpenRef.current) return;
@@ -3810,6 +3894,8 @@ export function MainChatDrawer({
     );
     setRejectingRunId(runId);
     try {
+      await flushPendingNodeMutations();
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       await rejectRunGenerationsApi(originCanvasId, runId);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();
@@ -4248,27 +4334,16 @@ export function MainChatDrawer({
                 ? 'text/markdown'
                 : 'image/png';
         const resolvedMime = item.file.type || fallbackMime;
+        const uploadedOutput = buildUploadedNodeOutput(asset, {
+          file: item.file,
+          mimeType: resolvedMime,
+          prompt: `上传素材: ${item.file.name}`,
+        });
         const nid = addNode(resolvedModality, pos, {
           title: cleanTitle,
           executionMode: 'manual',
-          params: { is_uploaded: true },
-          output: {
-            asset_id: asset.id,
-            url: asset.url,
-            thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: resolvedMime,
-            active_version: 1,
-            versions: [
-              {
-                version: 1,
-                prompt: `上传素材: ${item.file.name}`,
-                created_at: new Date().toISOString(),
-                url: asset.url,
-                thumbnail_url: asset.thumbnail_url || asset.url,
-                mime_type: resolvedMime,
-              },
-            ],
-          },
+          params: { is_uploaded: true, source: 'upload' },
+          output: uploadedOutput,
         });
         if (!nid) return;
         setNodeRuntime(nid, { status: 'done', progress: 100 });
@@ -4722,6 +4797,23 @@ export function MainChatDrawer({
       if (task.threadId) setActiveThreadId(task.threadId);
     },
     [handleFocusCanvasNode, setActiveThreadId],
+  );
+  const stableSwitchEngineRetry = useCallback(
+    (task: TaskBoardItem) => {
+      if (task.targetNodeId) {
+        handleFocusCanvasNode(task.targetNodeId);
+        useRuntimeStore.getState().addComposerRefNodes([task.targetNodeId]);
+      }
+      const curModel = (task.modelSpec || '').toLowerCase();
+      const suggestedAlt = curModel.includes('wan') || curModel.includes('dashscope')
+        ? 'Seedance 2.0 / 2.5'
+        : '百炼 HappyWan 或 Seedance 2.0';
+      const draft = `「${task.title}」排队/渲染超时，请放弃当前卡住的任务并切换备用视频模型（${suggestedAlt}）重新生成`;
+      composerBridgeRef.current?.setInputDraft(draft);
+      composerBridgeRef.current?.focusTextarea();
+      showToast('已定位到节点并填入切引擎重试指令，可直接发送或先点「放弃」并在画布切换模型', 'info');
+    },
+    [handleFocusCanvasNode, showToast],
   );
 
   const showLiveStreamCard = isLiveRunBusy;
@@ -5267,7 +5359,9 @@ export function MainChatDrawer({
               {showTaskBoardInCurrent && (
                 <TaskBoardPanel
                   title={t.canvas.taskBoardTitle}
-                  tasks={visibleTaskBoard}
+                  tasks={activeRunTaskBoard}
+                  backgroundLandingTasks={backgroundLandingTaskBoard}
+                  canvasId={activeCanvasId}
                   isRunBusy={isRunBusy}
                   threadRunStatus={threadRunStatus}
                   threadRunId={threadRunId}
@@ -5276,6 +5370,7 @@ export function MainChatDrawer({
                   readOnly={!canEditActiveCanvas}
                   onStopRun={stableStopActiveRun}
                   onSelectTask={stableSelectTask}
+                  onSwitchEngineRetry={stableSwitchEngineRetry}
                   onApproveRun={stableApproveRun}
                   onRejectRun={stableRejectRun}
                 />
@@ -5319,26 +5414,28 @@ export function MainChatDrawer({
       </div>
 
       {/* Bottom Composer Card (isolated leaf component owning composerDraft & attachments) */}
-      <DrawerComposer
-        activeCanvasId={activeCanvasId}
-        activeFolderId={activeFolderId}
-        activeFolderName={activeFolderName}
-        activeFolderCanEdit={activeFolderCanEdit}
-        canEditActiveCanvas={canEditActiveCanvas}
-        activeCanvasOwnerName={activeCanvasOwnerName}
-        activeCanvasPendingRequestId={activeCanvasPendingRequestId}
-        activeCanvasTitle={activeCanvasTitle}
-        receptionOpen={receptionOpen}
-        currentThreadId={currentThreadId}
-        currentThreadTitle={currentThread?.title || '当前会话'}
-        isRunBusy={isRunBusy}
-        nodesById={nodesById}
-        allMentionableNodes={allMentionableNodes}
-        onFocusNode={handleFocusCanvasNode}
-        onSendFromComposer={stableSendFromComposer}
-        onStopActiveRun={stableStopActiveRun}
-        composerBridgeRef={composerBridgeRef}
-      />
+      <div ref={composerContainerRef} className="shrink-0">
+        <DrawerComposer
+          activeCanvasId={activeCanvasId}
+          activeFolderId={activeFolderId}
+          activeFolderName={activeFolderName}
+          activeFolderCanEdit={activeFolderCanEdit}
+          canEditActiveCanvas={canEditActiveCanvas}
+          activeCanvasOwnerName={activeCanvasOwnerName}
+          activeCanvasPendingRequestId={activeCanvasPendingRequestId}
+          activeCanvasTitle={activeCanvasTitle}
+          receptionOpen={receptionOpen}
+          currentThreadId={currentThreadId}
+          currentThreadTitle={currentThread?.title || '当前会话'}
+          isRunBusy={isRunBusy}
+          nodesById={nodesById}
+          allMentionableNodes={allMentionableNodes}
+          onFocusNode={handleFocusCanvasNode}
+          onSendFromComposer={stableSendFromComposer}
+          onStopActiveRun={stableStopActiveRun}
+          composerBridgeRef={composerBridgeRef}
+        />
+      </div>
 
       {/* Confirmed Thread Delete Dialog */}
       <ConfirmDialogModal

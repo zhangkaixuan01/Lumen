@@ -25,6 +25,7 @@ import {
   saveNodeToAssetsApi,
   uploadAssetFile,
 } from '@/api';
+import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
 import {
   NodeRefPickOverlay,
   useNodeRefPickState,
@@ -64,6 +65,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
+import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -392,6 +394,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !isUploadedImage &&
     !refPick.active;
   const bottomComposerPresence = usePresence(canEditImageDictation, 160);
+  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
+  const toolbarClampX = useClampedToolbarOffset(
+    bottomComposerPresence.mounted && !dragging,
+    bottomToolbarRef,
+  );
 
   useEffect(() => {
     if (!canEditImageDictation || isLowDetail) {
@@ -555,37 +562,52 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         curVersions.length,
       );
       const nextVer = maxVer + 1;
-      const newVerItem = {
-        version: nextVer,
+      const hasPriorGeneratedVersions =
+        prevCount > curVersions.length ||
+        curVersions.some(
+          (v) =>
+            !(
+              v.prompt &&
+              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
+            ),
+        );
+      const uploadedPatch = buildUploadedNodeOutput(uploaded, {
+        file,
+        mimeType: file.type || uploaded.mime_type || undefined,
         prompt: `本地上传: ${file.name}`,
-        created_at: new Date().toISOString(),
-        url: uploaded.url,
-        thumbnail_url: uploaded.thumbnail_url,
-        ...(file.type ? { mime_type: file.type } : {}),
-        ratio,
+      });
+      const firstVer = uploadedPatch.versions[0];
+      const resolvedRatio = uploadedPatch.ratio ?? ratio;
+      const newVerItem = {
+        ...firstVer,
+        version: nextVer,
+        ...(resolvedRatio ? { ratio: resolvedRatio } : {}),
       };
+      const nextParams: Record<string, unknown> = {
+        ...(data.params ?? {}),
+        is_uploaded: true,
+        source: 'upload',
+      };
+      if (uploadedPatch.ratio) {
+        nextParams.ratio = uploadedPatch.ratio;
+      }
       updateNodeData(id, {
         title:
           data.title && data.title !== 'Image' && data.title !== '图像'
             ? data.title
             : file.name.slice(0, 32),
-        params: {
-          ...(data.params ?? {}),
-          is_uploaded: true,
-        },
+        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
+        params: nextParams,
         output: {
           ...curOutput,
-          asset_id: uploaded.id,
-          url: uploaded.url,
-          thumbnail_url: uploaded.thumbnail_url,
-          ...(file.type ? { mime_type: file.type } : {}),
-          ratio,
+          ...uploadedPatch,
+          ...(resolvedRatio ? { ratio: resolvedRatio } : {}),
           active_version: nextVer,
           active_version_id: null,
           versions: [...curVersions, newVerItem],
           versions_count: Math.max(prevCount, curVersions.length) + 1,
           versions_max_version: nextVer,
-        },
+        } as LumenMediaNode['data']['output'],
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
@@ -631,11 +653,27 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleDownload = () => {
     setCtxMenuPos(null);
-    if (!imageSrc) return;
-    const a = document.createElement('a');
-    a.href = data.output?.url || imageSrc;
-    a.download = `${data.title || 'image'}_v${activeVersion || 1}`;
-    a.click();
+    const targetUrl = data.output?.url || imageSrc;
+    if (!targetUrl) return;
+    const mime = (data.output?.mime_type || '').toLowerCase();
+    const ext = mime.includes('webp')
+      ? 'webp'
+      : mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g(\?|$)/i.test(targetUrl)
+        ? 'jpg'
+        : mime.includes('gif')
+          ? 'gif'
+          : 'png';
+    const baseName = `${data.title || 'image'}_v${activeVersion || 1}`.replace(
+      /[\\/:*?"<>|]+/g,
+      '_',
+    );
+    const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    void downloadMediaFile(targetUrl, filename, {
+      assetId: data.output?.asset_id,
+      nodeId: id,
+    }).catch((err) => {
+      showToast(err instanceof Error ? err.message : '下载图片失败', 'warning');
+    });
   };
 
   const handleSpawnAiImageAction = (
@@ -1284,18 +1322,20 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             <div
               title={runtime?.message}
               className={`pointer-events-none absolute bottom-2 left-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium tabular-nums shadow-lm-sm ${
-                status === 'generating' && runtime?.gracefulLanding
+                (status === 'generating' || status === 'queued') && runtime?.gracefulLanding
                   ? 'border-warn/35 bg-elevated/95 text-amber-800 dark:text-warn'
                   : 'border-line-strong bg-elevated/95 text-fg'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full animate-pulse ${
-                  status === 'generating' && runtime?.gracefulLanding ? 'bg-warn' : 'bg-accent'
+                  (status === 'generating' || status === 'queued') && runtime?.gracefulLanding
+                    ? 'bg-warn'
+                    : 'bg-accent'
                 }`}
               />
               <span className="truncate">
-                {status === 'generating' && runtime?.gracefulLanding
+                {(status === 'generating' || status === 'queued') && runtime?.gracefulLanding
                   ? '收尾落盘中（已停后续）'
                   : `生成中 ${Math.max(8, progress)}%`}
               </span>
@@ -1323,6 +1363,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           className="lumen-node-hover-ui nodrag nopan nowheel"
         >
         <div
+          ref={bottomToolbarRef}
+          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${

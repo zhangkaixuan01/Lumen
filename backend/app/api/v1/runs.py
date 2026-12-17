@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -18,6 +19,7 @@ from app.agents.character_cards import normalize_ark_asset_id
 from app.agents.context import compact_thread_history
 from app.agents.deps import RunCostTracker, normalize_generation_mode
 from app.agents.ops.serializers import (
+    _is_derived_provenance_edge,
     can_downgrade_audio_model,
     can_downgrade_image_model,
     can_downgrade_video_model,
@@ -41,6 +43,7 @@ from app.core.events import CanvasEvent
 from app.core.redis import (
     clear_run_cancelled,
     get_arq_pool,
+    get_redis,
     is_node_locked,
     is_run_lease_held,
     publish_canvas_event,
@@ -67,6 +70,10 @@ from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     _rollback_rejected_auto_edges,
     select_approval_scoped_tasks,
+)
+from app.orchestration.task_executor import (
+    _cascade_cancel_dependents_and_sync_cost,
+    _try_wake_run_if_ready,
 )
 from app.schemas.execution import (
     ReceptionPromptRequest,
@@ -1318,16 +1325,129 @@ async def start_reception_run(
     )
 
 
+class RunStopRequest(BaseModel):
+    force: bool = False
+
+
+async def _cancel_single_task_for_run(
+    db: AsyncSession,
+    *,
+    canvas_id: str,
+    run: AgentRun,
+    task: TaskItem,
+    cancel_msg: str = "用户已手动放弃该生成任务",
+) -> dict[str, Any]:
+    """Force-abandon a single pending/ready/running (including graceful-landing) TaskItem."""
+    if task.status in ("completed", "failed", "cancelled"):
+        if task.status == "cancelled":
+            await _safe_set_task_cancelled(task.id)
+        return {
+            "status": task.status,
+            "task_id": task.id,
+            "run_id": run.id,
+            "node_id": task.target_node_id,
+            "already_terminal": True,
+            "woke_run": False,
+        }
+
+    was_waiting_generation = run.status == "waiting_generation"
+    pl = dict(task.result_payload or {})
+    pl.pop("stop_after_land", None)
+    pl["awaiting_approval"] = False
+    pl["force_abandoned"] = True
+    task.status = "cancelled"
+    task.progress = 0
+    task.error_message = cancel_msg
+    task.result_payload = pl
+    flag_modified(task, "result_payload")
+
+    extra_updated_nodes: list[CanvasNode] = []
+    target_node: CanvasNode | None = None
+    if task.target_node_id:
+        target_node = await db.get(CanvasNode, task.target_node_id)
+        if target_node is not None and target_node.status in (
+            "queued",
+            "planning",
+            "needs_review",
+            "generating",
+        ):
+            target_node.status = _reset_cancelled_node_status(target_node)
+            extra_updated_nodes.append(target_node)
+
+    await _cascade_cancel_dependents_and_sync_cost(
+        db,
+        run_id=run.id,
+        canvas_id=canvas_id,
+        failed_or_cancelled_ids={task.id},
+        reason_prefix=f"前置任务「{task.title or '生成任务'}」已手动放弃",
+        extra_updated_nodes=extra_updated_nodes or None,
+        prune_cancelled_changeset=True,
+    )
+
+    await _safe_set_task_cancelled(task.id)
+
+    if target_node is not None:
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=canvas_id,
+                run_id=run.id,
+                node_id=target_node.id,
+                data={
+                    "status": target_node.status,
+                    "progress": 0,
+                    "message": cancel_msg,
+                    "graceful_landing": False,
+                },
+            ),
+        )
+    await _safe_publish(
+        canvas_id,
+        CanvasEvent(
+            type="task.item.updated",
+            canvas_id=canvas_id,
+            run_id=run.id,
+            node_id=task.target_node_id,
+            data={
+                "task_id": task.id,
+                "status": "cancelled",
+                "progress": 0,
+                "error": cancel_msg,
+                "agent_name": pl.get("agent_name", "Agent"),
+                "graceful_landing": False,
+            },
+        ),
+    )
+
+    woke_run = False
+    if was_waiting_generation or run.status == "waiting_generation":
+        woke_run = await _try_wake_run_if_ready(run.id)
+
+    return {
+        "status": "cancelled",
+        "task_id": task.id,
+        "run_id": run.id,
+        "node_id": task.target_node_id,
+        "node_status": target_node.status if target_node is not None else None,
+        "already_terminal": False,
+        "woke_run": woke_run,
+    }
+
+
 @router.post("/{canvas_id}/runs/{run_id}/stop")
 async def stop_reception_run(
     canvas_id: str,
     run_id: str,
+    force: bool = Query(default=False),
+    payload: RunStopRequest | None = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
+    effective_force = bool(force or (payload is not None and payload.force))
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
@@ -1353,6 +1473,7 @@ async def stop_reception_run(
                             TaskItem.status.in_(("running", "ready")),
                         )
                         .order_by(TaskItem.created_at.asc())
+                        .execution_options(populate_existing=True)
                     )
                 ).all()
             )
@@ -1365,6 +1486,103 @@ async def stop_reception_run(
                     or bool((t.result_payload or {}).get("provider_task_id"))
                 )
             ]
+            if effective_force and candidate_tasks:
+                force_msg = "用户已强制放弃等待"
+                reset_nodes: list[CanvasNode] = []
+                affected_nodes_by_id: dict[str, CanvasNode] = {}
+                forced_ids: set[str] = set()
+                for lt in candidate_tasks:
+                    pl_lt = dict(lt.result_payload or {})
+                    pl_lt.pop("stop_after_land", None)
+                    pl_lt["force_abandoned"] = True
+                    lt.status = "cancelled"
+                    lt.progress = 0
+                    lt.error_message = force_msg
+                    lt.result_payload = pl_lt
+                    flag_modified(lt, "result_payload")
+                    forced_ids.add(lt.id)
+                    if lt.target_node_id and lt.target_node_id not in affected_nodes_by_id:
+                        nd = await db.get(CanvasNode, lt.target_node_id)
+                        if nd is not None:
+                            if nd.status in ("queued", "planning", "needs_review", "generating"):
+                                nd.status = _reset_cancelled_node_status(nd)
+                                reset_nodes.append(nd)
+                            affected_nodes_by_id[nd.id] = nd
+                await db.flush()
+
+                st = dict(run.state or {})
+                _refresh_changeset_node_timestamps(st, reset_nodes)
+                if st.get("changeset") and forced_ids:
+                    st["changeset"] = [
+                        cs
+                        for cs in list(st.get("changeset") or [])
+                        if not (
+                            isinstance(cs, dict)
+                            and cs.get("kind") in ("generate", "create_edge")
+                            and cs.get("task_id") in forced_ids
+                        )
+                    ]
+                cost_obj = RunCostTracker.from_dict(st.get("cost"))
+                gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
+                cost_obj.generation_cny = gen_cny
+                cost_obj.reserved_cny = res_cny
+                st["cost"] = cost_obj.to_dict()
+                run.state = st
+                flag_modified(run, "state")
+                await db.commit()
+
+                for lt in candidate_tasks:
+                    await _safe_set_task_cancelled(lt.id)
+                    await _safe_publish(
+                        canvas_id,
+                        CanvasEvent(
+                            type="task.item.updated",
+                            canvas_id=canvas_id,
+                            run_id=run_id,
+                            node_id=lt.target_node_id,
+                            data={
+                                "task_id": lt.id,
+                                "status": "cancelled",
+                                "progress": 0,
+                                "error": force_msg,
+                                "agent_name": (lt.result_payload or {}).get("agent_name", "Agent"),
+                                "graceful_landing": False,
+                            },
+                        ),
+                    )
+                for nd in affected_nodes_by_id.values():
+                    await _safe_publish(
+                        canvas_id,
+                        CanvasEvent(
+                            type="node.status",
+                            canvas_id=canvas_id,
+                            run_id=run_id,
+                            node_id=nd.id,
+                            data={
+                                "status": nd.status,
+                                "progress": 0,
+                                "message": force_msg,
+                                "graceful_landing": False,
+                            },
+                        ),
+                    )
+                await _safe_publish(
+                    canvas_id,
+                    CanvasEvent(
+                        type="run.cost",
+                        canvas_id=canvas_id,
+                        run_id=run_id,
+                        thread_id=run.thread_id,
+                        data={"run_id": run_id, **cost_obj.to_dict()},
+                    ),
+                )
+                return {
+                    "status": run.status,
+                    "run_id": run_id,
+                    "landing_count": 0,
+                    "landing_titles": [],
+                    "abandoned_count": len(candidate_tasks),
+                }
             landing_count = len(landing_tasks)
             landing_titles = [str(lt.title or "生成任务") for lt in landing_tasks[:6]]
         return {
@@ -1379,8 +1597,8 @@ async def stop_reception_run(
         run,
         reason="manual_stop",
         actor_user_id=current_user.id,
-        task_error_message="任务已手动停止",
-        graceful_land_running=True,
+        task_error_message="用户已强制放弃等待" if effective_force else "任务已手动停止",
+        graceful_land_running=not effective_force,
         defer_run_cancel_redis=True,
     )
     await db.commit()
@@ -1404,6 +1622,155 @@ async def stop_reception_run(
         "run_id": run_id,
         "landing_count": landing_count,
         "landing_titles": landing_titles,
+    }
+
+
+@router.post("/{canvas_id}/runs/{run_id}/tasks/{task_id}/cancel")
+async def cancel_run_task(
+    canvas_id: str,
+    run_id: str,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Force-abandon a single stalled, queued, or graceful-landing generation task."""
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
+    if is_pg:
+        r_stmt = r_stmt.with_for_update()
+    run = await db.scalar(r_stmt)
+    if run is None or run.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        _require_run_requester(run, current_user)
+
+    task = await db.scalar(
+        select(TaskItem)
+        .where(TaskItem.id == task_id, TaskItem.run_id == run_id)
+        .execution_options(populate_existing=True)
+    )
+    if task is None or task.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    return await _cancel_single_task_for_run(
+        db,
+        canvas_id=canvas_id,
+        run=run,
+        task=task,
+    )
+
+
+@router.post("/{canvas_id}/nodes/{node_id}/cancel-generation")
+async def cancel_node_generation(
+    canvas_id: str,
+    node_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Node-level fallback to force-abandon any active or graceful-landing generation on a node."""
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
+    )
+    node = await db.get(CanvasNode, node_id)
+    if node is None or node.canvas_id != canvas_id:
+        raise HTTPException(status_code=404, detail="Node not found")
+
+    active_rows = list(
+        (
+            await db.execute(
+                select(TaskItem.id, TaskItem.run_id)
+                .where(
+                    TaskItem.canvas_id == canvas_id,
+                    TaskItem.target_node_id == node_id,
+                    TaskItem.status.in_(("running", "ready", "pending")),
+                )
+                .order_by(TaskItem.created_at.desc())
+            )
+        ).all()
+    )
+
+    can_manage = await can_manage_canvas(db, canvas, current_user.id)
+    if active_rows and not can_manage:
+        for _, rid in active_rows:
+            r_chk = await db.get(AgentRun, rid)
+            if r_chk is not None:
+                _require_run_requester(r_chk, current_user)
+
+    cancelled_task_ids: list[str] = []
+    any_woke = False
+    is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    for tid, rid in active_rows:
+        r_stmt = select(AgentRun).where(AgentRun.id == rid).execution_options(populate_existing=True)
+        if is_pg:
+            r_stmt = r_stmt.with_for_update()
+        run_obj = await db.scalar(r_stmt)
+        task_obj = await db.scalar(
+            select(TaskItem)
+            .where(TaskItem.id == tid, TaskItem.run_id == rid)
+            .execution_options(populate_existing=True)
+        )
+        if run_obj is None or task_obj is None:
+            continue
+        res = await _cancel_single_task_for_run(
+            db,
+            canvas_id=canvas_id,
+            run=run_obj,
+            task=task_obj,
+        )
+        if not res.get("already_terminal"):
+            cancelled_task_ids.append(tid)
+        if res.get("woke_run"):
+            any_woke = True
+
+    # P1-5: Signal any in-flight manual `job_execute_node_direct` worker via Redis cancel marker.
+    try:
+        rds = get_redis()
+        raw_nonce = await rds.get(f"lumen:node_direct_nonce:{node_id}")
+        active_nonce = (
+            raw_nonce.decode("utf-8", errors="ignore").strip()
+            if isinstance(raw_nonce, bytes)
+            else str(raw_nonce or "").strip()
+        )
+        if active_nonce:
+            await rds.set(f"lumen:cancel:node_direct:{node_id}:{active_nonce}", "1", ex=600)
+        elif not cancelled_task_ids:
+            await rds.set(f"lumen:cancel:node_direct:{node_id}", "1", ex=120)
+    except Exception:
+        pass
+
+    fresh_node = await db.scalar(
+        select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
+    )
+    final_node_status = fresh_node.status if fresh_node is not None else node.status
+    if not cancelled_task_ids and fresh_node is not None:
+        if fresh_node.status in ("generating", "queued", "planning", "needs_review"):
+            fresh_node.status = _reset_cancelled_node_status(fresh_node)
+            final_node_status = fresh_node.status
+            await db.commit()
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=canvas_id,
+                node_id=fresh_node.id,
+                data={
+                    "status": final_node_status,
+                    "progress": 0,
+                    "message": "已取消生成",
+                    "graceful_landing": False,
+                },
+            ),
+        )
+
+    return {
+        "status": "cancelled",
+        "node_id": node_id,
+        "node_status": final_node_status,
+        "cancelled_task_ids": cancelled_task_ids,
+        "woke_run": any_woke,
     }
 
 
@@ -1527,7 +1894,7 @@ async def approve_reception_run(
                 has_frame_edge = False
                 if nd_ov is not None:
                     for e in edges_rows:
-                        if e.target_node_id != nd_ov.id:
+                        if e.target_node_id != nd_ov.id or _is_derived_provenance_edge(e):
                             continue
                         slot_norm, _ = normalize_edge_slot((e.edge_meta or {}).get("slot"))
                         sn = src_by_id.get(e.source_node_id)
@@ -1627,7 +1994,7 @@ async def approve_reception_run(
                         inferred_src_mime = ""
                         if nd_ov is not None:
                             for e in edges_rows:
-                                if e.target_node_id == nd_ov.id:
+                                if e.target_node_id == nd_ov.id and not _is_derived_provenance_edge(e):
                                     sn_i = src_by_id.get(e.source_node_id)
                                     if sn_i is not None and sn_i.node_type == "image":
                                         s_out_i = dict(sn_i.output or {})

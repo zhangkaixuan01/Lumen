@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { buildUploadedNodeOutput } from '@/api/library';
 import {
   batchDeleteCanvasNodesApi,
   batchUpdateCanvasNodesApi,
@@ -948,24 +949,12 @@ export function useCanvasHotkeys(opts: {
               {
                 title: (file.name || '粘贴素材').slice(0, 32),
                 executionMode: 'manual',
-                params: { is_uploaded: true },
-                output: {
-                  asset_id: uploaded.id,
-                  url: uploaded.url,
-                  thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-                  mime_type: resolvedMime,
-                  active_version: 1,
-                  versions: [
-                    {
-                      version: 1,
-                      prompt: `粘贴上传: ${file.name}`,
-                      created_at: new Date().toISOString(),
-                      url: uploaded.url,
-                      thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-                      mime_type: resolvedMime,
-                    },
-                  ],
-                },
+                params: { is_uploaded: true, source: 'upload' },
+                output: buildUploadedNodeOutput(uploaded, {
+                  file,
+                  mimeType: resolvedMime,
+                  prompt: `粘贴上传: ${file.name}`,
+                }),
               },
             );
             createdIdx += 1;

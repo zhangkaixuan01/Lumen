@@ -238,16 +238,29 @@ function buildNewMediaNode(
   const title = resolveUniqueDefaultTitle(existingNodes, rawTitle);
   const pinColors =
     initialPatch?.pinColors ?? (initialPatch?.pinColor ? [initialPatch.pinColor] : []);
-  let defaultTierModel =
-    (initialPatch?.model
+  const rawOutput = initialPatch?.output as Record<string, unknown> | undefined;
+  const isUploadedAsset = Boolean(
+    initialPatch?.params?.is_uploaded ||
+      initialPatch?.params?.source === 'upload' ||
+      rawOutput?.source === 'upload' ||
+      rawOutput?.is_uploaded,
+  );
+  let defaultTierModel: string | undefined = isUploadedAsset
+    ? initialPatch?.model
       ? tryNormalizeNodeModel(modality, initialPatch.model)
-      : undefined) ??
-    resolveDefaultModelForTier(
-      modality,
-      usePreferencesStore.getState().mediaQualityTier,
-    );
-  const resolvedParams: Record<string, unknown> = { ...(initialPatch?.params ?? {}) };
-  if (modality === 'audio' && !initialPatch?.model) {
+      : undefined
+    : (initialPatch?.model
+        ? tryNormalizeNodeModel(modality, initialPatch.model)
+        : undefined) ??
+      resolveDefaultModelForTier(
+        modality,
+        usePreferencesStore.getState().mediaQualityTier,
+      );
+  const resolvedParams: Record<string, unknown> = {
+    ...(initialPatch?.params ?? {}),
+    ...(isUploadedAsset ? { is_uploaded: true, source: 'upload' } : {}),
+  };
+  if (!isUploadedAsset && modality === 'audio' && !initialPatch?.model) {
     const pStatus = useRuntimeStore.getState().providerStatus;
     if (pStatus?.arkEnabled && !pStatus?.speechEnabled) {
       defaultTierModel = SEED_AUDIO_1_5_MODEL_ID;
@@ -258,6 +271,14 @@ function buildNewMediaNode(
   }
   const clonedTimelineSpec =
     modality === 'video' ? remapTimelineSpecNodeIds(initialPatch?.timelineSpec) : undefined;
+  const normalizedOutput =
+    isUploadedAsset && initialPatch?.output
+      ? ({
+          ...initialPatch.output,
+          source: 'upload',
+          is_uploaded: true,
+        } as MediaNodeData['output'])
+      : initialPatch?.output;
   const nodeData: MediaNodeData = {
     modality,
     title,
@@ -273,7 +294,7 @@ function buildNewMediaNode(
     locked: initialPatch?.locked ?? false,
     created_at: initialPatch?.created_at ?? new Date().toISOString(),
     ...(clonedTimelineSpec ? { timelineSpec: clonedTimelineSpec } : {}),
-    output: initialPatch?.output,
+    output: normalizedOutput,
   };
   const node: LumenMediaNode = {
     id: nodeId,
@@ -287,7 +308,7 @@ function buildNewMediaNode(
     id: nodeId,
     node_type: modality,
     title,
-    status: initialPatch?.output?.url || initialPatch?.output?.text ? 'done' : 'idle',
+    status: normalizedOutput?.url || normalizedOutput?.text ? 'done' : 'idle',
     execution_mode: nodeData.executionMode,
     position_x: pos.x,
     position_y: pos.y,
@@ -295,7 +316,7 @@ function buildNewMediaNode(
     ...(nodeData.cardHeight ? { height: nodeData.cardHeight } : {}),
     config: {
       prompt: nodeData.prompt,
-      model: nodeData.model,
+      ...(nodeData.model ? { model: nodeData.model } : {}),
       params: nodeData.params,
       pin_color: nodeData.pinColor,
       pin_colors: nodeData.pinColors,
@@ -3994,9 +4015,18 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           };
         } else if (modality === 'audio' && src && src.type === 'mediaNode') {
           if (src.data.modality === 'video') {
+            const extraPurpose = String(
+              extraPatch?.params?.purpose ?? extraPatch?.params?.audio_task_type ?? '',
+            )
+              .trim()
+              .toLowerCase();
             initialPatch = {
               model: SEED_AUDIO_1_5_MODEL_ID,
-              params: { purpose: 'voice', audio_task_type: 'generate', include_video: true },
+              params: {
+                purpose: 'voice',
+                audio_task_type: 'generate',
+                include_video: extraPurpose === 'dubbing',
+              },
             };
           } else if (src.data.modality === 'audio') {
             initialPatch = { params: { purpose: 'voice' } };

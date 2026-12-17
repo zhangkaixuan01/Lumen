@@ -341,6 +341,95 @@ def _run_audio_process_sync(
     return out_path.read_bytes(), actual_dur
 
 
+def _run_extract_audio_from_video_sync(
+    *,
+    ffmpeg_exe: str,
+    in_path: Path,
+    start_sec: float = 0.0,
+    eff_end: float | None = None,
+    volume_gain_db: float = 0.0,
+    normalize_loudness: bool = False,
+    output_format: Literal["wav", "mp3"] = "wav",
+    sample_rate: int = 24000,
+    channels: int = 1,
+    work_dir: Path,
+) -> tuple[bytes, float]:
+    """Extract clean PCM WAV or 192k MP3 audio track from a video file inside `work_dir`."""
+    probe_proc = run_ffmpeg_killable(
+        [ffmpeg_exe, "-hide_banner", "-i", str(in_path.resolve())],
+        timeout=30,
+    )
+    probe_stderr = probe_proc.stderr or ""
+    if "Audio:" not in probe_stderr:
+        raise ValueError("该视频不包含音轨，无法提取音频")
+
+    probed_in_dur = 0.0
+    m_dur = _DURATION_RE.search(probe_stderr)
+    if m_dur:
+        probed_in_dur = (
+            int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+        )
+
+    st = max(0.0, float(start_sec or 0.0))
+    ed: float | None = None
+    if eff_end is not None:
+        ed = float(eff_end)
+        if probed_in_dur > 0:
+            ed = min(ed, probed_in_dur)
+        if ed - st < 0.2:
+            raise ValueError("提取音轨的有效时长不能少于 0.2 秒，请检查起止时间范围")
+    elif probed_in_dur > 0 and probed_in_dur - st < 0.2:
+        raise ValueError("提取音轨的有效时长不能少于 0.2 秒，请检查起止时间范围")
+
+    out_fmt: Literal["wav", "mp3"] = (
+        "mp3" if str(output_format or "wav").strip().lower() == "mp3" else "wav"
+    )
+    out_ext = ".mp3" if out_fmt == "mp3" else ".wav"
+    out_path = work_dir / f"extracted_audio{out_ext}"
+
+    eff_sr = max(8000, min(96000, int(sample_rate or 24000)))
+    eff_ch = 2 if int(channels or 1) >= 2 else 1
+
+    af_parts: list[str] = []
+    if abs(float(volume_gain_db or 0.0)) >= 0.05:
+        af_parts.append(f"volume={float(volume_gain_db):.2f}dB")
+    if normalize_loudness:
+        af_parts.append("dynaudnorm=f=150:g=15")
+
+    cmd: list[str] = [ffmpeg_exe, "-y", "-hide_banner"]
+    if st > 0.001:
+        cmd.extend(["-ss", f"{st:.3f}"])
+    if ed is not None:
+        cmd.extend(["-to", f"{ed:.3f}"])
+    cmd.extend(["-i", str(in_path.resolve()), "-vn", "-map", "0:a:0"])
+    if af_parts:
+        cmd.extend(["-af", ",".join(af_parts)])
+    cmd.extend(["-ar", str(eff_sr), "-ac", str(eff_ch)])
+    if out_fmt == "mp3":
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+    else:
+        cmd.extend(["-c:a", "pcm_s16le"])
+    cmd.append(str(out_path.resolve()))
+
+    proc = run_ffmpeg_killable(
+        cmd,
+        cwd=str(work_dir),
+        timeout=120,
+    )
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip()[-320:]
+        raise RuntimeError(f"FFmpeg 视频音轨提取失败：{err_tail}")
+
+    probed_out = probe_audio_duration_sync(ffmpeg_exe, out_path)
+    fallback_dur = (
+        max(0.2, ed - st)
+        if ed is not None
+        else (max(0.2, probed_in_dur - st) if probed_in_dur > 0 else 0.2)
+    )
+    actual_dur = probed_out if probed_out > 0 else fallback_dur
+    return out_path.read_bytes(), actual_dur
+
+
 def _run_audio_concat_sync(
     *,
     ffmpeg_exe: str,
@@ -1160,6 +1249,23 @@ async def execute_node_audio_clip(
     base_title = node_title.strip()[:140]
     aout = dict(node.output or {})
     node_cfg = dict(node.config or {})
+    aparams = (
+        dict(node_cfg.get("params") or {})
+        if isinstance(node_cfg.get("params"), dict)
+        else {}
+    )
+    aout_source_low = str(aout.get("source") or "").strip().lower()
+    src_is_uploaded = bool(
+        aout_source_low != "generated"
+        and (
+            aout.get("is_uploaded")
+            or aout_source_low == "upload"
+            or node_cfg.get("is_uploaded")
+            or str(node_cfg.get("source") or "").strip().lower() == "upload"
+            or aparams.get("is_uploaded")
+            or str(aparams.get("source") or "").strip().lower() == "upload"
+        )
+    )
     node_pos_x = float(node.position_x)
     node_pos_y = float(node.position_y)
     node_width = float(node.width or 300.0)
@@ -1369,6 +1475,7 @@ async def execute_node_audio_clip(
                     "title": new_title,
                     "prompt": "FFmpeg 音频精修",
                     "saved": False,
+                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                     **({"export_only": True} if is_personal_export else {}),
                 },
             )
@@ -1399,6 +1506,7 @@ async def execute_node_audio_clip(
                         or "voice"
                     ),
                     **({"text": carried_text} if carried_text else {}),
+                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }
                 ver_item = {
                     "version": 1,
@@ -1422,6 +1530,7 @@ async def execute_node_audio_clip(
                         "params": {
                             "format": payload.output_format,
                             "duration": max(1, round(actual_dur)),
+                            **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                         },
                     },
                     output={

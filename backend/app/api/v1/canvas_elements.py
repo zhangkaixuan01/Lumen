@@ -24,6 +24,7 @@ from app.api.deps import (
 from app.core.database import get_db
 from app.core.events import CanvasEvent
 from app.core.security import get_current_user
+from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
@@ -44,6 +45,11 @@ from app.schemas.canvas import (
     ThreadCreate,
     ThreadRead,
     ThreadUpdate,
+)
+from app.services.library_ops import (
+    get_user_team_ids,
+    is_asset_owner,
+    is_team_asset_visible,
 )
 from app.services.timeline_spec import (
     normalize_timeline_spec,
@@ -744,6 +750,72 @@ async def create_node(
             _sanitize_unmatched_version_entry(v) if isinstance(v, dict) else v
             for v in clean_out["versions"]
         ]
+
+    cfg_params = clean_cfg.get("params") if isinstance(clean_cfg.get("params"), dict) else {}
+    is_uploaded_node = (
+        bool(clean_cfg.get("is_uploaded"))
+        or str(clean_cfg.get("source") or "").strip().lower() == "upload"
+        or bool(cfg_params.get("is_uploaded"))
+        or str(cfg_params.get("source") or "").strip().lower() == "upload"
+        or str(clean_out.get("source") or "").strip().lower() == "upload"
+    )
+    if is_uploaded_node:
+        clean_out["source"] = "upload"
+        clean_out.pop("generation_provider", None)
+        if isinstance(clean_out.get("versions"), list):
+            for v_entry in clean_out["versions"]:
+                if isinstance(v_entry, dict):
+                    v_entry.setdefault("source", "upload")
+                    v_entry.pop("generation_provider", None)
+
+    raw_asset_id = str(clean_out.get("asset_id") or "").strip()
+    backfill_keys = (
+        ("width", "height", "duration", "resolution", "fps")
+        if payload.node_type == "video"
+        else ("duration",)
+        if payload.node_type == "audio"
+        else ("width", "height")
+        if payload.node_type == "image"
+        else ()
+    )
+    if raw_asset_id and backfill_keys and any(clean_out.get(k) is None for k in backfill_keys):
+        src_asset = await db.get(Asset, raw_asset_id)
+        if src_asset is not None and src_asset.media_type == payload.node_type:
+            ast_meta = dict(src_asset.meta or {})
+            same_canvas = bool(src_asset.canvas_id and src_asset.canvas_id == canvas_id)
+            authorized = same_canvas
+            if not authorized:
+                accessible_tids = await get_user_team_ids(db, current_user.id)
+                authorized = await is_asset_owner(
+                    db,
+                    src_asset,
+                    ast_meta,
+                    current_user.id,
+                    accessible_team_ids=accessible_tids,
+                ) or await is_team_asset_visible(
+                    db,
+                    src_asset,
+                    ast_meta,
+                    accessible_tids=accessible_tids,
+                )
+            if authorized:
+                for bk in backfill_keys:
+                    if clean_out.get(bk) is None and ast_meta.get(bk) is not None:
+                        clean_out[bk] = ast_meta[bk]
+                if (
+                    payload.node_type == "video"
+                    and not clean_out.get("thumbnail_url")
+                    and src_asset.thumbnail_url
+                ):
+                    clean_out["thumbnail_url"] = src_asset.thumbnail_url
+                if isinstance(clean_out.get("versions"), list):
+                    for v_entry in clean_out["versions"]:
+                        if isinstance(v_entry, dict) and str(
+                            v_entry.get("asset_id") or ""
+                        ).strip() in ("", raw_asset_id):
+                            for bk in backfill_keys:
+                                if v_entry.get(bk) is None and clean_out.get(bk) is not None:
+                                    v_entry[bk] = clean_out[bk]
 
     node = CanvasNode(
         id=node_id,

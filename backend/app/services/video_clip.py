@@ -49,6 +49,10 @@ SUBTITLE_FORCE_STYLE = (
 )
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_VIDEO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Video:([^\n]*)")
+_VIDEO_DIM_RE = re.compile(r"\b(\d{2,5})x(\d{2,5})\b")
+_DISPLAYMATRIX_ROT_RE = re.compile(r"displaymatrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s*degrees", re.IGNORECASE)
+_ROTATE_TAG_RE = re.compile(r"\brotate\s*:\s*(-?\d+)\b", re.IGNORECASE)
 _HMS_DOT_RE = re.compile(r"(\d{2}:\d{2}:\d{2})[.,](\d{1,3})")
 _MS_ARROW_RE = re.compile(
     r"(?<![:\d])(\d{2}:\d{2})[.,](\d{1,3})(\s*-->\s*)(?:(\d{2}:\d{2}:\d{2})|(\d{2}:\d{2}))[.,](\d{1,3})"
@@ -69,13 +73,16 @@ class VideoClipSegmentSpec(BaseModel):
 class NodeVideoClipRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    mode: Literal["trim", "split", "burn_subtitles"] = "trim"
+    mode: Literal["trim", "split", "burn_subtitles", "extract_audio"] = "trim"
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = Field(default=None, gt=0.0)
     split_count: int = Field(default=3, ge=2, le=8)
     segments: list[VideoClipSegmentSpec] | None = Field(default=None, max_length=16)
     subtitle_node_id: str | None = None
     subtitle_srt: str | None = Field(default=None, max_length=50000)
+    output_format: Literal["wav", "mp3"] = "wav"
+    volume_gain_db: float = Field(default=0.0, ge=-20.0, le=20.0)
+    normalize_loudness: bool = False
     save_to_canvas: bool = True
 
 
@@ -88,8 +95,10 @@ def is_svg_video_output(out: dict[str, Any]) -> bool:
     return clean_path.endswith(".svg") or url.startswith("data:image/svg+xml")
 
 
-def probe_video_stream_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
-    """Return `(has_audio_stream, duration_seconds)` by inspecting `ffmpeg -i` stderr."""
+def _probe_video_details_sync(
+    ffmpeg_exe: str, clip_path: Path
+) -> tuple[bool, float, int | None, int | None]:
+    """Return `(has_audio_stream, duration_seconds, width, height)` (rotation-aware) via `ffmpeg -i`."""
     proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
         timeout=30,
@@ -100,6 +109,72 @@ def probe_video_stream_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, flo
     m = _DURATION_RE.search(stderr)
     if m:
         dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    vw: int | None = None
+    vh: int | None = None
+    for rest in _VIDEO_STREAM_RE.findall(stderr):
+        if "attached pic" in rest:
+            continue
+        dm = _VIDEO_DIM_RE.search(rest)
+        if dm:
+            w_val, h_val = int(dm.group(1)), int(dm.group(2))
+            if w_val > 0 and h_val > 0:
+                vw, vh = w_val, h_val
+                break
+    if vw and vh:
+        rot_deg: float | None = None
+        m_dm = _DISPLAYMATRIX_ROT_RE.search(stderr)
+        if m_dm:
+            try:
+                rot_deg = float(m_dm.group(1))
+            except ValueError:
+                rot_deg = None
+        if rot_deg is None:
+            m_rt = _ROTATE_TAG_RE.search(stderr)
+            if m_rt:
+                try:
+                    rot_deg = float(m_rt.group(1))
+                except ValueError:
+                    rot_deg = None
+        if rot_deg is not None and int(round(abs(rot_deg))) % 180 == 90:
+            vw, vh = vh, vw
+    return has_audio, dur, vw, vh
+
+
+def _resolution_label_from_dims(width: int | None, height: int | None) -> str | None:
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    short = min(width, height)
+    if short >= 2000:
+        return "4K"
+    if short >= 1400:
+        return "2K"
+    if short >= 1000:
+        return "1080p"
+    if short >= 680:
+        return "720p"
+    if short >= 420:
+        return "480p"
+    return f"{short}p"
+
+
+def _infer_ratio_from_dims(width: int | None, height: int | None) -> str | None:
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    ar = float(width) / float(height)
+    buckets = (
+        ("16:9", 16.0 / 9.0),
+        ("9:16", 9.0 / 16.0),
+        ("1:1", 1.0),
+        ("4:3", 4.0 / 3.0),
+        ("3:4", 3.0 / 4.0),
+        ("21:9", 21.0 / 9.0),
+    )
+    return min(buckets, key=lambda b: abs(b[1] - ar))[0]
+
+
+def probe_video_stream_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
+    """Return `(has_audio_stream, duration_seconds)` by inspecting `ffmpeg -i` stderr."""
+    has_audio, dur, _, _ = _probe_video_details_sync(ffmpeg_exe, clip_path)
     return has_audio, dur
 
 
@@ -463,9 +538,9 @@ async def execute_node_video_clip(
     storage: StorageProvider | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Run lossless/clean H.264 FFmpeg `trim`, `split`, or `burn_subtitles` on a video CanvasNode."""
+    """Run lossless/clean H.264 FFmpeg `trim`, `split`, `burn_subtitles`, or `extract_audio` on a video CanvasNode."""
     if node.node_type != "video":
-        raise HTTPException(status_code=400, detail="仅视频节点支持剪辑、拆条或字幕压制")
+        raise HTTPException(status_code=400, detail="仅视频节点支持剪辑、拆条、字幕压制或提取音轨")
 
     vout = dict(node.output or {})
     if not str(vout.get("url") or "").strip() or is_svg_video_output(vout):
@@ -478,24 +553,41 @@ async def execute_node_video_clip(
     node_pos_y = float(node.position_y)
     node_width = float(node.width or 336.0)
     node_height = float(node.height or 189.0)
-    src_ratio = str(vout.get("ratio") or (node.config or {}).get("params", {}).get("ratio") or "16:9")
-    src_res = str(
-        vout.get("resolution") or (node.config or {}).get("params", {}).get("resolution") or "720p"
+    vcfg = dict(node.config or {})
+    vparams = dict(vcfg.get("params") or {}) if isinstance(vcfg.get("params"), dict) else {}
+    vout_source_low = str(vout.get("source") or "").strip().lower()
+    src_is_uploaded = bool(
+        vout_source_low != "generated"
+        and (
+            vout.get("is_uploaded")
+            or vout_source_low == "upload"
+            or vcfg.get("is_uploaded")
+            or str(vcfg.get("source") or "").strip().lower() == "upload"
+            or vparams.get("is_uploaded")
+            or str(vparams.get("source") or "").strip().lower() == "upload"
+        )
     )
+    src_explicit_ratio = str(vout.get("ratio") or vparams.get("ratio") or "").strip()
+    src_explicit_res = str(vout.get("resolution") or vparams.get("resolution") or "").strip()
+    src_ratio = src_explicit_ratio or "16:9"
+    src_res = src_explicit_res or "720p"
     fallback_thumb = str(vout.get("thumbnail_url") or "")
 
-    raw_sub_text, sub_node = await resolve_subtitle_text_and_node(
-        db,
-        canvas_id=canvas_id,
-        subtitle_node_id=payload.subtitle_node_id,
-        subtitle_srt=payload.subtitle_srt,
-    )
-    sub_node_id = sub_node.id if sub_node is not None else None
-    if payload.mode == "burn_subtitles" and not raw_sub_text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="字幕压制模式需要提供非空的字幕文本或选择包含正文的字幕节点",
+    raw_sub_text = ""
+    sub_node_id: str | None = None
+    if payload.mode != "extract_audio":
+        raw_sub_text, sub_node = await resolve_subtitle_text_and_node(
+            db,
+            canvas_id=canvas_id,
+            subtitle_node_id=payload.subtitle_node_id,
+            subtitle_srt=payload.subtitle_srt,
         )
+        sub_node_id = sub_node.id if sub_node is not None else None
+        if payload.mode == "burn_subtitles" and not raw_sub_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="字幕压制模式需要提供非空的字幕文本或选择包含正文的字幕节点",
+            )
 
     store = storage or get_storage_provider()
     # Pre-authorize storage object key BEFORE releasing read-only DB transaction
@@ -535,6 +627,12 @@ async def execute_node_video_clip(
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
+    extracted_audio_bytes: bytes = b""
+    extracted_audio_dur: float = 0.0
+    rendered_clips: list[tuple[str, bytes, bytes | None, float]] = []
+    probed_src_w: int | None = None
+    probed_src_h: int | None = None
+
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
@@ -550,76 +648,98 @@ async def execute_node_video_clip(
                     await asyncio.to_thread(src_path.write_bytes, media.data)
 
                 try:
-                    has_audio, probed_total_dur = await asyncio.to_thread(
-                        probe_video_stream_sync, ffmpeg_exe, src_path
-                    )
-                    total_dur = (
-                        probed_total_dur
-                        if probed_total_dur > 0
-                        else max(1.0, float(vout.get("duration") or 5.0))
-                    )
+                    if payload.mode == "extract_audio":
+                        from app.services.audio_clip import _run_extract_audio_from_video_sync
 
-                    clip_specs: list[tuple[float, float, str]] = []
-                    if payload.mode in ("trim", "burn_subtitles"):
-                        st = max(0.0, float(payload.start_sec or 0.0))
-                        ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
-                        if probed_total_dur > 0:
-                            ed = min(ed, probed_total_dur)
-                        if ed - st < 0.2:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
-                            )
-                        suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
-                        clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
+                        extracted_audio_bytes, extracted_audio_dur = await asyncio.to_thread(
+                            _run_extract_audio_from_video_sync,
+                            ffmpeg_exe=ffmpeg_exe,
+                            in_path=src_path,
+                            start_sec=float(payload.start_sec or 0.0),
+                            eff_end=float(payload.end_sec) if payload.end_sec is not None else None,
+                            volume_gain_db=float(payload.volume_gain_db or 0.0),
+                            normalize_loudness=bool(payload.normalize_loudness),
+                            output_format=payload.output_format,
+                            sample_rate=24000,
+                            channels=1,
+                            work_dir=tmpdir,
+                        )
                     else:
-                        if payload.segments:
-                            for idx, seg in enumerate(payload.segments):
-                                st = max(0.0, float(seg.start_sec))
-                                ed = float(seg.end_sec)
-                                if probed_total_dur > 0:
-                                    ed = min(ed, probed_total_dur)
-                                if ed - st < 0.2:
-                                    raise HTTPException(
-                                        status_code=400,
-                                        detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
-                                    )
-                                seg_t = (
-                                    (seg.title or "").strip()[:200]
-                                    or f"{base_node_title} · 片段 {idx + 1}"
-                                )
-                                clip_specs.append((st, ed, seg_t[:200]))
-                        else:
-                            n_parts = int(payload.split_count)
-                            if total_dur < n_parts * 0.2:
+                        has_audio, probed_total_dur, probed_src_w, probed_src_h = (
+                            await asyncio.to_thread(
+                                _probe_video_details_sync, ffmpeg_exe, src_path
+                            )
+                        )
+                        total_dur = (
+                            probed_total_dur
+                            if probed_total_dur > 0
+                            else max(1.0, float(vout.get("duration") or 5.0))
+                        )
+
+                        clip_specs: list[tuple[float, float, str]] = []
+                        if payload.mode in ("trim", "burn_subtitles"):
+                            st = max(0.0, float(payload.start_sec or 0.0))
+                            ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
+                            if probed_total_dur > 0:
+                                ed = min(ed, probed_total_dur)
+                            if ed - st < 0.2:
                                 raise HTTPException(
                                     status_code=400,
-                                    detail="原视频时长过短，无法拆分为指定段数",
+                                    detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
                                 )
-                            step = total_dur / n_parts
-                            for idx in range(n_parts):
-                                st = round(idx * step, 3)
-                                ed = round(
-                                    total_dur if idx == n_parts - 1 else (idx + 1) * step, 3
-                                )
-                                clip_specs.append(
-                                    (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
-                                )
+                            suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
+                            clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
+                        else:
+                            if payload.segments:
+                                for idx, seg in enumerate(payload.segments):
+                                    st = max(0.0, float(seg.start_sec))
+                                    ed = float(seg.end_sec)
+                                    if probed_total_dur > 0:
+                                        ed = min(ed, probed_total_dur)
+                                    if ed - st < 0.2:
+                                        raise HTTPException(
+                                            status_code=400,
+                                            detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
+                                        )
+                                    seg_t = (
+                                        (seg.title or "").strip()[:200]
+                                        or f"{base_node_title} · 片段 {idx + 1}"
+                                    )
+                                    clip_specs.append((st, ed, seg_t[:200]))
+                            else:
+                                n_parts = int(payload.split_count)
+                                if total_dur < n_parts * 0.2:
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail="原视频时长过短，无法拆分为指定段数",
+                                    )
+                                step = total_dur / n_parts
+                                for idx in range(n_parts):
+                                    st = round(idx * step, 3)
+                                    ed = round(
+                                        total_dur if idx == n_parts - 1 else (idx + 1) * step, 3
+                                    )
+                                    clip_specs.append(
+                                        (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
+                                    )
 
-                    rendered_clips = await asyncio.to_thread(
-                        _run_video_clips_pipeline_sync,
-                        ffmpeg_exe=ffmpeg_exe,
-                        src_video_path=src_path,
-                        has_audio=has_audio,
-                        clip_specs=clip_specs,
-                        raw_subtitle_text=raw_sub_text,
-                        work_dir=tmpdir,
-                    )
+                        rendered_clips = await asyncio.to_thread(
+                            _run_video_clips_pipeline_sync,
+                            ffmpeg_exe=ffmpeg_exe,
+                            src_video_path=src_path,
+                            has_audio=has_audio,
+                            clip_specs=clip_specs,
+                            raw_subtitle_text=raw_sub_text,
+                            work_dir=tmpdir,
+                        )
                 except subprocess.TimeoutExpired as exc:
-                    raise HTTPException(
-                        status_code=504, detail="视频剪辑处理超时，请缩短片段后重试"
-                    ) from exc
-                except RuntimeError as exc:
+                    timeout_msg = (
+                        "视频音轨提取超时，请缩短片段后重试"
+                        if payload.mode == "extract_audio"
+                        else "视频剪辑处理超时，请缩短片段后重试"
+                    )
+                    raise HTTPException(status_code=504, detail=timeout_msg) from exc
+                except (RuntimeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
                 if cancel_token.has_active_procs():
@@ -635,6 +755,176 @@ async def execute_node_video_clip(
     now_iso = datetime.now(UTC).isoformat()
 
     is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
+
+    if payload.mode == "extract_audio":
+        out_fmt = "mp3" if payload.output_format == "mp3" else "wav"
+        out_mime = "audio/mpeg" if out_fmt == "mp3" else "audio/wav"
+        out_ext = f".{out_fmt}"
+        audio_category = (
+            f"users/{requester_user_id}/exports/audio_clips"
+            if is_personal_export
+            else f"canvas/{canvas_id}/audio_clips"
+        )
+        audio_title = f"{base_node_title} · 提取音轨"[:200]
+        dur_round = round(extracted_audio_dur, 2)
+        uploaded_keys: list[str] = []
+        db_persisted = False
+        new_audio_nid: str | None = None
+        try:
+            audio_key = store.build_object_key(
+                category=audio_category,
+                filename=f"extracted_audio{out_ext}",
+                content_type=out_mime,
+            )
+            stored_audio = await store.put_bytes(
+                extracted_audio_bytes, object_key=audio_key, content_type=out_mime
+            )
+            uploaded_keys.append(stored_audio.object_key)
+
+            live_node = await db.get(CanvasNode, node_id)
+            if live_node is not None:
+                node_pos_x = float(live_node.position_x)
+                node_pos_y = float(live_node.position_y)
+
+            new_audio_nid = generate_id("nod") if payload.save_to_canvas else None
+            asset = Asset(
+                canvas_id=None if is_personal_export else canvas_id,
+                media_type="audio",
+                storage_provider=stored_audio.provider,
+                object_key=stored_audio.object_key,
+                public_url=stored_audio.public_url,
+                thumbnail_url=stored_audio.public_url,
+                mime_type=out_mime,
+                file_size=stored_audio.size,
+                meta={
+                    "user_id": requester_user_id,
+                    "source_node_id": None if is_personal_export else (new_audio_nid or node_id),
+                    "extracted_from_node_id": node_id,
+                    "title": audio_title,
+                    "prompt": "视频音轨提取 (extract_audio)",
+                    "duration": dur_round,
+                    "saved": False,
+                    **({"export_only": True} if is_personal_export else {}),
+                },
+            )
+            db.add(asset)
+            await db.flush()
+
+            if payload.save_to_canvas and new_audio_nid is not None:
+                audio_entry: dict[str, Any] = {
+                    "url": stored_audio.public_url,
+                    "thumbnail_url": stored_audio.public_url,
+                    "object_key": stored_audio.object_key,
+                    "mime_type": out_mime,
+                    "size_bytes": stored_audio.size,
+                    "asset_id": asset.id,
+                    "duration": dur_round,
+                    "purpose": "voice",
+                    "source": "extract_audio",
+                    "extracted_from_node_id": node_id,
+                    **({"is_uploaded": True} if src_is_uploaded else {}),
+                }
+                audio_ver = {
+                    "version": 1,
+                    "prompt": audio_title,
+                    "created_at": now_iso,
+                    **audio_entry,
+                }
+                new_audio_nd = CanvasNode(
+                    id=new_audio_nid,
+                    canvas_id=canvas_id,
+                    node_type="audio",
+                    title=audio_title,
+                    status="done",
+                    execution_mode="manual",
+                    position_x=round(node_pos_x + 360.0, 1),
+                    position_y=round(node_pos_y, 1),
+                    width=300.0,
+                    height=200.0,
+                    config={
+                        "prompt": audio_title,
+                        "params": {
+                            "format": out_fmt,
+                            "purpose": "voice",
+                            "duration": max(1, round(extracted_audio_dur)),
+                            **({"is_uploaded": True, "source": "upload"} if src_is_uploaded else {}),
+                        },
+                    },
+                    output={
+                        **audio_entry,
+                        "active_version": 1,
+                        "versions": [audio_ver],
+                        "error": None,
+                    },
+                    summary=f"{audio_title} ({dur_round}s)",
+                    version=1,
+                )
+                db.add(new_audio_nd)
+                created_nodes.append(new_audio_nd)
+
+                if live_node is not None:
+                    ed = CanvasEdge(
+                        id=generate_id("edg"),
+                        canvas_id=canvas_id,
+                        source_node_id=live_node.id,
+                        target_node_id=new_audio_nid,
+                        edge_meta={"relation": "derived"},
+                    )
+                    db.add(ed)
+                    created_edges.append(ed)
+
+            item_dict: dict[str, Any] = {
+                "url": stored_audio.public_url,
+                "thumbnail_url": stored_audio.public_url,
+                "node_id": new_audio_nid,
+                "node_type": "audio",
+                "title": audio_title,
+                "duration_seconds": dur_round,
+                "size_bytes": stored_audio.size,
+                "mime_type": out_mime,
+            }
+            response_items.append(item_dict)
+
+            if commit:
+                await db.commit()
+            else:
+                await db.flush()
+            db_persisted = True
+        except BaseException:
+            if not db_persisted:
+                await cleanup_orphan_storage_keys(store, uploaded_keys)
+            raise
+
+        if commit and created_nodes:
+            try:
+                import app.api.v1.canvases as _canvases_api
+
+                await _canvases_api.publish_canvas_event(
+                    canvas_id,
+                    CanvasEvent(
+                        type="canvas.patch",
+                        canvas_id=canvas_id,
+                        data={
+                            "actor": "user",
+                            "nodes": [serialize_node_for_sse(n) for n in created_nodes],
+                            "edges": [serialize_edge_for_sse(e) for e in created_edges],
+                        },
+                    ),
+                )
+            except Exception:
+                pass
+
+        return {
+            "items": response_items,
+            "node_id": new_audio_nid,
+            "node_type": "audio",
+            "url": stored_audio.public_url,
+            "title": audio_title,
+            "duration_seconds": dur_round,
+            "size_bytes": stored_audio.size,
+            "mime_type": out_mime,
+        }
+
     clip_category = (
         f"users/{requester_user_id}/exports/video_clips"
         if is_personal_export
@@ -646,7 +936,20 @@ async def execute_node_video_clip(
         else f"canvas/{canvas_id}/video_clips/thumbs"
     )
 
-    uploaded_keys: list[str] = []
+    eff_out_w: int | None = (
+        (probed_src_w // 2) * 2
+        if probed_src_w and probed_src_w >= 2
+        else (int(vout["width"]) if isinstance(vout.get("width"), int | float) and vout["width"] > 0 else None)
+    )
+    eff_out_h: int | None = (
+        (probed_src_h // 2) * 2
+        if probed_src_h and probed_src_h >= 2
+        else (int(vout["height"]) if isinstance(vout.get("height"), int | float) and vout["height"] > 0 else None)
+    )
+    eff_res = _resolution_label_from_dims(eff_out_w, eff_out_h) or src_res
+    eff_ratio = src_explicit_ratio or _infer_ratio_from_dims(eff_out_w, eff_out_h) or src_ratio
+
+    uploaded_keys = []
     db_persisted = False
     try:
         uploaded_clips: list[tuple[str, Any, str, float]] = []
@@ -703,6 +1006,10 @@ async def execute_node_video_clip(
                     "title": seg_title,
                     "prompt": f"视频剪辑 ({payload.mode})",
                     "saved": False,
+                    **({"width": eff_out_w, "height": eff_out_h} if eff_out_w and eff_out_h else {}),
+                    "duration": dur_sec,
+                    "resolution": eff_res,
+                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                     **({"export_only": True} if is_personal_export else {}),
                 },
             )
@@ -720,8 +1027,10 @@ async def execute_node_video_clip(
                     "size_bytes": stored_mp4.size,
                     "asset_id": asset.id,
                     "duration": dur_sec,
-                    "ratio": src_ratio,
-                    "resolution": src_res,
+                    "ratio": eff_ratio,
+                    "resolution": eff_res,
+                    **({"width": eff_out_w, "height": eff_out_h} if eff_out_w and eff_out_h else {}),
+                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }
                 ver_item = {
                     "version": 1,
@@ -743,9 +1052,10 @@ async def execute_node_video_clip(
                     config={
                         "prompt": seg_title,
                         "params": {
-                            "ratio": src_ratio,
-                            "resolution": src_res,
+                            "ratio": eff_ratio,
+                            "resolution": eff_res,
                             "duration": max(4, round(dur_sec)),
+                            **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                         },
                     },
                     output={

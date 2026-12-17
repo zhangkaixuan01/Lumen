@@ -33,6 +33,7 @@ from app.core.redis import (
     acquire_leader_lock,
     close_redis,
     get_arq_pool,
+    get_redis,
     is_run_lease_held,
     publish_canvas_event,
     set_task_cancelled,
@@ -425,6 +426,10 @@ async def job_execute_generation_task(ctx: dict[str, Any], task_id: str) -> dict
                             task_uid = (st.get("run_config") or {}).get("requester_user_id")
     except Exception:
         pass
+    try:
+        job_try = max(1, int(ctx.get("job_try") or 1))
+    except (TypeError, ValueError):
+        job_try = 1
     with audit_scope(
         user_id=task_uid,
         canvas_id=task_cid,
@@ -434,7 +439,15 @@ async def job_execute_generation_task(ctx: dict[str, Any], task_id: str) -> dict
         task_item_id=task_id,
         client_ip=task_ip,
     ):
-        return await execute_generation_task(task_id=task_id)
+        return await execute_generation_task(task_id=task_id, job_try=job_try)
+
+
+def _decode_redis_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="ignore").strip()
+    return str(val).strip()
 
 
 async def job_execute_node_direct(
@@ -445,77 +458,128 @@ async def job_execute_node_direct(
     params: dict[str, Any] | None = None,
     user_id: str | None = None,
     client_ip: str | None = None,
+    exec_nonce: str | None = None,
 ) -> dict[str, Any]:
     """Manual fast-path execution ('自己写提示词') — executes prompt verbatim without Agent rewrite."""
-    factory = get_session_factory()
-    async with factory() as db:
-        node = await db.get(CanvasNode, node_id)
-        if node is None or is_group_node(node):
-            return {"status": "not_found", "node_id": node_id}
+    clean_nonce = (exec_nonce or "").strip() or None
+    nonce_key = f"lumen:node_direct_nonce:{node_id}"
+    bare_cancel_key = f"lumen:cancel:node_direct:{node_id}"
+    nonce_cancel_key = (
+        f"lumen:cancel:node_direct:{node_id}:{clean_nonce}" if clean_nonce else None
+    )
+
+    async def _direct_cancel_check() -> bool:
         try:
-            models = await resolve_user_registry(db, user_id)
-            with audit_scope(
-                user_id=user_id,
-                canvas_id=node.canvas_id,
-                node_id=node_id,
-                client_ip=client_ip,
-            ):
-                output = await execute_node_directly(
-                    db=db,
-                    node=node,
-                    prompt=prompt,
-                    models=models,
-                    storage=get_storage_provider(),
-                    model_spec=model_spec,
-                    params=params,
-                    execution_mode="manual",
-                    requester_user_id=user_id,
-                    allow_sandbox=False,
-                    inject_upstream_text=True,
-                    client_ip=client_ip,
-                )
-            return {"status": "done", "node_id": node_id, "output": output}
-        except (NodeLockBusyError, NodeLockLostError) as lock_exc:
-            logger.info(
-                "Skipping direct execution for node_id=%s due to lock contention/loss: %s",
-                node_id,
-                lock_exc,
-            )
-            await db.rollback()
-            return {
-                "status": "lock_busy" if isinstance(lock_exc, NodeLockBusyError) else "lock_lost",
-                "node_id": node_id,
-            }
-        except ExecutionCancelledError as cancel_exc:
-            logger.info(
-                "Direct execution cancelled for node_id=%s: %s",
-                node_id,
-                cancel_exc,
-            )
-            await db.rollback()
+            rds = get_redis()
+            if nonce_cancel_key is not None:
+                if _decode_redis_str(await rds.get(nonce_cancel_key)) == "1":
+                    return True
+                cur_nonce = _decode_redis_str(await rds.get(nonce_key))
+                if cur_nonce and cur_nonce != clean_nonce:
+                    return True
+                if not cur_nonce and _decode_redis_str(await rds.get(bare_cancel_key)) == "1":
+                    return True
+            else:
+                if _decode_redis_str(await rds.get(bare_cancel_key)) == "1":
+                    return True
+        except Exception:
+            return False
+        return False
+
+    _cas_del_lua = (
+        'if redis.call("get", KEYS[1]) == ARGV[1] then '
+        'return redis.call("del", KEYS[1]) '
+        "else return 0 end"
+    )
+
+    try:
+        if await _direct_cancel_check():
+            logger.info("Skipping direct execution for node_id=%s (cancelled before start)", node_id)
             return {"status": "cancelled", "node_id": node_id}
-        except Exception as exc:
-            logger.exception("Unhandled error in job_execute_node_direct for node_id=%s", node_id)
-            await db.rollback()
-            fresh_n = await db.get(CanvasNode, node_id)
-            if fresh_n is not None and fresh_n.status != "failed":
-                fresh_n.status = "failed"
-                fresh_n.output = {**dict(fresh_n.output or {}), "error": str(exc)}
-                flag_modified(fresh_n, "output")
-                await db.commit()
-                try:
-                    await publish_canvas_event(
-                        fresh_n.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=fresh_n.canvas_id,
-                            node_id=node_id,
-                            data={"status": "failed", "progress": 0, "error": str(exc)},
-                        ),
+
+        factory = get_session_factory()
+        async with factory() as db:
+            node = await db.get(CanvasNode, node_id)
+            if node is None or is_group_node(node):
+                return {"status": "not_found", "node_id": node_id}
+            try:
+                models = await resolve_user_registry(db, user_id)
+                with audit_scope(
+                    user_id=user_id,
+                    canvas_id=node.canvas_id,
+                    node_id=node_id,
+                    client_ip=client_ip,
+                ):
+                    output = await execute_node_directly(
+                        db=db,
+                        node=node,
+                        prompt=prompt,
+                        models=models,
+                        storage=get_storage_provider(),
+                        model_spec=model_spec,
+                        params=params,
+                        execution_mode="manual",
+                        requester_user_id=user_id,
+                        allow_sandbox=False,
+                        inject_upstream_text=True,
+                        cancel_check=_direct_cancel_check,
+                        client_ip=client_ip,
                     )
-                except Exception:
-                    pass
-            return {"status": "failed", "node_id": node_id, "error": str(exc)[:500]}
+                return {"status": "done", "node_id": node_id, "output": output}
+            except (NodeLockBusyError, NodeLockLostError) as lock_exc:
+                logger.info(
+                    "Skipping direct execution for node_id=%s due to lock contention/loss: %s",
+                    node_id,
+                    lock_exc,
+                )
+                await db.rollback()
+                return {
+                    "status": "lock_busy" if isinstance(lock_exc, NodeLockBusyError) else "lock_lost",
+                    "node_id": node_id,
+                }
+            except ExecutionCancelledError as cancel_exc:
+                logger.info(
+                    "Direct execution cancelled for node_id=%s: %s",
+                    node_id,
+                    cancel_exc,
+                )
+                await db.rollback()
+                return {"status": "cancelled", "node_id": node_id}
+            except Exception as exc:
+                logger.exception("Unhandled error in job_execute_node_direct for node_id=%s", node_id)
+                await db.rollback()
+                fresh_n = await db.get(CanvasNode, node_id)
+                if fresh_n is not None and fresh_n.status != "failed":
+                    fresh_n.status = "failed"
+                    fresh_n.output = {**dict(fresh_n.output or {}), "error": str(exc)}
+                    flag_modified(fresh_n, "output")
+                    await db.commit()
+                    try:
+                        await publish_canvas_event(
+                            fresh_n.canvas_id,
+                            CanvasEvent(
+                                type="node.status",
+                                canvas_id=fresh_n.canvas_id,
+                                node_id=node_id,
+                                data={"status": "failed", "progress": 0, "error": str(exc)},
+                            ),
+                        )
+                    except Exception:
+                        pass
+                return {"status": "failed", "node_id": node_id, "error": str(exc)[:500]}
+    finally:
+        if clean_nonce:
+            with contextlib.suppress(Exception):
+                rds = get_redis()
+                try:
+                    await rds.eval(_cas_del_lua, 1, nonce_key, clean_nonce)
+                except (AttributeError, NotImplementedError):
+                    if _decode_redis_str(await rds.get(nonce_key)) == clean_nonce:
+                        await rds.delete(nonce_key)
+                except Exception as eval_exc:
+                    if "unknown command" in str(eval_exc).lower():
+                        if _decode_redis_str(await rds.get(nonce_key)) == clean_nonce:
+                            await rds.delete(nonce_key)
 
 
 async def _drain_stream_tail(

@@ -12,8 +12,23 @@ import {
   setBgmFromNode,
 } from './timelineActions';
 import type { TimelineDragPayload } from './TimelineStudioContext';
-import { collectAllIds, computeTimelineLayout, cuesFromTextNodeBody, findClipIndexAt } from './timelineMath';
-import type { TimelineMediaInfo, TimelineSpec, TimelineTrackId } from './types';
+import {
+  clamp,
+  collectAllIds,
+  computeTimelineLayout,
+  cuesFromTextNodeBody,
+  findClipIndexAt,
+  genId,
+} from './timelineMath';
+import {
+  TIMELINE_LIMITS,
+  type TimelineMediaInfo,
+  type TimelineSpec,
+  type TimelineTrackId,
+  type TimelineVideoClip,
+} from './types';
+
+export type StudioDragPayload = TimelineDragPayload | { kind: 'canvas_image'; nodeId: string };
 
 export interface DropEnv {
   resolveMedia: (nodeId: string) => TimelineMediaInfo | null;
@@ -21,7 +36,7 @@ export interface DropEnv {
 }
 
 export function buildDropAction(
-  payload: TimelineDragPayload,
+  payload: StudioDragPayload,
   at: number,
   env: DropEnv,
   target?: { track?: TimelineTrackId; lane?: number; insertIndex?: number },
@@ -29,9 +44,13 @@ export function buildDropAction(
   return (spec) => {
     const layout = computeTimelineLayout(spec);
     switch (payload.kind) {
+      case 'canvas_image':
       case 'canvas_video': {
         const info = env.resolveMedia(payload.nodeId);
-        if (!info || !info.url) return { error: '该视频节点暂无可用素材' };
+        const isImage = payload.kind === 'canvas_image' || info?.modality === 'image';
+        if (!info || !info.url) {
+          return { error: isImage ? '该图片节点暂无可用素材' : '该视频节点暂无可用素材' };
+        }
         let idx = target?.insertIndex;
         if (idx === undefined) {
           if (layout.clips.length === 0) idx = 0;
@@ -40,6 +59,31 @@ export function buildDropAction(
             const lay = layout.clips[Math.max(0, ci)];
             idx = at > (lay.start_sec + lay.end_sec) / 2 ? lay.index + 1 : lay.index;
           }
+        }
+        if (isImage) {
+          if (spec.video_clips.length >= TIMELINE_LIMITS.MAX_VIDEO_CLIPS) {
+            return { error: `画面片段最多 ${TIMELINE_LIMITS.MAX_VIDEO_CLIPS} 段` };
+          }
+          const id = genId('v', collectAllIds(spec));
+          const clip: TimelineVideoClip = {
+            clip_id: id,
+            node_id: info.nodeId,
+            media_type: 'image',
+            motion: 'ken_burns_in',
+            source_version: info.activeVersion,
+            source_duration_sec: null,
+            title: info.title || `画面 ${spec.video_clips.length + 1}`,
+            in_sec: 0,
+            out_sec: TIMELINE_LIMITS.IMAGE_DEFAULT_SEC,
+            speed: 1,
+            hold_sec: 0,
+            volume_db: 0,
+            muted: true,
+            transition_in: { type: 'none', duration_sec: 0 },
+          };
+          const list = [...spec.video_clips];
+          list.splice(clamp(idx, 0, list.length), 0, clip);
+          return { spec: { ...spec, video_clips: list }, select: { kind: 'video', id } };
         }
         return addVideoClip(spec, info, idx);
       }

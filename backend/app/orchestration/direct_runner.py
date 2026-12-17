@@ -41,7 +41,7 @@ from app.agents.character_cards import (
     resolve_character_card_live_urls,
     resolve_voice_preset,
 )
-from app.agents.ops.serializers import normalize_edge_slot
+from app.agents.ops.serializers import is_voice_clone_audio_model, normalize_edge_slot
 from app.agents.perception import (
     MAX_MEDIA_INLINE_BYTES,
     _extract_storage_object_key,
@@ -66,6 +66,7 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
+from app.models.voice_clone import UserVoiceClone
 from app.orchestration.sandbox import (
     synthesize_sandbox_svg,
     synthesize_sandbox_text,
@@ -78,16 +79,25 @@ from app.providers import (
     TextGenerationRequest,
     VideoGenerationRequest,
 )
+from app.providers.base import ProgressCallback
+from app.providers.dashscope.audio import is_dashscope_voice_clone_model
 from app.providers.volcengine.audio import (
     SEED_AUDIO_1_5_MODEL_ID,
+    SEED_ICL_2_0_MODEL_ID,
     format_seed_audio_1_5_voice_uri,
     is_seed_audio_1_5_model,
+    is_seed_icl_2_0_model,
 )
+from app.services.tts_prompt_sanitizer import sanitize_verbatim_tts_prompt
 from app.services.usage_audit import (
     audit_scope,
     begin_audit,
     current_audit_context_var,
     resume_audit_by_vendor_task,
+)
+from app.services.voice_clone_prep import (
+    VoiceCloneOverwriteConfirmRequiredError,
+    resolve_or_enroll_voice_clone,
 )
 from app.storage import StorageProvider
 from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
@@ -670,6 +680,14 @@ def _resolve_param_ref_display_entry(
     return (tok, _sanitize_label_for_display(tok, fallback_label))
 
 
+def _is_derived_provenance_edge(edge: CanvasEdge) -> bool:
+    meta = edge.edge_meta
+    return (
+        isinstance(meta, dict)
+        and str(meta.get("relation") or "").strip().lower() == "derived"
+    )
+
+
 def compute_node_input_ref_mapping(
     node: CanvasNode,
     incoming_edges: Sequence[CanvasEdge],
@@ -685,7 +703,8 @@ def compute_node_input_ref_mapping(
     """
     eff_params = params if params is not None else dict((node.config or {}).get("params") or {})
     eff_model = (model_spec or str((node.config or {}).get("model") or "")).strip()
-    sorted_edges = sort_incoming_edges_deterministically(incoming_edges, nodes_by_id)
+    non_derived_edges = [e for e in incoming_edges if not _is_derived_provenance_edge(e)]
+    sorted_edges = sort_incoming_edges_deterministically(non_derived_edges, nodes_by_id)
 
     if node.node_type == "image":
         is_layer_decomp = _coerce_bool(eff_params.get("layer_decomposition"), False)
@@ -1163,9 +1182,30 @@ def compute_node_input_ref_mapping(
             and not (is_ti2a_image_connected and not explicit_voice)
         ):
             char_voices: list[tuple[str, str]] = []
+            is_vc_model_m = is_voice_clone_audio_model(eff_model)
             for mc in matched_cards:
                 if not isinstance(mc, dict):
                     continue
+                if not is_vc_model_m:
+                    c_vcl_m = str(mc.get("voice_clone_id") or "").strip()
+                    c_vmodel_m = str(mc.get("voice_model_spec") or "").strip()
+                    c_raw_vid_m = str(mc.get("voice_id") or "").strip()
+                    if (
+                        c_vcl_m
+                        or (c_vmodel_m and is_voice_clone_audio_model(c_vmodel_m))
+                        or c_raw_vid_m.startswith(("qwen-tts-vc-", "cosyvoice-", "vcl_", "S_"))
+                    ):
+                        if is_sa15:
+                            c_vref_m = str(mc.get("voice_reference_audio_url") or "").strip()
+                            if (
+                                c_vref_m
+                                and not c_vref_m.startswith(("speaker://", "file://", "asset://", "tos://"))
+                                and c_vref_m not in seen_aud_keys
+                            ):
+                                seen_aud_keys.add(c_vref_m)
+                                cname_m = _sanitize_label_for_display(mc.get("name"), "角色音色")
+                                aud_pairs.append((c_vref_m, f"{cname_m}(音色)"))
+                        continue
                 cv = resolve_voice_preset(mc.get("voice_id"))
                 if not cv:
                     continue
@@ -2028,6 +2068,7 @@ async def fetch_upstream_nodes(
             )
         ).all()
     )
+    edges = [e for e in edges if not _is_derived_provenance_edge(e)]
     if not edges:
         return []
     src_ids = list(dict.fromkeys(e.source_node_id for e in edges))
@@ -2118,6 +2159,7 @@ async def _collect_slotted_upstream_context(
             )
         ).all()
     )
+    raw_edges = [e for e in raw_edges if not _is_derived_provenance_edge(e)]
     if not raw_edges:
         return ctx
 
@@ -2803,6 +2845,79 @@ def _reset_cancelled_node_status(nd: CanvasNode) -> str:
     return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
+_VOLC_PRESET_VOICE_VALUES = frozenset(VOICE_PRESET_MAP.values())
+
+
+def _is_volcengine_preset_voice(raw_voice: str | None) -> bool:
+    v = (raw_voice or "").strip()
+    if not v:
+        return False
+    low = v.lower()
+    if v in VOICE_PRESET_MAP or v in _VOLC_PRESET_VOICE_VALUES:
+        return True
+    if low.endswith("_bigtts") or low.startswith(("speaker://", "file://", "zh_female_", "zh_male_")):
+        return True
+    return False
+
+
+def _guess_audio_ext_for_vc(url_or_data: str | None, *, fallback: str = ".wav") -> str:
+    s = (url_or_data or "").strip()
+    if not s:
+        return fallback
+    if s.startswith("data:"):
+        mime = s[5:].split(";", 1)[0].strip().lower()
+        return {
+            "audio/wav": ".wav",
+            "audio/x-wav": ".wav",
+            "audio/mpeg": ".mp3",
+            "audio/mp3": ".mp3",
+            "audio/mp4": ".m4a",
+            "audio/x-m4a": ".m4a",
+            "audio/aac": ".aac",
+            "audio/ogg": ".ogg",
+            "audio/flac": ".flac",
+            "audio/webm": ".webm",
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+            "video/webm": ".webm",
+        }.get(mime, fallback)
+    clean_path = s.split("?", 1)[0].split("#", 1)[0].lower()
+    ext = Path(clean_path).suffix.lower()
+    if ext in (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".mp4", ".mov", ".mkv"):
+        return ext
+    return fallback
+
+
+def _strip_leading_verbatim_speaker_tag(
+    text: str, matched_cards: Sequence[dict[str, Any]]
+) -> str:
+    """Strip a leading `@<card.name>` / `@<alias>` speaker prefix on verbatim TTS."""
+    if not text or not matched_cards:
+        return text
+    tokens: list[str] = []
+    seen_low: set[str] = set()
+    for mc in matched_cards:
+        if not isinstance(mc, dict):
+            continue
+        cname = str(mc.get("name") or "").strip().lstrip("@").strip()
+        if cname and cname.lower() not in seen_low:
+            seen_low.add(cname.lower())
+            tokens.append(cname)
+        for al in _extract_card_clean_aliases(mc):
+            if al and al.lower() not in seen_low:
+                seen_low.add(al.lower())
+                tokens.append(al)
+    if not tokens:
+        return text
+    sorted_tokens = sorted(tokens, key=lambda s: (-len(s), s))
+    prefix_re = re.compile(
+        r"^\s*@(?:" + "|".join(re.escape(t) for t in sorted_tokens) + r")(?:\s*[：:]\s*|\s+)",
+        re.IGNORECASE,
+    )
+    stripped = prefix_re.sub("", text, count=1)
+    return stripped if stripped.strip() else text
+
+
 async def execute_node_directly(
     *,
     db: AsyncSession,
@@ -2822,6 +2937,7 @@ async def execute_node_directly(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
+    on_progress: ProgressCallback | None = None,
     client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
@@ -2831,6 +2947,7 @@ async def execute_node_directly(
     popped_mask_url = params.pop("mask_url", None)
     popped_mask_bbox = params.pop("mask_bbox_pct", None)
     popped_draft_task_id = params.pop("draft_task_id", None)
+    confirm_overwrite_flag = _coerce_bool(params.pop("confirm_overwrite", False), False)
     eff_inpaint: dict[str, Any] = {}
     if isinstance(transient_inpaint, dict):
         eff_inpaint.update(transient_inpaint)
@@ -2973,7 +3090,7 @@ async def execute_node_directly(
                     return
                 raise ExecutionCancelledError("任务在发起模型请求前已停止")
 
-    async def on_progress(pct: int, msg: str) -> None:
+    async def _report_progress(pct: int, msg: str) -> None:
         nonlocal graceful_landing_active
         eff_msg = msg
         is_gl = graceful_landing_active
@@ -3002,6 +3119,9 @@ async def execute_node_directly(
                 },
             ),
         )
+        if on_progress is not None:
+            with contextlib.suppress(Exception):
+                await on_progress(pct, eff_msg)
 
     async def _is_execution_cancelled() -> bool:
         if lock_lost.is_set():
@@ -3043,9 +3163,16 @@ async def execute_node_directly(
             or (settings.volcengine_speech_app_id and settings.volcengine_speech_access_token)
         )
         explicit_ds_audio = bool(model_spec and model_spec.strip().lower().startswith("deepseek:"))
-        is_ark_audio_15 = node.node_type == "audio" and is_seed_audio_1_5_model(
-            model_spec or models.default_spec("audio")
+        eff_audio_spec_pre = (
+            (model_spec or models.default_spec("audio") or "").strip()
+            if node.node_type == "audio"
+            else ""
         )
+        is_ark_audio_15 = node.node_type == "audio" and is_seed_audio_1_5_model(eff_audio_spec_pre)
+        is_dashscope_audio = node.node_type == "audio" and is_dashscope_voice_clone_model(
+            eff_audio_spec_pre
+        )
+        is_icl_2_0_audio = node.node_type == "audio" and is_seed_icl_2_0_model(eff_audio_spec_pre)
         eff_video_spec_pre = (
             (model_spec or models.default_spec("video") or "").strip().lower()
             if node.node_type == "video"
@@ -3067,6 +3194,10 @@ async def execute_node_directly(
             if node.node_type == "text"
             else bool(settings.volcengine_ark_api_key)
             if is_ark_audio_15
+            else bool(settings.dashscope_api_key)
+            if is_dashscope_audio
+            else bool(has_volc_speech)
+            if is_icl_2_0_audio
             else bool(has_volc_speech or (settings.deepseek_api_key and (not allow_sandbox or explicit_ds_audio)))
             if node.node_type == "audio"
             else bool(settings.dashscope_api_key and settings.dashscope_base_url)
@@ -3319,6 +3450,9 @@ async def execute_node_directly(
             0,
         ) + 1
 
+        await _abort_if_stopped_before_vendor_call(
+            allow_graceful_resume=bool(resume_provider_task_id)
+        )
         node.status = "generating"
         node.execution_mode = execution_mode
         new_cfg = {**dict(node.config or {}), "prompt": prompt, "params": params}
@@ -3333,7 +3467,7 @@ async def execute_node_directly(
             if run_id or task_id:
                 raise ExecutionCancelledError("目标节点在提交前已被删除，放弃写入结果") from stale_exc
             return {"status": "cancelled", "deleted": True}
-        await on_progress(15, "正在准备上下文与生成参数...")
+        await _report_progress(15, "正在准备上下文与生成参数...")
 
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
         bible_default_ratio = str((production_bible or {}).get("default_ratio") or "").strip()
@@ -3452,6 +3586,7 @@ async def execute_node_directly(
                 eff_resolution = "480p"
 
         result_entry: dict[str, Any] = {}
+        generated_provider_name: str | None = None
         pending_assets: list[Asset] = []
         extra_layer_entries: list[dict[str, Any]] = []
         extra_audio_stem_entries: list[dict[str, Any]] = []
@@ -3461,11 +3596,19 @@ async def execute_node_directly(
         raw_audio_subtitle_srt: str | None = None
         raw_audio_duration: Any = None
         suppress_audio_subtitle_fallback = False
+        is_vc_model = False
+        is_vc_dashscope = False
+        resolved_voice_clone_id: str | None = None
+        migrated_own_clone = False
+        mismatched_own_ds_voice = False
+        card_voice_clone_id = ""
+        connected_ref_audio = ""
 
         if use_sandbox:
+            generated_provider_name = "sandbox"
             await _abort_if_stopped_before_vendor_call()
             await asyncio.sleep(0.35)
-            await on_progress(55, "本地沙盒引擎正在合成结果...")
+            await _report_progress(55, "本地沙盒引擎正在合成结果...")
             await asyncio.sleep(0.35)
 
             if node.node_type == "text":
@@ -3678,6 +3821,7 @@ async def execute_node_directly(
                     provider, model_id = models.resolve_agent_llm(model_spec or "deepseek:deepseek-flash")
                 else:
                     provider, model_id = models.resolve_llm(model_spec)
+                generated_provider_name = getattr(provider, "provider_name", None)
                 thinking_effort = str(params.get("thinking_effort") or "fast")
                 thinking_enabled: bool | None = False if thinking_effort in ("off", "none") else True
                 llm_extra_params: dict[str, Any] = {}
@@ -3840,6 +3984,7 @@ async def execute_node_directly(
                         "请检查原图是否已失效、格式是否受支持或超出体积上限"
                     )
                 provider, model_id = models.resolve_image(model_spec)
+                generated_provider_name = getattr(provider, "provider_name", None)
                 layer_decomp = is_image_layer_decomp
                 raw_refs = params.get("reference_images")
                 explicit_ref_pairs: list[tuple[str, str | None]] = []
@@ -4287,7 +4432,7 @@ async def execute_node_directly(
                                 layer_decomposition_options=layer_opts,
                                 params=img_extra_params,
                             ),
-                            on_progress=on_progress,
+                            on_progress=_report_progress,
                         )
                 except BaseException as exc:
                     is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
@@ -5316,7 +5461,8 @@ async def execute_node_directly(
                     if on_provider_task_created is not None:
                         await on_provider_task_created(ptid)
 
-                gen_vid_kwargs: dict[str, Any] = {"on_progress": on_progress}
+                gen_vid_kwargs: dict[str, Any] = {"on_progress": _report_progress}
+                generated_provider_name = getattr(provider, "provider_name", None)
                 supports_on_task_created = False
                 try:
                     gv_params = inspect.signature(provider.generate_video).parameters
@@ -5586,7 +5732,19 @@ async def execute_node_directly(
                     )
 
                 provider, model_id = models.resolve_audio(model_spec)
+                generated_provider_name = getattr(provider, "provider_name", None)
                 is_sa15 = is_seed_audio_1_5_model(model_id)
+                is_vc_dashscope = (
+                    provider.provider_name == "dashscope" and is_dashscope_voice_clone_model(model_id)
+                )
+                is_vc_icl2 = (
+                    provider.provider_name == "volcengine" and is_seed_icl_2_0_model(model_id)
+                )
+                is_vc_model = (
+                    is_vc_dashscope
+                    or is_vc_icl2
+                    or is_voice_clone_audio_model(provider, model_id)
+                )
                 audio_task_type: Any = eff_audio_task_pre
                 if not is_sa15 and audio_task_type in ("separate", "dubbing"):
                     raise ValueError(_SEED_AUDIO_1_5_TASK_GATE_ERROR)
@@ -5772,10 +5930,14 @@ async def execute_node_directly(
                 is_pure_music_or_sfx_pre = (
                     raw_explicit_purpose in ("music", "sfx") and not has_quoted_dialogue_pre
                 )
+                if is_vc_model and is_pure_music_or_sfx_pre:
+                    raise ValueError(
+                        "当前声音复刻模型仅支持人声配音（voice），不支持生成纯音乐或音效，请切换为 Seed Audio 1.5 / 1.0"
+                    )
 
                 raw_voice = (
                     None
-                    if is_pure_music_or_sfx_pre
+                    if (is_pure_music_or_sfx_pre and not is_vc_model)
                     else (
                         params.get("voice_id")
                         or params.get("voice_type")
@@ -5786,6 +5948,10 @@ async def execute_node_directly(
                 explicit_voice_id = resolve_voice_preset(raw_voice)
                 if explicit_voice_id:
                     explicit_voice_id = VOICE_PRESET_MAP.get(explicit_voice_id, explicit_voice_id)
+                if explicit_voice_id and explicit_voice_id.strip().startswith("vcl_"):
+                    explicit_voice_id = None
+                if is_vc_model and _is_volcengine_preset_voice(explicit_voice_id):
+                    explicit_voice_id = None
 
                 # TI2A guard: when an upstream/explicit image is connected and the user did NOT
                 # manually pick a `voice_id`, do NOT let auto-matched character cards clobber TI2A!
@@ -5794,20 +5960,96 @@ async def execute_node_directly(
                     and not base_audio_ref_entries
                     and not ref_video_for_audio
                     and audio_task_type not in ("separate", "dubbing")
+                    and not is_vc_model
                 )
                 voice_id_val: str | None = explicit_voice_id
                 voice_id_char_labels: list[str] = []
                 audio_char_aliases_by_name_low: dict[str, list[str]] = {}
                 audio_ref_entries = list(base_audio_ref_entries)
+                card_voice_clone_id = ""
+                card_voice_ref_audio_url: str = ""
+                card_icl_speaker_id: str = ""
 
                 if (
                     audio_task_type not in ("separate", "dubbing")
                     and matched_cards
-                    and not is_pure_music_or_sfx_pre
+                    and (is_vc_model or not is_pure_music_or_sfx_pre)
                     and not (is_ti2a_image_connected and not explicit_voice_id)
                 ):
                     char_voices: list[tuple[str, str]] = []
+                    bound_vc_card = False
                     for mc in matched_cards:
+                        if is_vc_model:
+                            if not bound_vc_card:
+                                c_vcl = str(mc.get("voice_clone_id") or "").strip()
+                                c_vref = str(mc.get("voice_reference_audio_url") or "").strip()
+                                c_raw_vid = str(mc.get("voice_id") or "").strip()
+                                c_icl_spk = (
+                                    c_raw_vid
+                                    if (
+                                        c_raw_vid
+                                        and c_raw_vid.startswith("S_")
+                                        and not _is_volcengine_preset_voice(c_raw_vid)
+                                    )
+                                    else ""
+                                )
+                                if c_vcl or c_vref or c_icl_spk:
+                                    card_voice_clone_id = c_vcl
+                                    card_voice_ref_audio_url = c_vref
+                                    card_icl_speaker_id = c_icl_spk if is_vc_icl2 else ""
+                                    bound_vc_card = True
+                            continue
+                        c_vcl_non_vc = str(mc.get("voice_clone_id") or "").strip()
+                        c_vmodel_non_vc = str(mc.get("voice_model_spec") or "").strip()
+                        c_raw_vid_non_vc = str(mc.get("voice_id") or "").strip()
+                        is_card_cloned_voice = bool(
+                            c_vcl_non_vc
+                            or (c_vmodel_non_vc and is_voice_clone_audio_model(c_vmodel_non_vc))
+                            or c_raw_vid_non_vc.startswith(
+                                ("qwen-tts-vc-", "cosyvoice-", "vcl_", "S_")
+                            )
+                        )
+                        if is_card_cloned_voice:
+                            if is_sa15:
+                                c_vref_non_vc = str(
+                                    mc.get("voice_reference_audio_url") or ""
+                                ).strip()
+                                if c_vref_non_vc and not c_vref_non_vc.startswith(
+                                    ("speaker://", "file://", "asset://", "tos://")
+                                ):
+                                    try:
+                                        enc_c_vref = await _encode_url_for_cloud_provider(
+                                            c_vref_non_vc,
+                                            db=db,
+                                            node=node,
+                                            storage=storage,
+                                            requester_user_id=owner_user_id,
+                                            allow_ark_asset=False,
+                                            allow_tos_uri=False,
+                                            max_inline_bytes=sa15_aud_max_bytes,
+                                            raise_on_too_large=False,
+                                            inline_budget=inline_budget,
+                                        )
+                                    except Exception:
+                                        enc_c_vref = None
+                                    if enc_c_vref:
+                                        cname_vc = (
+                                            str(mc.get("name") or "").strip().lstrip("@").strip()
+                                        )
+                                        c_aliases_vc = _extract_card_clean_aliases(mc)
+                                        if cname_vc and c_aliases_vc:
+                                            bucket_aud = audio_char_aliases_by_name_low.setdefault(
+                                                cname_vc.lower(), []
+                                            )
+                                            seen_ab_low = {a.lower() for a in bucket_aud}
+                                            for al in c_aliases_vc:
+                                                if al.lower() not in seen_ab_low:
+                                                    seen_ab_low.add(al.lower())
+                                                    bucket_aud.append(al)
+                                        audio_ref_entries.append(
+                                            (enc_c_vref, None, cname_vc or None)
+                                        )
+                            continue
                         cand_v = resolve_voice_preset(mc.get("voice_id"))
                         if not cand_v:
                             continue
@@ -5879,13 +6121,407 @@ async def execute_node_directly(
                     deduped_audio_ref_entries = converted_aud_entries
                 merged_audio_refs = [u for u, _, _ in deduped_audio_ref_entries]
 
-                if not is_sa15 and merged_audio_refs and voice_id_val:
+                had_voice_before_clear = bool(voice_id_val)
+                if not is_sa15 and not is_vc_model and merged_audio_refs and voice_id_val:
                     voice_id_val = None
 
-                purpose_val = str(
-                    params.get("purpose")
-                    or ("voice" if (voice_id_val or enable_subtitle) else "music")
-                ).strip().lower()
+                resolved_voice_clone_id = None
+                voice_clone_cache_hit: bool | None = None
+                migrated_own_clone = False
+                mismatched_own_ds_voice = False
+                if is_vc_model:
+                    explicit_param_vcl = str(params.get("voice_clone_id") or "").strip()
+                    eff_clone_id = explicit_param_vcl or card_voice_clone_id
+                    owned_clone: UserVoiceClone | None = None
+                    cand_vc: UserVoiceClone | None = None
+                    own_mismatched_clone_ref_url = ""
+                    if eff_clone_id and owner_user_id:
+                        cand_vc = await db.scalar(
+                            select(UserVoiceClone)
+                            .where(
+                                UserVoiceClone.id == eff_clone_id,
+                                UserVoiceClone.user_id == owner_user_id,
+                                UserVoiceClone.status == "ready",
+                            )
+                            .execution_options(populate_existing=True)
+                        )
+                        if (
+                            cand_vc is not None
+                            and cand_vc.provider == provider.provider_name
+                            and cand_vc.target_model == model_id
+                            and (cand_vc.vendor_voice_id or "").strip()
+                        ):
+                            owned_clone = cand_vc
+                        elif cand_vc is not None:
+                            own_mismatched_clone_ref_url = (cand_vc.source_audio_url or "").strip()
+
+                    # P0-3: Strict Team BYOK isolation — if `eff_clone_id` is non-empty and not owned
+                    # by `owner_user_id` (or wrong provider/model), discard ALL shared vendor IDs
+                    # derived from that unowned clone so we never leak/hijack another member's slot.
+                    unowned_clone_ref = bool(eff_clone_id and owned_clone is None)
+                    if unowned_clone_ref:
+                        voice_id_val = None
+                        card_icl_speaker_id = ""
+                    elif voice_id_val and voice_id_val.strip().startswith("vcl_"):
+                        voice_id_val = None
+
+                    if is_vc_dashscope and owned_clone is None and voice_id_val:
+                        ds_vid_clean = voice_id_val.strip()
+                        if ds_vid_clean.startswith(("vcl_", "S_")):
+                            voice_id_val = None
+                        elif owner_user_id:
+                            own_ds_row = await db.scalar(
+                                select(UserVoiceClone)
+                                .where(
+                                    UserVoiceClone.provider == "dashscope",
+                                    UserVoiceClone.vendor_voice_id == ds_vid_clean,
+                                    UserVoiceClone.user_id == owner_user_id,
+                                    UserVoiceClone.status.in_(["ready", "enrolling"]),
+                                )
+                                .limit(1)
+                            )
+                            if own_ds_row is not None:
+                                if own_ds_row.target_model and own_ds_row.target_model != model_id:
+                                    # DashScope voice IDs are bound to their enrolled target_model;
+                                    # fall back to re-enrolling from the owner's recorded source audio.
+                                    voice_id_val = None
+                                    mismatched_own_ds_voice = True
+                                    if not own_mismatched_clone_ref_url:
+                                        own_mismatched_clone_ref_url = (
+                                            own_ds_row.source_audio_url or ""
+                                        ).strip()
+                            else:
+                                foreign_ds_row = await db.scalar(
+                                    select(UserVoiceClone.id)
+                                    .where(
+                                        UserVoiceClone.provider == "dashscope",
+                                        UserVoiceClone.vendor_voice_id == ds_vid_clean,
+                                        UserVoiceClone.user_id != owner_user_id,
+                                        UserVoiceClone.status.in_(["ready", "enrolling"]),
+                                    )
+                                    .limit(1)
+                                )
+                                if foreign_ds_row is not None:
+                                    voice_id_val = None
+
+                    migrated_own_clone = bool(
+                        (cand_vc is not None and owned_clone is None) or mismatched_own_ds_voice
+                    )
+
+                    explicit_icl_spk = ""
+                    if is_vc_icl2:
+                        if not unowned_clone_ref:
+                            cand_icl_spk = (
+                                str(params.get("speaker_id") or "").strip()
+                                or (voice_id_val or "").strip()
+                                or card_icl_speaker_id
+                            )
+                            if (
+                                cand_icl_spk
+                                and not cand_icl_spk.startswith("vcl_")
+                                and cand_icl_spk.startswith("S_")
+                            ):
+                                explicit_icl_spk = cand_icl_spk
+                        if explicit_icl_spk and owner_user_id:
+                            own_spk_row = await db.scalar(
+                                select(UserVoiceClone.id)
+                                .where(
+                                    UserVoiceClone.provider == "volcengine",
+                                    UserVoiceClone.vendor_voice_id == explicit_icl_spk,
+                                    UserVoiceClone.user_id == owner_user_id,
+                                    UserVoiceClone.status.in_(["ready", "enrolling"]),
+                                )
+                                .limit(1)
+                            )
+                            if own_spk_row is None:
+                                foreign_spk_row = await db.scalar(
+                                    select(UserVoiceClone.id)
+                                    .where(
+                                        UserVoiceClone.provider == "volcengine",
+                                        UserVoiceClone.vendor_voice_id == explicit_icl_spk,
+                                        UserVoiceClone.user_id != owner_user_id,
+                                        UserVoiceClone.status.in_(["ready", "enrolling"]),
+                                    )
+                                    .limit(1)
+                                )
+                                if foreign_spk_row is not None:
+                                    logger.info(
+                                        "Discarding foreign Volcengine ICL speaker_id %s for requester %s; falling back to default slot",
+                                        explicit_icl_spk,
+                                        owner_user_id,
+                                    )
+                                    explicit_icl_spk = ""
+
+                    # P2-7: Release DB readonly transaction after UserVoiceClone lookups and before ref HTTP download
+                    await release_readonly_tx(db)
+
+                    param_ref_audio_url = str(params.get("voice_reference_audio_url") or "").strip()
+                    upstream_raw_audio_url = (
+                        str(slotted_ctx.upstream_audio_meta[0].get("raw_url") or "").strip()
+                        if slotted_ctx.upstream_audio_meta
+                        else ""
+                    )
+                    upstream_raw_video_url = (
+                        str(slotted_ctx.raw_upstream_video_urls[0] or "").strip()
+                        if slotted_ctx.raw_upstream_video_urls
+                        else ""
+                    )
+                    upstream_video_node_vc = (
+                        slotted_ctx.upstream_video_nodes[0]
+                        if slotted_ctx.upstream_video_nodes
+                        else None
+                    )
+                    upstream_title_vc = (
+                        str(slotted_ctx.upstream_audio_meta[0].get("title") or "").strip()
+                        if slotted_ctx.upstream_audio_meta
+                        else (
+                            (upstream_video_node_vc.title or "").strip()
+                            if upstream_video_node_vc is not None
+                            else ""
+                        )
+                    )
+                    connected_video_ref_vc = (
+                        (ref_video_for_audio or "")
+                        if explicit_aref_vids
+                        else (upstream_raw_video_url or ref_video_for_audio or "")
+                    )
+                    connected_ref_audio = (
+                        merged_audio_refs[0] if merged_audio_refs else connected_video_ref_vc
+                    )
+                    fallback_ref_audio = (
+                        (
+                            param_ref_audio_url
+                            or own_mismatched_clone_ref_url
+                            or card_voice_ref_audio_url
+                        )
+                        if (explicit_param_vcl or mismatched_own_ds_voice)
+                        else (
+                            param_ref_audio_url
+                            or card_voice_ref_audio_url
+                            or own_mismatched_clone_ref_url
+                        )
+                    )
+
+                    async def _load_first_vc_ref_bytes(
+                        candidates: list[str],
+                    ) -> tuple[bytes, str, str | None, str]:
+                        for ref_u in candidates:
+                            if not ref_u:
+                                continue
+                            is_upstream_vid_ref = bool(
+                                not merged_audio_refs
+                                and upstream_raw_video_url
+                                and ref_u == upstream_raw_video_url
+                                and upstream_video_node_vc is not None
+                            )
+                            ctx_node_vc = (
+                                upstream_video_node_vc
+                                if (is_upstream_vid_ref and upstream_video_node_vc is not None)
+                                else node
+                            )
+                            raw_b = await _load_media_bytes_for_processing(
+                                ref_u,
+                                db=db,
+                                node=ctx_node_vc,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
+                            if raw_b:
+                                default_ext = (
+                                    ".mp4"
+                                    if (
+                                        is_upstream_vid_ref
+                                        or (
+                                            not merged_audio_refs
+                                            and bool(connected_video_ref_vc)
+                                            and ref_u == connected_video_ref_vc
+                                        )
+                                    )
+                                    else ".wav"
+                                )
+                                src_ext = _guess_audio_ext_for_vc(ref_u, fallback=default_ext)
+                                rec_url = (
+                                    upstream_raw_audio_url
+                                    if (
+                                        merged_audio_refs
+                                        and ref_u == merged_audio_refs[0]
+                                        and upstream_raw_audio_url
+                                    )
+                                    else (None if ref_u.startswith("data:") else ref_u)
+                                )
+                                return raw_b, src_ext, rec_url, ref_u
+                        raise ValueError(
+                            "无法读取声音复刻所需的参考音频，请确认参考音频节点或链接有效且有权访问"
+                        )
+
+                    if is_vc_dashscope:
+                        # Priority (a): explicit/card `voice_clone_id` owned by requester & matching provider/model
+                        # (unless it only came from an implicit `@角色` card match while an upstream ref is wired)
+                        if owned_clone is not None and not (
+                            connected_ref_audio and not explicit_param_vcl
+                        ):
+                            voice_id_val = owned_clone.vendor_voice_id.strip()
+                            resolved_voice_clone_id = owned_clone.id
+                            voice_clone_cache_hit = True
+                        else:
+                            # Priority (b): fallback cleanly to `voice_reference_audio_url` / `connected_ref_audio`
+                            # and enroll under `requester_user_id`'s own BYOK DashScope account
+                            ref_cands = (
+                                [connected_ref_audio, fallback_ref_audio]
+                                if (
+                                    connected_ref_audio
+                                    and not explicit_param_vcl
+                                    and not param_ref_audio_url
+                                    and not mismatched_own_ds_voice
+                                )
+                                else [fallback_ref_audio, connected_ref_audio]
+                            )
+                            ref_cands = [u for u in dict.fromkeys(ref_cands) if u]
+                            if ref_cands:
+                                if not owner_user_id:
+                                    raise ValueError("声音复刻需要有效的用户身份以隔离个人音色缓存")
+                                await _report_progress(20, "正在预处理参考音频并检查个人复刻音色缓存...")
+                                await release_readonly_tx(db)
+                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(
+                                    ref_cands
+                                )
+                                if (
+                                    chosen_ref_u == connected_ref_audio
+                                    and connected_ref_audio != own_mismatched_clone_ref_url
+                                ):
+                                    migrated_own_clone = False
+                                is_video_ref_vc = ref_ext in (".mp4", ".mov", ".mkv", ".webm")
+                                enrolled_vc, hit_vc = await resolve_or_enroll_voice_clone(
+                                    db=db,
+                                    requester_user_id=owner_user_id,
+                                    models=models,
+                                    provider_name="dashscope",
+                                    target_model=model_id,
+                                    raw_audio_bytes=ref_b,
+                                    source_audio_ext=ref_ext,
+                                    name=upstream_title_vc or (node.title or "复刻音色"),
+                                    source_audio_url=None if is_video_ref_vc else rec_url,
+                                    canvas_id=canvas_id,
+                                    node_id=node_id,
+                                    storage=storage if is_video_ref_vc else None,
+                                    persist_clean_wav_category=(
+                                        f"canvas/{canvas_id}/voice_clones"
+                                        if is_video_ref_vc
+                                        else None
+                                    ),
+                                )
+                                voice_id_val = enrolled_vc.vendor_voice_id.strip()
+                                resolved_voice_clone_id = enrolled_vc.id
+                                voice_clone_cache_hit = hit_vc
+                            elif not voice_id_val:
+                                raise ValueError(
+                                    "使用阿里云百炼声音复刻模型需要选择已复刻的「我的音色」，"
+                                    "或连接 1 段 3~20 秒清晰人声参考音频节点"
+                                )
+                    elif is_vc_icl2:
+                        eff_icl_speaker = (
+                            explicit_icl_spk
+                            or (owned_clone.vendor_voice_id.strip() if owned_clone is not None else "")
+                            or (settings.volcengine_icl_speaker_id or "").strip()
+                        )
+                        # Priority (a): owned clone & no new connected ref audio -> direct reuse
+                        if owned_clone is not None and not connected_ref_audio:
+                            voice_id_val = owned_clone.vendor_voice_id.strip()
+                            resolved_voice_clone_id = owned_clone.id
+                            voice_clone_cache_hit = True
+                        else:
+                            icl_ref_cands = [
+                                u
+                                for u in dict.fromkeys(
+                                    [
+                                        connected_ref_audio,
+                                        fallback_ref_audio if owned_clone is None else "",
+                                    ]
+                                )
+                                if u
+                            ]
+                            if icl_ref_cands:
+                                if not owner_user_id:
+                                    raise ValueError("火山 ICL 2.0 声音复刻需要有效的用户身份")
+                                await _report_progress(20, "正在校验参考音频并检查火山 ICL 2.0 槽位缓存...")
+                                await release_readonly_tx(db)
+                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(
+                                    icl_ref_cands
+                                )
+                                if (
+                                    chosen_ref_u == connected_ref_audio
+                                    and connected_ref_audio != own_mismatched_clone_ref_url
+                                ):
+                                    migrated_own_clone = False
+                                is_video_ref_vc = ref_ext in (".mp4", ".mov", ".mkv", ".webm")
+                                try:
+                                    enrolled_vc, hit_vc = await resolve_or_enroll_voice_clone(
+                                        db=db,
+                                        requester_user_id=owner_user_id,
+                                        models=models,
+                                        provider_name="volcengine",
+                                        target_model=SEED_ICL_2_0_MODEL_ID,
+                                        raw_audio_bytes=ref_b,
+                                        source_audio_ext=ref_ext,
+                                        name=upstream_title_vc or (node.title or "ICL 2.0 音色"),
+                                        source_audio_url=None if is_video_ref_vc else rec_url,
+                                        speaker_id=eff_icl_speaker,
+                                        require_overwrite_confirm=True,
+                                        confirm_overwrite=confirm_overwrite_flag,
+                                        canvas_id=canvas_id,
+                                        node_id=node_id,
+                                        storage=storage if is_video_ref_vc else None,
+                                        persist_clean_wav_category=(
+                                            f"canvas/{canvas_id}/voice_clones"
+                                            if is_video_ref_vc
+                                            else None
+                                        ),
+                                    )
+                                except VoiceCloneOverwriteConfirmRequiredError as ow_exc:
+                                    existing_part = (
+                                        f"（当前音色「{ow_exc.existing_name}」）"
+                                        if ow_exc.existing_name
+                                        else ""
+                                    )
+                                    raise ValueError(
+                                        f"火山 ICL 2.0 音色槽位 `{ow_exc.speaker_id}`{existing_part} 已训练过"
+                                        f"（已用 {ow_exc.train_count}/{ow_exc.max_train_count} 次，剩余 {ow_exc.remaining_train_count} 次覆写额度）。"
+                                        "使用新参考音频将覆写该槽位原音色并消耗 1 次训练额度，"
+                                        "请在节点参数或审批确认中勾选「确认覆写槽位」（`confirm_overwrite=true`）后重试，"
+                                        "或切换至其他空闲 `S_...` 槽位。"
+                                    ) from ow_exc
+                                voice_id_val = enrolled_vc.vendor_voice_id.strip()
+                                resolved_voice_clone_id = enrolled_vc.id
+                                voice_clone_cache_hit = hit_vc
+                            elif eff_icl_speaker:
+                                # Mode A: explicit S_... speaker ID with no new ref audio -> direct synthesis
+                                voice_id_val = eff_icl_speaker
+                            else:
+                                raise ValueError(
+                                    "使用火山语音 ICL 2.0 需要指定已开通的音色槽位 ID（`S_...`），"
+                                    "或在「个人设置 → 模型服务」中配置默认 ICL Speaker ID"
+                                )
+
+                raw_purpose_param = str(params.get("purpose") or "").strip().lower()
+                if is_vc_model:
+                    purpose_val = "voice"
+                elif raw_purpose_param:
+                    purpose_val = raw_purpose_param
+                elif is_sa15:
+                    purpose_val = "voice" if (voice_id_val or enable_subtitle) else "music"
+                else:
+                    purpose_val = (
+                        "voice"
+                        if (
+                            voice_id_val
+                            or had_voice_before_clear
+                            or merged_audio_refs
+                            or enable_subtitle
+                            or has_quoted_dialogue_pre
+                            or provider.provider_name == "deepseek"
+                        )
+                        else "music"
+                    )
                 if audio_task_type in ("separate", "dubbing"):
                     purpose_val = audio_task_type
                 is_voice_purpose = purpose_val in (
@@ -5896,18 +6532,25 @@ async def execute_node_directly(
                     "dialogue",
                 )
 
-                tts_text = (
-                    f"[纯音乐氛围配乐] {prompt}"
-                    if (
-                        not is_sa15
-                        and provider.provider_name != "deepseek"
-                        and purpose_val == "music"
-                        and not voice_id_val
-                        and "音乐" not in prompt
-                        and "配乐" not in prompt
-                    )
-                    else prompt
+                is_verbatim_voice_tts = is_vc_model or (
+                    not is_sa15 and is_voice_purpose
                 )
+                if is_verbatim_voice_tts:
+                    tts_text = sanitize_verbatim_tts_prompt(prompt) or prompt
+                    if matched_cards:
+                        tts_text = _strip_leading_verbatim_speaker_tag(tts_text, matched_cards)
+                elif (
+                    not is_sa15
+                    and not is_vc_model
+                    and provider.provider_name != "deepseek"
+                    and purpose_val == "music"
+                    and not voice_id_val
+                    and "音乐" not in prompt
+                    and "配乐" not in prompt
+                ):
+                    tts_text = f"[纯音乐氛围配乐] {prompt}"
+                else:
+                    tts_text = prompt
                 # On Seed Audio 1.5 ONLY: deterministic in-place `@<title>` / `@<character>` -> `@音频N`
                 # strictly mirroring `audio.py` (`reference_audio_urls` first 1..K, `voice_id` at K+1, cap 6;
                 # `separate` uses slot 1). NEVER mutate Seed Audio 1.0 `tts_text` or quoted dialogue!
@@ -6057,7 +6700,7 @@ async def execute_node_directly(
                 effective_enable_subtitle = False if suppress_subtitle_req else enable_subtitle
 
                 include_video_flag = (
-                    _coerce_bool(params.get("include_video"), True)
+                    _coerce_bool(params.get("include_video"), audio_task_type == "dubbing")
                     if is_sa15 and (audio_task_type == "dubbing" or ref_video_for_audio)
                     else False
                 )
@@ -6081,6 +6724,9 @@ async def execute_node_directly(
                         else MAX_TOTAL_INLINE_BYTES_SEEDANCE
                     ),
                 )
+                audio_req_params: dict[str, Any] = {"watermark": watermark_cfg}
+                if is_vc_model and params.get("language_type"):
+                    audio_req_params["language_type"] = str(params.get("language_type")).strip()
                 audio_req = AudioGenerationRequest(
                     model_id=model_id,
                     text=tts_text,
@@ -6098,7 +6744,7 @@ async def execute_node_directly(
                     pitch_rate=pitch_rate,
                     enable_subtitle=effective_enable_subtitle,
                     watermark=watermark,
-                    params={"watermark": watermark_cfg},
+                    params=audio_req_params,
                 )
                 if is_sa15 and audio_task_type == "dubbing":
                     aud_action = "tts_dub"
@@ -6142,7 +6788,7 @@ async def execute_node_directly(
                     with aud_audit.bind():
                         res = await provider.generate_audio(
                             audio_req,
-                            on_progress=on_progress,
+                            on_progress=_report_progress,
                         )
                 except BaseException as exc:
                     is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
@@ -6218,11 +6864,19 @@ async def execute_node_directly(
                         prompt=prompt,
                         pending_assets=pending_assets,
                     )
+                    vendor_transcript = str(res_meta.get("transcript") or "").strip()
                     if is_voice_purpose:
-                        result_entry["transcript"] = prompt
+                        result_entry["transcript"] = (
+                            vendor_transcript
+                            or (tts_text if is_verbatim_voice_tts else prompt)
+                        )
                     result_entry["purpose"] = purpose_val
                     result_entry["watermark"] = watermark
                     result_entry["model_id"] = res.model_id or model_id
+                    if resolved_voice_clone_id:
+                        result_entry["voice_clone_id"] = resolved_voice_clone_id
+                    if voice_clone_cache_hit is not None:
+                        result_entry["voice_clone_cache_hit"] = voice_clone_cache_hit
                     if srt_tgt:
                         srt_tgt_stored, srt_tgt_url = await _maybe_offload_large_srt(
                             srt_tgt,
@@ -6263,7 +6917,7 @@ async def execute_node_directly(
                         audio_bytes=res.media_bytes,
                         audio_url=result_entry.get("url") or res.media_url,
                         mime_type=res.mime_type or f"audio/{audio_fmt}",
-                        prompt=prompt,
+                        prompt=tts_text if is_verbatim_voice_tts else prompt,
                         db=None if main_aud_preauth else db,
                         node=node,
                         storage=storage,
@@ -6470,6 +7124,9 @@ async def execute_node_directly(
                 f"Node {node_id} lock expired during generation; aborting commit."
             )
 
+        if await _is_execution_cancelled():
+            raise ExecutionCancelledError("任务已取消，放弃写入结果")
+
         if run_id or task_id:
             if task_id:
                 from app.core.redis import is_task_cancelled
@@ -6544,6 +7201,54 @@ async def execute_node_directly(
                 )
             node.summary = pending_summary
 
+        if node.node_type in ("image", "video", "audio"):
+            result_entry["source"] = "generated"
+            if generated_provider_name:
+                result_entry["generation_provider"] = generated_provider_name
+
+        fresh_cfg = dict(node.config or {})
+        cfg_cleaned = False
+        if "is_uploaded" in fresh_cfg or "source" in fresh_cfg:
+            fresh_cfg.pop("is_uploaded", None)
+            fresh_cfg.pop("source", None)
+            cfg_cleaned = True
+        fresh_params = (
+            dict(fresh_cfg["params"]) if isinstance(fresh_cfg.get("params"), dict) else {}
+        )
+        params_mutated = False
+        if (
+            "is_uploaded" in fresh_params
+            or "source" in fresh_params
+            or "confirm_overwrite" in fresh_params
+        ):
+            fresh_params.pop("is_uploaded", None)
+            fresh_params.pop("source", None)
+            fresh_params.pop("confirm_overwrite", None)
+            params_mutated = True
+        if is_vc_model and resolved_voice_clone_id:
+            cur_param_vcl = str(fresh_params.get("voice_clone_id") or "").strip()
+            if migrated_own_clone or (
+                not cur_param_vcl and not card_voice_clone_id and not connected_ref_audio
+            ):
+                if cur_param_vcl != resolved_voice_clone_id:
+                    fresh_params["voice_clone_id"] = resolved_voice_clone_id
+                    params_mutated = True
+                if migrated_own_clone:
+                    for stale_vk in ("voice_id", "voice"):
+                        if stale_vk in fresh_params and (
+                            mismatched_own_ds_voice
+                            or is_vc_dashscope
+                            or not str(fresh_params.get(stale_vk) or "").strip().startswith("S_")
+                        ):
+                            fresh_params.pop(stale_vk, None)
+                            params_mutated = True
+        if params_mutated and (isinstance(fresh_cfg.get("params"), dict) or fresh_params):
+            fresh_cfg["params"] = fresh_params
+            cfg_cleaned = True
+        if cfg_cleaned:
+            node.config = fresh_cfg
+            flag_modified(node, "config")
+
         version_item = {
             "version": next_ver,
             "prompt": prompt,
@@ -6558,6 +7263,13 @@ async def execute_node_directly(
             "versions": updated_versions,
             "error": None,
         }
+        prev_derived_vid_ptr = str(
+            prev_output.get("derived_dubbed_video_node_id")
+            or fresh_output.get("derived_dubbed_video_node_id")
+            or ""
+        ).strip()
+        if prev_derived_vid_ptr and node.node_type == "audio":
+            merged_output["derived_dubbed_video_node_id"] = prev_derived_vid_ptr
 
         node.status = "done"
         node.output = merged_output
@@ -6588,11 +7300,14 @@ async def execute_node_directly(
                 and not suppress_audio_subtitle_fallback
             )
         ):
+            sub_source_text = (
+                str(result_entry.get("transcript") or "").strip() or prompt
+            )
             sub_text = (
                 raw_audio_subtitle_srt
                 if raw_audio_subtitle_srt
                 else _build_subtitle_markdown(
-                    prompt,
+                    sub_source_text,
                     raw_subtitle=raw_audio_subtitle,
                     total_duration=raw_audio_duration,
                     strip_stage_directions=is_ark_audio_15,
@@ -7091,6 +7806,7 @@ async def execute_node_directly(
         # Spawn extra audio stem nodes (Seed Audio 1.5 separation) & dubbed video node (dubbing / TV2A / TAV2A)
         spawned_audio_derived_nodes: list[CanvasNode] = []
         spawned_audio_derived_edges: list[CanvasEdge] = []
+        updated_dubbed_video_node: CanvasNode | None = None
         updated_group_for_audio_derived: CanvasNode | None = None
         pushed_nodes_for_audio_derived: list[CanvasNode] = []
         updated_audio_derived_group_before: dict[str, Any] | None = None
@@ -7203,59 +7919,171 @@ async def execute_node_directly(
                 spawned_audio_derived_edges.append(stem_ed)
 
             if dubbed_video_entry is not None:
+                dubbed_video_entry["source"] = "generated"
+                if generated_provider_name:
+                    dubbed_video_entry["generation_provider"] = generated_provider_name
                 v_title = f"{base_aud_title} · {dubbed_video_title_suffix or '配音视频'}"[:200]
-                vx, vy = _compute_semantic_position(
-                    placement="right_of",
-                    anchor_node=node,
-                    nodes=[*all_cvs_aud, *spawned_audio_derived_nodes],
-                    selected_ids=[],
-                    point_anchor=None,
-                    viewport_rect=None,
-                    node_w=336.0,
-                    node_h=189.0,
-                )
-                dub_vid_nd = CanvasNode(
-                    id=generate_id("nod"),
-                    canvas_id=canvas_id,
-                    node_type="video",
-                    title=v_title,
-                    status="done",
-                    execution_mode=execution_mode,
-                    position_x=vx,
-                    position_y=vy,
-                    width=336.0,
-                    height=189.0,
-                    config={
-                        "prompt": (prompt or v_title)[:500],
-                        "params": {"is_uploaded": False},
-                    },
-                    output={
+
+                # Look up existing derived dubbed video node in place (`prev_output.derived_dubbed_video_node_id`,
+                # falling back ONLY when empty to an unlocked outgoing `video` edge with explicit derived provenance)
+                # so re-running stacks versions cleanly without clobbering unrelated downstream videos or locked nodes!
+                existing_dub_vid: CanvasNode | None = None
+                cand_dub_id = str(
+                    prev_output.get("derived_dubbed_video_node_id")
+                    or fresh_output.get("derived_dubbed_video_node_id")
+                    or ""
+                ).strip()
+                if cand_dub_id:
+                    cand_nd = await db.scalar(
+                        select(CanvasNode)
+                        .where(
+                            CanvasNode.id == cand_dub_id,
+                            CanvasNode.canvas_id == canvas_id,
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                    if (
+                        cand_nd is not None
+                        and cand_nd.node_type == "video"
+                        and not bool((cand_nd.config or {}).get("locked"))
+                    ):
+                        existing_dub_vid = cand_nd
+                elif existing_dub_vid is None:
+                    out_vid_edges = list(
+                        (
+                            await db.scalars(
+                                select(CanvasEdge).where(
+                                    CanvasEdge.canvas_id == canvas_id,
+                                    CanvasEdge.source_node_id == node_id,
+                                )
+                            )
+                        ).all()
+                    )
+                    out_tgt_ids = [oe.target_node_id for oe in out_vid_edges if oe.target_node_id]
+                    if out_tgt_ids:
+                        out_tgts = list(
+                            (
+                                await db.scalars(
+                                    select(CanvasNode)
+                                    .where(
+                                        CanvasNode.canvas_id == canvas_id,
+                                        CanvasNode.id.in_(out_tgt_ids),
+                                        CanvasNode.node_type == "video",
+                                    )
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).all()
+                        )
+                        for cand_nd in out_tgts:
+                            if (
+                                not bool((cand_nd.config or {}).get("locked"))
+                                and str(
+                                    (cand_nd.output or {}).get("derived_from_audio_node_id") or ""
+                                ).strip()
+                                == node_id
+                            ):
+                                existing_dub_vid = cand_nd
+                                break
+
+                if existing_dub_vid is not None:
+                    before_dub_status = str(existing_dub_vid.status or "done")
+                    old_dub_out = dict(existing_dub_vid.output or {})
+                    old_dub_vers = [
+                        dict(v)
+                        for v in list(old_dub_out.get("versions") or [])
+                        if isinstance(v, dict)
+                    ]
+                    has_prior_dub = bool(old_dub_vers or old_dub_out.get("url"))
+                    before_dub_ver = int(existing_dub_vid.version or 1) if has_prior_dub else 0
+                    before_dub_vlen = len(old_dub_vers)
+                    next_dub_ver = (
+                        max(
+                            before_dub_ver,
+                            *(int(v.get("version") or 0) for v in old_dub_vers),
+                            0,
+                        )
+                        + 1
+                    )
+                    dub_ver_item = {
+                        "version": next_dub_ver,
+                        "prompt": v_title,
+                        "created_at": now_aud_iso,
                         **dubbed_video_entry,
+                    }
+                    new_dub_vers = [*old_dub_vers, dub_ver_item][-_MAX_NODE_VERSIONS:]
+                    existing_dub_vid.status = "done"
+                    existing_dub_vid.version = next_dub_ver
+                    existing_dub_vid.summary = f"{v_title[:84]} v{next_dub_ver}"[:100]
+                    existing_dub_vid.output = {
+                        **dubbed_video_entry,
+                        "derived_from_audio_node_id": node_id,
                         "prompt": (prompt or v_title)[:500],
-                        "active_version": 1,
-                        "versions": [
-                            {
-                                "version": 1,
-                                "prompt": v_title,
-                                "created_at": now_aud_iso,
-                                **dubbed_video_entry,
-                            }
-                        ],
+                        "active_version": next_dub_ver,
+                        "versions": new_dub_vers,
                         "error": None,
-                    },
-                    summary=v_title[:100],
-                    version=1,
-                )
-                dub_vid_ed = CanvasEdge(
-                    id=generate_id("edg"),
-                    canvas_id=canvas_id,
-                    source_node_id=node_id,
-                    target_node_id=dub_vid_nd.id,
-                )
-                db.add(dub_vid_nd)
-                db.add(dub_vid_ed)
-                spawned_audio_derived_nodes.append(dub_vid_nd)
-                spawned_audio_derived_edges.append(dub_vid_ed)
+                    }
+                    flag_modified(existing_dub_vid, "output")
+                    updated_dubbed_video_node = existing_dub_vid
+                    merged_output["derived_dubbed_video_node_id"] = existing_dub_vid.id
+                    merged_output["updated_dubbed_video_node_id"] = existing_dub_vid.id
+                    merged_output["updated_dubbed_video_before_version"] = before_dub_ver
+                    merged_output["updated_dubbed_video_before_status"] = before_dub_status
+                    merged_output["updated_dubbed_video_before_versions_len"] = before_dub_vlen
+                else:
+                    vx, vy = _compute_semantic_position(
+                        placement="right_of",
+                        anchor_node=node,
+                        nodes=[*all_cvs_aud, *spawned_audio_derived_nodes],
+                        selected_ids=[],
+                        point_anchor=None,
+                        viewport_rect=None,
+                        node_w=336.0,
+                        node_h=189.0,
+                    )
+                    dub_vid_nd = CanvasNode(
+                        id=generate_id("nod"),
+                        canvas_id=canvas_id,
+                        node_type="video",
+                        title=v_title,
+                        status="done",
+                        execution_mode=execution_mode,
+                        position_x=vx,
+                        position_y=vy,
+                        width=336.0,
+                        height=189.0,
+                        config={
+                            "prompt": (prompt or v_title)[:500],
+                            "params": {},
+                        },
+                        output={
+                            **dubbed_video_entry,
+                            "derived_from_audio_node_id": node_id,
+                            "prompt": (prompt or v_title)[:500],
+                            "active_version": 1,
+                            "versions": [
+                                {
+                                    "version": 1,
+                                    "prompt": v_title,
+                                    "created_at": now_aud_iso,
+                                    **dubbed_video_entry,
+                                }
+                            ],
+                            "error": None,
+                        },
+                        summary=v_title[:100],
+                        version=1,
+                    )
+                    dub_vid_ed = CanvasEdge(
+                        id=generate_id("edg"),
+                        canvas_id=canvas_id,
+                        source_node_id=node_id,
+                        target_node_id=dub_vid_nd.id,
+                    )
+                    db.add(dub_vid_nd)
+                    db.add(dub_vid_ed)
+                    spawned_audio_derived_nodes.append(dub_vid_nd)
+                    spawned_audio_derived_edges.append(dub_vid_ed)
+                    merged_output["derived_dubbed_video_node_id"] = dub_vid_nd.id
 
             await db.flush()
             merged_output["spawned_audio_derived_node_ids"] = [
@@ -7315,11 +8143,17 @@ async def execute_node_directly(
                         updated_group_for_sub.id if updated_group_for_sub is not None else None
                     )
                     existing_pushed_sub_ids = [pn.id for pn in pushed_nodes_for_sub]
+                    updated_dub_vid_id = (
+                        updated_dubbed_video_node.id
+                        if updated_dubbed_video_node is not None
+                        else None
+                    )
                     rehydrate_aud_ids = list(
                         dict.fromkeys(
                             [
                                 node_id,
                                 *spawned_aud_node_ids,
+                                *([updated_dub_vid_id] if updated_dub_vid_id else []),
                                 *([existing_sub_node_id] if existing_sub_node_id else []),
                                 *([existing_sub_grp_id] if existing_sub_grp_id else []),
                                 *existing_pushed_sub_ids,
@@ -7374,6 +8208,8 @@ async def execute_node_directly(
                                 for nid in spawned_aud_node_ids
                                 if nid in rehydrated_aud
                             ]
+                        if updated_dub_vid_id and updated_dub_vid_id in rehydrated_aud:
+                            updated_dubbed_video_node = rehydrated_aud[updated_dub_vid_id]
                         if existing_sub_node_id and existing_sub_node_id in rehydrated_aud:
                             spawned_sub_node = rehydrated_aud[existing_sub_node_id]
                         if existing_sub_grp_id and existing_sub_grp_id in rehydrated_aud:
@@ -7415,6 +8251,9 @@ async def execute_node_directly(
 
         node_summary = str(node.summary or "")
         node_title = str(node.title or "")
+        if cancel_check is not None and not run_id and not task_id:
+            if await cancel_check():
+                raise ExecutionCancelledError("任务已取消，放弃写入结果")
         try:
             await db.commit()
         except StaleDataError as stale_exc:
@@ -7452,6 +8291,7 @@ async def execute_node_directly(
             spawned_sub_node is not None
             or spawned_layer_nodes
             or spawned_audio_derived_nodes
+            or updated_dubbed_video_node is not None
             or pushed_nodes_for_sub
             or pushed_nodes_for_layers
             or pushed_nodes_for_audio_derived
@@ -7488,6 +8328,7 @@ async def execute_node_directly(
                 *([spawned_sub_node] if spawned_sub_node is not None else []),
                 *spawned_layer_nodes,
                 *spawned_audio_derived_nodes,
+                *([updated_dubbed_video_node] if updated_dubbed_video_node is not None else []),
                 *([updated_group_for_sub] if updated_group_for_sub is not None else []),
                 *([updated_group_for_layers] if updated_group_for_layers is not None else []),
                 *(

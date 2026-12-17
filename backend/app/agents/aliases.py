@@ -252,6 +252,14 @@ class AliasRegistry:
             matches = [
                 nid for nid, title in self.id_to_title.items() if title.lower() == clean_low
             ]
+        if not matches:
+            norm_clean = normalize_title_match_key(clean)
+            if norm_clean:
+                matches = [
+                    nid
+                    for nid, title in self.id_to_title.items()
+                    if normalize_title_match_key(title) == norm_clean
+                ]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -281,6 +289,80 @@ _COMBINED_ENTITY_TOKEN_RE = re.compile(
     r")"
 )
 _BRACKETED_TITLE_RE = re.compile(r"\[([^\[\]\r\n]+)\](?!\(\s*(?:https?://|mailto:|/))")
+_TITLE_DOT_RE = re.compile(r"[·•・‧∙]")
+_TITLE_WS_RE = re.compile(r"\s+")
+_TITLE_PUNCT_WS_RE = re.compile(r"\s*([()\[\]·:,])\s*")
+_AT_TITLE_PUNCT_WS_RE = re.compile(r"\s*([·•・‧∙()（）【】\[\]:：,，])\s*")
+
+
+def normalize_title_match_key(raw: str) -> str:
+    """Normalize full-width/half-width brackets, middle dots & whitespace for resilient title matching."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = (
+        s.replace("（", "(")
+        .replace("）", ")")
+        .replace("【", "[")
+        .replace("】", "]")
+        .replace("：", ":")
+        .replace("，", ",")
+        .replace("\u3000", " ")
+    )
+    s = _TITLE_DOT_RE.sub("·", s)
+    s = _TITLE_WS_RE.sub(" ", s)
+    s = _TITLE_PUNCT_WS_RE.sub(r"\1", s)
+    return s.strip().lower()
+
+
+def _build_tolerant_at_title_pattern(titles: list[str]) -> re.Pattern[str] | None:
+    """Build a regex matching `@<title>` allowing full/half-width brackets, dot/comma variants & spacing."""
+    collapsed_titles = sorted(
+        (
+            collapsed
+            for raw_title in titles
+            if (collapsed := _AT_TITLE_PUNCT_WS_RE.sub(r"\1", (raw_title or "").strip()))
+        ),
+        key=lambda t: (-len(t), t),
+    )
+    parts: list[str] = []
+    seen_parts: set[str] = set()
+    for title in collapsed_titles:
+        buf: list[str] = []
+        i = 0
+        n = len(title)
+        while i < n:
+            ch = title[i]
+            lead_ws = r"[ \t]*" if i > 0 else ""
+            trail_ws = r"[ \t]*" if i < n - 1 else ""
+            if ch in ("(", "（"):
+                buf.append(f"{lead_ws}[（(]{trail_ws}")
+            elif ch in (")", "）"):
+                buf.append(f"{lead_ws}[）)]{trail_ws}")
+            elif ch in ("[", "【"):
+                buf.append(f"{lead_ws}[【\\[]{trail_ws}")
+            elif ch in ("]", "】"):
+                buf.append(f"{lead_ws}[】\\]]{trail_ws}")
+            elif ch in ("·", "•", "・", "‧", "∙"):
+                buf.append(f"{lead_ws}[·•・‧∙]{trail_ws}")
+            elif ch in (":", "："):
+                buf.append(f"{lead_ws}[:：]{trail_ws}")
+            elif ch in (",", "，"):
+                buf.append(f"{lead_ws}[,，]{trail_ws}")
+            elif ch.isspace():
+                while i + 1 < n and title[i + 1].isspace():
+                    i += 1
+                buf.append(r"[ \t]+")
+            else:
+                buf.append(re.escape(ch))
+            i += 1
+        pat = "".join(buf)
+        if pat and pat not in seen_parts:
+            seen_parts.add(pat)
+            parts.append(pat)
+    if not parts:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9._%+-])@(" + "|".join(parts) + r")", re.IGNORECASE)
 
 
 def sanitize_reply_aliases_with_links(
@@ -423,28 +505,94 @@ def sanitize_reply_aliases_with_links(
     if not known_titles:
         return cleaned, []
 
-    if any("[" in t or "]" in t for t in known_titles):
-        sorted_t = sorted(known_titles.keys(), key=len, reverse=True)
+    norm_to_canonical: dict[str, str] = {}
+    for kt in known_titles:
+        nk = normalize_title_match_key(kt)
+        if nk and nk not in norm_to_canonical:
+            norm_to_canonical[nk] = kt
+
+    sorted_known = sorted(known_titles.keys(), key=len, reverse=True)
+    bracket_titles = [t for t in sorted_known if "[" in t or "]" in t]
+    if bracket_titles:
         pill_re = re.compile(
             r"\[\s*("
-            + "|".join(re.escape(t) for t in sorted_t)
-            + r")\s*\](?!\(\s*(?:https?://|mailto:|/))"
+            + "|".join(re.escape(t) for t in bracket_titles)
+            + r"|[^\[\]\r\n]+)\s*\](?!\(\s*(?:https?://|mailto:|/))",
+            re.IGNORECASE,
         )
     else:
         pill_re = _BRACKETED_TITLE_RE
 
+    at_title_re = _build_tolerant_at_title_pattern(sorted_known) if "@" in cleaned else None
+
+    def _resolve_canonical_title(raw_tok: str) -> str | None:
+        s = (raw_tok or "").strip()
+        if not s:
+            return None
+        if s in known_titles:
+            return s
+        stripped = s[1:].strip() if s.startswith("@") else s
+        if stripped in known_titles:
+            return stripped
+        nk = normalize_title_match_key(stripped)
+        if nk and nk in norm_to_canonical:
+            return norm_to_canonical[nk]
+        return None
+
     entity_links: list[dict[str, Any]] = []
     occ_by_title: dict[str, int] = {}
+    at_matched_titles: list[tuple[str, str]] = []
+
+    def _normalize_at_segment(seg: str) -> str:
+        if not at_title_re or "@" not in seg:
+            return seg
+
+        def _repl_at(am: re.Match[str]) -> str:
+            raw_at = am.group(1).strip()
+            canon_at = _resolve_canonical_title(raw_at)
+            if not canon_at:
+                return am.group(0)
+            nid_at = registry.resolve(canon_at) or (known_titles.get(canon_at) or [""])[0]
+            if nid_at:
+                at_matched_titles.append((canon_at, nid_at))
+            return f"@{canon_at}"
+
+        return at_title_re.sub(_repl_at, seg)
+
+    norm_parts: list[str] = []
+    scan_end = 0
     for m in pill_re.finditer(cleaned):
-        title = m.group(1).strip()
-        if not title or title not in known_titles:
+        raw_seg = cleaned[scan_end : m.start()]
+        norm_parts.append(_normalize_at_segment(raw_seg))
+        scan_end = m.end()
+
+        span_key = (m.start(), m.end())
+        raw_inner = m.group(1).strip()
+        canon_title = _resolve_canonical_title(raw_inner)
+        if not canon_title:
+            norm_parts.append(m.group(0))
             continue
-        nid = pass1_span_to_nid.get((m.start(), m.end())) or registry.resolve(title) or ""
+
+        nid = pass1_span_to_nid.get(span_key) or registry.resolve(canon_title) or ""
         if not nid:
+            norm_parts.append(m.group(0))
             continue
-        occ_idx = occ_by_title.get(title, 0)
-        occ_by_title[title] = occ_idx + 1
-        entity_links.append({"title": title, "node_id": nid, "occ": occ_idx})
+
+        norm_parts.append(f"[{canon_title}]")
+        occ_idx = occ_by_title.get(canon_title, 0)
+        occ_by_title[canon_title] = occ_idx + 1
+        entity_links.append({"title": canon_title, "node_id": nid, "occ": occ_idx})
+
+    norm_parts.append(_normalize_at_segment(cleaned[scan_end:]))
+    cleaned = "".join(norm_parts)
+
+    # Emit fallback `entity_links` for `@title` mentions that had no bracketed `[title]` link
+    seen_at_titles: set[str] = set()
+    for canon_at, nid_at in at_matched_titles:
+        if canon_at in occ_by_title or canon_at in seen_at_titles:
+            continue
+        seen_at_titles.add(canon_at)
+        entity_links.append({"title": canon_at, "node_id": nid_at, "occ": 0})
 
     return cleaned, entity_links
 

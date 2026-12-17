@@ -1,4 +1,6 @@
-import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useStore, useStoreApi } from '@xyflow/react';
 import { ExternalLink, type LucideIcon, Lock, MessageSquare } from 'lucide-react';
 import {
   NodeHeaderAgentBadge,
@@ -27,11 +29,12 @@ export function NodeLowDetailHeader({
         bottom: '100%',
         transformOrigin: 'bottom left',
         transform: 'scale(var(--lumen-inv-zoom, 1)) translateY(-6px)',
+        maxWidth: 'calc(100% / var(--lumen-inv-zoom, 1))',
       }}
-      className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
+      className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
     >
       <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-      <span className="max-w-[160px] truncate font-medium select-none">
+      <span className="min-w-0 max-w-[160px] truncate font-medium select-none">
         {title || defaultTitle}
       </span>
     </div>
@@ -102,14 +105,19 @@ export function NodeHeaderBar({
     s.currentView === 'canvas' ? (s.unresolvedCommentCountByNodeId[nodeId] ?? 0) : 0,
   );
   const editingCollabLabel = useRuntimeStore((s) => s.editingCollabLabelByNodeId[nodeId] ?? '');
+  const rfStore = useStoreApi();
+  const isCompactZoom = useStore((s) => s.transform[2] < 0.45);
 
   const [titleEditing, setTitleEditing] = useState(false);
   const [localTitle, setLocalTitle] = useState(title || defaultTitle);
+  const [versionMenuPos, setVersionMenuPos] = useState<{ top: number; left: number } | null>(null);
   const cancellingRef = useRef(false);
   const titleEditingRef = useRef(false);
   const localTitleRef = useRef(title || defaultTitle);
   const latestServerTitleRef = useRef(title || defaultTitle);
   const defaultTitleRef = useRef(defaultTitle);
+  const versionTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const versionMenuRef = useRef<HTMLDivElement | null>(null);
 
   titleEditingRef.current = titleEditing;
   localTitleRef.current = localTitle;
@@ -159,6 +167,79 @@ export function NodeHeaderBar({
   };
 
   useEscapeLayer(titleEditing, handleCancelTitle, LAYERS.CONTEXT_PORTAL);
+  useEscapeLayer(versionMenuOpen, () => setVersionMenuOpen(false), LAYERS.CONTEXT_PORTAL);
+
+  useLayoutEffect(() => {
+    if (!versionMenuOpen) {
+      setVersionMenuPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const btn = versionTriggerRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuRect = versionMenuRef.current?.getBoundingClientRect();
+      const estW = menuRect?.width || 224;
+      const estH = Math.min(menuRect?.height || 232, 240);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const left = Math.max(8, Math.min(rect.left, vw - estW - 8));
+      const fitsBelow = rect.bottom + 6 + estH <= vh - 8;
+      const top = fitsBelow
+        ? rect.bottom + 6
+        : Math.max(8, rect.top - estH - 6);
+      const nextTop = Math.round(top);
+      const nextLeft = Math.round(left);
+      setVersionMenuPos((prev) =>
+        prev && prev.top === nextTop && prev.left === nextLeft
+          ? prev
+          : { top: nextTop, left: nextLeft },
+      );
+    };
+    updatePosition();
+    const rafId = window.requestAnimationFrame(updatePosition);
+    let transformRafId: number | null = null;
+    const initTransform = rfStore.getState().transform;
+    let lastTx = initTransform[0];
+    let lastTy = initTransform[1];
+    let lastZoom = initTransform[2];
+    const scheduleUpdatePosition = () => {
+      if (transformRafId !== null) return;
+      transformRafId = window.requestAnimationFrame(() => {
+        transformRafId = null;
+        updatePosition();
+      });
+    };
+    const unsubRf = rfStore.subscribe((state) => {
+      const [tx, ty, zoom] = state.transform;
+      if (tx !== lastTx || ty !== lastTy || zoom !== lastZoom) {
+        lastTx = tx;
+        lastTy = ty;
+        lastZoom = zoom;
+        scheduleUpdatePosition();
+      }
+    });
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (versionTriggerRef.current?.contains(target)) return;
+      if (versionMenuRef.current?.contains(target)) return;
+      setVersionMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (transformRafId !== null) {
+        window.cancelAnimationFrame(transformRafId);
+      }
+      unsubRf();
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [versionMenuOpen, setVersionMenuOpen, versions.length, rfStore]);
 
   const handleCommitTitle = () => {
     titleEditingRef.current = false;
@@ -171,6 +252,13 @@ export function NodeHeaderBar({
     }
   };
 
+  const showRightBadges = Boolean(
+    (!isCompactZoom && (editingCollabLabel || unresolvedCommentCount > 0 || extraBadge)) ||
+      isWaitingApproval ||
+      isBusy ||
+      (status === 'failed' && !isBusy),
+  );
+
   return (
     <div
       onPointerDown={(e) => e.stopPropagation()}
@@ -179,12 +267,13 @@ export function NodeHeaderBar({
         bottom: '100%',
         transformOrigin: 'bottom left',
         transform: 'scale(var(--lumen-inv-zoom, 1)) translateY(-6px)',
+        maxWidth: 'calc(100% / var(--lumen-inv-zoom, 1))',
       }}
       className={`nodrag nopan absolute left-0.5 ${versionMenuOpen ? 'z-50' : 'z-10'} flex items-center gap-1.5 whitespace-nowrap text-[12px] transition-colors duration-150 ${
         isSingleSelected ? 'text-fg' : 'text-fg-muted/85 dark:text-fg-faint'
       }`}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         <Icon
           className={
             isSingleSelected
@@ -193,14 +282,15 @@ export function NodeHeaderBar({
           }
           strokeWidth={1.75}
         />
-        {pinColors.map((pc) => (
-          <span
-            key={pc}
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              PIN_SWATCHES.find((s) => s.color === pc)?.cls ?? 'bg-emerald-500'
-            }`}
-          />
-        ))}
+        {!isCompactZoom &&
+          pinColors.map((pc) => (
+            <span
+              key={pc}
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                PIN_SWATCHES.find((s) => s.color === pc)?.cls ?? 'bg-emerald-500'
+              }`}
+            />
+          ))}
         {titleEditing ? (
           <input
             autoFocus
@@ -230,7 +320,7 @@ export function NodeHeaderBar({
               }
             }}
             onClick={(e) => e.stopPropagation()}
-            className="nodrag w-32 rounded-[6px] border border-accent bg-panel px-1.5 py-0.5 text-[12px] font-medium text-fg outline-none"
+            className="nodrag min-w-[72px] w-32 max-w-full rounded-[6px] border border-accent bg-panel px-1.5 py-0.5 text-[12px] font-medium text-fg outline-none"
           />
         ) : (
           <span
@@ -244,15 +334,16 @@ export function NodeHeaderBar({
               setLocalTitle(initial);
               setTitleEditing(true);
             }}
-            title={!canEditActiveCanvas || locked || lockedByAgent ? undefined : '双击重命名节点'}
-            className="max-w-[180px] truncate font-medium select-none"
+            title={!canEditActiveCanvas || locked || lockedByAgent ? title || defaultTitle : `${title || defaultTitle}（双击重命名）`}
+            className="min-w-0 max-w-[180px] truncate font-medium select-none"
           >
             {title || defaultTitle}
           </span>
         )}
         {effectiveVersionCount > 1 && (
-          <div data-lumen-popover="version" className="relative">
+          <div data-lumen-popover="version" className="relative shrink-0">
             <button
+              ref={versionTriggerRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -263,103 +354,122 @@ export function NodeHeaderBar({
             >
               · v{activeVersion}
             </button>
-            {versionMenuOpen && (
-              <div
-                onPointerDown={(e) => e.stopPropagation()}
-                className={`lumen-anim-popover nodrag nowheel absolute top-full left-0 z-50 mt-1 max-h-56 overflow-y-auto ${versionMenuWidthClass} rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md`}
-              >
-                {versions.map((v) => {
-                  const isCurr = v.version === activeVersion;
-                  return (
-                    <div
-                      key={v.version}
-                      className={`flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11px] tabular-nums ${
-                        isCurr
-                          ? 'bg-control font-medium text-fg'
-                          : 'text-fg-muted hover:bg-hover hover:text-fg'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          switchNodeActiveVersion(nodeId, v.version);
-                          setVersionMenuOpen(false);
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left cursor-pointer"
+            {versionMenuOpen &&
+              versionMenuPos &&
+              typeof document !== 'undefined' &&
+              createPortal(
+                <div
+                  ref={versionMenuRef}
+                  data-lumen-popover="version"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    position: 'fixed',
+                    top: versionMenuPos.top,
+                    left: versionMenuPos.left,
+                    zIndex: LAYERS.CONTEXT_PORTAL,
+                  }}
+                  className={`lumen-anim-popover nodrag nowheel max-h-56 overflow-y-auto ${versionMenuWidthClass} rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md`}
+                >
+                  {versions.map((v) => {
+                    const isCurr = v.version === activeVersion;
+                    return (
+                      <div
+                        key={v.version}
+                        className={`flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11px] tabular-nums ${
+                          isCurr
+                            ? 'bg-control font-medium text-fg'
+                            : 'text-fg-muted hover:bg-hover hover:text-fg'
+                        }`}
                       >
-                        {renderVersionContent ? (
-                          renderVersionContent(v)
-                        ) : (
-                          <span className="truncate">v{v.version}</span>
-                        )}
-                      </button>
-                      {canEditActiveCanvas && (
                         <button
                           type="button"
-                          title={`将 v${v.version} 拆为新节点`}
                           onClick={() => {
-                            splitVersionToNewNode(nodeId, v);
+                            switchNodeActiveVersion(nodeId, v.version);
                             setVersionMenuOpen(false);
                           }}
-                          className="rounded-[5px] p-0.5 text-fg-faint hover:bg-panel hover:text-fg cursor-pointer"
+                          className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left cursor-pointer"
                         >
-                          <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                          {renderVersionContent ? (
+                            renderVersionContent(v)
+                          ) : (
+                            <span className="truncate">v{v.version}</span>
+                          )}
                         </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                        {canEditActiveCanvas && (
+                          <button
+                            type="button"
+                            title={`将 v${v.version} 拆为新节点`}
+                            onClick={() => {
+                              splitVersionToNewNode(nodeId, v);
+                              setVersionMenuOpen(false);
+                            }}
+                            className="rounded-[5px] p-0.5 text-fg-faint hover:bg-panel hover:text-fg cursor-pointer"
+                          >
+                            <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>,
+                document.body,
+              )}
           </div>
         )}
         {(locked || lockedByAgent) && (
-          <span title={lockedByAgent ? 'Agent 正在操作此节点' : '节点已锁定'}>
+          <span className="shrink-0" title={lockedByAgent ? 'Agent 正在操作此节点' : '节点已锁定'}>
             <Lock className="h-3 w-3 shrink-0 text-warn" strokeWidth={1.75} />
           </span>
         )}
-        {agentName && <NodeHeaderAgentBadge agentName={agentName} agentColor={agentColor} />}
+        {!isCompactZoom && agentName && (
+          <span className="shrink-0">
+            <NodeHeaderAgentBadge agentName={agentName} agentColor={agentColor} />
+          </span>
+        )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        {editingCollabLabel && (
-          <span className="inline-flex items-center gap-1 rounded-[6px] border border-info/25 bg-info/12 px-1.5 py-0.5 text-[11px] font-medium text-info">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-info animate-pulse" />
-            <span>{editingCollabLabel} 编辑中</span>
-          </span>
-        )}
-        {unresolvedCommentCount > 0 && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              useRuntimeStore.getState().openCommentsModal(true, nodeId);
-            }}
-            title={`查看该节点的 ${unresolvedCommentCount} 条待处理审片批注`}
-            className="nodrag inline-flex items-center gap-1 rounded-[6px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-amber-800 transition-colors hover:bg-warn/20 dark:text-warn cursor-pointer"
-          >
-            <MessageSquare className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
-            <span>{unresolvedCommentCount}</span>
-          </button>
-        )}
-        {extraBadge}
-        {isWaitingApproval && <NodeHeaderWaitingBadge />}
-        {isBusy &&
-          (status === 'generating' && gracefulLanding ? (
-            <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-warn">
-              · 收尾落盘中 {Math.max(8, progress)}%
+      {showRightBadges && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!isCompactZoom && editingCollabLabel && (
+            <span className="inline-flex items-center gap-1 rounded-[6px] border border-info/25 bg-info/12 px-1.5 py-0.5 text-[11px] font-medium text-info">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-info animate-pulse" />
+              <span>{editingCollabLabel} 编辑中</span>
             </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
-              · 生成中 {Math.max(8, progress)}%
+          )}
+          {!isCompactZoom && unresolvedCommentCount > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                useRuntimeStore.getState().openCommentsModal(true, nodeId);
+              }}
+              title={`查看该节点的 ${unresolvedCommentCount} 条待处理审片批注`}
+              className="nodrag inline-flex items-center gap-1 rounded-[6px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-amber-800 transition-colors hover:bg-warn/20 dark:text-warn cursor-pointer"
+            >
+              <MessageSquare className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
+              <span>{unresolvedCommentCount}</span>
+            </button>
+          )}
+          {!isCompactZoom && extraBadge}
+          {isWaitingApproval && <NodeHeaderWaitingBadge />}
+          {isBusy &&
+            ((status === 'generating' || status === 'queued') && gracefulLanding ? (
+              <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-warn">
+                · 收尾落盘中 {Math.max(8, progress)}%
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
+                · 生成中 {Math.max(8, progress)}%
+              </span>
+            ))}
+          {status === 'failed' && !isBusy && (
+            <span className="rounded-[6px] border border-danger/25 bg-danger/12 px-1.5 py-0.5 text-[11px] font-medium text-danger">
+              失败
             </span>
-          ))}
-        {status === 'failed' && !isBusy && (
-          <span className="rounded-[6px] border border-danger/25 bg-danger/12 px-1.5 py-0.5 text-[11px] font-medium text-danger">
-            失败
-          </span>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

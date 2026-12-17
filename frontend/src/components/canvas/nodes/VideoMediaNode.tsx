@@ -2,6 +2,7 @@ import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'reac
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   ArrowLeftRight,
+  AudioLines,
   Camera,
   Captions,
   Check,
@@ -26,12 +27,16 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  cancelNodeGenerationApi,
+  clipVideoNodeApi,
   executeNodeDirect,
+  fetchCanvasDetail,
   polishNodePromptApi,
   saveNodeToAssetsApi,
   updateCanvasEdgeApi,
   uploadAssetFile,
 } from '@/api';
+import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import {
   NodeRefPickOverlay,
@@ -72,6 +77,7 @@ import {
   VIDEO_RIGHT_GENERATE_ITEMS,
   VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS,
 } from '@/components/canvas/nodes/shared/nodeConstants';
+import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, Chip, SegmentedControl, Switch } from '@/components/ui';
@@ -118,13 +124,35 @@ import type {
   LumenEdge,
   LumenEdgeData,
   LumenMediaNode,
+  MediaNodeData,
   NodeModality,
+  NodeStatus,
   PinColor,
 } from '@/types/canvas';
 
 export type { VideoMode, VideoRatio, VideoResolution };
 
 const EMPTY_VIDEO_INCOMING_EDGES: LumenEdge[] = [];
+
+function deriveVideoResolutionLabel(width: number, height: number): string {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return '';
+  }
+  const shortSide = Math.min(width, height);
+  if (shortSide >= 2100) return '4K';
+  if (shortSide >= 1000) return '1080p';
+  if (shortSide >= 680) return '720p';
+  if (shortSide >= 460) return '480p';
+  return `${Math.round(shortSide)}p`;
+}
+
+function formatBusyElapsed(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  if (safe < 60) return `${safe}s`;
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
 
 /**
  * Ephemeral hover-preview `<video>` mounted ONLY while the user hovers a VideoMediaNode card
@@ -422,6 +450,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const isUploadedVideo =
     hasVideo &&
     (Boolean(data.params?.is_uploaded) ||
+      data.params?.source === 'upload' ||
+      rawOutputMeta?.source === 'upload' ||
+      Boolean(rawOutputMeta?.is_uploaded) ||
       Boolean(
         activeVerItem?.prompt &&
           /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
@@ -496,6 +527,11 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
   const [continuingLastFrame, setContinuingLastFrame] = useState(false);
+  const [extractingAudio, setExtractingAudio] = useState(false);
+  const [cancellingGen, setCancellingGen] = useState(false);
+  const [probedResolution, setProbedResolution] = useState<string>('');
+  const [busyElapsedSec, setBusyElapsedSec] = useState<number>(0);
+  const busyStartMsRef = useRef<number | null>(null);
   const promptDirtyRef = useRef(false);
   const localPromptRef = useRef(data.prompt ?? '');
   const latestServerPromptRef = useRef(data.prompt ?? '');
@@ -655,10 +691,132 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   useEffect(() => {
     setVideoDuration(0);
+    setProbedResolution('');
     setHoverPreviewVideo(false);
   }, [videoUrl]);
 
+  // Lightweight one-shot metadata probe for videos missing probed duration or resolution
+  useEffect(() => {
+    const needsDuration = !(Number(data.output?.duration) > 0) && videoDuration <= 0;
+    const needsResolution = !(
+      typeof data.output?.resolution === 'string' && data.output.resolution.trim()
+    ) && !probedResolution;
+    if (!hasVideo || !isRealVideo || !videoUrl || isLowDetail || (!needsDuration && !needsResolution)) {
+      return;
+    }
+    let cancelled = false;
+    const probeEl = document.createElement('video');
+    probeEl.preload = 'metadata';
+    probeEl.muted = true;
+    probeEl.playsInline = true;
+    const cleanupProbe = () => {
+      probeEl.onloadedmetadata = null;
+      probeEl.onerror = null;
+      try {
+        probeEl.removeAttribute('src');
+        probeEl.load();
+      } catch {
+        // ignore decoder teardown errors
+      }
+    };
+    probeEl.onloadedmetadata = () => {
+      if (cancelled) {
+        cleanupProbe();
+        return;
+      }
+      const dur = probeEl.duration;
+      const vw = probeEl.videoWidth;
+      const vh = probeEl.videoHeight;
+      if (Number.isFinite(dur) && dur > 0) {
+        setVideoDuration(dur);
+      }
+      if (vw > 0 && vh > 0) {
+        const resLbl = deriveVideoResolutionLabel(vw, vh);
+        if (resLbl) setProbedResolution(resLbl);
+        const fitted = fitNaturalMediaDims(vw, vh, { w: 336, h: 189 });
+        setNaturalSize((prev) =>
+          !prev || Math.abs(prev.w - fitted.w) > 2 || Math.abs(prev.h - fitted.h) > 2
+            ? fitted
+            : prev,
+        );
+      }
+      cleanupProbe();
+    };
+    probeEl.onerror = () => {
+      cleanupProbe();
+    };
+    probeEl.src = videoUrl;
+    return () => {
+      cancelled = true;
+      cleanupProbe();
+    };
+  }, [
+    hasVideo,
+    isRealVideo,
+    videoUrl,
+    isLowDetail,
+    data.output?.duration,
+    data.output?.resolution,
+    videoDuration,
+    probedResolution,
+  ]);
+
+  const activeNodeTask = useRuntimeStore((s) => {
+    for (let i = s.taskBoard.length - 1; i >= 0; i -= 1) {
+      const t = s.taskBoard[i];
+      if (
+        t.targetNodeId === id &&
+        (t.status === 'running' || t.status === 'ready' || t.status === 'pending')
+      ) {
+        return t;
+      }
+    }
+    return undefined;
+  });
+  const runtimeMeta = runtime as
+    | (typeof runtime & { stage?: string; startedAt?: number | string })
+    | undefined;
+  const activeTaskMeta = activeNodeTask as
+    | (typeof activeNodeTask & { stage?: string; startedAt?: number | string })
+    | undefined;
+  const externalStartMs = useMemo(() => {
+    const raw = runtimeMeta?.startedAt ?? activeTaskMeta?.startedAt;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw < 1e12 ? raw * 1000 : raw;
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  }, [runtimeMeta?.startedAt, activeTaskMeta?.startedAt]);
+
+  useEffect(() => {
+    if (!isBusy) {
+      busyStartMsRef.current = null;
+      setBusyElapsedSec(0);
+      return;
+    }
+    if (externalStartMs !== null) {
+      busyStartMsRef.current = externalStartMs;
+    } else if (busyStartMsRef.current === null) {
+      busyStartMsRef.current = Date.now();
+    }
+    const tick = () => {
+      const start = busyStartMsRef.current ?? Date.now();
+      setBusyElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isBusy, externalStartMs]);
+
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
+  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
+  const toolbarClampX = useClampedToolbarOffset(
+    bottomComposerPresence.mounted && !dragging,
+    bottomToolbarRef,
+  );
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1729,40 +1887,50 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         curVersions.length,
       );
       const nextVer = maxVer + 1;
-      const newVerItem = {
-        version: nextVer,
+      const hasPriorGeneratedVersions =
+        prevCount > curVersions.length ||
+        curVersions.some(
+          (v) =>
+            !(
+              v.prompt &&
+              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
+            ),
+        );
+      const uploadedPatch = buildUploadedNodeOutput(uploaded, {
+        file,
+        mimeType: file.type || 'video/mp4',
         prompt: `本地上传: ${file.name}`,
-        created_at: new Date().toISOString(),
-        url: uploaded.url,
-        thumbnail_url: uploaded.thumbnail_url,
-        mime_type: file.type || 'video/mp4',
-        ratio,
-        resolution,
+      });
+      const firstVer = uploadedPatch.versions[0];
+      const newVerItem = {
+        ...firstVer,
+        version: nextVer,
       };
+      const nextParams: Record<string, unknown> = {
+        ...(data.params ?? {}),
+        is_uploaded: true,
+        source: 'upload',
+      };
+      if (uploadedPatch.ratio) {
+        nextParams.ratio = uploadedPatch.ratio;
+      }
       updateNodeData(id, {
         title:
           data.title && data.title !== 'Video' && data.title !== '视频'
             ? data.title
             : file.name.slice(0, 32),
-        params: {
-          ...(data.params ?? {}),
-          is_uploaded: true,
-        },
+        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
+        params: nextParams,
         output: {
           ...curOutput,
-          asset_id: uploaded.id,
-          url: uploaded.url,
-          thumbnail_url: uploaded.thumbnail_url,
-          mime_type: file.type || 'video/mp4',
-          ratio,
-          resolution,
+          ...uploadedPatch,
           is_draft: false,
           active_version: nextVer,
           active_version_id: null,
           versions: [...curVersions, newVerItem],
           versions_count: Math.max(prevCount, curVersions.length) + 1,
           versions_max_version: nextVer,
-        },
+        } as MediaNodeData['output'],
       });
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
@@ -1812,11 +1980,115 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleDownload = () => {
     setCtxMenuPos(null);
-    if (!previewSrc) return;
-    const a = document.createElement('a');
-    a.href = videoUrl || previewSrc;
-    a.download = `${data.title || 'video'}_v${activeVersion || 1}`;
-    a.click();
+    const targetUrl = videoUrl || previewSrc;
+    if (!targetUrl) return;
+    const mime = (data.output?.mime_type || '').toLowerCase();
+    const ext = mime.includes('webm')
+      ? 'webm'
+      : mime.includes('quicktime') || /\.mov(\?|$)/i.test(targetUrl)
+        ? 'mov'
+        : 'mp4';
+    const baseName = `${data.title || 'video'}_v${activeVersion || 1}`.replace(
+      /[\\/:*?"<>|]+/g,
+      '_',
+    );
+    const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    void downloadMediaFile(targetUrl, filename, {
+      assetId: data.output?.asset_id,
+      nodeId: id,
+    }).catch((err) => {
+      showToast(err instanceof Error ? err.message : '下载视频失败', 'warning');
+    });
+  };
+
+  const handleExtractAudio = async () => {
+    if (!canEditActiveCanvas || lockedByAgent || isBusy || extractingAudio || !hasVideo) return;
+    setCtxMenuPos(null);
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    setExtractingAudio(true);
+    try {
+      const res = await clipVideoNodeApi(id, {
+        mode: 'extract_audio',
+        output_format: 'wav',
+        save_to_canvas: true,
+      });
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (originCanvasId) {
+        try {
+          const detail = await fetchCanvasDetail(originCanvasId);
+          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+            useCanvasStore
+              .getState()
+              .upsertServerNodesAndEdges(
+                (detail.nodes ?? []) as unknown as Record<string, unknown>[],
+                (detail.edges ?? []) as unknown as Record<string, unknown>[],
+              );
+          }
+        } catch {
+          // SSE canvas.patch will also deliver the extracted audio node
+        }
+      }
+      const fromItems = (res.items ?? [])
+        .map((it) => it.node_id)
+        .filter((nid): nid is string => Boolean(nid));
+      const createdNodeIds =
+        fromItems.length > 0 ? fromItems : res.node_id ? [res.node_id] : [];
+      for (const nid of createdNodeIds) {
+        setNodeRuntime(nid, {
+          status: 'done',
+          progress: 100,
+          lockedByAgent: false,
+          message: '',
+        });
+      }
+      if (createdNodeIds.length > 0) {
+        const idSet = new Set(createdNodeIds);
+        runWithoutTemporalHistory(() => {
+          useCanvasStore.setState((s) => ({
+            nodes: s.nodes.map((n) => ({ ...n, selected: idSet.has(n.id) })),
+          }));
+        });
+        useRuntimeStore.getState().pulseFlashingNodes(createdNodeIds);
+        pulseHighlightNode(createdNodeIds[0]);
+        requestViewportFocus({ nodeIds: createdNodeIds, highlight: true, ts: Date.now() });
+      }
+      const msg = '零模型消耗 · 已提取音轨为音频节点 (WAV)，可直接连入声音复刻';
+      showToast(msg, 'success');
+      setComposerBanner({ kind: 'delivered', agentText: msg });
+    } catch (err) {
+      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      const msg = err instanceof Error ? err.message : '提取音轨失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      setExtractingAudio(false);
+    }
+  };
+
+  const handleCancelNodeGeneration = async () => {
+    if (cancellingGen || !canEditActiveCanvas) return;
+    const canvasId = useCanvasStore.getState().activeCanvasId;
+    if (!canvasId) return;
+    setCtxMenuPos(null);
+    setCancellingGen(true);
+    try {
+      const res = await cancelNodeGenerationApi(canvasId, id);
+      const nextStatus = (res.node_status as NodeStatus | undefined) || (hasVideo ? 'done' : 'idle');
+      setNodeRuntime(id, {
+        status: nextStatus,
+        progress: nextStatus === 'done' ? 100 : 0,
+        lockedByAgent: false,
+        gracefulLanding: false,
+        startedAt: undefined,
+        stage: undefined,
+        message: '',
+      });
+      showToast('已放弃本次等待并释放生成槽位', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '放弃等待失败', 'warning');
+    } finally {
+      setCancellingGen(false);
+    }
   };
 
   const handleDraftUpscale = async (targetRes: '1080p' | '4k' = '1080p') => {
@@ -2152,26 +2424,45 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       onSaveAsset={() => void handleSaveAsset()}
       maxBottomReserve={hasVideo ? 520 : 280}
       alwaysTopActions={
-        hasTimelineSpec ? (
-          <button
-            type="button"
-            disabled={lockedByAgent}
-            onClick={() => {
-              setCtxMenuPos(null);
-              openStoryboardPlayer({ timelineNodeId: id });
-            }}
-            className="flex w-full items-center justify-between gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium text-accent transition-colors duration-100 hover:bg-accent-soft/65 disabled:opacity-40 cursor-pointer"
-          >
-            <span className="flex items-center gap-2.5">
-              <Clapperboard className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
-              <span>时间轴精修</span>
-            </span>
-            {timelineRevision > 0 && (
-              <span className="font-mono text-[11px] font-normal text-fg-faint tabular-nums">
-                r{timelineRevision}
-              </span>
+        hasTimelineSpec || (canEditActiveCanvas && (isBusy || runtime?.gracefulLanding)) ? (
+          <>
+            {canEditActiveCanvas && (isBusy || runtime?.gracefulLanding) && (
+              <button
+                type="button"
+                disabled={cancellingGen}
+                onClick={() => void handleCancelNodeGeneration()}
+                className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium text-danger transition-colors duration-100 hover:bg-danger/12 disabled:opacity-40 cursor-pointer"
+              >
+                {cancellingGen ? (
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-danger" strokeWidth={1.75} />
+                ) : (
+                  <X className="h-4 w-4 shrink-0 text-danger" strokeWidth={1.75} />
+                )}
+                <span>强制放弃等待</span>
+              </button>
             )}
-          </button>
+            {hasTimelineSpec && (
+              <button
+                type="button"
+                disabled={lockedByAgent}
+                onClick={() => {
+                  setCtxMenuPos(null);
+                  openStoryboardPlayer({ timelineNodeId: id });
+                }}
+                className="flex w-full items-center justify-between gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium text-accent transition-colors duration-100 hover:bg-accent-soft/65 disabled:opacity-40 cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Clapperboard className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
+                  <span>时间轴精修</span>
+                </span>
+                {timelineRevision > 0 && (
+                  <span className="font-mono text-[11px] font-normal text-fg-faint tabular-nums">
+                    r{timelineRevision}
+                  </span>
+                )}
+              </button>
+            )}
+          </>
         ) : undefined
       }
       customContentActions={
@@ -2213,6 +2504,19 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             >
               <Scissors className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
               <span>无损修剪与提取帧</span>
+            </button>
+            <button
+              type="button"
+              disabled={lockedByAgent || isBusy || extractingAudio}
+              onClick={() => void handleExtractAudio()}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
+            >
+              {extractingAudio ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fg-muted" strokeWidth={1.75} />
+              ) : (
+                <AudioLines className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              )}
+              <span>提取音轨为音频节点</span>
             </button>
             <button
               type="button"
@@ -2306,13 +2610,42 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     );
   }
 
+  const realOutputResolution =
+    (typeof data.output?.resolution === 'string' && data.output.resolution.trim()) ||
+    probedResolution ||
+    '';
   const completedOutputDuration = Number(data.output?.duration) || videoDuration || 0;
-  const displayDurationLabel =
-    completedOutputDuration > 0
-      ? `${Math.max(1, Math.round(completedOutputDuration))}s`
-      : duration === -1
-        ? '自适应'
-        : `${Math.max(1, Math.round(duration))}s`;
+  const realDurationLabel =
+    completedOutputDuration > 0 ? `${Math.max(1, Math.round(completedOutputDuration))}s` : '';
+  const videoCornerBadgeText = isUploadedVideo
+    ? realOutputResolution && realDurationLabel
+      ? `${realOutputResolution} · ${realDurationLabel}`
+      : realDurationLabel
+        ? `本地视频 · ${realDurationLabel}`
+        : realOutputResolution
+          ? `本地视频 · ${realOutputResolution}`
+          : '本地视频'
+    : `${realOutputResolution || resolution} · ${
+        realDurationLabel || (duration === -1 ? '自适应' : `${Math.max(1, Math.round(duration))}s`)
+      }`;
+
+  const rawStageText = String(runtimeMeta?.stage || activeTaskMeta?.stage || '').toLowerCase();
+  const isGracefulLandingBusy =
+    (status === 'generating' || status === 'queued') && Boolean(runtime?.gracefulLanding);
+  const busyStageLabel = isGracefulLandingBusy
+    ? '收尾落盘中'
+    : runtime?.message?.includes('上传')
+      ? '上传中'
+      : status === 'queued' ||
+          rawStageText.includes('queue') ||
+          rawStageText.includes('排队') ||
+          runtime?.message?.includes('排队') ||
+          (progress <= 25 &&
+            (activeNodeTask?.status === 'pending' || activeNodeTask?.status === 'ready'))
+        ? '排队中'
+        : '渲染中';
+  const busyModelLabel = activeModelMeta?.label || '视频生成';
+  const busyElapsedLabel = formatBusyElapsed(busyElapsedSec);
 
   return (
     <div
@@ -2402,6 +2735,18 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
                   <TopBarIconBtn label="提取帧" onClick={() => openVideoStudio(id, 'trim')}>
                     <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+
+                  <TopBarIconBtn
+                    label="提取音轨为音频节点"
+                    active={extractingAudio}
+                    onClick={() => void handleExtractAudio()}
+                  >
+                    {extractingAudio ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                    ) : (
+                      <AudioLines className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    )}
                   </TopBarIconBtn>
 
                   <TopBarIconBtn label="字幕烧录" onClick={() => openVideoStudio(id, 'trim')}>
@@ -2710,7 +3055,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               )}
 
               <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/75 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
-                ▶ {data.output?.resolution || resolution} · {displayDurationLabel}
+                ▶ {videoCornerBadgeText}
                 {hasTimelineSpec && timelineVideoCount > 0 ? ` · ${timelineVideoCount}镜` : ''}
               </span>
 
@@ -2808,12 +3153,39 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 {timelineVideoCount} 个镜头{timelineRevision > 0 ? ` · r${timelineRevision}` : ''}
               </span>
             </button>
+          ) : isBusy ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
+              <div
+                className={`flex h-9 w-9 items-center justify-center rounded-full border ${
+                  isGracefulLandingBusy
+                    ? 'border-warn/35 bg-warn/12 text-warn'
+                    : 'border-accent/30 bg-accent-soft/60 text-accent'
+                }`}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
+              </div>
+              <div className="flex max-w-full flex-wrap items-center justify-center gap-1.5 text-[12px] font-medium text-fg">
+                <span className="max-w-[140px] truncate rounded-[6px] border border-line bg-control/80 px-1.5 py-0.5 text-[11px] text-fg-muted">
+                  {busyModelLabel}
+                </span>
+                <span className={isGracefulLandingBusy ? 'text-warn' : 'text-accent'}>
+                  {busyStageLabel}
+                </span>
+                <span className="tabular-nums text-fg-muted">{Math.max(8, progress)}%</span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-faint">
+                <span>已耗时 {busyElapsedLabel}</span>
+                {runtime?.message && !runtime.message.includes('排队') && (
+                  <span className="max-w-[160px] truncate">· {runtime.message}</span>
+                )}
+              </div>
+            </div>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">
                 {canEditActiveCanvas ? '拖入或点击上传视频' : '暂无视频内容'}
               </span>
-              {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (
+              {canEditActiveCanvas && !data.locked && !lockedByAgent && (
                 <div
                   className="nodrag mt-0.5"
                   onPointerDown={(e) => e.stopPropagation()}
@@ -2827,23 +3199,45 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </div>
           )}
 
-          {isBusy && (
+          {isBusy && (hasVideo || hasTimelineSpec || isGracefulLandingBusy || canEditActiveCanvas) && (
             <div
               title={runtime?.message}
-              className={`pointer-events-none absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums ${
-                status === 'generating' && runtime?.gracefulLanding
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className={`nodrag absolute right-2 bottom-2 z-20 inline-flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[6px] px-2 py-1 text-[11px] font-medium tabular-nums ${
+                isGracefulLandingBusy
                   ? 'border border-warn/35 bg-elevated/95 text-amber-800 dark:text-warn shadow-lm-sm'
                   : hasVideo
                     ? 'border border-white/15 bg-black/75 text-white'
                     : 'border border-line bg-elevated/95 text-accent shadow-lm-sm'
               }`}
             >
-              <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
-              <span className="truncate">
-                {status === 'generating' && runtime?.gracefulLanding
-                  ? '收尾落盘中（已停后续）'
-                  : `生成中 ${Math.max(8, progress)}%`}
-              </span>
+              {(hasVideo || hasTimelineSpec || isGracefulLandingBusy) && (
+                <>
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} />
+                  <span className="truncate">
+                    {isGracefulLandingBusy
+                      ? `收尾落盘中 · ${busyElapsedLabel}`
+                      : `${busyStageLabel} ${Math.max(8, progress)}% · ${busyElapsedLabel}`}
+                  </span>
+                </>
+              )}
+              {canEditActiveCanvas && (
+                <button
+                  type="button"
+                  disabled={cancellingGen}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCancelNodeGeneration();
+                  }}
+                  title="放弃当前等待中的生成任务并释放并发槽位"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border border-current/25 bg-black/10 px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:border-danger hover:bg-danger hover:text-white disabled:opacity-50 cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2.2} />
+                  <span>{cancellingGen ? '放弃中' : '放弃'}</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -2875,6 +3269,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           className="lumen-node-hover-ui nodrag nopan nowheel"
         >
         <div
+          ref={bottomToolbarRef}
+          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${

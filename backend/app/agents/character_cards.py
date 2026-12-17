@@ -55,6 +55,9 @@ class CharacterCardItem(TypedDict, total=False):
     source_node_ids: list[str]
     avatar_url: str | None
     voice_id: str | None
+    voice_clone_id: str | None
+    voice_model_spec: str | None
+    voice_reference_audio_url: str | None
     ark_asset_id: str | None
     negative_prompt: str
     created_at: str
@@ -257,6 +260,36 @@ def sanitize_character_cards(
         raw_voice = str(item.get("voice_id") or "").strip()[:128] if item.get("voice_id") else ""
         voice_id: str | None = raw_voice or None
 
+        if "voice_clone_id" in item:
+            raw_vcl = str(item.get("voice_clone_id") or "").strip()[:64] if item.get("voice_clone_id") else ""
+            voice_clone_id: str | None = raw_vcl or None
+        elif prev and prev.get("voice_clone_id"):
+            voice_clone_id = str(prev.get("voice_clone_id") or "").strip()[:64] or None
+        else:
+            voice_clone_id = None
+
+        if "voice_model_spec" in item:
+            raw_vms = str(item.get("voice_model_spec") or "").strip()[:128] if item.get("voice_model_spec") else ""
+            voice_model_spec: str | None = raw_vms or None
+        elif prev and prev.get("voice_model_spec"):
+            voice_model_spec = str(prev.get("voice_model_spec") or "").strip()[:128] or None
+        else:
+            voice_model_spec = None
+
+        if "voice_reference_audio_url" in item:
+            raw_vref = (
+                str(item.get("voice_reference_audio_url") or "").strip()[:2048]
+                if item.get("voice_reference_audio_url")
+                else ""
+            )
+            voice_reference_audio_url: str | None = raw_vref or None
+        elif prev and prev.get("voice_reference_audio_url"):
+            voice_reference_audio_url = (
+                str(prev.get("voice_reference_audio_url") or "").strip()[:2048] or None
+            )
+        else:
+            voice_reference_audio_url = None
+
         if "ark_asset_id" in item:
             ark_asset_id = normalize_ark_asset_id(item.get("ark_asset_id"))
         elif prev and prev.get("ark_asset_id"):
@@ -282,6 +315,9 @@ def sanitize_character_cards(
             "source_node_ids": src_node_ids,
             "avatar_url": avatar_url,
             "voice_id": voice_id,
+            "voice_clone_id": voice_clone_id,
+            "voice_model_spec": voice_model_spec,
+            "voice_reference_audio_url": voice_reference_audio_url,
             "ark_asset_id": ark_asset_id,
             "negative_prompt": negative_prompt,
             "created_at": created_at,
@@ -769,6 +805,12 @@ def render_character_cards_blackboard(
             meta_bits.append("[已绑方舟AssetID]")
         if voice_id and voice_id.lower() != "auto":
             meta_bits.append(f"音色:{voice_id}")
+        vc_id = str(c.get("voice_clone_id") or "").strip()
+        vc_model = str(c.get("voice_model_spec") or "").strip()
+        if vc_id:
+            meta_bits.append(f"复刻音色:{vc_id}" + (f"({vc_model})" if vc_model else ""))
+        elif vc_model and str(c.get("voice_reference_audio_url") or "").strip():
+            meta_bits.append(f"复刻参考音({vc_model})")
         meta_str = f"（{' · '.join(meta_bits)}）"
         desc_str = f": {desc}" if desc else ""
         lines.append(f"- {scope_tag}@{name}{meta_str}{desc_str}")

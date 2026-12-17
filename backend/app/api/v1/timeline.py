@@ -144,10 +144,10 @@ async def _validate_and_preauthorize_timeline_media(
     spec: TimelineSpec,
     storage: StorageProvider,
     reject_offline: bool = True,
-) -> tuple[dict[str, dict[str, Any]], str, tuple[float, float] | None]:
+) -> tuple[dict[str, dict[str, Any]], str, tuple[float, float] | None, TimelineSpec]:
     """Validate referenced nodes & builtin SFX on `canvas_id` and pre-authorize internal storage keys (BE-P0-1).
 
-    Returns `(authorized_media_manifest, first_video_thumb_url, fallback_pos)`.
+    Returns `(authorized_media_manifest, first_video_thumb_url, fallback_pos, reconciled_spec)`.
     """
     mrefs = collect_timeline_media_refs(spec)
     node_ids = list(dict.fromkeys(r.node_id for r in mrefs if r.node_id))
@@ -169,12 +169,16 @@ async def _validate_and_preauthorize_timeline_media(
     for nd in rows:
         nout = dict(nd.output or {})
         nurl = str(nout.get("url") or "").strip()
-        has_media = bool(nurl) and not (nd.node_type == "video" and _is_svg_output(nout))
+        has_media = bool(nurl) and not (nd.node_type in ("video", "image") and _is_svg_output(nout))
         refs_for_validation[nd.id] = MediaRefInfo(
             node_id=nd.id,
             node_type=nd.node_type,
             active_version=_extract_node_active_version(nout),
-            duration_sec=_safe_finite_float(nout.get("duration"), 0.0) or None,
+            duration_sec=(
+                None
+                if nd.node_type == "image"
+                else (_safe_finite_float(nout.get("duration"), 0.0) or None)
+            ),
             has_media=has_media,
             title=nd.title or "",
         )
@@ -224,12 +228,12 @@ async def _validate_and_preauthorize_timeline_media(
         nd = by_id.get(r.node_id)
         if nd is None:
             continue
-        expected_node_type = "video" if r.role == "video" else "audio"
-        if nd.node_type != expected_node_type or r.key not in online_node_keys:
+        expected_node_types = ("video", "image") if r.role == "video" else ("audio",)
+        if nd.node_type not in expected_node_types or r.key not in online_node_keys:
             continue
         nout = dict(nd.output or {})
         nurl = str(nout.get("url") or "").strip()
-        if not nurl or (nd.node_type == "video" and _is_svg_output(nout)):
+        if not nurl or (nd.node_type in ("video", "image") and _is_svg_output(nout)):
             continue
 
         obj_key = _extract_storage_object_key(nout, nurl, storage)
@@ -272,10 +276,15 @@ async def _validate_and_preauthorize_timeline_media(
             "url": nurl,
             "object_key": norm_key,
             "authorized_internal": auth_ok,
+            "node_type": nd.node_type,
             "mime_type": str(nout.get("mime_type") or ""),
             "width": int(round(ow)) if ow > 0 else None,
             "height": int(round(oh)) if oh > 0 else None,
-            "duration_sec": _safe_finite_float(nout.get("duration"), 0.0) or None,
+            "duration_sec": (
+                None
+                if nd.node_type == "image"
+                else (_safe_finite_float(nout.get("duration"), 0.0) or None)
+            ),
             "title": nd.title or nd.id,
         }
 
@@ -285,12 +294,44 @@ async def _validate_and_preauthorize_timeline_media(
     first_thumb = ""
     fallback_pos: tuple[float, float] | None = None
     if ordered_vnodes:
-        first_thumb = str((ordered_vnodes[0].output or {}).get("thumbnail_url") or "")
+        first_out = ordered_vnodes[0].output or {}
+        first_thumb = str(
+            first_out.get("thumbnail_url")
+            or (first_out.get("url") if ordered_vnodes[0].node_type == "image" else "")
+            or ""
+        )
         pos_x = max(float(v.position_x) + float(v.width or 336.0) for v in ordered_vnodes) + 120.0
         pos_y = sum(float(v.position_y) for v in ordered_vnodes) / len(ordered_vnodes)
         fallback_pos = (pos_x, pos_y)
 
-    return authorized_media, first_thumb, fallback_pos
+    reconciled_clips = []
+    clips_changed = False
+    for vc in spec.video_clips:
+        nd = by_id.get(vc.node_id)
+        if (
+            nd is not None
+            and nd.node_type in ("image", "video")
+            and vc.media_type != nd.node_type
+        ):
+            reconciled_clips.append(
+                vc.model_copy(update={"media_type": nd.node_type}, deep=True)
+            )
+            clips_changed = True
+        else:
+            reconciled_clips.append(vc)
+    if clips_changed:
+        try:
+            reconciled_spec = spec.model_copy(
+                update={"video_clips": reconciled_clips}, deep=True
+            )
+            reconciled_spec, _ = normalize_timeline_spec(reconciled_spec)
+            reconciled_spec, _ = resolve_timeline_anchors(reconciled_spec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        reconciled_spec = spec
+
+    return authorized_media, first_thumb, fallback_pos, reconciled_spec
 
 
 @router.post("/{canvas_id}/timeline-render", status_code=202)
@@ -328,13 +369,15 @@ async def enqueue_canvas_timeline_render(
         existing_title = target_node.title or ""
 
     store = get_storage_provider()
-    authorized_media, first_thumb, fallback_pos = await _validate_and_preauthorize_timeline_media(
-        db=db,
-        canvas_id=canvas_id,
-        requester_user_id=current_user.id,
-        spec=spec,
-        storage=store,
-        reject_offline=True,
+    authorized_media, first_thumb, fallback_pos, spec = (
+        await _validate_and_preauthorize_timeline_media(
+            db=db,
+            canvas_id=canvas_id,
+            requester_user_id=current_user.id,
+            spec=spec,
+            storage=store,
+            reject_offline=True,
+        )
     )
 
     await release_readonly_tx(db)
@@ -784,7 +827,7 @@ async def export_canvas_timeline_project(
     store = get_storage_provider()
     # FCPXML supports `<gap>` placeholders for offline video clips, so allow offline refs (`reject_offline=False`)
     # while still strictly pre-authorizing every existing canvas node's internal storage key!
-    authorized_media, _, _ = await _validate_and_preauthorize_timeline_media(
+    authorized_media, _, _, spec = await _validate_and_preauthorize_timeline_media(
         db=db,
         canvas_id=canvas_id,
         requester_user_id=current_user.id,

@@ -99,11 +99,12 @@ class Settings(BaseSettings):
     volcengine_ark_api_key: str = ""
     volcengine_ark_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
 
-    # Volcengine Doubao Voice (OpenSpeech: seed-audio-1.0 & SAUC 2.0 WebSocket ASR)
+    # Volcengine Doubao Voice (OpenSpeech: seed-audio-1.0, ICL 2.0 & SAUC 2.0 WebSocket ASR)
     volcengine_speech_api_key: str = ""
     volcengine_asr_resource_id: str = "volc.seedasr.sauc.duration"
     volcengine_speech_app_id: str = ""
     volcengine_speech_access_token: str = ""
+    volcengine_icl_speaker_id: str = ""
 
     # Alibaba Cloud Bailian / DashScope (HappyWan video generation — workspace-specific endpoint)
     dashscope_api_key: str = ""

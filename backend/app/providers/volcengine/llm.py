@@ -15,7 +15,12 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from app.core.config import Settings
-from app.providers.base import LLMProvider, TextGenerationRequest, TextGenerationResult
+from app.providers.base import (
+    LLMProvider,
+    TextGenerationRequest,
+    TextGenerationResult,
+    coerce_enum_str,
+)
 from app.providers.volcengine.client import (
     build_volcengine_ark_client,
     build_volcengine_http_client,
@@ -221,7 +226,8 @@ class VolcengineLLMProvider(LLMProvider):
                 else getattr(processed, "status", None)
             )
             if proc_status is not None:
-                status_low = str(proc_status).strip().lower()
+                status_str = coerce_enum_str(proc_status)
+                status_low = status_str.lower()
                 if status_low != "active":
                     err_detail = (
                         processed.get("status_details") or processed.get("error")
@@ -233,7 +239,7 @@ class VolcengineLLMProvider(LLMProvider):
                     )
                     detail_suffix = f"：{err_detail}" if err_detail else ""
                     raise RuntimeError(
-                        f"火山方舟文件预处理未就绪（status={proc_status}）{detail_suffix}"
+                        f"火山方舟文件预处理未就绪（status={status_str}）{detail_suffix}"
                     )
         return str(uploaded.id)
 
@@ -564,10 +570,11 @@ class VolcengineLLMProvider(LLMProvider):
                             if inc_details is not None
                             else None
                         )
+                        inc_reason_str = coerce_enum_str(inc_reason)
                         if (
                             inc_err is not None
                             or not text_out.strip()
-                            or str(inc_reason or "").strip().lower() == "content_filter"
+                            or inc_reason_str.lower() == "content_filter"
                         ):
                             detail_msg = ""
                             inc_code: Any = None
@@ -582,13 +589,13 @@ class VolcengineLLMProvider(LLMProvider):
                                     if isinstance(inc_err, dict)
                                     else getattr(inc_err, "message", None)
                                 )
-                                inc_code = e_code
-                                detail_msg = f"{e_code or ''}: {e_msg or ''}".strip(": ") or str(
+                                inc_code = coerce_enum_str(e_code) or e_code
+                                detail_msg = f"{inc_code or ''}: {e_msg or ''}".strip(": ") or str(
                                     inc_err
                                 )
-                            elif inc_reason:
-                                inc_code = inc_reason
-                                detail_msg = str(inc_reason)
+                            elif inc_reason_str:
+                                inc_code = inc_reason_str
+                                detail_msg = inc_reason_str
                             elif inc_details:
                                 detail_msg = str(inc_details)
                             if not detail_msg:
@@ -665,7 +672,8 @@ class VolcengineLLMProvider(LLMProvider):
             if isinstance(response, dict)
             else getattr(response, "error", None)
         )
-        status_low = str(resp_status or "").strip().lower()
+        status_str = coerce_enum_str(resp_status)
+        status_low = status_str.lower()
         if resp_err is not None or status_low == "failed":
             err_code = (
                 resp_err.get("code")
@@ -678,7 +686,7 @@ class VolcengineLLMProvider(LLMProvider):
                 else getattr(resp_err, "message", None)
             )
             raw_err = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
-                resp_err or f"status={resp_status}"
+                resp_err or f"status={status_str}"
             )
             err_rid = _extract_vendor_request_id(response)
             friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
@@ -706,16 +714,20 @@ class VolcengineLLMProvider(LLMProvider):
                 if inc_details is not None
                 else None
             )
-            if not out_text.strip() or str(inc_reason or "").strip().lower() == "content_filter":
-                detail_msg = str(inc_reason or inc_details or "incomplete")
+            inc_reason_str = coerce_enum_str(inc_reason)
+            if not out_text.strip() or inc_reason_str.lower() == "content_filter":
+                detail_msg = (
+                    inc_reason_str or (str(inc_details) if inc_details else "") or "incomplete"
+                )
+                inc_code = inc_reason_str or None
                 inc_rid = _extract_vendor_request_id(response)
                 friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)
                 if friendly is not None:
-                    raise _attach_stream_err_meta(friendly, request_id=inc_rid, code=inc_reason)
+                    raise _attach_stream_err_meta(friendly, request_id=inc_rid, code=inc_code)
                 raise _attach_stream_err_meta(
                     RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}"),
                     request_id=inc_rid,
-                    code=inc_reason,
+                    code=inc_code,
                 )
 
         return TextGenerationResult(

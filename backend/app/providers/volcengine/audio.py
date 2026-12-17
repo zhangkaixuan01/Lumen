@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import struct
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -48,8 +49,15 @@ _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _MAX_SRT_BYTES = 5 * 1024 * 1024
 
 AUDIO_CREATE_URL = "https://openspeech.bytedance.com/api/v3/tts/create"
+TTS_UNIDIRECTIONAL_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
+MEGA_TTS_UPLOAD_URL = "https://openspeech.bytedance.com/api/v1/mega_tts/audio/upload"
+MEGA_TTS_STATUS_URL = "https://openspeech.bytedance.com/api/v1/mega_tts/status"
 ASR_STREAMING_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 SEED_AUDIO_1_5_MODEL_ID = "doubao-seed-audio-1-5-261128"
+SEED_ICL_2_0_MODEL_ID = "seed-icl-2.0"
+ICL_2_0_RESOURCE_ID = "seed-icl-2.0"
+_ICL_2_0_SAMPLE_RATES = frozenset({8000, 16000, 22050, 24000, 32000, 44100, 48000})
+_MAX_ICL_AUDIO_BYTES = 50 * 1024 * 1024
 
 SEED_AUDIO_1_5_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 44100, 48000})
 SEED_AUDIO_1_0_MP3_SAMPLE_RATES = frozenset({8000, 16000, 24000, 32000, 44100, 48000})
@@ -167,6 +175,193 @@ def normalize_seed_audio_1_5_model_id(model_spec: str | None) -> str:
     if is_seed_audio_1_5_model(raw):
         return SEED_AUDIO_1_5_MODEL_ID
     return bare
+
+
+_SEED_ICL_2_0_EXACT_ALIASES = frozenset(
+    {
+        "seed-icl-2.0",
+        "seed-icl-2-0",
+        "seed-icl",
+        "seedicl2.0",
+        "seedicl20",
+        "icl-2.0",
+        "icl-2-0",
+        "icl2.0",
+        "icl2",
+        "megatts-2.0",
+        "mega-tts-2.0",
+    }
+)
+
+
+def is_seed_icl_2_0_model(model_spec: str | None) -> bool:
+    """Single source of truth identifying Volcengine Voice Cloning ICL 2.0 (`seed-icl-2.0`)."""
+    raw = (model_spec or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if ":" in low:
+        prov, bare = low.split(":", 1)
+        if prov.strip() not in ("volcengine", "doubao"):
+            return False
+        bare = bare.strip()
+    else:
+        bare = low
+    if not bare:
+        return False
+    norm_dash = re.sub(r"[\s_]+", "-", bare)
+    compact = re.sub(r"[\s_-]+", "", bare)
+    if norm_dash in _SEED_ICL_2_0_EXACT_ALIASES or compact in ("seedicl2.0", "seedicl20", "icl2.0", "icl20"):
+        return True
+    return norm_dash.startswith("seed-icl-")
+
+
+def normalize_seed_icl_2_0_model_id(model_spec: str | None) -> str:
+    """Normalize Volcengine ICL 2.0 aliases to `SEED_ICL_2_0_MODEL_ID`."""
+    if is_seed_icl_2_0_model(model_spec):
+        return SEED_ICL_2_0_MODEL_ID
+    raw = (model_spec or "").strip()
+    return raw.split(":", 1)[1].strip() if ":" in raw else (raw or SEED_ICL_2_0_MODEL_ID)
+
+
+def _translate_volc_icl_error(
+    code: Any,
+    message: str = "",
+    *,
+    status_code: int | None = None,
+) -> RuntimeError:
+    """Translate Volcengine ICL 2.0 / MegaTTS error codes into actionable Chinese messages."""
+    code_str = str(code).strip() if code is not None and not isinstance(code, bool) else ""
+    msg_clean = str(message or "").strip()[:300]
+    msg_low = msg_clean.lower()
+    suffix = (
+        f"（code={code_str}: {msg_clean}）"
+        if (code_str and msg_clean)
+        else (f"（{msg_clean or f'code={code_str}'}）" if (msg_clean or code_str) else "")
+    )
+    if code_str == "55000000" or (
+        "speaker" in msg_low
+        and ("not found" in msg_low or "invalid" in msg_low or "unauth" in msg_low)
+    ):
+        return RuntimeError(
+            "火山语音 ICL 2.0 音色槽位（Speaker ID）未开通、尚未完成训练或与当前应用凭据不匹配，"
+            f"请核对 `S_...` 音色 ID 与火山语音控制台权限{suffix}"
+        )
+    if code_str in ("1122", "1123") or "limit" in msg_low or "exceed" in msg_low:
+        return RuntimeError(
+            "火山语音 ICL 2.0 该音色槽位（`S_...`）已达 10 次覆写训练上限或超出额度，"
+            f"请更换新的 `S_...` 槽位或复用已有音色{suffix}"
+        )
+    if status_code in (401, 403) or "auth" in msg_low or "token" in msg_low or "permission" in msg_low:
+        return RuntimeError(
+            "火山豆包语音凭据无效或无权调用 `seed-icl-2.0`，"
+            f"请在「个人设置 → 模型服务」核对豆包语音 API Key / App ID / Access Token{suffix}"
+        )
+    if status_code == 429 or "qps" in msg_low or "rate" in msg_low:
+        return RuntimeError(f"火山语音 ICL 2.0 并发或频率受限，请稍后重试{suffix}")
+    return RuntimeError(f"火山语音 ICL 2.0 调用失败{suffix}")
+
+
+def _find_wav_data_chunk(buf: bytes) -> tuple[int, int] | None:
+    """Walk RIFF/WAVE subchunks from offset 12 and return `(data_offset, declared_data_size)`."""
+    if len(buf) < 12 or buf[:4] != b"RIFF" or buf[8:12] != b"WAVE":
+        return None
+    offset = 12
+    buf_len = len(buf)
+    while offset + 8 <= buf_len:
+        chunk_id = buf[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", buf, offset + 4)[0]
+        if chunk_id == b"data":
+            return offset, chunk_size
+        next_offset = offset + 8 + chunk_size + (chunk_size & 1)
+        if next_offset <= offset or next_offset > buf_len:
+            return None
+        offset = next_offset
+    return None
+
+
+def _patch_streaming_wav_header(
+    audio_bytes: bytes,
+    *,
+    stripped_duplicate_headers: bool = False,
+) -> bytes:
+    """Fix placeholder or per-chunk RIFF/data chunk sizes in streamed WAV responses."""
+    if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+        return audio_bytes
+    expected_riff = len(audio_bytes) - 8
+    cur_riff = struct.unpack_from("<I", audio_bytes, 4)[0]
+    patch_riff = cur_riff in (0, 0xFFFFFFFF) or cur_riff != expected_riff
+
+    data_info = _find_wav_data_chunk(audio_bytes)
+    patch_data = False
+    data_pos = -1
+    expected_data = 0
+    if data_info is not None:
+        data_pos, cur_data = data_info
+        expected_data = len(audio_bytes) - (data_pos + 8)
+        if (
+            cur_data in (0, 0xFFFFFFFF)
+            or data_pos + 8 + cur_data > len(audio_bytes)
+            or stripped_duplicate_headers
+        ):
+            patch_data = cur_data != expected_data
+
+    if patch_riff or patch_data:
+        buf = bytearray(audio_bytes)
+        if patch_riff:
+            struct.pack_into("<I", buf, 4, expected_riff)
+        if patch_data and data_pos != -1 and data_pos + 8 <= len(buf):
+            struct.pack_into("<I", buf, data_pos + 4, expected_data)
+        return bytes(buf)
+    return audio_bytes
+
+
+def _assemble_icl_wav_audio(chunks: list[bytes], sample_rate: int) -> bytes:
+    """Wrap raw 16-bit mono PCM chunks into a single valid WAV, or strip duplicate RIFF headers if already framed."""
+    non_empty = [c for c in chunks if c]
+    if not non_empty:
+        return b""
+    first = non_empty[0]
+    if len(first) >= 44 and first[:4] == b"RIFF" and first[8:12] == b"WAVE":
+        cleaned: list[bytes] = [first]
+        stripped_duplicate_headers = False
+        for chunk in non_empty[1:]:
+            if len(chunk) >= 44 and chunk[:4] == b"RIFF" and chunk[8:12] == b"WAVE":
+                stripped_duplicate_headers = True
+                data_info = _find_wav_data_chunk(chunk)
+                if data_info is not None and data_info[0] + 8 <= len(chunk):
+                    chunk = chunk[data_info[0] + 8 :]
+                else:
+                    chunk = chunk[44:]
+            if chunk:
+                cleaned.append(chunk)
+        return _patch_streaming_wav_header(
+            b"".join(cleaned), stripped_duplicate_headers=stripped_duplicate_headers
+        )
+
+    pcm_bytes = b"".join(non_empty)
+    num_channels = 1
+    bits_per_sample = 16
+    byte_rate = sample_rate * num_channels * (bits_per_sample // 8)
+    block_align = num_channels * (bits_per_sample // 8)
+    data_size = len(pcm_bytes)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        num_channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
+    )
+    return header + pcm_bytes
 
 
 def format_seed_audio_1_5_voice_uri(raw_voice: str) -> str:
@@ -1085,6 +1280,480 @@ class VolcengineAudioProvider(AudioProvider):
             vendor_request_id=req_id,
         )
 
+    async def enroll_icl_2_0(
+        self,
+        wav_bytes: bytes,
+        speaker_id: str,
+        *,
+        audio_format: str = "wav",
+        text: str | None = None,
+        poll_interval_seconds: float = 2.0,
+        timeout_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Upload & train a voice clone sample on a Volcengine ICL 2.0 (`S_...`) speaker slot (`model_type=4`)."""
+        if not wav_bytes:
+            raise ValueError("参考音频内容为空，无法上传训练火山 ICL 2.0 音色")
+        clean_speaker = (speaker_id or self.settings.volcengine_icl_speaker_id or "").strip()
+        if not clean_speaker:
+            raise ValueError(
+                "火山语音 ICL 2.0 音色训练需要提供音色槽位 ID（`S_...`），"
+                "请在界面填写或先在「个人设置 → 模型服务」中配置默认 ICL Speaker ID"
+            )
+        app_id = (self.settings.volcengine_speech_app_id or "").strip()
+        if not app_id:
+            raise RuntimeError(
+                "应用内训练火山 ICL 2.0 音色需要先在「个人设置 → 模型服务 → 火山语音」中填写"
+                "「App ID」与「Access Token」（如您已在火山控制台完成训练，可直接填 `S_...` 音色 ID 免训练直连合成）"
+            )
+        access_token = (self.settings.volcengine_speech_access_token or "").strip()
+        if not access_token:
+            raise ValueError(
+                "火山语音 ICL 2.0 音色训练需要配置 Access Token（volcengine_speech_access_token）"
+            )
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Resource-Id": ICL_2_0_RESOURCE_ID,
+            "Authorization": f"Bearer;{access_token}",
+        }
+
+        audio_item: dict[str, Any] = {
+            "audio_bytes": base64.b64encode(wav_bytes).decode("ascii"),
+            "audio_format": (audio_format or "wav").strip().lower() or "wav",
+        }
+        if text and text.strip():
+            audio_item["text"] = text.strip()[:500]
+        upload_payload: dict[str, Any] = {
+            "appid": app_id,
+            "speaker_id": clean_speaker,
+            "audios": [audio_item],
+            "source": 2,
+            "language": 0,
+            "model_type": 4,
+        }
+        status_payload = {"appid": app_id, "speaker_id": clean_speaker}
+
+        async with self._borrow_http_client(timeout=120.0, follow_redirects=False) as client:
+            # Best-effort pre-upload status snapshot to avoid accepting stale status=2/3/4 during retrain
+            prev_status: int | None = None
+            prev_version = ""
+            prev_demo_audio = ""
+            try:
+                if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                    pre_resp = await client.post(
+                        MEGA_TTS_STATUS_URL,
+                        headers=headers,
+                        json=status_payload,
+                        timeout=10.0,
+                    )
+                else:
+                    pre_resp = await client.post(
+                        MEGA_TTS_STATUS_URL, headers=headers, json=status_payload
+                    )
+                if pre_resp.status_code < 400:
+                    pre_body: Any = pre_resp.json()
+                    if isinstance(pre_body, dict):
+                        pre_base = (
+                            pre_body.get("BaseResp")
+                            if isinstance(pre_body.get("BaseResp"), dict)
+                            else {}
+                        )
+                        if pre_base.get("StatusCode") in (None, 0):
+                            raw_prev_st = pre_body.get("status")
+                            try:
+                                prev_st_int = int(raw_prev_st) if raw_prev_st is not None else None
+                            except (TypeError, ValueError):
+                                prev_st_int = None
+                            if prev_st_int in (2, 3, 4):
+                                prev_status = prev_st_int
+                                prev_version = str(pre_body.get("version") or "").strip()
+                                prev_demo_audio = str(pre_body.get("demo_audio") or "").strip()
+            except Exception:
+                pass
+
+            try:
+                if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                    up_resp = await client.post(
+                        MEGA_TTS_UPLOAD_URL,
+                        headers=headers,
+                        json=upload_payload,
+                        timeout=60.0,
+                    )
+                else:
+                    up_resp = await client.post(
+                        MEGA_TTS_UPLOAD_URL, headers=headers, json=upload_payload
+                    )
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"连接火山 MegaTTS 上传接口失败：{exc}") from exc
+
+            try:
+                up_body: Any = up_resp.json()
+            except ValueError:
+                up_body = up_resp.text
+            req_id = _extract_http_request_id(up_resp, up_body)
+            base_resp = (
+                up_body.get("BaseResp")
+                if isinstance(up_body, dict) and isinstance(up_body.get("BaseResp"), dict)
+                else {}
+            )
+            status_code_val = base_resp.get("StatusCode")
+            if up_resp.status_code >= 400 or (status_code_val not in (None, 0)):
+                err_msg = str(
+                    base_resp.get("StatusMessage")
+                    or (up_body.get("message") if isinstance(up_body, dict) else up_body)
+                    or ""
+                )
+                raise _attach_audio_err_meta(
+                    _translate_volc_icl_error(
+                        status_code_val if status_code_val is not None else up_resp.status_code,
+                        err_msg,
+                        status_code=up_resp.status_code,
+                    ),
+                    request_id=req_id,
+                    status_code=up_resp.status_code,
+                    code=status_code_val,
+                )
+
+            # Poll MegaTTS training status until Ready (2=Success, 4=Active) or Failed (3)
+            deadline = time.monotonic() + timeout_seconds
+            last_status: int | None = None
+            saw_training = False
+            stale_ready_polls = 0
+            stale_failed_polls = 0
+            if poll_interval_seconds > 0:
+                await asyncio.sleep(min(poll_interval_seconds, max(0.0, deadline - time.monotonic())))
+            while time.monotonic() < deadline:
+                try:
+                    if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                        st_resp = await client.post(
+                            MEGA_TTS_STATUS_URL,
+                            headers=headers,
+                            json=status_payload,
+                            timeout=min(20.0, max(5.0, deadline - time.monotonic())),
+                        )
+                    else:
+                        st_resp = await client.post(
+                            MEGA_TTS_STATUS_URL, headers=headers, json=status_payload
+                        )
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(f"轮询火山 MegaTTS 训练状态失败：{exc}") from exc
+
+                try:
+                    st_body: Any = st_resp.json()
+                except ValueError:
+                    st_body = st_resp.text
+                st_req_id = _extract_http_request_id(st_resp, st_body) or req_id
+                st_base = (
+                    st_body.get("BaseResp")
+                    if isinstance(st_body, dict) and isinstance(st_body.get("BaseResp"), dict)
+                    else {}
+                )
+                st_code = st_base.get("StatusCode")
+                if st_resp.status_code >= 400 or (st_code not in (None, 0)):
+                    err_msg = str(
+                        st_base.get("StatusMessage")
+                        or (st_body.get("message") if isinstance(st_body, dict) else st_body)
+                        or ""
+                    )
+                    raise _attach_audio_err_meta(
+                        _translate_volc_icl_error(
+                            st_code if st_code is not None else st_resp.status_code,
+                            err_msg,
+                            status_code=st_resp.status_code,
+                        ),
+                        request_id=st_req_id,
+                        status_code=st_resp.status_code,
+                        code=st_code,
+                    )
+
+                raw_train_status = st_body.get("status") if isinstance(st_body, dict) else None
+                try:
+                    train_status = int(raw_train_status) if raw_train_status is not None else 0
+                except (TypeError, ValueError):
+                    train_status = 0
+                last_status = train_status
+
+                if train_status == 1:
+                    saw_training = True
+                elif train_status in (2, 4):
+                    cur_version = (
+                        str(st_body.get("version") or "").strip()
+                        if isinstance(st_body, dict)
+                        else ""
+                    )
+                    cur_demo = (
+                        str(st_body.get("demo_audio") or "").strip()
+                        if isinstance(st_body, dict)
+                        else ""
+                    )
+                    if prev_status in (2, 4) and not saw_training:
+                        version_changed = bool(
+                            prev_version and cur_version and cur_version != prev_version
+                        )
+                        demo_changed = bool(
+                            prev_demo_audio and cur_demo and cur_demo != prev_demo_audio
+                        )
+                        if not version_changed and not demo_changed:
+                            stale_ready_polls += 1
+                            if stale_ready_polls <= 3:
+                                await asyncio.sleep(poll_interval_seconds)
+                                continue
+                    return {
+                        "speaker_id": clean_speaker,
+                        "status": train_status,
+                        "version": st_body.get("version") if isinstance(st_body, dict) else None,
+                        "demo_audio": st_body.get("demo_audio") if isinstance(st_body, dict) else None,
+                        "request_id": st_req_id,
+                        "raw": st_body,
+                    }
+                if train_status == 3:
+                    if prev_status == 3 and not saw_training:
+                        stale_failed_polls += 1
+                        if stale_failed_polls <= 3:
+                            await asyncio.sleep(
+                                min(poll_interval_seconds, max(0.0, deadline - time.monotonic()))
+                            )
+                            continue
+                    fail_msg = str(st_base.get("StatusMessage") or "").strip()
+                    raise _attach_audio_err_meta(
+                        RuntimeError(
+                            "火山 ICL 2.0 音色训练失败，请确保参考音频人声清晰、背景干净且时长为 3~20 秒"
+                            + (f"（{fail_msg}）" if fail_msg else "")
+                        ),
+                        request_id=st_req_id,
+                        code="3",
+                    )
+                await asyncio.sleep(min(poll_interval_seconds, max(0.0, deadline - time.monotonic())))
+
+            raise _attach_audio_err_meta(
+                TimeoutError(
+                    f"火山 ICL 2.0 音色训练轮询超时（last_status={last_status}），请稍后重试"
+                ),
+                request_id=req_id,
+            )
+
+    async def _generate_icl_2_0(
+        self,
+        req: AudioGenerationRequest,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> MediaGenerationResult:
+        """Synthesize cloned speech via Volcengine OpenSpeech v3 Unidirectional NDJSON API (`seed-icl-2.0`)."""
+        clean_text = (req.text or "").strip()
+        if not clean_text:
+            raise ValueError("语音合成文本不能为空")
+        speaker_id = (req.voice_id or self.settings.volcengine_icl_speaker_id or "").strip()
+        if not speaker_id:
+            raise ValueError(
+                "火山语音 ICL 2.0 需要指定已开通的音色槽位 ID（`S_...`），"
+                "请在节点音色中填写或先在「个人设置 → 模型服务」中配置默认 ICL Speaker ID"
+            )
+
+        headers = {
+            "Content-Type": "application/json",
+            **self._speech_auth_headers(is_asr=False),
+            "X-Api-Resource-Id": ICL_2_0_RESOURCE_ID,
+        }
+        raw_fmt = str(req.audio_format or "").strip().lower()
+        audio_format = raw_fmt if raw_fmt in ("wav", "mp3", "pcm", "ogg_opus") else "wav"
+        wire_format = "pcm" if audio_format == "wav" else audio_format
+        try:
+            coerced_sr = int(req.sample_rate)
+        except (TypeError, ValueError):
+            coerced_sr = 24000
+        sample_rate = coerced_sr if coerced_sr in _ICL_2_0_SAMPLE_RATES else 24000
+
+        additions_obj: dict[str, Any] = {
+            "model_type": 4,
+            "disable_markdown_filter": True,
+        }
+        payload: dict[str, Any] = {
+            "user": {"uid": "lumen_canvas_user"},
+            "req_params": {
+                "text": clean_text[:3000],
+                "speaker": speaker_id,
+                "audio_params": {
+                    "format": wire_format,
+                    "sample_rate": sample_rate,
+                    "speech_rate": max(-50, min(100, int(req.speech_rate))),
+                    "loudness_rate": max(-50, min(100, int(req.loudness_rate))),
+                },
+                "additions": json.dumps(additions_obj, ensure_ascii=False),
+            },
+        }
+
+        if on_progress:
+            await on_progress(25, f"正在调用火山语音 ICL 2.0 ({speaker_id}) 合成人声...")
+
+        audio_chunks: list[bytes] = []
+        total_bytes = 0
+        usage_obj: dict[str, Any] = {}
+        req_id: str | None = None
+        finished_ok = False
+
+        def _process_ndjson_line(raw_line: str, status_code: int) -> bool:
+            nonlocal total_bytes
+            line = raw_line.strip()
+            if not line:
+                return False
+            try:
+                obj = json.loads(line)
+            except ValueError as exc:
+                raise _attach_audio_err_meta(
+                    RuntimeError(f"火山 ICL 2.0 返回了无法解析的 NDJSON 行：{line[:120]}"),
+                    request_id=req_id,
+                    status_code=status_code,
+                ) from exc
+            if not isinstance(obj, dict):
+                return False
+            code = obj.get("code")
+            if code == 20000000:
+                if isinstance(obj.get("usage"), dict):
+                    usage_obj.update(obj["usage"])
+                return True
+            if code not in (None, 0):
+                raise _attach_audio_err_meta(
+                    _translate_volc_icl_error(
+                        code, str(obj.get("message") or ""), status_code=status_code
+                    ),
+                    request_id=req_id,
+                    status_code=status_code,
+                    code=code,
+                )
+            b64_data = obj.get("data")
+            if isinstance(b64_data, str) and b64_data:
+                try:
+                    decoded = base64.b64decode("".join(b64_data.split()), validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise _attach_audio_err_meta(
+                        RuntimeError(f"火山 ICL 2.0 音频分片 Base64 解码失败：{exc}"),
+                        request_id=req_id,
+                        status_code=status_code,
+                    ) from exc
+                total_bytes += len(decoded)
+                if total_bytes > _MAX_ICL_AUDIO_BYTES:
+                    raise RuntimeError("火山 ICL 2.0 音频流超出 50MB 安全限制")
+                audio_chunks.append(decoded)
+            if isinstance(obj.get("usage"), dict):
+                usage_obj.update(obj["usage"])
+            return False
+
+        req_timeout = httpx.Timeout(300.0, connect=20.0)
+        async with self._borrow_http_client(timeout=req_timeout, follow_redirects=False) as client:
+            use_stream = isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT) or (
+                hasattr(client, "stream") and callable(client.stream)
+            )
+            if use_stream:
+                try:
+                    stream_ctx = (
+                        client.stream(
+                            "POST",
+                            TTS_UNIDIRECTIONAL_URL,
+                            headers=headers,
+                            json=payload,
+                            timeout=req_timeout,
+                        )
+                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
+                        else client.stream(
+                            "POST", TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload
+                        )
+                    )
+                    async with stream_ctx as resp:
+                        req_id = _extract_http_request_id(resp)
+                        if resp.status_code >= 400:
+                            err_raw = (await resp.aread()).decode("utf-8", errors="replace")
+                            err_code: Any = resp.status_code
+                            err_msg = err_raw[:300]
+                            try:
+                                ej = json.loads(err_raw)
+                                if isinstance(ej, dict):
+                                    err_code = ej.get("code") or err_code
+                                    err_msg = str(ej.get("message") or ej.get("error") or err_msg)
+                            except ValueError:
+                                pass
+                            raise _attach_audio_err_meta(
+                                _translate_volc_icl_error(
+                                    err_code, err_msg, status_code=resp.status_code
+                                ),
+                                request_id=req_id,
+                                status_code=resp.status_code,
+                                code=err_code,
+                            )
+                        async for raw_line in resp.aiter_lines():
+                            if _process_ndjson_line(raw_line, resp.status_code):
+                                finished_ok = True
+                                break
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(f"连接火山语音 ICL 2.0 接口失败：{exc}") from exc
+            else:
+                try:
+                    resp = await client.post(
+                        TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload
+                    )
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(f"连接火山语音 ICL 2.0 接口失败：{exc}") from exc
+                req_id = _extract_http_request_id(resp)
+                if resp.status_code >= 400:
+                    err_raw = str(getattr(resp, "text", "") or "")
+                    err_code = resp.status_code
+                    err_msg = err_raw[:300]
+                    try:
+                        ej = resp.json()
+                        if isinstance(ej, dict):
+                            err_code = ej.get("code") or err_code
+                            err_msg = str(ej.get("message") or ej.get("error") or err_msg)
+                    except Exception:
+                        pass
+                    raise _attach_audio_err_meta(
+                        _translate_volc_icl_error(
+                            err_code, err_msg, status_code=resp.status_code
+                        ),
+                        request_id=req_id,
+                        status_code=resp.status_code,
+                        code=err_code,
+                    )
+                for raw_line in str(getattr(resp, "text", "") or "").splitlines():
+                    if _process_ndjson_line(raw_line, resp.status_code):
+                        finished_ok = True
+                        break
+
+        if not finished_ok:
+            raise _attach_audio_err_meta(
+                RuntimeError("火山语音 ICL 2.0 流式响应提前中断，未收到结束帧"),
+                request_id=req_id,
+            )
+
+        audio_bytes = (
+            _assemble_icl_wav_audio(audio_chunks, sample_rate)
+            if audio_format == "wav"
+            else b"".join(audio_chunks)
+        )
+        if not audio_bytes:
+            raise _attach_audio_err_meta(
+                RuntimeError("火山语音 ICL 2.0 合成完成但未返回任何音频数据"),
+                request_id=req_id,
+            )
+
+        if "characters" not in usage_obj:
+            usage_obj["characters"] = len(clean_text)
+
+        if on_progress:
+            await on_progress(85, "音频合成完成，正在转存至对象存储...")
+
+        return MediaGenerationResult(
+            provider=self.provider_name,
+            model_id=SEED_ICL_2_0_MODEL_ID,
+            media_bytes=audio_bytes,
+            mime_type=AUDIO_MIME_MAP.get(audio_format, "audio/wav"),
+            vendor_request_id=req_id,
+            metadata={
+                "request_id": req_id,
+                "speaker_id": speaker_id,
+                "sample_rate": sample_rate,
+                "format": audio_format,
+                "usage": usage_obj,
+            },
+        )
+
     async def generate_audio(
         self,
         req: AudioGenerationRequest,
@@ -1093,6 +1762,8 @@ class VolcengineAudioProvider(AudioProvider):
     ) -> MediaGenerationResult:
         if is_seed_audio_1_5_model(req.model_id):
             return await self._generate_ark_audio_1_5(req, on_progress=on_progress)
+        if is_seed_icl_2_0_model(req.model_id):
+            return await self._generate_icl_2_0(req, on_progress=on_progress)
 
         headers = {
             "Content-Type": "application/json",

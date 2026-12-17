@@ -536,7 +536,34 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     );
   }
 
-  const stepCount = m.steps?.length ?? 0;
+  const displaySteps = (() => {
+    const raw = m.steps ?? [];
+    if (raw.length <= 1) return raw;
+    const deduped: typeof raw = [];
+    for (const st of raw) {
+      const prev = deduped[deduped.length - 1];
+      const curSummary = (st.summary ?? '').trim();
+      const prevSummary = prev ? (prev.summary ?? '').trim() : '';
+      if (
+        prev &&
+        curSummary === '正在准备界面快捷操作' &&
+        prevSummary === '正在准备界面快捷操作'
+      ) {
+        const mergedNodeIds = Array.from(
+          new Set([...(prev.nodeIds ?? []), ...(st.nodeIds ?? [])].filter(Boolean)),
+        );
+        deduped[deduped.length - 1] = {
+          ...st,
+          ...(mergedNodeIds.length > 0 ? { nodeIds: mergedNodeIds } : {}),
+        };
+      } else {
+        deduped.push(st);
+      }
+    }
+    return deduped;
+  })();
+
+  const stepCount = displaySteps.length;
   const hasReasoning = Boolean(m.reasoning && m.reasoning.trim());
   const changesetParts = buildChangesetSummaryParts(m.changesetSummary);
   const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
@@ -699,12 +726,16 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             >
               <div className="overflow-hidden">
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
-                  {m.steps && m.steps.length > 0 && (
+                  {displaySteps.length > 0 && (
                     <div className="space-y-1.5">
-                      {m.steps.map((st, sIdx) => {
+                      {displaySteps.map((st, sIdx) => {
                         const uniqueStepNodeIds = Array.from(
                           new Set((st.nodeIds ?? []).filter(Boolean)),
                         );
+                        const firstStepNodeTitle =
+                          uniqueStepNodeIds.length > 0
+                            ? nodesById.get(uniqueStepNodeIds[0])?.data.title?.trim() || ''
+                            : '';
                         const isMcpStep =
                           st.tool === 'mcp_call' ||
                           st.summary.startsWith('等待确认外部写入') ||
@@ -717,34 +748,50 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                             key={`${m.id}_st_${st.step}_${sIdx}`}
                             className="flex flex-col gap-1 text-[12px]"
                           >
-                            <div className="flex min-w-0 items-start gap-2">
-                              {st.status === 'error' ? (
-                                <AlertCircle
-                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
-                                  strokeWidth={1.75}
-                                />
-                              ) : isWaitingExternalWrite ? (
-                                <Clock
-                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
-                                  strokeWidth={1.75}
-                                />
-                              ) : (
-                                <Check
-                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
-                                  strokeWidth={2}
-                                />
-                              )}
-                              {isMcpStep && (
-                                <span
-                                  title="外部连接器 (MCP)"
-                                  className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-accent/25 bg-accent/10 text-accent"
-                                >
-                                  <Plug className="h-2.5 w-2.5" strokeWidth={1.85} />
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex min-w-0 items-start gap-2">
+                                {st.status === 'error' ? (
+                                  <AlertCircle
+                                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger"
+                                    strokeWidth={1.75}
+                                  />
+                                ) : isWaitingExternalWrite ? (
+                                  <Clock
+                                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
+                                    strokeWidth={1.75}
+                                  />
+                                ) : (
+                                  <Check
+                                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok"
+                                    strokeWidth={2}
+                                  />
+                                )}
+                                {isMcpStep && (
+                                  <span
+                                    title="外部连接器 (MCP)"
+                                    className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-accent/25 bg-accent/10 text-accent"
+                                  >
+                                    <Plug className="h-2.5 w-2.5" strokeWidth={1.85} />
+                                  </span>
+                                )}
+                                <span className="min-w-0 leading-relaxed text-fg-muted">
+                                  {st.summary}
                                 </span>
+                              </div>
+                              {uniqueStepNodeIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  title={
+                                    firstStepNodeTitle
+                                      ? `查看：${firstStepNodeTitle}`
+                                      : '在画布中定位节点'
+                                  }
+                                  onClick={() => onFocusNode(uniqueStepNodeIds[0])}
+                                  className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
+                                >
+                                  查看
+                                </button>
                               )}
-                              <span className="min-w-0 leading-relaxed text-fg-muted">
-                                {st.summary}
-                              </span>
                             </div>
                             {uniqueStepNodeIds.length > 0 && (
                               <div className="flex flex-wrap items-center gap-1 pl-5.5">

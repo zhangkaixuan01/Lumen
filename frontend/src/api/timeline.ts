@@ -17,7 +17,20 @@ export type TimelineTransitionType =
   | 'slideleft'
   | 'circleopen';
 
-export type TimelineSubtitlePreset = 'cinema_clean' | 'classic_box' | 'bold_short' | 'top_caption';
+export type TimelineImageMotion =
+  | 'none'
+  | 'ken_burns_in'
+  | 'ken_burns_out'
+  | 'pan_left'
+  | 'pan_right'
+  | 'shake';
+
+export type TimelineSubtitlePreset =
+  | 'cinema_clean'
+  | 'classic_box'
+  | 'bold_short'
+  | 'bold_short_white'
+  | 'top_caption';
 export type TimelineResolution = '720p' | '1080p';
 export type TimelineClipAudioMode = 'keep' | 'duck' | 'mute';
 
@@ -29,6 +42,8 @@ export interface TimelineTransition {
 export interface TimelineVideoClip {
   clip_id: string;
   node_id: string;
+  media_type?: 'video' | 'image';
+  motion?: TimelineImageMotion;
   source_version: number | null;
   source_duration_sec: number | null;
   title: string;

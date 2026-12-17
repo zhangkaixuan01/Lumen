@@ -11,7 +11,7 @@ import {
   Play,
   Sparkles,
 } from 'lucide-react';
-import { downloadBatchZipApi } from '@/api';
+import { downloadBatchZipApi, downloadMediaFile } from '@/api';
 import { getModalityIcon } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
@@ -31,6 +31,43 @@ const MODALITY_LABELS: Record<NodeModality, string> = {
   text: '文本',
 };
 
+const MODALITY_DEFAULT_EXT: Record<NodeModality, string> = {
+  video: '.mp4',
+  image: '.png',
+  audio: '.wav',
+  text: '.txt',
+};
+
+function inferDeliverableExtension(nd: LumenMediaNode): string {
+  const mime = (nd.data.output?.mime_type || '').trim().toLowerCase();
+  if (mime.includes('mp4')) return '.mp4';
+  if (mime.includes('webm')) return '.webm';
+  if (mime.includes('quicktime')) return '.mov';
+  if (mime.includes('png')) return '.png';
+  if (mime.includes('jpeg') || mime.includes('jpg')) return '.jpg';
+  if (mime.includes('webp')) return '.webp';
+  if (mime.includes('wav')) return '.wav';
+  if (mime.includes('mpeg') || mime.includes('mp3')) return '.mp3';
+  if (mime.includes('ogg')) return '.ogg';
+
+  const url = (nd.data.output?.url || '').trim();
+  if (url) {
+    const cleanPath = url.split(/[?#]/)[0] || '';
+    const m = cleanPath.match(/(\.[a-z0-9]{2,5})$/i);
+    if (m?.[1]) return m[1].toLowerCase();
+  }
+  return MODALITY_DEFAULT_EXT[nd.data.modality] ?? '.bin';
+}
+
+function buildDeliverableFilename(nd: LumenMediaNode): string {
+  const ext = inferDeliverableExtension(nd);
+  const safeBase = (nd.data.title || 'lumen_deliverable')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim()
+    .slice(0, 64) || 'lumen_deliverable';
+  return safeBase.toLowerCase().endsWith(ext) ? safeBase : `${safeBase}${ext}`;
+}
+
 export interface DeliverablesShowcaseCardProps {
   action: AgentClientAction;
   nodesById: Map<string, LumenNode>;
@@ -45,6 +82,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
   onPreviewNode,
 }: DeliverablesShowcaseCardProps) {
   const [downloading, setDownloading] = useState(false);
+  const [downloadingNodeId, setDownloadingNodeId] = useState<string | null>(null);
   const [expandedAll, setExpandedAll] = useState(false);
 
   const deliverableNodes = useMemo(() => {
@@ -119,9 +157,9 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
 
   if (deliverableNodes.length === 0) return null;
 
-  const downloadableNodeIds = deliverableNodes
-    .filter((nd) => Boolean(nd.data.output?.url))
-    .map((nd) => nd.id);
+  const downloadableNodes = deliverableNodes.filter((nd) => Boolean(nd.data.output?.url));
+  const downloadableNodeIds = downloadableNodes.map((nd) => nd.id);
+  const isSingleDownloadable = downloadableNodes.length === 1;
 
   const playableDeliverableIds = deliverableNodes
     .filter(
@@ -133,15 +171,43 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
 
   const visibleNodes = expandedAll ? deliverableNodes : deliverableNodes.slice(0, 8);
 
+  const handleDownloadSingle = async (nd: LumenMediaNode) => {
+    const url = nd.data.output?.url || '';
+    if (!url || downloadingNodeId === nd.id) return;
+    setDownloadingNodeId(nd.id);
+    const showToast = useRuntimeStore.getState().showToast;
+    try {
+      await downloadMediaFile(url, buildDeliverableFilename(nd), {
+        assetId: nd.data.output?.asset_id,
+      });
+      showToast(`已开始下载「${nd.data.title}」`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '下载成片失败', 'warning');
+    } finally {
+      setDownloadingNodeId((cur) => (cur === nd.id ? null : cur));
+    }
+  };
+
   const handleDownloadAll = async () => {
-    if (downloading || downloadableNodeIds.length === 0) return;
+    if (downloading || downloadableNodes.length === 0) return;
     setDownloading(true);
     const showToast = useRuntimeStore.getState().showToast;
     try {
-      await downloadBatchZipApi({ node_ids: downloadableNodeIds });
-      showToast('已开始打包下载成片素材', 'success');
+      if (downloadableNodes.length === 1) {
+        const only = downloadableNodes[0];
+        await downloadMediaFile(only.data.output!.url!, buildDeliverableFilename(only), {
+          assetId: only.data.output?.asset_id,
+        });
+        showToast(`已开始下载「${only.data.title}」`, 'success');
+      } else {
+        await downloadBatchZipApi({ node_ids: downloadableNodeIds });
+        showToast('已开始打包下载成片素材', 'success');
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');
+      showToast(
+        err instanceof Error ? err.message : isSingleDownloadable ? '下载成片失败' : '打包下载失败',
+        'warning',
+      );
     } finally {
       setDownloading(false);
     }
@@ -177,7 +243,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 <span>连播预览</span>
               </button>
             )}
-            {downloadableNodeIds.length > 0 && (
+            {downloadableNodes.length > 0 && (
               <button
                 type="button"
                 disabled={downloading}
@@ -189,7 +255,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 ) : (
                   <Download className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
                 )}
-                <span>一键打包下载</span>
+                <span>{isSingleDownloadable ? '下载成片' : '一键打包下载'}</span>
               </button>
             )}
           </div>
@@ -288,6 +354,22 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {mediaUrl && (
+                    <button
+                      type="button"
+                      title={`下载：${nd.data.title}`}
+                      aria-label={`下载 ${nd.data.title}`}
+                      disabled={downloadingNodeId === nd.id}
+                      onClick={() => void handleDownloadSingle(nd)}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-line bg-panel text-fg-muted shadow-2xs transition-colors hover:border-line-strong hover:text-fg disabled:opacity-50 cursor-pointer"
+                    >
+                      {downloadingNodeId === nd.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Download className="h-3 w-3" strokeWidth={1.75} />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     title="在画布中定位该节点"

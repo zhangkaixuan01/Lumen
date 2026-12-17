@@ -101,6 +101,34 @@ function isRecommendedLabel(label: string): boolean {
   );
 }
 
+/**
+ * Render option labels so trailing `（推荐）` / `(推荐)` never breaks internally
+ * AND never wraps orphaned onto a second line by gluing the final character to the suffix.
+ */
+function renderOptionLabelWithNoWrapSuffix(label: string) {
+  const m = label.match(/^(.*?)(\s*(?:（推荐）|\(推荐\)|\(recommended\)))\s*$/i);
+  if (!m) return label;
+  const rawMain = m[1];
+  const suffix = m[2].trim();
+  if (!rawMain) {
+    return <span className="whitespace-nowrap">{suffix}</span>;
+  }
+  const trimmedMain = rawMain.trimEnd();
+  // Glue the last 1-2 characters with the recommended suffix inside a single nowrap span
+  const glueLen = trimmedMain.length >= 2 ? 2 : trimmedMain.length;
+  const head = trimmedMain.slice(0, trimmedMain.length - glueLen);
+  const tail = trimmedMain.slice(trimmedMain.length - glueLen);
+  return (
+    <>
+      {head}
+      <span className="whitespace-nowrap">
+        {tail}
+        <span className="whitespace-nowrap">{suffix}</span>
+      </span>
+    </>
+  );
+}
+
 function parseConfirmedReplyLines(
   replyText?: string | null,
 ): { header: string; value: string }[] | null {
@@ -423,7 +451,9 @@ export function CreativeSpecsCard({
                         }`}
                       >
                         {active && <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2} />}
-                        <span className="leading-snug">{opt.label}</span>
+                        <span className="leading-snug">
+                          {renderOptionLabelWithNoWrapSuffix(opt.label)}
+                        </span>
                       </button>
                     </Tooltip>
                   );

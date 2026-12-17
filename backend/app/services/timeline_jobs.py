@@ -252,9 +252,6 @@ async def create_and_enqueue_timeline_job(
     """
     job_id = generate_id("tlj")
     slot = slot_for_job(kind, quality)
-    if not await acquire_user_job_slot(user_id, slot, job_id):
-        raise PermissionError("CONCURRENCY_LIMIT")
-
     now_iso = datetime.now(UTC).isoformat()
     state: dict[str, Any] = {
         "job_id": job_id,
@@ -273,19 +270,28 @@ async def create_and_enqueue_timeline_job(
 
     redis = _get_redis()
     arq_fn = "render_timeline_job" if kind == "render" else "export_timeline_bundle_job"
+    slot_acquired = False
     try:
+        # P2-3: Persist payload + queued state BEFORE acquiring the user slot so concurrent
+        # callers inspecting the slot holder never mistake a fresh slot for a stale orphan.
         await redis.set(
             job_payload_key(job_id),
             json.dumps(worker_payload, ensure_ascii=False, separators=(",", ":")),
             ex=JOB_TTL_SEC,
         )
-        await save_timeline_job_state(state, publish=True)
+        await save_timeline_job_state(state, publish=False)
+        if not await acquire_user_job_slot(user_id, slot, job_id):
+            raise PermissionError("CONCURRENCY_LIMIT")
+        slot_acquired = True
+        if state.get("canvas_id"):
+            await publish_timeline_job_progress(str(state["canvas_id"]), state)
         pool = await _get_arq_pool()
         await pool.enqueue_job(arq_fn, job_id, _job_id=f"tl_{job_id}")
     except BaseException:
         with contextlib.suppress(Exception):
             await redis.delete(job_state_key(job_id), job_payload_key(job_id))
-        await release_user_job_slot(user_id, slot, job_id)
+        if slot_acquired:
+            await release_user_job_slot(user_id, slot, job_id)
         raise
 
     return state
@@ -488,10 +494,24 @@ async def _load_authorized_media_map(
         url = str(entry.get("url") or "").strip()
         obj_key = str(entry.get("object_key") or "").strip() or None
         auth_internal = bool(entry.get("authorized_internal"))
-        default_ext = ".mp4" if mref.role == "video" else ".mp3"
+        entry_node_type = str(entry.get("node_type") or "").strip().lower()
         mime_hint = str(entry.get("mime_type") or "").strip()
+        is_image_ref = (
+            mref.node_type == "image"
+            or entry_node_type == "image"
+            or mime_hint.lower().startswith("image/")
+            or any(c.node_id == mref.key and c.media_type == "image" for c in spec.video_clips)
+        )
+        if is_image_ref:
+            default_ext = ".png"
+        elif mref.role == "video":
+            default_ext = ".mp4"
+        else:
+            default_ext = ".mp3"
         if mime_hint:
-            default_ext = mimetypes.guess_extension(mime_hint) or default_ext
+            guessed_ext = mimetypes.guess_extension(mime_hint)
+            if guessed_ext:
+                default_ext = ".jpg" if guessed_ext == ".jpe" else guessed_ext
 
         try:
             local_p = await load_studio_media_to_path(
@@ -522,6 +542,30 @@ async def _load_authorized_media_map(
         media_paths[mref.key] = local_p
 
     return media_paths, dim_hints, exceeded_budget
+
+
+def _reconcile_spec_video_media_types(
+    spec: TimelineSpec,
+    authorized_media: dict[str, Any],
+) -> TimelineSpec:
+    """Reconcile each video clip's `media_type` against authoritative `authorized_media[node_id].node_type`."""
+    changed = False
+    new_clips = []
+    for vclip in spec.video_clips:
+        meta = authorized_media.get(vclip.node_id)
+        if isinstance(meta, dict):
+            ntype = str(meta.get("node_type") or "").strip().lower()
+            if ntype in ("image", "video") and vclip.media_type != ntype:
+                new_clips.append(vclip.model_copy(update={"media_type": ntype}, deep=True))
+                changed = True
+                continue
+        new_clips.append(vclip)
+    if not changed:
+        return spec
+    reconciled = spec.model_copy(update={"video_clips": new_clips}, deep=True)
+    reconciled, _ = normalize_timeline_spec(reconciled)
+    reconciled, _ = resolve_timeline_anchors(reconciled)
+    return reconciled
 
 
 async def render_timeline_job(
@@ -567,6 +611,7 @@ async def render_timeline_job(
         spec, _ = normalize_timeline_spec(raw_spec or {})
         spec, _ = resolve_timeline_anchors(spec)
         authorized_media = dict(payload.get("authorized_media") or {})
+        spec = _reconcile_spec_video_media_types(spec, authorized_media)
         target_node_id = payload.get("target_node_id")
         base_revision = payload.get("base_revision")
         if base_revision is not None:
@@ -884,6 +929,7 @@ async def export_timeline_bundle_job(
         spec, _ = normalize_timeline_spec(payload.get("timeline_spec") or {})
         spec, _ = resolve_timeline_anchors(spec)
         authorized_media = dict(payload.get("authorized_media") or {})
+        spec = _reconcile_spec_video_media_types(spec, authorized_media)
         project_name = str(payload.get("title") or "Lumen 成片工程")
 
         state = {**state, "status": "running", "progress": 10, "stage": "收集工程素材"}
@@ -951,26 +997,41 @@ async def export_timeline_bundle_job(
                         ):
                             continue
 
+                        entry_node_type = str(meta_entry.get("node_type") or "").strip().lower()
+                        is_image_ref = (
+                            mref.node_type == "image"
+                            or entry_node_type == "image"
+                            or str(meta_entry.get("mime_type") or "").strip().lower().startswith("image/")
+                            or any(
+                                c.node_id == mref.key and c.media_type == "image"
+                                for c in spec.video_clips
+                            )
+                        )
                         ext = (
                             (src_p.suffix.lower() if src_exists and src_p is not None else "")
                             or (sfx_disk_p.suffix.lower() if has_online_sfx and sfx_disk_p is not None else "")
-                            or (".mp4" if mref.role == "video" else ".mp3")
+                            or (".png" if is_image_ref else (".mp4" if mref.role == "video" else ".mp3"))
                         )
                         slug = _SAFE_SLUG_RE.sub("_", mref.key.replace("sfx://", "sfx_")).strip("_")[:36] or f"m{idx}"
                         rel_path = f"media/{idx + 1:02d}_{slug}{ext}"
 
-                        has_audio = True
-                        dur = float(
-                            meta_entry.get("duration_sec")
-                            or (sfx_entry.duration_sec if sfx_entry is not None else 0.0)
-                            or 0.0
+                        has_audio = False if is_image_ref else True
+                        dur = (
+                            0.0
+                            if is_image_ref
+                            else float(
+                                meta_entry.get("duration_sec")
+                                or (sfx_entry.duration_sec if sfx_entry is not None else 0.0)
+                                or 0.0
+                            )
                         )
                         vw, vh = dim_hints.get(mref.key, (0, 0))
                         if src_exists and src_p is not None:
                             ha, p_dur, pw, ph = _probe_clip_details_sync(ff_exe, src_p)
-                            has_audio = ha if mref.role == "video" else True
-                            if p_dur > 0:
-                                dur = p_dur
+                            if not is_image_ref:
+                                has_audio = ha if mref.role == "video" else True
+                                if p_dur > 0:
+                                    dur = p_dur
                             if pw > 0 and ph > 0:
                                 vw, vh = pw, ph
                             if not exceeded_budget:
@@ -978,10 +1039,11 @@ async def export_timeline_bundle_job(
 
                         fcpxml_media[mref.key] = {
                             "rel_path": f"./{rel_path}",
-                            "duration_sec": dur if dur > 0 else None,
+                            "duration_sec": None if is_image_ref else (dur if dur > 0 else None),
                             "width": vw or None,
                             "height": vh or None,
-                            "has_audio": has_audio,
+                            "has_audio": False if is_image_ref else has_audio,
+                            "media_type": "image" if is_image_ref else mref.role,
                             "name": str(
                                 meta_entry.get("title")
                                 or (sfx_entry.title if sfx_entry is not None else "")

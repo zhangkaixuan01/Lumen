@@ -4,9 +4,10 @@ Pure synchronous core shared by the ARQ background worker (`render_timeline_job`
 Agent Stage-B inline `edit_timeline(render=true)` execution.
 
 Pipeline stages:
-1. CFR per-clip normalize: trim (`in_sec..out_sec`), `speed` (`setpts` + `atempo`),
-   `hold_sec` freeze-frame pad (`tpad=stop_mode=clone` + `apad`), `anullsrc` stereo
-   44.1 kHz fallback for silent clips, `scale+pad+setsar=1,fps={fps},format=yuv420p`,
+1. CFR per-clip normalize: video trim (`in_sec..out_sec`), `speed` (`setpts` + `atempo`),
+   `hold_sec` freeze-frame pad (`tpad=stop_mode=clone` + `apad`), OR still-image Ken Burns /
+   pan / shake motion via 2x-oversampled `zoompan` (without `-loop 1`), `anullsrc` stereo
+   44.1 kHz fallback for silent/image clips, `scale+pad+setsar=1,fps={fps},format=yuv420p`,
    per-clip `volume_db` / `muted`, and per-side `fade_black` fades.
 2. Stitching & transitions: lossless `concat -c copy` when no `xfade` transitions exist;
    otherwise probe actual normalized clip durations on disk, collapse zero-overlap runs,
@@ -18,16 +19,21 @@ Pipeline stages:
    `sidechaincompress` ducking keyed by voice bus or native audio), pre-limiter peak/clip
    inspection, master `alimiter=limit=0.95` (+ optional `loudnorm=I=-14:TP=-1.5:LRA=11`),
    and post-limiter `silencedetect` (>2s).
-4. Subtitles: `libass` burn-in of UTF-8 `subs.srt` serialized from anchored cues using
-   4 CJK-safe presets (`cinema_clean`, `classic_box`, `bold_short`, `top_caption`).
+4. Subtitles: `libass` burn-in of proportionally-scaled UTF-8 `subs.ass` (`PlayResX`/`PlayResY`
+   matching target frame, OS-aware CJK font, ASS escape safety & CJK punctuation/semantic wrapping)
+   across 5 presets (`cinema_clean`, `classic_box`, `bold_short`, `bold_short_white`, `top_caption`).
 """
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+import sys
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -45,6 +51,7 @@ from app.services.timeline_spec import (
     SubtitlePreset,
     TimelineSfxClip,
     TimelineSpec,
+    TimelineSubtitleCue,
     TimelineVideoClip,
     TimelineVoiceClip,
     clamp_to_media,
@@ -59,6 +66,14 @@ from app.services.timeline_spec import (
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*(Audio|Video):([^\n]*)")
 _VIDEO_DIM_RE = re.compile(r"\b(\d{2,5})x(\d{2,5})\b")
+_DISPLAYMATRIX_ROT_RE = re.compile(
+    r"display\s*matrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s*degrees",
+    re.IGNORECASE,
+)
+_ROTATE_TAG_RE = re.compile(
+    r"^\s*rotate\s*:\s*(-?\d+(?:\.\d+)?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 _SIL_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
 _SIL_END_RE = re.compile(r"silence_end:\s*(-?[\d.]+)")
 _PEAK_META_RE = re.compile(r"lavfi\.astats\.Overall\.Peak_level=(-?[\d.eE+-]+|inf|-inf|nan)", re.IGNORECASE)
@@ -84,16 +99,412 @@ SUBTITLE_PRESET_STYLES: dict[SubtitlePreset, str] = {
         "Fontsize=24,Bold=1,PrimaryColour=&H0038F0FF,OutlineColour=&H00000000,"
         "BackColour=&H60000000,BorderStyle=1,Outline=2.4,Shadow=1.0,Alignment=2,MarginV=36"
     ),
+    "bold_short_white": (
+        "Fontsize=24,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        "BackColour=&H60000000,BorderStyle=1,Outline=2.4,Shadow=1.0,Alignment=2,MarginV=36"
+    ),
     "top_caption": (
         "Fontsize=19,PrimaryColour=&H00FFFFFF,OutlineColour=&H30000000,"
         "BackColour=&H80000000,BorderStyle=1,Outline=1.5,Shadow=0.6,Alignment=8,MarginV=22"
     ),
 }
 
+
+@dataclass(frozen=True)
+class _AssPresetSpec:
+    base_font_size: float  # pixel height when min(target_w, target_h) == 1080
+    bold: int  # ASS V4+ Styles: -1 = bold, 0 = normal
+    primary_colour: str
+    outline_colour: str
+    back_colour: str
+    border_style: int
+    base_outline: float
+    base_shadow: float
+    alignment: int
+    margin_v_ratio: float
+
+
+_ASS_PRESETS: dict[SubtitlePreset, _AssPresetSpec] = {
+    "cinema_clean": _AssPresetSpec(
+        base_font_size=52.0,
+        bold=0,
+        primary_colour="&H00FFFFFF",
+        outline_colour="&H40000000",
+        back_colour="&H80000000",
+        border_style=1,
+        base_outline=3.2,
+        base_shadow=1.6,
+        alignment=2,
+        margin_v_ratio=0.068,
+    ),
+    "classic_box": _AssPresetSpec(
+        base_font_size=50.0,
+        bold=0,
+        primary_colour="&H00FFFFFF",
+        outline_colour="&H80000000",
+        back_colour="&H80000000",
+        border_style=3,
+        base_outline=6.0,
+        base_shadow=0.0,
+        alignment=2,
+        margin_v_ratio=0.065,
+    ),
+    "bold_short": _AssPresetSpec(
+        base_font_size=64.0,
+        bold=-1,
+        primary_colour="&H0038F0FF",
+        outline_colour="&H00000000",
+        back_colour="&H60000000",
+        border_style=1,
+        base_outline=5.2,
+        base_shadow=2.2,
+        alignment=2,
+        margin_v_ratio=0.11,
+    ),
+    "bold_short_white": _AssPresetSpec(
+        base_font_size=64.0,
+        bold=-1,
+        primary_colour="&H00FFFFFF",
+        outline_colour="&H00000000",
+        back_colour="&H60000000",
+        border_style=1,
+        base_outline=5.2,
+        base_shadow=2.2,
+        alignment=2,
+        margin_v_ratio=0.11,
+    ),
+    "top_caption": _AssPresetSpec(
+        base_font_size=48.0,
+        bold=0,
+        primary_colour="&H00FFFFFF",
+        outline_colour="&H30000000",
+        back_colour="&H80000000",
+        border_style=1,
+        base_outline=3.0,
+        base_shadow=1.4,
+        alignment=8,
+        margin_v_ratio=0.065,
+    ),
+}
+
+_CJK_CLOSING_PUNCT = frozenset("，。！？；：、）》」』”’.,!?;:)]}%~…—")
+_CJK_OPENING_PUNCT = frozenset("（《「『“‘([{#")
+_CLAUSE_MAJOR_PUNCT = frozenset("。！？!?；;")
+_CLAUSE_MINOR_PUNCT = frozenset("，,、：:…—")
+_CJK_BREAK_AFTER = frozenset("的了着过吗呢吧啊呀哦啦嘛哇和与跟把被给让在从向到为")
+_CJK_BREAK_BEFORE = frozenset("但可而并却就才也都还再把被给让在从向到为和与跟")
+_LATIN_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_'-]")
+_IMAGE_OVERSAMPLE_MAX_DIM = 2560
+
 _MAX_XFADE_GROUP = 6
 _MAX_AUDIO_MIX_BATCH = 12
 _UNEXPECTED_SILENCE_MIN_SEC = 2.0
 _DB_FLOOR = -90.0
+
+
+@functools.lru_cache(maxsize=1)
+def _select_cjk_subtitle_font() -> str:
+    """Detect an installed OS-appropriate CJK font family name for `libass`."""
+    if sys.platform == "win32":
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        win_candidates = (
+            ("Microsoft YaHei", ("msyh.ttc", "msyh.ttf", "msyhbd.ttc")),
+            ("SimHei", ("simhei.ttf",)),
+            ("SimSun", ("simsun.ttc", "simsun.ttf")),
+        )
+        for family, files in win_candidates:
+            if any((fonts_dir / fn).is_file() for fn in files):
+                return family
+        return "Microsoft YaHei"
+
+    if sys.platform == "darwin":
+        mac_dirs = (Path("/System/Library/Fonts"), Path("/Library/Fonts"))
+        if any((d / "PingFang.ttc").is_file() for d in mac_dirs):
+            return "PingFang SC"
+        return "Hiragino Sans GB"
+
+    # Linux / Unix: query fontconfig first when available
+    linux_priority = (
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+        "WenQuanYi Zen Hei",
+        "Droid Sans Fallback",
+        "DejaVu Sans",
+    )
+    try:
+        proc = subprocess.run(
+            ["fc-list", ":", "family"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            installed: set[str] = set()
+            for ln in proc.stdout.splitlines():
+                for fam in ln.split(","):
+                    clean = fam.strip()
+                    if clean:
+                        installed.add(clean)
+            for cand in linux_priority:
+                if cand in installed:
+                    return cand
+    except Exception:
+        pass
+    return "Noto Sans CJK SC"
+
+
+def _char_visual_width(ch: str) -> float:
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 1.0
+    if ch == " ":
+        return 0.35
+    if ch in ".,!?;:'\"()[]-_/|":
+        return 0.4
+    if ch.isupper() or ch.isdigit():
+        return 0.62
+    return 0.55
+
+
+def _text_visual_width(s: str) -> float:
+    return sum(_char_visual_width(ch) for ch in s)
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    code = ord(ch)
+    return (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF)
+
+
+def _is_latin_word_char(ch: str) -> bool:
+    return bool(_LATIN_WORD_CHAR_RE.match(ch))
+
+
+def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
+    """Break one paragraph line into visually balanced lines <= `max_visual_units` without splitting
+    2-char Chinese words or overflowing long Latin tokens."""
+    para = line.strip()
+    if not para:
+        return []
+    max_w = max(4.0, float(max_visual_units))
+    out_lines: list[str] = []
+    remaining = para
+
+    for _ in range(64):
+        remaining = remaining.strip()
+        if not remaining:
+            break
+        n = len(remaining)
+        pw: list[float] = [0.0] * (n + 1)
+        for i, ch in enumerate(remaining):
+            pw[i + 1] = pw[i] + _char_visual_width(ch)
+        tot = pw[n]
+        if tot <= max_w + 1e-6 or n <= 1:
+            out_lines.append(remaining)
+            break
+
+        n_lines = max(2, math.ceil(tot / max_w))
+        target_w = min(max_w, tot / n_lines)
+
+        # Collect candidate split indices `k` where `remaining[:k]` fits within `max_w`
+        best_k: int | None = None
+        best_score = -1e9
+        max_fit_k = 1
+        for k in range(1, n):
+            if pw[k] <= max_w + 1e-6:
+                max_fit_k = k
+            else:
+                break
+
+        for k in range(1, max_fit_k + 1):
+            left_ch = remaining[k - 1]
+            right_ch = remaining[k]
+
+            # Never split inside an ASCII/Latin word when scoring normal breaks
+            if _is_latin_word_char(left_ch) and _is_latin_word_char(right_ch):
+                continue
+            # Avoid starting a line with closing punctuation or ending with opening bracket
+            if right_ch in _CJK_CLOSING_PUNCT:
+                continue
+            if left_ch in _CJK_OPENING_PUNCT:
+                continue
+
+            left_w = pw[k]
+            right_w = tot - left_w
+            score = -abs(left_w - target_w) * 1.4
+
+            # Strongly prefer keeping a 2-line sentence on 2 lines instead of spilling into 3
+            if n_lines == 2 and right_w > max_w + 1e-6:
+                score -= 20.0
+
+            # Avoid single-character orphans at line start or tail
+            if left_w < 1.8:
+                score -= 12.0
+            if right_w < 1.8:
+                score -= 15.0
+
+            if left_ch in _CLAUSE_MAJOR_PUNCT:
+                score += 14.0
+            elif left_ch in _CLAUSE_MINOR_PUNCT:
+                score += 11.0
+            elif left_ch.isspace() or right_ch.isspace():
+                score += 9.0
+            elif _is_cjk_ideograph(left_ch) != _is_cjk_ideograph(right_ch):
+                score += 4.5
+            else:
+                if left_ch in _CJK_BREAK_AFTER and k <= n - 2:
+                    score += 3.5
+                if right_ch in _CJK_BREAK_BEFORE and k >= 2:
+                    score += 3.5
+                if _is_cjk_ideograph(left_ch) and _is_cjk_ideograph(right_ch):
+                    # Respect 2-char Chinese word rhythm within contiguous CJK spans
+                    run_left = 0
+                    j = k - 1
+                    while j >= 0 and _is_cjk_ideograph(remaining[j]):
+                        run_left += 1
+                        j -= 1
+                    run_right = 0
+                    j = k
+                    while j < n and _is_cjk_ideograph(remaining[j]):
+                        run_right += 1
+                        j += 1
+                    if run_left == 1 or run_right == 1:
+                        score -= 8.0
+                    elif run_left % 2 == 0:
+                        score += 2.5
+
+            if score > best_score:
+                best_score = score
+                best_k = k
+
+        # Fallback: ultra-long Latin word or punctuation-bound run -> hard break cleanly at `max_fit_k`
+        if best_k is None or (pw[best_k] < max_w * 0.25 and max_fit_k > best_k and best_score < -8.0):
+            best_k = max(1, max_fit_k)
+
+        left_part = remaining[:best_k].rstrip()
+        right_part = remaining[best_k:].lstrip()
+        if not left_part:
+            left_part = remaining[: max(1, max_fit_k)]
+            right_part = remaining[len(left_part) :].lstrip()
+        out_lines.append(left_part)
+        remaining = right_part
+
+    return out_lines
+
+
+def _wrap_cjk_subtitle_text(text: str, max_visual_units: float) -> str:
+    """Wrap subtitle text cleanly for CJK & mixed Latin lines without splitting 2-char words."""
+    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    wrapped_all: list[str] = []
+    for para in raw.split("\n"):
+        cleaned = para.strip()
+        if not cleaned:
+            continue
+        wrapped_all.extend(_wrap_single_cjk_line(cleaned, max_visual_units))
+    return "\n".join(wrapped_all)
+
+
+def _escape_ass_text(text: str) -> str:
+    """Escape ASS override control characters (`\\`, `{`, `}`) and turn newlines into `\\N`."""
+    escaped = text.replace("\\", "\\\u2060").replace("{", r"\{").replace("}", r"\}")
+    return escaped.replace("\n", r"\N")
+
+
+def _format_ass_ts(sec: float) -> str:
+    total_cs = max(0, int(round(max(0.0, float(sec)) * 100)))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    seconds, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{seconds:02d}.{cs:02d}"
+
+
+def _build_ass_subtitle_file(
+    cues: Iterable[TimelineSubtitleCue],
+    *,
+    preset: SubtitlePreset,
+    target_w: int,
+    target_h: int,
+    font_name: str | None = None,
+) -> str:
+    """Generate a proportionally-scaled UTF-8 ASS v4+ script matching `(target_w, target_h)`."""
+    style = _ASS_PRESETS.get(preset, _ASS_PRESETS["cinema_clean"])
+    eff_w = max(64, int(target_w))
+    eff_h = max(64, int(target_h))
+    short_side = float(min(eff_w, eff_h))
+    scale = short_side / 1080.0
+
+    raw_font_size = max(14.0, style.base_font_size * scale)
+    font_size = max(14, int(round(raw_font_size)))
+    outline = round(max(0.0, style.base_outline * scale), 2)
+    shadow = round(max(0.0, style.base_shadow * scale), 2)
+    margin_lr = max(16, int(round(eff_w * 0.045)))
+    margin_v = max(12, int(round(eff_h * style.margin_v_ratio)))
+    eff_font = (font_name or "").strip() or _select_cjk_subtitle_font()
+
+    usable_w = max(float(raw_font_size * 6.0), float(eff_w - 2 * margin_lr))
+    max_visual_units = min(22.0, max(8.0, (usable_w / raw_font_size) * 0.92))
+
+    header_lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {eff_w}",
+        f"PlayResY: {eff_h}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        (
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+            "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+            "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+        ),
+        (
+            f"Style: Default,{eff_font},{font_size},{style.primary_colour},&H000000FF,"
+            f"{style.outline_colour},{style.back_colour},{style.bold},0,0,0,100,100,0,0,"
+            f"{style.border_style},{outline:g},{shadow:g},{style.alignment},"
+            f"{margin_lr},{margin_lr},{margin_v},1"
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    sorted_cues = sorted(cues, key=lambda c: (c.start_sec, c.end_sec))
+    event_lines: list[str] = []
+    for cue in sorted_cues:
+        raw_txt = (cue.text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not raw_txt:
+            continue
+        start_ts = _format_ass_ts(cue.start_sec)
+        end_ts = _format_ass_ts(max(cue.end_sec, cue.start_sec + 0.05))
+
+        # Keep single short sentences (up to ~15% over width, no internal clause punctuation) on one
+        # clean line with a slight proportional font shrink instead of an awkward orphan wrap.
+        shrink_prefix = ""
+        if "\n" not in raw_txt:
+            raw_w = _text_visual_width(raw_txt)
+            has_inner_punct = any(
+                ch in _CLAUSE_MAJOR_PUNCT or ch in _CLAUSE_MINOR_PUNCT for ch in raw_txt[:-1]
+            )
+            if (
+                max_visual_units < raw_w <= max_visual_units * 1.15
+                and not has_inner_punct
+            ):
+                shrunk_px = max(12, int(round(font_size * (max_visual_units / raw_w))))
+                shrink_prefix = f"{{\\fs{shrunk_px}}}"
+                wrapped = raw_txt
+            else:
+                wrapped = _wrap_cjk_subtitle_text(raw_txt, max_visual_units)
+        else:
+            wrapped = _wrap_cjk_subtitle_text(raw_txt, max_visual_units)
+
+        if not wrapped:
+            continue
+        ass_txt = shrink_prefix + _escape_ass_text(wrapped)
+        event_lines.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{ass_txt}")
+
+    return "\n".join([*header_lines, *event_lines]) + "\n"
 
 
 class TimelineRenderCancelled(Exception):
@@ -194,6 +605,15 @@ def _probe_media_sync(
                 dm = _VIDEO_DIM_RE.search(rest)
                 if dm:
                     vw, vh = int(dm.group(1)), int(dm.group(2))
+    if vw > 0 and vh > 0:
+        m_rot = _DISPLAYMATRIX_ROT_RE.search(stderr) or _ROTATE_TAG_RE.search(stderr)
+        if m_rot:
+            try:
+                rot_deg = int(round(float(m_rot.group(1)))) % 360
+                if rot_deg in (90, 270):
+                    vw, vh = vh, vw
+            except Exception:
+                pass
     return _ProbedMedia(
         has_audio=has_audio,
         has_video=has_video,
@@ -210,6 +630,66 @@ def _compute_proxy_dimensions(full_w: int, full_h: int) -> tuple[int, int]:
     pw = max(2, int(round(full_w * scale / 2.0)) * 2)
     ph = max(2, int(round(full_h * scale / 2.0)) * 2)
     return pw, ph
+
+
+def _compute_image_oversample_dims(
+    target_w: int,
+    target_h: int,
+    max_dim: int = _IMAGE_OVERSAMPLE_MAX_DIM,
+) -> tuple[int, int]:
+    """Compute even 2x oversample dims capped at `max_dim` for smooth `zoompan` without OOM."""
+    ow = target_w * 2
+    oh = target_h * 2
+    longest = max(ow, oh)
+    if longest > max_dim:
+        scale = max_dim / float(longest)
+        ow = int(round(ow * scale))
+        oh = int(round(oh * scale))
+    ow = max(target_w, (ow // 2) * 2)
+    oh = max(target_h, (oh // 2) * 2)
+    return ow, oh
+
+
+def _build_image_zoompan_filter(
+    *,
+    motion: str,
+    n_frames: int,
+    target_w: int,
+    target_h: int,
+    fps: int,
+) -> str:
+    """Build smooth FFmpeg `zoompan` filter string for still-image Ken Burns / pan / shake motions."""
+    denom = max(1, int(n_frames) - 1)
+    m = str(motion or "ken_burns_in").strip().lower()
+    if m == "none":
+        z_expr = "1"
+        x_expr = "0"
+        y_expr = "0"
+    elif m == "ken_burns_out":
+        z_expr = f"1.12-0.12*on/{denom}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif m == "pan_left":
+        z_expr = "1.12"
+        x_expr = f"(iw-iw/zoom)*(1-on/{denom})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif m == "pan_right":
+        z_expr = "1.12"
+        x_expr = f"(iw-iw/zoom)*(on/{denom})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif m == "shake":
+        z_expr = "1.06"
+        x_expr = "iw/2-(iw/zoom/2)+sin(on*0.85)*iw*0.012"
+        y_expr = "ih/2-(ih/zoom/2)+cos(on*1.15)*ih*0.012"
+    else:
+        # Default: `ken_burns_in`
+        z_expr = f"1+0.12*on/{denom}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    return (
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}'"
+        f":d={max(1, int(n_frames))}:s={target_w}x{target_h}:fps={fps}"
+    )
 
 
 def _build_stage1_normalize_cmd(
@@ -232,6 +712,73 @@ def _build_stage1_normalize_cmd(
     crf: str,
     audio_bitrate: str,
 ) -> list[str]:
+    if vclip.media_type == "image":
+        # CRITICAL: NEVER pass `-loop 1` before `-i` with `zoompan` (causes infinite CPU hang)!
+        # Prepend `trim=end_frame=1` so multi-frame GIF/WebP/mislabelled videos feed strictly 1 frame,
+        # and pre-crop to target aspect ratio in input coordinates BEFORE scaling so tall/wide comic
+        # strips cannot OOM during `scale`.
+        ow, oh = _compute_image_oversample_dims(target_w, target_h)
+        ar = ow / float(oh)
+        n_frames = max(1, int(round(target_d * fps)))
+        vf_chain: list[str] = [
+            "trim=end_frame=1",
+            f"crop='min(iw,ih*{ar:.8f})':'min(ih,iw/{ar:.8f})'",
+            f"scale={ow}:{oh}",
+            "setsar=1",
+            _build_image_zoompan_filter(
+                motion=vclip.motion,
+                n_frames=n_frames,
+                target_w=target_w,
+                target_h=target_h,
+                fps=fps,
+            ),
+            "setsar=1",
+            "format=yuv420p",
+            f"trim=0:{target_d:.4f}",
+            "setpts=PTS-STARTPTS",
+        ]
+        if fade_in_black > 0.01:
+            vf_chain.append(f"fade=t=in:st=0:d={fade_in_black:.4f}:color=black")
+        if fade_out_black > 0.01:
+            fo_st = max(0.0, target_d - fade_out_black)
+            vf_chain.append(f"fade=t=out:st={fo_st:.4f}:d={fade_out_black:.4f}:color=black")
+        fc = (
+            f"[0:v:0]{','.join(vf_chain)}[vout];"
+            f"anullsrc=channel_layout=stereo:sample_rate=44100,"
+            f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{target_d:.4f},asetpts=PTS-STARTPTS[aout]"
+        )
+        return [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path),
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            preset,
+            "-crf",
+            crf,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            audio_bitrate,
+            str(norm_path),
+        ]
+
     play_dur = max(0.0, out_s - in_s) / speed
     pad_hold = max(float(vclip.hold_sec), max(0.0, target_d - play_dur))
     vf_chain: list[str] = [
@@ -733,9 +1280,26 @@ def render_timeline_media_sync(
             probed_by_key[bkey] = pm
 
     # Build MediaRefInfo for probed keys so out_sec overruns get clamped & recorded in qc
+    # (image clips are explicitly marked `node_type="image"` with `duration_sec=None` so they are
+    # never truncated against FFmpeg image2's synthetic `0.04s` duration!).
+    image_node_ids = {c.node_id for c in resolved_spec.video_clips if c.media_type == "image"}
+    _VIDEO_CONTAINER_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"})
+    _IMAGE_FILE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
     ref_infos: dict[str, MediaRefInfo] = {}
     for key, pm in probed_by_key.items():
-        if pm.duration_sec > 0.02:
+        src_p = media_paths.get(key)
+        src_suffix = Path(src_p).suffix.lower() if src_p is not None else ""
+        is_video_file = bool(pm.has_audio or src_suffix in _VIDEO_CONTAINER_SUFFIXES)
+        is_image_file = not is_video_file and src_suffix in _IMAGE_FILE_SUFFIXES
+        if (key in image_node_ids and not is_video_file) or is_image_file:
+            ref_infos[key] = MediaRefInfo(
+                node_id=key,
+                node_type="image",
+                active_version=None,
+                duration_sec=None,
+                has_media=True,
+            )
+        elif pm.duration_sec > 0.02:
             ntype = "video" if pm.has_video else "audio"
             ref_infos[key] = MediaRefInfo(
                 node_id=key,
@@ -814,9 +1378,19 @@ def render_timeline_media_sync(
         )
 
         norm_path = work_dir / f"norm_{idx:03d}.mp4"
-        use_clip_audio = pm.has_audio and (not vclip.muted) and (resolved_spec.clip_audio_mode != "mute")
+        is_image_clip = vclip.media_type == "image"
+        use_clip_audio = (
+            (not is_image_clip)
+            and pm.has_audio
+            and (not vclip.muted)
+            and (resolved_spec.clip_audio_mode != "mute")
+        )
 
-        stage1_label = f"视频分镜转码（第 {idx + 1} 镜 {vclip.clip_id}）"
+        stage1_label = (
+            f"图片动效转码（第 {idx + 1} 镜 {vclip.clip_id}）"
+            if is_image_clip
+            else f"视频分镜转码（第 {idx + 1} 镜 {vclip.clip_id}）"
+        )
         proc1 = _run_ffmpeg_checked(
             _build_stage1_normalize_cmd(
                 ffmpeg_exe=ffmpeg_exe,
@@ -848,6 +1422,9 @@ def render_timeline_media_sync(
             else None
         )
         if norm_probe is None or not norm_probe.has_video:
+            if is_image_clip:
+                err_tail = (proc1.stderr or "").strip()[-320:]
+                raise RuntimeError(f"{stage1_label}失败：{err_tail or '图片无法生成有效视频帧'}")
             retry_in_s = max(0.0, min(in_s, max(0.0, pm.duration_sec - 0.35)))
             retry_out_s = max(retry_in_s + 0.1, pm.duration_sec)
             if norm_probe is not None or retry_in_s < in_s - 1e-4:
@@ -1018,7 +1595,8 @@ def render_timeline_media_sync(
     _emit_progress(progress_cb, 72, "多轨混音与响度处理")
 
     has_active_native = (resolved_spec.clip_audio_mode != "mute") and any(
-        probed_by_key[c.node_id].has_audio and (not c.muted) for c in resolved_spec.video_clips
+        (c.media_type != "image") and probed_by_key[c.node_id].has_audio and (not c.muted)
+        for c in resolved_spec.video_clips
     )
 
     active_voices = [
@@ -1265,11 +1843,12 @@ def render_timeline_media_sync(
     peak_db_pre_lim, clip_count_clipped = _parse_pre_limiter_peaks(work_dir / "pre_lim.txt")
 
     # Determine whether silence is unexpected: if user explicitly muted everything (`clip_audio_mode == "mute"`
-    # or every video clip is `muted=True`, and zero active voice/SFX/BGM), silence is intentional.
+    # or every clip is `muted=True` / still `image` with no native audio, and zero active voice/SFX/BGM),
+    # silence is intentional.
     intentionally_silent = (
         (
             resolved_spec.clip_audio_mode == "mute"
-            or all(c.muted for c in resolved_spec.video_clips)
+            or all(c.muted or c.media_type == "image" for c in resolved_spec.video_clips)
         )
         and not active_voices
         and not active_sfx
@@ -1280,15 +1859,21 @@ def render_timeline_media_sync(
     )
 
     # -----------------------------------------------------------------------
-    # Stage 4: Subtitles (`libass` 4 CJK-safe presets)
+    # Stage 4: Subtitles (`libass` proportionally scaled UTF-8 `subs.ass`)
     # -----------------------------------------------------------------------
     final_path = stage3_out
     if has_subtitles_to_burn and resolved_spec.subtitle is not None:
         _emit_progress(progress_cb, 90, "压制字幕")
         (work_dir / "subs.srt").write_text(srt_body, encoding="utf-8")
         preset_key: SubtitlePreset = resolved_spec.subtitle.style_preset
-        style_str = SUBTITLE_PRESET_STYLES.get(preset_key, SUBTITLE_PRESET_STYLES["cinema_clean"])
-        vf_sub = f"subtitles=subs.srt:charenc=UTF-8:force_style='{style_str}'"
+        ass_body = _build_ass_subtitle_file(
+            resolved_spec.subtitle.cues,
+            preset=preset_key,
+            target_w=target_w,
+            target_h=target_h,
+        )
+        (work_dir / "subs.ass").write_text(ass_body, encoding="utf-8")
+        vf_sub = "ass=subs.ass"
         sub_out = work_dir / "timeline_out.mp4"
         sub_cmd = [
             ffmpeg_exe,

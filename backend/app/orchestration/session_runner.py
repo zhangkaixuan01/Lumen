@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 import app.agents.aliases as _aliases_mod
+import app.orchestration.lease as _lease_mod
 import app.providers.deepseek.llm as _ds_llm
 from app.agents.aliases import AliasRegistry, is_group_node, sanitize_reply_aliases
 from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
@@ -102,7 +103,6 @@ from app.orchestration.lease import (
     _build_canvas_event,
     _build_folded_action_log,
     _fresh_db_scope,
-    _persist_run_state,
     _recompute_task_costs_ssot,
     _safe_publish,
     drain_queued_steers,
@@ -124,6 +124,22 @@ from app.storage import StorageProvider
 logger = logging.getLogger(__name__)
 
 
+async def _persist_run_state(
+    run_id: str,
+    deps: AgentDeps,
+    **kwargs: Any,
+) -> tuple[bool, dict[str, Any]]:
+    merged_extra = dict(kwargs.get("extra_state") or {})
+    merged_extra["turn_audio_voice_dispatches"] = int(
+        getattr(deps, "turn_audio_voice_dispatches", 0) or 0
+    )
+    merged_extra["approval_user_locked_models"] = dict(
+        getattr(deps, "approval_user_locked_models", None) or {}
+    )
+    kwargs["extra_state"] = merged_extra
+    return await _lease_mod._persist_run_state(run_id, deps, **kwargs)
+
+
 def _get_eval_trace_collector() -> Any:
     sb_mod = sys.modules.get("app.evals.sandbox_context")
     return sb_mod.eval_trace_collector.get() if sb_mod is not None else None
@@ -132,6 +148,68 @@ def _get_eval_trace_collector() -> Any:
 def _get_active_spec_version_id() -> str | None:
     sb_mod = sys.modules.get("app.evals.sandbox_context")
     return sb_mod.get_active_spec_version_id() if sb_mod is not None else None
+
+
+def _extract_unpruned_loaded_skills(
+    messages: list[ModelMessage],
+    candidate_skills: set[str] | None = None,
+) -> set[str]:
+    """Return skill names still present as unpruned full `load_skill` tool returns in `messages`."""
+    from app.agents.context import _OLD_OBS_PRUNE_MARKER, _SINGLE_OBS_OMIT_MARKER
+    from app.agents.skills import SKILL_CARDS
+
+    tc_id_to_skill: dict[str, str] = {}
+    for msg in messages:
+        if not isinstance(msg, ModelResponse):
+            continue
+        for part in msg.parts:
+            if not isinstance(part, ToolCallPart) or part.tool_name != "load_skill":
+                continue
+            tc_id = str(part.tool_call_id or "").strip()
+            if not tc_id:
+                continue
+            try:
+                args_d = part.args_as_dict()
+            except Exception:
+                args_d = {}
+            sk_name = str(args_d.get("name") or "").strip()
+            if sk_name:
+                tc_id_to_skill[tc_id] = sk_name
+
+    cand_pool = list(SKILL_CARDS.keys())
+    for extra_sk in candidate_skills or ():
+        if extra_sk and extra_sk not in cand_pool:
+            cand_pool.append(extra_sk)
+
+    present: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if not isinstance(part, ToolReturnPart) or part.tool_name != "load_skill":
+                continue
+            txt = part.content if isinstance(part.content, str) else str(part.content or "")
+            if not txt.strip():
+                continue
+            if _OLD_OBS_PRUNE_MARKER in txt or _SINGLE_OBS_OMIT_MARKER in txt:
+                continue
+            if "无需重复加载" in txt or txt.startswith("未知技能卡"):
+                continue
+            tc_id = str(part.tool_call_id or "").strip()
+            sk_name = tc_id_to_skill.get(tc_id, "")
+            if not sk_name:
+                for cand_sk in cand_pool:
+                    if f"【Skill · {cand_sk} " in txt or f"【Skill · {cand_sk}】" in txt:
+                        sk_name = cand_sk
+                        break
+            if not sk_name:
+                for cand_sk in cand_pool:
+                    if cand_sk in txt:
+                        sk_name = cand_sk
+                        break
+            if sk_name:
+                present.add(sk_name)
+    return present
 
 
 class _AuditedDeltaStreamThrottler(DeltaStreamThrottler):
@@ -456,6 +534,9 @@ def _call_prune_observations(
             kwargs["explicit_character_ids"] = getattr(deps, "explicit_character_ids", None)
         if accepts_var_kw or "character_cards" in sig.parameters:
             kwargs["character_cards"] = getattr(deps, "character_cards", None)
+        loaded_sk = getattr(deps, "loaded_skills", None)
+        if isinstance(loaded_sk, set) and (accepts_var_kw or "on_skill_pruned" in sig.parameters):
+            kwargs["on_skill_pruned"] = loaded_sk.clear
     return prune_large_run_observations(messages, max_obs_tokens=max_obs_tokens, **kwargs)
 
 
@@ -484,6 +565,82 @@ def _compute_guidance_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _build_model_override_wake_notice(tr_pl: dict[str, Any] | None) -> str:
+    """Format an explicit model-override warning when the user switched models on the Approval Card."""
+    payload = dict(tr_pl or {})
+    user_ov_m = str(payload.get("user_overrode_model") or "").strip()
+    if not user_ov_m:
+        return ""
+    prev_ov_m = str(payload.get("previous_model_spec") or "").strip()
+    return (
+        f" 【⚠️ 用户在审批卡手动将模型由 {prev_ov_m or '原模型'} 切换为 {user_ov_m}，"
+        "请严格尊重用户选择，本轮严禁擅自改回原模型】"
+    )
+
+
+def _build_configured_media_engines_line(m_set_entry: Any) -> str:
+    """Render blackboard media engine availability with full Bailian/Volcengine voice-clone visibility."""
+    has_ark_eng = bool(getattr(m_set_entry, "volcengine_ark_api_key", ""))
+    has_ds_audio_eng = bool(getattr(m_set_entry, "dashscope_api_key", None))
+    has_ds_eng = bool(has_ds_audio_eng and getattr(m_set_entry, "dashscope_base_url", ""))
+    has_sp_eng = bool(
+        getattr(m_set_entry, "volcengine_speech_api_key", "")
+        or (
+            getattr(m_set_entry, "volcengine_speech_app_id", "")
+            and getattr(m_set_entry, "volcengine_speech_access_token", "")
+        )
+    )
+    has_volc_icl_eng = bool(
+        has_sp_eng and getattr(m_set_entry, "volcengine_icl_speaker_id", None)
+    )
+    eng_bits: list[str] = []
+    if has_ark_eng:
+        eng_bits.append("火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)")
+    if has_ds_eng:
+        eng_bits.append(
+            "阿里云百炼(HappyWan/HappyWan Prime 2~45s视频；"
+            "高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
+        )
+    elif has_ds_audio_eng:
+        eng_bits.append(
+            "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
+        )
+    if has_sp_eng:
+        eng_bits.append(
+            "火山语音(ICL 2.0声音复刻已配 S_ 槽位 / Seed Audio 1.0)"
+            if has_volc_icl_eng
+            else "火山语音(Seed Audio 1.0；ICL 2.0复刻需配 S_ 槽位)"
+        )
+    unavail_bits: list[str] = []
+    if eng_bits:
+        if not has_ds_eng and not has_ds_audio_eng:
+            unavail_bits.append(
+                "阿里云百炼(dashscope:happywan / happywan-prime 未配齐百炼 Key 与业务空间域名，"
+                "严禁建该模型节点或作为默认执行方案，仅可在补充选项提示用户去个人设置配置)"
+            )
+        elif has_ds_audio_eng and not has_ds_eng:
+            unavail_bits.append(
+                "阿里云百炼视频(dashscope:happywan / happywan-prime 未配业务空间域名，"
+                "不可生视频；但百炼声音复刻 CosyVoice v3 Flash 可直接执行)"
+            )
+        if not has_ark_eng:
+            unavail_bits.append(
+                "火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)"
+            )
+        if not has_sp_eng:
+            unavail_bits.append(
+                "火山语音(volcengine:seed-audio-1.0 未配置语音 Key，配音/音效请用方舟 1.5)"
+                if has_ark_eng
+                else "火山语音(volcengine:seed-audio-1.0 未配置语音 Key)"
+            )
+    return "已配置媒体引擎: " + (
+        " | ".join(eng_bits)
+        + (f"；未配置不可直接执行: {' | '.join(unavail_bits)}" if unavail_bits else "")
+        if eng_bits
+        else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
+    )
+
+
 def _build_generation_critique_question(
     *,
     goal: str,
@@ -492,18 +649,31 @@ def _build_generation_critique_question(
     character_cards: list[dict[str, Any]],
     explicit_character_ids: list[str],
 ) -> str:
-    """Build a goal-aligned visual/video critique prompt for `generation_done` perception."""
+    """Build a modality-aware critique prompt for `generation_done` perception."""
     node_summaries: list[str] = []
-    has_video = False
-    for dn in done_nodes[:6]:
-        if dn.node_type == "video":
-            has_video = True
+    batch_nodes = done_nodes[:6]
+    has_visual = any(dn.node_type in ("image", "video") for dn in batch_nodes)
+    has_audio = any(dn.node_type == "audio" for dn in batch_nodes)
+    has_video = any(dn.node_type == "video" for dn in batch_nodes)
+    for dn in batch_nodes:
         al = aliases.alias_of(dn.id)
         p_txt = str((dn.config or {}).get("prompt") or (dn.output or {}).get("prompt") or "").strip()
         p_clip = p_txt.replace("\n", " ")[:140]
         node_summaries.append(
             f"- {al}「{dn.title}」({dn.node_type})" + (f" 目标提示词：{p_clip}" if p_clip else "")
         )
+
+    if has_audio and not has_visual:
+        return (
+            f"请围绕用户目标「{(goal or '')[:220]}」对以下刚生成的音频进行审听质检：\n"
+            + "\n".join(node_summaries)
+            + "\n审听核查要点：\n"
+            + "1. 台词与目标贴合度（逐字核对实际念出的内容是否与目标台词一致、有无吞字漏句；"
+            "重点核查是否误把“参考音频/语气要求/重音落在/无配乐”等提示词指令也念了出来）；\n"
+            + "2. 音色、情绪与语速节奏（说话人年龄性别质感、情绪张力、语速快慢及句间停顿是否自然匹配目标时长）；\n"
+            + "3. 物理声学与首尾静音核查（清晰度、底噪杂音、有效人声真实起止秒数，以及尾部是否拖带异常长静音）。"
+        )
+
     char_names: list[str] = []
     cid_set = set(explicit_character_ids)
     if cid_set and character_cards:
@@ -518,12 +688,21 @@ def _build_generation_critique_question(
         if char_names
         else "2. 角色与风格一致性核查（如含人物或固定设定，核对前后特征是否稳定一致）；\n"
     )
-    video_clause = (
-        "4. 视频时间线与音画核查（检查动态流畅度、起止帧衔接、有无卡顿/闪烁/黑帧，"
-        "以及人声/配乐/音效是否存在且与画面匹配）。"
-        if has_video
-        else ""
-    )
+    extra_clauses: list[str] = []
+    next_idx = 4
+    if has_video:
+        extra_clauses.append(
+            f"{next_idx}. 视频时间线与音画核查（检查动态流畅度、起止帧衔接、有无卡顿/闪烁/黑帧，"
+            "以及人声/配乐/音效是否存在且与画面匹配）"
+        )
+        next_idx += 1
+    if has_audio:
+        extra_clauses.append(
+            f"{next_idx}. 音频节点专项核查（逐字核对台词与目标是否一致、"
+            "重点核查是否误把“参考音频/语气要求/重音落在/无配乐”等提示词指令也念了出来，"
+            "以及音色情绪节奏、清晰度底噪与首尾静音是否正常）"
+        )
+    extra_suffix = ("\n" + "；\n".join(extra_clauses) + "。") if extra_clauses else ""
     return (
         f"请围绕用户目标「{(goal or '')[:220]}」对以下刚生成的媒体进行审片质检：\n"
         + "\n".join(node_summaries)
@@ -531,7 +710,7 @@ def _build_generation_critique_question(
         + "1. 目标与提示词贴合度（主体、构图、景别、动作与画风是否准确还原预期）；\n"
         + char_clause
         + "3. 瑕疵与文字核查（是否存在畸形肢体、多指、人脸崩坏、乱码/错别字、水印或穿帮）；"
-        + (f"\n{video_clause}" if video_clause else "")
+        + extra_suffix
     )
 
 
@@ -1837,6 +2016,12 @@ async def run_canvas_agent_session(
                     repeat_tool_key=str(state.get("repeat_tool_key") or ""),
                     repeat_tool_count=int(state.get("repeat_tool_count") or 0),
                 )
+                err_deps.turn_audio_voice_dispatches = int(
+                    state.get("turn_audio_voice_dispatches") or 0
+                )
+                err_deps.approval_user_locked_models = dict(
+                    state.get("approval_user_locked_models") or {}
+                )
                 err_deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
                 await _conclude_run(
                     db=db,
@@ -2131,6 +2316,11 @@ async def run_canvas_agent_session(
             active_node_ids=active_node_ids,
             changeset=list(state.get("changeset") or []),
             executed_tool_calls=dict(state.get("executed_tool_calls") or []),
+            loaded_skills={
+                str(s).strip()
+                for s in list(state.get("loaded_skills") or [])
+                if str(s or "").strip()
+            },
             steps=list(state.get("steps") or []),
             pending_confirmations=list(state.get("pending_confirmations") or []),
             search_sources=list(state.get("search_sources") or []),
@@ -2154,6 +2344,8 @@ async def run_canvas_agent_session(
             repeat_tool_key=str(state.get("repeat_tool_key") or ""),
             repeat_tool_count=int(state.get("repeat_tool_count") or 0),
         )
+        deps.turn_audio_voice_dispatches = int(state.get("turn_audio_voice_dispatches") or 0)
+        deps.approval_user_locked_models = dict(state.get("approval_user_locked_models") or {})
         deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
         turn_start_spent_cny = float(deps.cost.spent_cny or 0.0)
 
@@ -2335,6 +2527,16 @@ async def run_canvas_agent_session(
                     )
                     deps.mcp_connector_ids = mcp_connector_ids
 
+        if (
+            resume_reason in (None, "", "user_steer", "approval_replaced")
+            or (resume_reason == "generation_done" and bool(steer_txts))
+            or bool(steer_txts)
+        ):
+            deps.approval_user_locked_models = {}
+            deps.turn_audio_voice_dispatches = 0
+            state["approval_user_locked_models"] = {}
+            state["turn_audio_voice_dispatches"] = 0
+
         if resume_reason in ("user_steer", "approval_replaced") or queued_steers_now:
             deps.unapproved_spent_cny = 0.0
             deps.node_retry_counts.clear()
@@ -2470,6 +2672,10 @@ async def run_canvas_agent_session(
             restored_history = list(
                 await asyncio.to_thread(ModelMessagesTypeAdapter.validate_json, saved_messages_json)
             )
+            if deps.loaded_skills:
+                deps.loaded_skills.intersection_update(
+                    _extract_unpruned_loaded_skills(restored_history, deps.loaded_skills)
+                )
             if restored_history and isinstance(restored_history[-1], ModelResponse):
                 dangling_calls = [
                     p for p in restored_history[-1].parts if isinstance(p, ToolCallPart)
@@ -2514,6 +2720,8 @@ async def run_canvas_agent_session(
                         else None
                     )
                     al = deps.aliases.alias_of(tr.target_node_id or "")
+                    tr_pl = dict(tr.result_payload or {})
+                    ov_notice = _build_model_override_wake_notice(tr_pl)
                     if tr.status == "failed":
                         if tr.target_node_id:
                             deps.node_retry_counts[tr.target_node_id] = (
@@ -2573,7 +2781,7 @@ async def run_canvas_agent_session(
                                 "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
                                 "③ 请立即停止重试，向用户清晰说明方舟仅放行同账号 30 天内"
                                 "纯零图 T2I 原图或已认证 asset:// 资产，"
-                                "并用 ask_specs 提供当前账号立即可落地的替代方案："
+                                "并用 suggest_replies 提供当前账号立即可落地的替代方案："
                                 "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
                                 "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
                                 "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
@@ -2594,12 +2802,20 @@ async def run_canvas_agent_session(
                             policy_note = ""
                         rep_lines.append(
                             f"- [失败] {al}「{tr.title}」: "
-                            f"{tr.error_message or '未知错误'}{cap_note}{policy_note}"
+                            f"{tr.error_message or '未知错误'}{ov_notice}{cap_note}{policy_note}"
                         )
                     elif tr.status == "completed" and nd is not None:
                         done_nodes.append(nd)
                         nd_out = dict(nd.output or {})
                         meta_bits_gd: list[str] = [nd.node_type]
+                        nd_model_used = str(
+                            nd_out.get("model_id")
+                            or (nd.config or {}).get("model")
+                            or tr_pl.get("model_spec")
+                            or ""
+                        ).strip()
+                        if nd_model_used:
+                            meta_bits_gd.append(f"模型 {nd_model_used}")
                         if nd.node_type == "audio":
                             if nd_out.get("duration") is not None:
                                 meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
@@ -2672,7 +2888,7 @@ async def run_canvas_agent_session(
                                     f"已派生子节点: {'、'.join(spawned_labels)}"
                                 )
                         rep_lines.append(
-                            f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)})"
+                            f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}"
                         )
                     else:
                         err_bit = f": {tr.error_message}" if tr.error_message else ""
@@ -3418,6 +3634,7 @@ async def run_canvas_agent_session(
                 preloaded_node_titles=preloaded_titles,
                 preloaded_group_ids=preloaded_grp_ids,
             )
+            deps.loaded_skills.clear()
             history_prefix_len = len(restored_history)
             run_extra_state["history_prefix_len"] = history_prefix_len
             att_matched_ids, att_transient_nodes, att_block = _prepare_attachments_for_turn(
@@ -3597,55 +3814,7 @@ async def run_canvas_agent_session(
             )
             m_cfg_s = getattr(models, "settings", None)
             if m_cfg_s is not None and not allow_sandbox:
-                has_ark_eng = bool(getattr(m_cfg_s, "volcengine_ark_api_key", ""))
-                has_ds_eng = bool(
-                    getattr(m_cfg_s, "dashscope_api_key", "")
-                    and getattr(m_cfg_s, "dashscope_base_url", "")
-                )
-                has_sp_eng = bool(
-                    getattr(m_cfg_s, "volcengine_speech_api_key", "")
-                    or (
-                        getattr(m_cfg_s, "volcengine_speech_app_id", "")
-                        and getattr(m_cfg_s, "volcengine_speech_access_token", "")
-                    )
-                )
-                eng_bits: list[str] = []
-                if has_ark_eng:
-                    eng_bits.append("火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5音频)")
-                if has_ds_eng:
-                    eng_bits.append("阿里云百炼(HappyWan/HappyWan Prime 2~45s视频)")
-                if has_sp_eng:
-                    eng_bits.append("火山语音(Seed Audio 1.0)")
-                unavail_bits: list[str] = []
-                if eng_bits:
-                    if not has_ds_eng:
-                        unavail_bits.append(
-                            "阿里云百炼(dashscope:happywan / happywan-prime 未配齐百炼 Key 与业务空间域名，"
-                            "严禁建该模型节点或作为默认执行方案，仅可在补充选项提示用户去个人设置配置)"
-                        )
-                    if not has_ark_eng:
-                        unavail_bits.append(
-                            "火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)"
-                        )
-                    if not has_sp_eng:
-                        unavail_bits.append(
-                            "火山语音(volcengine:seed-audio-1.0 未配置语音 Key，配音/音效请用方舟 1.5)"
-                            if has_ark_eng
-                            else "火山语音(volcengine:seed-audio-1.0 未配置语音 Key)"
-                        )
-                entry_parts.append(
-                    "已配置媒体引擎: "
-                    + (
-                        " | ".join(eng_bits)
-                        + (
-                            f"；未配置不可直接执行: {' | '.join(unavail_bits)}"
-                            if unavail_bits
-                            else ""
-                        )
-                        if eng_bits
-                        else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
-                    )
-                )
+                entry_parts.append(_build_configured_media_engines_line(m_cfg_s))
             if req_uid and not allow_sandbox:
                 from app.agents.tools.mcp_tools import (
                     load_active_user_mcp_connectors,
@@ -4174,39 +4343,128 @@ async def run_canvas_agent_session(
                                             called_tool_names.append(tc_part.tool_name)
                                             audit_called_tools.append(tc_part.tool_name)
                                             tc_id_s = str(tc_part.tool_call_id or "")
-                                            if tc_id_s and tc_id_s not in deps.active_tool_step_ids:
-                                                sid = await _emit_step(
-                                                    deps,
-                                                    tool=tc_part.tool_name,
-                                                    summary=_friendly_tool_running_label(
-                                                        tc_part.tool_name
-                                                    ),
-                                                    status="running",
-                                                )
-                                                deps.active_tool_step_ids[tc_id_s] = sid
-                                if deps.active_tool_step_ids:
-                                    for leftover_sid in list(deps.active_tool_step_ids.values()):
-                                        existing_step = next(
-                                            (
-                                                st_item
-                                                for st_item in deps.steps
-                                                if int(st_item.get("step") or -1) == leftover_sid
-                                            ),
-                                            None,
-                                        )
-                                        if existing_step and existing_step.get("status") == "running":
-                                            clean_sum = str(
-                                                existing_step.get("summary") or "已完成"
-                                            ).removesuffix("...")
-                                            await _emit_step(
-                                                deps,
-                                                tool=str(existing_step.get("tool") or "tool"),
-                                                summary=clean_sum,
-                                                node_ids=list(existing_step.get("node_ids") or []),
-                                                status="done",
-                                                step_id=leftover_sid,
+                                            if tc_id_s:
+                                                async with deps.op_lock:
+                                                    if tc_id_s not in deps.active_tool_step_ids:
+                                                        reused_ui_sid: int | None = None
+                                                        if (
+                                                            tc_part.tool_name == "ui_action"
+                                                            and isinstance(deps.steps, list)
+                                                            and deps.steps
+                                                        ):
+                                                            tail_st = deps.steps[-1]
+                                                            if (
+                                                                str(tail_st.get("tool") or "")
+                                                                == "ui_action"
+                                                                and str(tail_st.get("status") or "")
+                                                                == "running"
+                                                                and str(
+                                                                    tail_st.get("summary") or ""
+                                                                ).startswith(
+                                                                    "正在准备界面快捷操作"
+                                                                )
+                                                            ):
+                                                                cand_sid = int(
+                                                                    tail_st.get("step") or -1
+                                                                )
+                                                                if cand_sid > 0:
+                                                                    reused_ui_sid = cand_sid
+                                                        if reused_ui_sid is not None:
+                                                            deps.active_tool_step_ids[tc_id_s] = (
+                                                                reused_ui_sid
+                                                            )
+                                                        else:
+                                                            sid = await _emit_step(
+                                                                deps,
+                                                                tool=tc_part.tool_name,
+                                                                summary=_friendly_tool_running_label(
+                                                                    tc_part.tool_name
+                                                                ),
+                                                                status="running",
+                                                            )
+                                                            deps.active_tool_step_ids[tc_id_s] = sid
+                                async with deps.op_lock:
+                                    if deps.active_tool_step_ids:
+                                        for leftover_sid in list(
+                                            dict.fromkeys(deps.active_tool_step_ids.values())
+                                        ):
+                                            existing_step = next(
+                                                (
+                                                    st_item
+                                                    for st_item in deps.steps
+                                                    if int(st_item.get("step") or -1) == leftover_sid
+                                                ),
+                                                None,
                                             )
-                                    deps.active_tool_step_ids.clear()
+                                            if (
+                                                existing_step
+                                                and existing_step.get("status") == "running"
+                                            ):
+                                                clean_sum = str(
+                                                    existing_step.get("summary") or "已完成"
+                                                ).removesuffix("...")
+                                                await _emit_step(
+                                                    deps,
+                                                    tool=str(existing_step.get("tool") or "tool"),
+                                                    summary=clean_sum,
+                                                    node_ids=list(
+                                                        existing_step.get("node_ids") or []
+                                                    ),
+                                                    status="done",
+                                                    step_id=leftover_sid,
+                                                )
+                                        deps.active_tool_step_ids.clear()
+                                    if isinstance(deps.steps, list) and len(deps.steps) > 1:
+                                        _dedup_steps: list[dict[str, Any]] = []
+                                        _dropped_running_ui: list[dict[str, Any]] = []
+                                        for _st in deps.steps:
+                                            _is_ui = (
+                                                str(_st.get("tool") or "") == "ui_action"
+                                                and str(_st.get("summary") or "").startswith(
+                                                    "正在准备界面快捷操作"
+                                                )
+                                            )
+                                            if (
+                                                _dedup_steps
+                                                and _is_ui
+                                                and str(_dedup_steps[-1].get("tool") or "")
+                                                == "ui_action"
+                                                and str(
+                                                    _dedup_steps[-1].get("summary") or ""
+                                                ).startswith("正在准备界面快捷操作")
+                                            ):
+                                                if str(_st.get("status") or "") == "running":
+                                                    _dropped_running_ui.append(dict(_st))
+                                                continue
+                                            _dedup_steps.append(_st)
+                                        if len(_dedup_steps) != len(deps.steps):
+                                            deps.steps[:] = _dedup_steps
+                                        for _dr_st in _dropped_running_ui:
+                                            _dr_sid = int(_dr_st.get("step") or -1)
+                                            if _dr_sid <= 0:
+                                                continue
+                                            _done_ui = {
+                                                "step": _dr_sid,
+                                                "tool": "ui_action",
+                                                "summary": "正在准备界面快捷操作",
+                                                "node_ids": list(_dr_st.get("node_ids") or []),
+                                                "status": "done",
+                                                "timestamp": datetime.now(UTC).isoformat(),
+                                            }
+                                            await _safe_publish(
+                                                deps.canvas_id,
+                                                CanvasEvent(
+                                                    type="agent.step",
+                                                    canvas_id=deps.canvas_id,
+                                                    run_id=deps.run_id or None,
+                                                    thread_id=deps.thread_id,
+                                                    data={
+                                                        "run_id": deps.run_id,
+                                                        **_done_ui,
+                                                        "cursor_pos": None,
+                                                    },
+                                                ),
+                                            )
                                 all_msgs = list(agent_run.all_messages())
                                 next_req = getattr(getattr(node, "_next_node", None), "request", None)
                                 if isinstance(next_req, ModelRequest) and (
@@ -4312,14 +4570,15 @@ async def run_canvas_agent_session(
                     throttler.accumulated_text = ""
                     throttler.accumulated_thinking = ""
                     throttler.emitted_any_text = False
-                    if deps.active_tool_step_ids:
-                        dangling_sids = set(deps.active_tool_step_ids.values())
-                        deps.steps = [
-                            st_item
-                            for st_item in deps.steps
-                            if int(st_item.get("step") or -1) not in dangling_sids
-                        ]
-                        deps.active_tool_step_ids.clear()
+                    async with deps.op_lock:
+                        if deps.active_tool_step_ids:
+                            dangling_sids = set(deps.active_tool_step_ids.values())
+                            deps.steps = [
+                                st_item
+                                for st_item in deps.steps
+                                if int(st_item.get("step") or -1) not in dangling_sids
+                            ]
+                            deps.active_tool_step_ids.clear()
                     # Snapshot blocked rogue tool call messages BEFORE resetting `all_msgs` for re-parking.
                     probe_trace_msgs = list(all_msgs[turn_msg_offset:])
                     # Drop any rogue blocked ToolCallPart response from `all_msgs` before re-parking.
@@ -4395,29 +4654,30 @@ async def run_canvas_agent_session(
                     return {"status": "completed", "run_id": run_id}
 
                 await throttler.flush()
-                if deps.active_tool_step_ids:
-                    for leftover_sid in list(deps.active_tool_step_ids.values()):
-                        existing_step = next(
-                            (
-                                st_item
-                                for st_item in deps.steps
-                                if int(st_item.get("step") or -1) == leftover_sid
-                            ),
-                            None,
-                        )
-                        if existing_step and existing_step.get("status") == "running":
-                            clean_sum = str(
-                                existing_step.get("summary") or "已完成"
-                            ).removesuffix("...")
-                            await _emit_step(
-                                deps,
-                                tool=str(existing_step.get("tool") or "tool"),
-                                summary=clean_sum,
-                                node_ids=list(existing_step.get("node_ids") or []),
-                                status="done",
-                                step_id=leftover_sid,
+                async with deps.op_lock:
+                    if deps.active_tool_step_ids:
+                        for leftover_sid in list(dict.fromkeys(deps.active_tool_step_ids.values())):
+                            existing_step = next(
+                                (
+                                    st_item
+                                    for st_item in deps.steps
+                                    if int(st_item.get("step") or -1) == leftover_sid
+                                ),
+                                None,
                             )
-                    deps.active_tool_step_ids.clear()
+                            if existing_step and existing_step.get("status") == "running":
+                                clean_sum = str(
+                                    existing_step.get("summary") or "已完成"
+                                ).removesuffix("...")
+                                await _emit_step(
+                                    deps,
+                                    tool=str(existing_step.get("tool") or "tool"),
+                                    summary=clean_sum,
+                                    node_ids=list(existing_step.get("node_ids") or []),
+                                    status="done",
+                                    step_id=leftover_sid,
+                                )
+                        deps.active_tool_step_ids.clear()
                 if not deps.suggestions:
                     deps.suggestions = ["继续完成剩余步骤"]
                 step_cap_reply = throttler.accumulated_text or (
@@ -4463,38 +4723,41 @@ async def run_canvas_agent_session(
                 return {"status": "completed", "run_id": run_id, "step_limit_reached": True}
             except Exception as exc:
                 async def _cleanup_dangling_tool_steps(*, emit_error: bool = False) -> None:
-                    if not deps.active_tool_step_ids:
-                        return
-                    dangling_sids = set(deps.active_tool_step_ids.values())
-                    if emit_error:
-                        for leftover_sid in list(deps.active_tool_step_ids.values()):
-                            existing_step = next(
-                                (
-                                    st_item
-                                    for st_item in deps.steps
-                                    if int(st_item.get("step") or -1) == leftover_sid
-                                ),
-                                None,
-                            )
-                            if existing_step and existing_step.get("status") == "running":
-                                clean_sum = str(
-                                    existing_step.get("summary") or "执行中断"
-                                ).removesuffix("...")
-                                await _emit_step(
-                                    deps,
-                                    tool=str(existing_step.get("tool") or "tool"),
-                                    summary=clean_sum,
-                                    node_ids=list(existing_step.get("node_ids") or []),
-                                    status="error",
-                                    step_id=leftover_sid,
+                    async with deps.op_lock:
+                        if not deps.active_tool_step_ids:
+                            return
+                        dangling_sids = set(deps.active_tool_step_ids.values())
+                        if emit_error:
+                            for leftover_sid in list(
+                                dict.fromkeys(deps.active_tool_step_ids.values())
+                            ):
+                                existing_step = next(
+                                    (
+                                        st_item
+                                        for st_item in deps.steps
+                                        if int(st_item.get("step") or -1) == leftover_sid
+                                    ),
+                                    None,
                                 )
-                    else:
-                        deps.steps = [
-                            st_item
-                            for st_item in deps.steps
-                            if int(st_item.get("step") or -1) not in dangling_sids
-                        ]
-                    deps.active_tool_step_ids.clear()
+                                if existing_step and existing_step.get("status") == "running":
+                                    clean_sum = str(
+                                        existing_step.get("summary") or "执行中断"
+                                    ).removesuffix("...")
+                                    await _emit_step(
+                                        deps,
+                                        tool=str(existing_step.get("tool") or "tool"),
+                                        summary=clean_sum,
+                                        node_ids=list(existing_step.get("node_ids") or []),
+                                        status="error",
+                                        step_id=leftover_sid,
+                                    )
+                        else:
+                            deps.steps = [
+                                st_item
+                                for st_item in deps.steps
+                                if int(st_item.get("step") or -1) not in dangling_sids
+                            ]
+                        deps.active_tool_step_ids.clear()
 
                 if (
                     _is_context_overflow_error(exc)
@@ -4526,6 +4789,7 @@ async def run_canvas_agent_session(
                             user_cache_key=cache_user_tag,
                         )
                         compacted_count = int(comp_res.get("compacted_count") or compacted_count)
+                        deps.loaded_skills.clear()
                         canvas = await db.scalar(
                             select(Canvas)
                             .where(Canvas.id == run_canvas_id)
@@ -5273,6 +5537,8 @@ async def run_canvas_agent_session(
                     wa_st["waiting_approval_task_ids"] = []
                     wa_st["approval_plan_note"] = ""
                     wa_st["unapproved_spent_cny"] = 0.0
+                    wa_st["approval_user_locked_models"] = {}
+                    wa_st["turn_audio_voice_dispatches"] = 0
                     wa_st["partial_text"] = ""
                     wa_st["partial_thinking"] = ""
                     wa_st["throttler_emitted"] = False

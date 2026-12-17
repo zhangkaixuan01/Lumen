@@ -370,10 +370,12 @@ def _translate_volcengine_error_inner(
     if "invalidparameter.tasktypemismatch" in low or "tasktypemismatch" in low:
         return RuntimeError(
             "Seedance 2.5 任务类型与提示词/素材不匹配（InvalidParameter.TaskTypeMismatch）："
+            "若当前为全能参考（reference）模式，请勿在提示词中写「@图片1作为首帧」等首帧表述"
+            "（会与 reference 模式冲突并触发方舟误判为首帧图生视频），"
+            "建议改写为「保持 @图片1 中的人物与场景…」或切换为首尾帧（first_last）/ auto 模式；"
             "edit 模式提示词需含明确编辑触发词（「编辑视频 / 增加 / 加上 / 删除 / 去掉 / 修改 / 替换 / 改成」）"
             "并锁定 ratio='adaptive' 与 duration=-1；"
-            "extend 模式提示词需含续写触发词（「延长 / 延续 / 续写」）并锁定 ratio='adaptive'；"
-            "普通全能参考请切换回 reference 或 auto。"
+            "extend 模式提示词需含续写触发词（「延长 / 延续 / 续写」）并锁定 ratio='adaptive'。"
         )
 
     # 6. Seed Audio 1.5 dialogue intent without explicit spoken lines & reference audio binding mismatch

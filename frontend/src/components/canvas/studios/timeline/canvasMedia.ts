@@ -7,6 +7,15 @@ import type { TimelineMediaInfo } from './types';
 
 export { isPlayableCanvasVideoNode };
 
+export function isPlayableCanvasImageNode(node: LumenNode): node is LumenMediaNode {
+  return (
+    node.type === 'mediaNode' &&
+    !node.hidden &&
+    node.data.modality === 'image' &&
+    Boolean(node.data.output?.url)
+  );
+}
+
 export function isPlayableCanvasAudioNode(node: LumenNode): node is LumenMediaNode {
   return (
     node.type === 'mediaNode' &&
@@ -78,6 +87,9 @@ export function isSameOriginUrl(rawUrl: string): boolean {
 
 export function resolveNodePosterUrl(node: LumenMediaNode): string {
   const out = node.data.output;
+  if (node.data.modality === 'image') {
+    return (out?.thumbnail_url || out?.url || '').trim();
+  }
   const videoUrl = out?.url || '';
   const thumb = out?.thumbnail_url || '';
   if (hasRealVideoPosterUrl(thumb, videoUrl)) return thumb;
@@ -90,6 +102,7 @@ export function estimateNodeDurationSec(
   node: LumenMediaNode,
   measured?: Record<string, number>,
 ): number | null {
+  if (node.data.modality === 'image') return 3.0;
   const m = measured?.[node.id];
   if (typeof m === 'number' && Number.isFinite(m) && m > 0) return m;
   const outDur = Number(node.data.output?.duration);
@@ -99,11 +112,41 @@ export function estimateNodeDurationSec(
   return null;
 }
 
+function ratioFromDimensions(width: unknown, height: unknown): string | null {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  const r = w / h;
+  const presets: [string, number][] = [
+    ['16:9', 16 / 9],
+    ['9:16', 9 / 16],
+    ['1:1', 1],
+    ['4:3', 4 / 3],
+    ['3:4', 3 / 4],
+    ['21:9', 21 / 9],
+  ];
+  let best = presets[0][0];
+  let bestDiff = Infinity;
+  for (const [label, val] of presets) {
+    const diff = Math.abs(r - val) / val;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = label;
+    }
+  }
+  return bestDiff <= 0.12 ? best : `${Math.round(w)}:${Math.round(h)}`;
+}
+
 export function resolveShotAspectRatio(node: LumenMediaNode): string {
-  const outRatio = node.data.output?.ratio;
-  if (typeof outRatio === 'string' && outRatio.trim()) return outRatio.trim();
+  const out = node.data.output as (Record<string, unknown> & typeof node.data.output) | undefined;
+  const outRatio = out?.ratio;
+  if (typeof outRatio === 'string' && outRatio.trim() && outRatio !== 'auto' && outRatio !== 'adaptive') {
+    return outRatio.trim();
+  }
+  const dimRatio = ratioFromDimensions(out?.width, out?.height);
+  if (dimRatio) return dimRatio;
   const paramRatio = node.data.params?.ratio;
-  if (typeof paramRatio === 'string' && paramRatio.trim() && paramRatio !== 'adaptive') {
+  if (typeof paramRatio === 'string' && paramRatio.trim() && paramRatio !== 'adaptive' && paramRatio !== 'auto') {
     return paramRatio.trim();
   }
   return '16:9';
@@ -123,16 +166,25 @@ export function buildMediaInfo(
         ? isPlayableCanvasAudioNode(node)
           ? node.data.output?.url || ''
           : ''
-        : node.data.output?.url || '';
+        : modality === 'image'
+          ? isPlayableCanvasImageNode(node)
+            ? node.data.output?.url || ''
+            : ''
+          : node.data.output?.url || '';
   return {
     nodeId: node.id,
     title: node.data.title || '',
     url: playableUrl,
-    posterUrl: modality === 'video' ? resolveNodePosterUrl(node) : '',
-    durationSec: estimateNodeDurationSec(node, measured),
+    posterUrl:
+      modality === 'video'
+        ? resolveNodePosterUrl(node)
+        : modality === 'image'
+          ? (node.data.output?.thumbnail_url || node.data.output?.url || '')
+          : '',
+    durationSec: modality === 'image' ? 3.0 : estimateNodeDurationSec(node, measured),
     activeVersion:
       typeof node.data.output?.active_version === 'number' ? node.data.output.active_version : null,
-    ratio: modality === 'video' ? resolveShotAspectRatio(node) : null,
+    ratio: modality === 'video' || modality === 'image' ? resolveShotAspectRatio(node) : null,
     modality,
   };
 }

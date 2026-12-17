@@ -68,7 +68,10 @@ export function downloadStoryboardMarkdown(input: StoryboardExportInput): void {
   });
   lines.push('', '## 逐镜创作明细', '');
   shots.forEach((shot, idx) => {
-    const modelId = shot.node.data.output?.model_id || shot.node.data.model || '默认视频模型';
+    const modelId =
+      shot.node.data.output?.model_id ||
+      shot.node.data.model ||
+      (shot.node.data.modality === 'image' ? '图片素材' : '默认视频模型');
     lines.push(`### 镜头 ${String(idx + 1).padStart(2, '0')} · ${shot.title || `镜头 ${idx + 1}`}`);
     lines.push(
       `- **时间码**：\`${formatDurationClock(shot.startSec)} – ${formatDurationClock(shot.startSec + shot.durationSec)}\`（${shot.durationSec.toFixed(1)}s）`,
@@ -89,6 +92,10 @@ export async function openStoryboardPdfSheet(input: StoryboardExportInput): Prom
   const { canvasTitle, sheetTitle, shots, totalDurationSec } = input;
   const posterUrls = await Promise.all(
     shots.map(async (shot) => {
+      if (shot.node.data.modality === 'image') {
+        const imgUrl = shot.node.data.output?.url || shot.node.data.output?.thumbnail_url || '';
+        return imgUrl ? resolveAbsoluteAssetUrl(imgUrl) : '';
+      }
       const rawThumb = shot.node.data.output?.thumbnail_url || shot.node.data.output?.first_frame_url || '';
       const isStaticThumb = Boolean(rawThumb) && !/\.(mp4|mov|webm|m4v)(\?|$)/i.test(rawThumb);
       if (isStaticThumb) return resolveAbsoluteAssetUrl(rawThumb);

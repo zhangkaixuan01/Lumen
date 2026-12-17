@@ -1331,7 +1331,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                 "video_clips": [
                     {"clip_id": "v_online", "node_id": vn_remote.id, "in_sec": 0.0, "out_sec": 0.8},
                     {"clip_id": "v_missing", "node_id": "nod_deleted_999", "in_sec": 0.0, "out_sec": 1.0},
-                    {"clip_id": "v_wrong_type", "node_id": img_wrong_type.id, "in_sec": 0.0, "out_sec": 1.0},
+                    {"clip_id": "v_wrong_type", "node_id": txt_node.id, "in_sec": 0.0, "out_sec": 1.0},
                 ],
                 "voice_clips": [
                     {"clip_id": "vo_missing", "node_id": "nod_audio_deleted", "start_sec": 0.0, "in_sec": 0.0, "out_sec": 0.8},
@@ -1748,3 +1748,468 @@ async def test_p1_2_delayed_progress_callback_cannot_overwrite_terminal_job_stat
     persisted_st = await tj.get_timeline_job_state(job_id)
     assert persisted_st is not None
     assert persisted_st["status"] == "failed"
+
+
+def test_p2_1_ass_escape_preserves_literal_backslash_n_and_converts_newlines() -> None:
+    from app.services.timeline_renderer import _escape_ass_text
+
+    # Literal `\N` / `\n` / `{tag}` must NOT trigger libass newline or override tags,
+    # while real `\n` newlines still turn into ASS `\N`.
+    out = _escape_ass_text("path\\Nfoo\\nbar{tag}\nsecond line")
+    assert "\\\u2060N" in out
+    assert "\\\u2060n" in out
+    assert r"\{tag\}" in out
+    assert out.endswith(r"\Nsecond line")
+    # Ensure no raw unescaped `\N` occurs before `foo`
+    assert "\\Nfoo" not in out
+
+
+def test_p2_2_probe_media_sync_swaps_rotated_video_dimensions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services import timeline_renderer as tr
+
+    dummy = tmp_path / "rot.mp4"
+    dummy.write_bytes(b"0")
+
+    stderr_dm_neg90 = (
+        "Duration: 00:00:05.00, start: 0.000000\n"
+        "  Stream #0:0[0x1]: Video: h264, yuv420p, 1920x1080, 30 fps\n"
+        "    Side data:\n"
+        "      displaymatrix: rotation of -90.00 degrees\n"
+    )
+    monkeypatch.setattr(
+        tr,
+        "_run_ffmpeg_checked",
+        lambda *_a, **_kw: SimpleNamespace(returncode=1, stderr=stderr_dm_neg90),
+    )
+    pm1 = tr._probe_media_sync("ffmpeg", dummy, None)
+    assert (pm1.width, pm1.height) == (1080, 1920)
+    assert pm1.has_video is True
+
+    stderr_rotate_tag_270 = (
+        "Duration: 00:00:03.00, start: 0.000000\n"
+        "  Stream #0:0[0x1]: Video: h264, yuv420p, 1280x720, 24 fps\n"
+        "    Metadata:\n"
+        "      rotate          : 270\n"
+    )
+    monkeypatch.setattr(
+        tr,
+        "_run_ffmpeg_checked",
+        lambda *_a, **_kw: SimpleNamespace(returncode=1, stderr=stderr_rotate_tag_270),
+    )
+    pm2 = tr._probe_media_sync("ffmpeg", dummy, None)
+    assert (pm2.width, pm2.height) == (720, 1280)
+
+    stderr_rot_180 = (
+        "Duration: 00:00:03.00, start: 0.000000\n"
+        "  Stream #0:0[0x1]: Video: h264, yuv420p, 1280x720, 24 fps\n"
+        "    Side data:\n"
+        "      displaymatrix: rotation of 180.00 degrees\n"
+    )
+    monkeypatch.setattr(
+        tr,
+        "_run_ffmpeg_checked",
+        lambda *_a, **_kw: SimpleNamespace(returncode=1, stderr=stderr_rot_180),
+    )
+    pm3 = tr._probe_media_sync("ffmpeg", dummy, None)
+    assert (pm3.width, pm3.height) == (1280, 720)
+
+
+def test_p2_2_validate_media_refs_non_mutation_and_authoritative_node_type() -> None:
+    from app.services.timeline_spec import (
+        MediaRefInfo,
+        TimelineSpec,
+        TimelineVideoClip,
+        clamp_to_media,
+        validate_media_refs,
+    )
+
+    # 1. Image node referenced by a clip with media_type="video":
+    #    validate_media_refs MUST NOT mutate item.media_type in place!
+    spec_img = TimelineSpec(
+        video_clips=[
+            TimelineVideoClip(
+                clip_id="v_01",
+                node_id="nod_img",
+                media_type="video",
+                in_sec=0.0,
+                out_sec=4.0,
+            )
+        ]
+    )
+    img_refs = {
+        "nod_img": MediaRefInfo(
+            node_id="nod_img",
+            node_type="image",
+            active_version=1,
+            duration_sec=0.04,
+            has_media=True,
+        )
+    }
+    rep_img = validate_media_refs(spec_img, img_refs)
+    assert rep_img.clamped == []
+    assert spec_img.video_clips[0].media_type == "video"  # untouched by validate_media_refs
+    clamped_img, _ = clamp_to_media(spec_img, img_refs)
+    assert clamped_img.video_clips[0].media_type == "image"
+
+    # 2. Video node masquerading as media_type="image":
+    #    validate_media_refs treats info.node_type="video" as authoritative and flags clamp,
+    #    and clamp_to_media normalizes media_type="video" and clamps out_sec!
+    spec_vid = TimelineSpec(
+        video_clips=[
+            TimelineVideoClip(
+                clip_id="v_01",
+                node_id="nod_vid",
+                media_type="image",
+                in_sec=0.0,
+                out_sec=6.0,
+            )
+        ]
+    )
+    vid_refs = {
+        "nod_vid": MediaRefInfo(
+            node_id="nod_vid",
+            node_type="video",
+            active_version=1,
+            duration_sec=3.0,
+            has_media=True,
+        )
+    }
+    rep_vid = validate_media_refs(spec_vid, vid_refs)
+    assert rep_vid.clamped == ["v_01"]
+    assert spec_vid.video_clips[0].media_type == "image"  # untouched by validate_media_refs
+    clamped_vid, _ = clamp_to_media(spec_vid, vid_refs)
+    assert clamped_vid.video_clips[0].media_type == "video"
+    assert clamped_vid.video_clips[0].out_sec == pytest.approx(3.0, abs=0.01)
+
+
+def test_p2_2_image_clip_stage1_trim_end_frame_and_precrop_extreme_aspect(tmp_path: Path) -> None:
+    import imageio_ffmpeg
+    from PIL import Image
+
+    from app.services.timeline_renderer import (
+        _build_image_zoompan_filter,
+        _build_stage1_normalize_cmd,
+        render_timeline_media_sync,
+    )
+    from app.services.timeline_spec import TimelineSpec, TimelineVideoClip
+
+    vclip = TimelineVideoClip(
+        clip_id="v_01",
+        node_id="nod_strip",
+        media_type="image",
+        in_sec=0.0,
+        out_sec=1.0,
+        motion="ken_burns_in",
+    )
+    # 0-based `on` preserved in zoompan expression
+    zp = _build_image_zoompan_filter(
+        motion="ken_burns_in", n_frames=24, target_w=640, target_h=360, fps=24
+    )
+    assert "on/23" in zp
+    assert "(on-1)" not in zp
+
+    cmd = _build_stage1_normalize_cmd(
+        ffmpeg_exe="ffmpeg",
+        src_path=tmp_path / "strip.png",
+        norm_path=tmp_path / "norm.mp4",
+        vclip=vclip,
+        in_s=0.0,
+        out_s=1.0,
+        speed=1.0,
+        target_d=1.0,
+        target_w=640,
+        target_h=360,
+        fps=24,
+        fade_in_black=0.0,
+        fade_out_black=0.0,
+        use_clip_audio=False,
+        preset="ultrafast",
+        crf="30",
+        audio_bitrate="64k",
+    )
+    fc_idx = cmd.index("-filter_complex") + 1
+    fc = cmd[fc_idx]
+    assert "trim=end_frame=1" in fc
+    assert fc.index("trim=end_frame=1") < fc.index("zoompan=")
+    assert "crop='min(iw,ih*" in fc
+    assert fc.index("crop='min(iw,ih*") < fc.index("scale=")
+
+    # End-to-end render smoke on an extreme-aspect 200x2000 comic-strip PNG via real bundled FFmpeg
+    strip_png = tmp_path / "tall_strip.png"
+    Image.new("RGB", (200, 2000), color=(40, 120, 200)).save(strip_png, format="PNG")
+    assert Path(imageio_ffmpeg.get_ffmpeg_exe()).exists()
+    spec = TimelineSpec(
+        ratio="16:9",
+        resolution="720p",
+        fps=24,
+        video_clips=[vclip],
+    )
+    res = render_timeline_media_sync(
+        spec=spec,
+        media_paths={"nod_strip": strip_png},
+        work_dir=tmp_path / "work",
+        quality="proxy",
+    )
+    assert res.path.is_file()
+    assert res.duration_sec == pytest.approx(1.0, abs=0.15)
+
+
+@pytest.mark.asyncio
+async def test_p2_3_create_timeline_job_persists_state_before_slot_and_cleans_up_on_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_redis = _FakeRedis()
+    fake_arq = _FakeArqPool()
+    monkeypatch.setattr("app.core.redis.get_redis", lambda: fake_redis)
+    monkeypatch.setattr("app.core.redis.get_arq_pool", lambda: asyncio.sleep(0, result=fake_arq))
+
+    seen_state_during_acquire: list[dict[str, Any] | None] = []
+    orig_acquire = tj.acquire_user_job_slot
+
+    async def _spy_acquire(user_id: str, slot: str, job_id: str) -> bool:
+        seen_state_during_acquire.append(await tj.get_timeline_job_state(job_id))
+        return await orig_acquire(user_id, slot, job_id)
+
+    monkeypatch.setattr(tj, "acquire_user_job_slot", _spy_acquire)
+
+    first = await tj.create_and_enqueue_timeline_job(
+        canvas_id="cvs_p23",
+        user_id="usr_p23",
+        kind="render",
+        quality="final",
+        save_mode="new_node",
+        worker_payload={"timeline_spec": {}},
+    )
+    assert len(seen_state_during_acquire) == 1
+    assert seen_state_during_acquire[0] is not None
+    assert seen_state_during_acquire[0]["status"] == "queued"
+
+    # Second concurrent job for the same user/slot fails with CONCURRENCY_LIMIT and deletes its temp keys
+    before_keys = set(fake_redis.kv.keys())
+    with pytest.raises(PermissionError, match="CONCURRENCY_LIMIT"):
+        await tj.create_and_enqueue_timeline_job(
+            canvas_id="cvs_p23",
+            user_id="usr_p23",
+            kind="render",
+            quality="final",
+            save_mode="new_node",
+            worker_payload={"timeline_spec": {}},
+        )
+    assert set(fake_redis.kv.keys()) == before_keys
+    assert first["job_id"] in fake_redis.kv[tj.user_slot_key("usr_p23", "final")]
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_7_image_clip_omitted_media_type_reconciled_on_render_export_and_direct_renderer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    from app.services.timeline_renderer import render_timeline_media_sync
+    from app.storage.auth import is_storage_object_key_authorized
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'r2_p1_7.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _override_get_db():
+        async with session_factory() as s:
+            yield s
+
+    local_storage = _make_local_storage(tmp_path)
+    fake_redis = _FakeRedis()
+    fake_arq = _FakeArqPool()
+
+    async def _noop_pub(canvas_id: str, ev: Any) -> str:
+        _ = (canvas_id, ev)
+        return "1-0"
+
+    monkeypatch.setattr("app.api.v1.canvases.get_storage_provider", lambda: local_storage)
+    monkeypatch.setattr("app.api.v1.timeline.get_storage_provider", lambda: local_storage)
+    monkeypatch.setattr("app.services.timeline_jobs.get_storage_provider", lambda: local_storage)
+    monkeypatch.setattr("app.services.rough_cut.get_storage_provider", lambda: local_storage)
+    monkeypatch.setattr("app.api.v1.canvases.publish_canvas_event", _noop_pub)
+    monkeypatch.setattr("app.core.redis.get_redis", lambda: fake_redis)
+    monkeypatch.setattr("app.core.redis.get_arq_pool", lambda: asyncio.sleep(0, result=fake_arq))
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (320, 180), color=(30, 140, 220)).save(img_buf, format="PNG")
+    img_bytes = img_buf.getvalue()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            uid_owner, _, h_owner = await _register_user(client, "r2p17owner", "图片剪辑主")
+            uid_outsider, _, _ = await _register_user(client, "r2p17out", "外部用户")
+            cvs = (
+                await client.post(
+                    "/api/v1/canvases",
+                    headers=h_owner,
+                    json={"title": "图片时间轴测试"},
+                )
+            ).json()
+            cid = cvs["id"]
+
+            stored_img = await local_storage.put_bytes(
+                img_bytes,
+                object_key=f"canvas/{cid}/still_shot.png",
+                content_type="image/png",
+            )
+            async with session_factory() as s:
+                img_node = CanvasNode(
+                    canvas_id=cid,
+                    node_type="image",
+                    title="静帧镜1",
+                    status="done",
+                    position_x=100.0,
+                    position_y=100.0,
+                    output={
+                        "url": stored_img.public_url,
+                        "object_key": stored_img.object_key,
+                        "mime_type": "image/png",
+                        "width": 320,
+                        "height": 180,
+                    },
+                )
+                s.add(img_node)
+                await s.commit()
+                await s.refresh(img_node)
+
+            # Intentionally omit `media_type` so Pydantic defaults it to `"video"`!
+            omitted_type_spec = {
+                "schema_version": 1,
+                "revision": 0,
+                "canvas_ratio": "16:9",
+                "resolution": "720p",
+                "fps": 24,
+                "video_clips": [
+                    {
+                        "clip_id": "v_img_01",
+                        "node_id": img_node.id,
+                        "title": "静帧镜1",
+                        "in_sec": 0.0,
+                        "out_sec": 1.5,
+                    }
+                ],
+            }
+
+            # 1) REST timeline-render reconciles media_type -> "image" and renders full 1.5s
+            r_render = await client.post(
+                f"/api/v1/canvases/{cid}/timeline-render",
+                headers=h_owner,
+                json={
+                    "timeline_spec": omitted_type_spec,
+                    "save_mode": "export_only",
+                    "quality": "proxy",
+                },
+            )
+            assert r_render.status_code == 202, r_render.text
+            render_job_id = r_render.json()["job_id"]
+            render_payload = await tj.get_timeline_job_payload(render_job_id)
+            assert render_payload is not None
+            assert render_payload["timeline_spec"]["video_clips"][0]["media_type"] == "image"
+
+            render_done = await tj.render_timeline_job(
+                {},
+                render_job_id,
+                storage=local_storage,
+                session_factory=session_factory,
+            )
+            assert render_done["status"] == "done", render_done
+            assert render_done["result"]["duration_sec"] == pytest.approx(1.5, abs=0.15)
+            assert render_done["result"]["qc"]["clamped"] == []
+
+            # R2-P1-6: preview key under previews/timeline/{cid}/... is authorized for owner, denied for outsider
+            preview_keys = list(fake_redis.zsets.get(tj.PREVIEW_ZSET_KEY, {}).keys())
+            assert any(k.startswith(f"previews/timeline/{cid}/") for k in preview_keys)
+            tl_preview_key = next(k for k in preview_keys if k.startswith(f"previews/timeline/{cid}/"))
+            async with session_factory() as s:
+                assert await is_storage_object_key_authorized(
+                    tl_preview_key, db=s, requester_user_id=uid_owner
+                )
+                assert not await is_storage_object_key_authorized(
+                    tl_preview_key, db=s, requester_user_id=uid_outsider
+                )
+
+            # 2) REST timeline-export-project reconciles media_type -> "image" and exports valid FCPXML
+            r_export = await client.post(
+                f"/api/v1/canvases/{cid}/timeline-export-project",
+                headers=h_owner,
+                json={
+                    "timeline_spec": omitted_type_spec,
+                    "format": "bundle",
+                    "title": "图片工程导出",
+                },
+            )
+            assert r_export.status_code == 202, r_export.text
+            bundle_job_id = r_export.json()["job_id"]
+            bundle_payload = await tj.get_timeline_job_payload(bundle_job_id)
+            assert bundle_payload is not None
+            assert bundle_payload["timeline_spec"]["video_clips"][0]["media_type"] == "image"
+
+            bundle_done = await tj.export_timeline_bundle_job(
+                {},
+                bundle_job_id,
+                storage=local_storage,
+            )
+            assert bundle_done["status"] == "done", bundle_done
+            bundle_key = next(
+                k
+                for k in fake_redis.zsets.get(tj.PREVIEW_ZSET_KEY, {})
+                if k.startswith(f"previews/timeline_bundles/{cid}/")
+            )
+            async with session_factory() as s:
+                assert await is_storage_object_key_authorized(
+                    bundle_key, db=s, requester_user_id=uid_owner
+                )
+                assert not await is_storage_object_key_authorized(
+                    bundle_key, db=s, requester_user_id=uid_outsider
+                )
+            with zipfile.ZipFile(tmp_path / "storage" / bundle_key, "r") as zf:
+                fcpxml_root = ET.fromstring(zf.read("project.fcpxml").decode("utf-8"))
+                assets = fcpxml_root.findall(".//resources/asset")
+                assert len(assets) == 1
+                assert assets[0].attrib.get("hasAudio") == "0"
+                assert assets[0].attrib.get("duration") == "0s"
+                clip_els = fcpxml_root.findall(".//spine/asset-clip")
+                assert len(clip_els) == 1
+                assert clip_els[0].attrib.get("start") == "0s"
+                assert clip_els[0].attrib.get("duration") == "36/24s"
+
+            # 3) Direct renderer defense-in-depth: PNG path with omitted media_type (defaults to "video")
+            direct_png = tmp_path / "direct_still.png"
+            direct_png.write_bytes(img_bytes)
+            direct_spec = TimelineSpec(
+                canvas_ratio="16:9",
+                resolution="720p",
+                fps=24,
+                video_clips=[
+                    TimelineVideoClip(
+                        clip_id="v_direct",
+                        node_id="nod_direct_png",
+                        in_sec=0.0,
+                        out_sec=1.2,
+                    )
+                ],
+            )
+            assert direct_spec.video_clips[0].media_type == "video"
+            direct_res = render_timeline_media_sync(
+                spec=direct_spec,
+                media_paths={"nod_direct_png": direct_png},
+                work_dir=tmp_path / "work_direct",
+                quality="proxy",
+            )
+            assert direct_res.path.is_file()
+            assert direct_res.duration_sec == pytest.approx(1.2, abs=0.15)
+            assert direct_res.qc["clamped"] == []
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()

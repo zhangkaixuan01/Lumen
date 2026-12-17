@@ -550,6 +550,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           runnableNodes.map(async (nd) => {
             const cleanParams = { ...(nd.data.params ?? {}) };
             delete cleanParams.is_uploaded;
+            delete cleanParams.confirm_overwrite;
             const isAudio15Node =
               nd.data.modality === 'audio' && isSeedAudio15Model(nd.data.model);
             const rawAudioTask = String(cleanParams.audio_task_type ?? '').trim().toLowerCase();

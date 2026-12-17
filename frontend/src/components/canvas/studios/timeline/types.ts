@@ -4,6 +4,7 @@
  */
 import type {
   TimelineBgmSpec,
+  TimelineImageMotion,
   TimelineSfxClip,
   TimelineSpec,
   TimelineSubtitleCue,
@@ -18,6 +19,7 @@ export type {
   SfxCatalogItem,
   TimelineBgmSpec,
   TimelineClipAudioMode,
+  TimelineImageMotion,
   TimelineRenderJob,
   TimelineResolution,
   TimelineSaveMode,
@@ -55,6 +57,8 @@ export const TIMELINE_LIMITS = {
   SFX_LANES: 4,
   MIN_CLIP_SEC: 0.2,
   MIN_SOURCE_SPAN: 0.1,
+  IMAGE_DURATION: [0.4, 30] as const,
+  IMAGE_DEFAULT_SEC: 3.0,
   XFADE_MAX_SEC: 1.5,
   XFADE_MAX_RATIO: 0.35,
 } as const;
@@ -72,8 +76,18 @@ export const TRANSITION_OPTIONS: { value: TimelineTransitionType; label: string;
 export const SUBTITLE_PRESET_OPTIONS: { value: TimelineSubtitlePreset; label: string; hint: string }[] = [
   { value: 'cinema_clean', label: '电影白字', hint: '底部白字 + 细阴影，克制干净' },
   { value: 'classic_box', label: '经典底框', hint: '底部半透明黑底框，可读性最强' },
-  { value: 'bold_short', label: '短视频粗体', hint: '大号粗体描边，适合竖屏短视频' },
+  { value: 'bold_short', label: '短视频粗体', hint: '大号黄字粗体描边，适合竖屏短视频' },
+  { value: 'bold_short_white', label: '白字黑边大字幕', hint: '大号纯白粗体 + 黑边描边，醒目清爽' },
   { value: 'top_caption', label: '顶部说明', hint: '画面顶部的说明性字幕' },
+];
+
+export const IMAGE_MOTION_OPTIONS: { value: TimelineImageMotion; label: string; hint: string }[] = [
+  { value: 'ken_burns_in', label: '缓推', hint: '画面平滑缓慢放大推进' },
+  { value: 'ken_burns_out', label: '缓拉', hint: '画面从放大缓慢拉远至全景' },
+  { value: 'pan_left', label: '左移', hint: '轻微放大并平滑向左平移' },
+  { value: 'pan_right', label: '右移', hint: '轻微放大并平滑向右平移' },
+  { value: 'shake', label: '轻震', hint: '轻微手持晃动质感' },
+  { value: 'none', label: '静止', hint: '保持静帧画面不动' },
 ];
 
 export const CANVAS_RATIO_OPTIONS = ['auto', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;

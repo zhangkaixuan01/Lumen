@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import mimetypes
@@ -13,12 +14,15 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 from weakref import WeakValueDictionary
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select, text, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,6 +63,7 @@ from app.storage.base import (
     create_ssrf_safe_async_client,
     is_safe_remote_http_url,
 )
+from app.storage.local import LocalStorageProvider
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -70,8 +75,234 @@ MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_BATCH_ZIP_BYTES = 200 * 1024 * 1024  # 200 MB
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
 UPLOAD_SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MB RAM spool threshold before spilling to disk
+_DIRECT_UPLOAD_PROBE_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024  # 32 MB fallback probe cap
+_DOWNLOAD_PROXY_CHUNK_BYTES = 64 * 1024  # 64 KB streaming chunk size
+_MEDIA_META_FIELDS = ("width", "height", "duration", "resolution", "fps")
 _FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _FFMPEG_VIDEO_DIM_RE = re.compile(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b")
+_FFMPEG_VIDEO_FPS_RE = re.compile(r"Video:.*?,\s*(\d+(?:\.\d+)?)\s*fps\b")
+_FFMPEG_DISPLAYMATRIX_ROT_RE = re.compile(
+    r"display\s*matrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s*degrees",
+    re.IGNORECASE,
+)
+_FFMPEG_ROTATE_TAG_RE = re.compile(
+    r"^\s*rotate\s*:\s*(-?\d+(?:\.\d+)?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _compute_resolution_label(width: int | None, height: int | None) -> str | None:
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    short_side = min(width, height)
+    if short_side >= 2000:
+        return "4K"
+    if short_side >= 1000:
+        return "1080p"
+    if short_side >= 640:
+        return "720p"
+    return "480p"
+
+
+def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, Any]:
+    width: int | None = None
+    height: int | None = None
+    duration: float | None = None
+    fps: float | None = None
+
+    m_dur = _FFMPEG_DURATION_RE.search(stderr_txt)
+    if m_dur:
+        try:
+            d_sec = (
+                int(m_dur.group(1)) * 3600
+                + int(m_dur.group(2)) * 60
+                + float(m_dur.group(3))
+            )
+            if d_sec > 0:
+                duration = round(d_sec, 3)
+        except Exception:
+            pass
+
+    if media_type == "video":
+        m_dim = _FFMPEG_VIDEO_DIM_RE.search(stderr_txt)
+        if m_dim:
+            try:
+                w_val = int(m_dim.group(1))
+                h_val = int(m_dim.group(2))
+                if w_val >= 16 and h_val >= 16:
+                    width, height = w_val, h_val
+            except Exception:
+                pass
+
+        if width is not None and height is not None:
+            m_rot = _FFMPEG_DISPLAYMATRIX_ROT_RE.search(
+                stderr_txt
+            ) or _FFMPEG_ROTATE_TAG_RE.search(stderr_txt)
+            if m_rot:
+                try:
+                    rot_deg = int(round(float(m_rot.group(1)))) % 360
+                    if rot_deg in (90, 270):
+                        width, height = height, width
+                except Exception:
+                    pass
+
+        m_fps = _FFMPEG_VIDEO_FPS_RE.search(stderr_txt)
+        if m_fps:
+            try:
+                fps_val = float(m_fps.group(1))
+                if 0 < fps_val <= 240:
+                    fps = round(fps_val, 2)
+            except Exception:
+                pass
+
+    return {
+        "width": width,
+        "height": height,
+        "duration": duration,
+        "resolution": _compute_resolution_label(width, height),
+        "fps": fps,
+    }
+
+
+def _attach_probed_media_meta(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    for key in _MEDIA_META_FIELDS:
+        val = source.get(key)
+        if val is not None:
+            target[key] = val
+    return target
+
+
+def _probe_uploaded_media_meta_sync(
+    source: str | Path | Any,
+    *,
+    media_type: str = "video",
+    filename: str | None = None,
+    extract_poster: bool = True,
+    timeout_sec: float = 8.0,
+) -> dict[str, Any]:
+    """Unified best-effort media metadata probe for uploaded video & audio (+ 1st-frame video poster)."""
+    empty: dict[str, Any] = {
+        "poster_bytes": None,
+        "width": None,
+        "height": None,
+        "duration": None,
+        "resolution": None,
+        "fps": None,
+    }
+    if media_type not in ("video", "audio"):
+        return empty
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return empty
+
+    is_url = isinstance(source, str) and source.lower().startswith(("http://", "https://"))
+    is_path = isinstance(source, Path) or (isinstance(source, str) and not is_url)
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+
+    def _remaining_timeout() -> float:
+        return max(0.5, deadline - time.monotonic())
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="lumen_media_probe_") as tmpdir_str:
+            tmpdir = Path(tmpdir_str)
+            tmp_poster = tmpdir / "poster.jpg"
+
+            if is_url or is_path:
+                input_arg = str(source)
+            else:
+                default_name = "upload.mp4" if media_type == "video" else "upload.mp3"
+                ext = Path(
+                    Path((filename or default_name).replace("\\", "/")).name
+                ).suffix.lower()
+                if media_type == "video":
+                    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
+                        ext = ".mp4"
+                else:
+                    if ext not in (".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".webm"):
+                        ext = ".mp3"
+                tmp_src = tmpdir / f"source{ext}"
+                source.seek(0)
+                with open(tmp_src, "wb") as out_fp:
+                    shutil.copyfileobj(source, out_fp, length=1024 * 1024)
+                input_arg = str(tmp_src)
+
+            poster_bytes: bytes | None = None
+            stderr_txt = ""
+
+            if media_type == "video" and extract_poster:
+                def _run_extract(seek_str: str) -> tuple[bytes | None, str]:
+                    cmd = [
+                        ffmpeg_bin,
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "info",
+                        "-ss",
+                        seek_str,
+                        "-i",
+                        input_arg,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale='min(960,iw)':-2",
+                        "-q:v",
+                        "3",
+                        "-y",
+                        str(tmp_poster),
+                    ]
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        timeout=_remaining_timeout(),
+                        check=False,
+                    )
+                    err_out = proc.stderr or ""
+                    if tmp_poster.is_file() and tmp_poster.stat().st_size > 0:
+                        return tmp_poster.read_bytes(), err_out
+                    return None, err_out
+
+                poster_bytes, stderr_txt = _run_extract("0.1")
+                if not poster_bytes and time.monotonic() < deadline - 0.5:
+                    poster_bytes, stderr_fb = _run_extract("0")
+                    if not stderr_txt or (
+                        _FFMPEG_DURATION_RE.search(stderr_txt) is None
+                        and _FFMPEG_DURATION_RE.search(stderr_fb) is not None
+                    ):
+                        stderr_txt = stderr_fb
+            else:
+                cmd = [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "info",
+                    "-i",
+                    input_arg,
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=_remaining_timeout(),
+                    check=False,
+                )
+                stderr_txt = proc.stderr or ""
+
+            parsed = _parse_ffmpeg_media_meta(stderr_txt, media_type=media_type)
+            return {
+                "poster_bytes": poster_bytes,
+                **parsed,
+            }
+    except Exception:
+        return empty
 
 
 def _extract_video_poster_and_meta_sync(
@@ -80,96 +311,100 @@ def _extract_video_poster_and_meta_sync(
     filename: str | None = None,
     timeout_sec: float = 8.0,
 ) -> tuple[bytes | None, int | None, int | None, float | None]:
-    """Best-effort 1st-frame JPEG poster + `(width, height, duration)` via fast FFmpeg input seek."""
-    try:
-        import imageio_ffmpeg
+    """Legacy 4-tuple wrapper over `_probe_uploaded_media_meta_sync`."""
+    res = _probe_uploaded_media_meta_sync(
+        spool_file,
+        media_type="video",
+        filename=filename,
+        extract_poster=True,
+        timeout_sec=timeout_sec,
+    )
+    return res["poster_bytes"], res["width"], res["height"], res["duration"]
 
-        ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None, None, None, None
 
-    ext = Path(Path((filename or "upload.mp4").replace("\\", "/")).name).suffix.lower()
-    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
-        ext = ".mp4"
+async def _probe_storage_object_graded(
+    storage: StorageProvider,
+    *,
+    object_key: str,
+    media_type: str,
+    file_size: int,
+    filename: str | None = None,
+    timeout_sec: float = 8.0,
+) -> dict[str, Any]:
+    """Graded zero-full-download media probing for direct uploads (local -> presigned URL -> <=32MB -> skip)."""
+    if media_type not in ("video", "audio"):
+        return {}
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="lumen_vid_poster_") as tmpdir_str:
-            tmpdir = Path(tmpdir_str)
-            tmp_vid = tmpdir / f"source{ext}"
-            tmp_poster = tmpdir / "poster.jpg"
-            spool_file.seek(0)
-            with open(tmp_vid, "wb") as out_fp:
-                shutil.copyfileobj(spool_file, out_fp, length=1024 * 1024)
-
-            def _run_extract(seek_str: str) -> tuple[bytes | None, str]:
-                cmd = [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-loglevel",
-                    "info",
-                    "-ss",
-                    seek_str,
-                    "-i",
-                    str(tmp_vid),
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale='min(960,iw)':-2",
-                    "-q:v",
-                    "3",
-                    "-y",
-                    str(tmp_poster),
-                ]
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="ignore",
-                    timeout=timeout_sec,
-                    check=False,
+    # Tier 1: LocalStorageProvider reads local file path directly (zero copy)
+    if isinstance(storage, LocalStorageProvider) or (
+        getattr(storage, "name", "") == "local" and hasattr(storage, "_resolve_safe_path")
+    ):
+        try:
+            local_path = storage._resolve_safe_path(object_key)  # type: ignore[attr-defined]
+            if isinstance(local_path, Path) and local_path.is_file():
+                return await asyncio.to_thread(
+                    _probe_uploaded_media_meta_sync,
+                    local_path,
+                    media_type=media_type,
+                    filename=filename,
+                    extract_poster=(media_type == "video"),
+                    timeout_sec=timeout_sec,
                 )
-                stderr_txt = proc.stderr or ""
-                if tmp_poster.is_file() and tmp_poster.stat().st_size > 0:
-                    return tmp_poster.read_bytes(), stderr_txt
-                return None, stderr_txt
+        except Exception:
+            pass
 
-            poster_bytes, stderr_txt = _run_extract("0.1")
-            if not poster_bytes:
-                poster_bytes, stderr_fb = _run_extract("0")
-                if not stderr_txt:
-                    stderr_txt = stderr_fb
-
-            width: int | None = None
-            height: int | None = None
-            duration: float | None = None
-
-            m_dur = _FFMPEG_DURATION_RE.search(stderr_txt)
-            if m_dur:
-                try:
-                    d_sec = (
-                        int(m_dur.group(1)) * 3600
-                        + int(m_dur.group(2)) * 60
-                        + float(m_dur.group(3))
-                    )
-                    if d_sec > 0:
-                        duration = round(d_sec, 3)
-                except Exception:
-                    pass
-
-            m_dim = _FFMPEG_VIDEO_DIM_RE.search(stderr_txt)
-            if m_dim:
-                try:
-                    w_val = int(m_dim.group(1))
-                    h_val = int(m_dim.group(2))
-                    if w_val > 0 and h_val > 0:
-                        width, height = w_val, h_val
-                except Exception:
-                    pass
-
-            return poster_bytes, width, height, duration
+    # Tier 2: Presigned GET URL -> FFmpeg HTTP Range probing (handles non-faststart MP4 without full download)
+    presigned_url: str | None = None
+    try:
+        presigned_url = await storage.create_presigned_get(object_key, expires_seconds=120)
     except Exception:
-        return None, None, None, None
+        presigned_url = None
+    if isinstance(presigned_url, str) and presigned_url.strip().lower().startswith(
+        ("http://", "https://")
+    ):
+        url_probe = await asyncio.to_thread(
+            _probe_uploaded_media_meta_sync,
+            presigned_url.strip(),
+            media_type=media_type,
+            filename=filename,
+            extract_poster=(media_type == "video"),
+            timeout_sec=timeout_sec,
+        )
+        if any(
+            url_probe.get(k) is not None
+            for k in ("duration", "width", "height", "poster_bytes")
+        ):
+            return url_probe
+
+    # Tier 3: Fallback bounded temp download for <= 32MB objects when URL probing is unavailable
+    if 0 < file_size <= _DIRECT_UPLOAD_PROBE_DOWNLOAD_MAX_BYTES:
+        ext = (
+            Path(object_key).suffix.lower()
+            or Path(Path((filename or "").replace("\\", "/")).name).suffix.lower()
+            or (".mp4" if media_type == "video" else ".mp3")
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="lumen_direct_probe_") as tmpdir_str:
+                tmp_file = Path(tmpdir_str) / f"source{ext}"
+                written = await storage.download_to_file(
+                    object_key,
+                    tmp_file,
+                    max_bytes=_DIRECT_UPLOAD_PROBE_DOWNLOAD_MAX_BYTES,
+                )
+                if written and written > 0 and tmp_file.is_file():
+                    return await asyncio.to_thread(
+                        _probe_uploaded_media_meta_sync,
+                        tmp_file,
+                        media_type=media_type,
+                        filename=filename,
+                        extract_poster=(media_type == "video"),
+                        timeout_sec=timeout_sec,
+                    )
+        except (StorageObjectTooLargeError, Exception):
+            pass
+
+    # Tier 4: >32MB with URL probing unavailable -> graceful skip (frontend backfills via <video onLoadedMetadata>)
+    return {}
 
 ALLOWED_EXT_BY_TYPE: dict[str, set[str]] = {
     "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
@@ -296,7 +531,7 @@ def _get_local_upload_complete_lock(object_key: str) -> asyncio.Lock:
 
 
 async def _acquire_upload_complete_redis_lock(
-    object_key: str, *, ttl_seconds: int = 15, wait_seconds: float = 2.5
+    object_key: str, *, ttl_seconds: int = 30, wait_seconds: float = 2.5
 ) -> tuple[str, str] | None:
     """Best-effort short distributed lock deduplicating concurrent `/upload-complete` calls."""
     digest = hashlib.sha256(object_key.encode("utf-8")).hexdigest()[:32]
@@ -391,7 +626,10 @@ def _classify_upload_strict(
         if ext_modality is None:
             raise HTTPException(
                 status_code=400,
-                detail="不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）",
+                detail=(
+                    "不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、"
+                    "MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）"
+                ),
             )
         if clean_ct and clean_ct not in ("application/octet-stream", "binary/octet-stream"):
             # Windows browsers occasionally tag `.csv` uploads as `application/vnd.ms-excel`.
@@ -501,7 +739,7 @@ def _validate_upload_magic_bytes(
 
 def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
     meta = dict(a.meta or {})
-    return {
+    data: dict[str, Any] = {
         "id": a.id,
         "canvas_id": a.canvas_id,
         "media_type": a.media_type,
@@ -519,6 +757,7 @@ def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
         "can_delete": can_delete,
         "created_at": a.created_at.isoformat(),
     }
+    return _attach_probed_media_meta(data, meta)
 
 
 class SaveFromNodePayload(BaseModel):
@@ -947,9 +1186,7 @@ async def upload_asset_file(
     )
 
     video_poster_url: str | None = None
-    video_width: int | None = None
-    video_height: int | None = None
-    video_duration: float | None = None
+    probed_meta: dict[str, Any] = {}
     uploaded_keys: list[str] = []
 
     try:
@@ -994,14 +1231,32 @@ async def upload_asset_file(
                 )
             uploaded_keys.append(stored.object_key)
 
+            probe_media_type: str | None = None
             if media_type == "video" or content_type.lower().startswith("video/"):
-                poster_bytes, video_width, video_height, video_duration = await asyncio.to_thread(
-                    _extract_video_poster_and_meta_sync,
-                    spool,
+                probe_media_type = "video"
+            elif media_type == "audio" or content_type.lower().startswith("audio/"):
+                probe_media_type = "audio"
+
+            if probe_media_type is not None:
+                probe_src: Any = spool
+                if isinstance(storage, LocalStorageProvider) or (
+                    getattr(storage, "name", "") == "local"
+                    and hasattr(storage, "_resolve_safe_path")
+                ):
+                    with contextlib.suppress(Exception):
+                        cand_local = storage._resolve_safe_path(stored.object_key)  # type: ignore[attr-defined]
+                        if isinstance(cand_local, Path) and cand_local.is_file():
+                            probe_src = cand_local
+                probed_meta = await asyncio.to_thread(
+                    _probe_uploaded_media_meta_sync,
+                    probe_src,
+                    media_type=probe_media_type,
                     filename=file.filename,
+                    extract_poster=(probe_media_type == "video"),
                     timeout_sec=8.0,
                 )
-                if poster_bytes:
+                poster_bytes = probed_meta.get("poster_bytes")
+                if probe_media_type == "video" and poster_bytes:
                     try:
                         poster_key = storage.build_object_key(
                             category=f"users/{current_user.id}/posters",
@@ -1030,11 +1285,7 @@ async def upload_asset_file(
         }
         if eff_team_id:
             meta_dict["team_id"] = eff_team_id
-        if video_width is not None and video_height is not None:
-            meta_dict["width"] = video_width
-            meta_dict["height"] = video_height
-        if video_duration is not None:
-            meta_dict["duration"] = video_duration
+        _attach_probed_media_meta(meta_dict, probed_meta)
 
         asset = Asset(
             canvas_id=None,
@@ -1066,12 +1317,7 @@ async def upload_asset_file(
         "url": stored.public_url,
         "thumbnail_url": effective_thumb_url or stored.public_url,
     }
-    if video_width is not None and video_height is not None:
-        resp["width"] = video_width
-        resp["height"] = video_height
-    if video_duration is not None:
-        resp["duration"] = video_duration
-    return resp
+    return _attach_probed_media_meta(resp, meta_dict)
 
 
 @router.post("/upload-presign")
@@ -1147,8 +1393,8 @@ async def complete_asset_direct_upload(
     payload: UploadCompleteRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, str | None]:
-    """Verify a direct-uploaded object via HEAD and register it in the Asset Library."""
+) -> dict[str, Any]:
+    """Verify a direct-uploaded object via HEAD, probe media metadata, and register it in the Asset Library."""
     claims = decode_scoped_token(
         payload.upload_token,
         expected_purpose=_DIRECT_UPLOAD_TOKEN_PURPOSE,
@@ -1178,23 +1424,24 @@ async def complete_asset_direct_upload(
     if media_type not in ("image", "video", "audio", "text") or max_bytes <= 0:
         raise HTTPException(status_code=400, detail="上传凭证元数据异常")
 
-    def _existing_asset_response(existing_asset: Asset) -> dict[str, str | None]:
+    def _existing_asset_response(existing_asset: Asset) -> dict[str, Any]:
         existing_meta = dict(existing_asset.meta or {})
         if existing_meta.get("user_id") != current_user.id:
             raise HTTPException(status_code=403, detail="该对象已归属其他用户")
-        return {
+        resp_ex: dict[str, Any] = {
             "id": existing_asset.id,
             "media_type": existing_asset.media_type,
             "title": str(existing_meta.get("title") or clean_title),
             "url": existing_asset.public_url,
             "thumbnail_url": existing_asset.thumbnail_url or existing_asset.public_url,
         }
+        return _attach_probed_media_meta(resp_ex, existing_meta)
 
     # Release any auth read-only tx BEFORE waiting on per-object_key deduplication locks.
     await release_readonly_tx(db)
     local_lock = _get_local_upload_complete_lock(object_key)
     async with local_lock:
-        redis_lock = await _acquire_upload_complete_redis_lock(object_key)
+        redis_lock = await _acquire_upload_complete_redis_lock(object_key, ttl_seconds=30)
         try:
             # Idempotent retry support: if this exact object_key was already registered by the user, return it
             existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
@@ -1273,6 +1520,36 @@ async def complete_asset_direct_upload(
                 storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
             )
 
+            # Graded probing AFTER `release_readonly_tx(db)` and BEFORE `pg_advisory_xact_lock` / DB writes.
+            probed_meta: dict[str, Any] = {}
+            new_poster_key: str | None = None
+            if media_type in ("video", "audio"):
+                probed_meta = await _probe_storage_object_graded(
+                    storage,
+                    object_key=object_key,
+                    media_type=media_type,
+                    file_size=head.size,
+                    filename=clean_title,
+                    timeout_sec=8.0,
+                )
+                poster_bytes = probed_meta.get("poster_bytes")
+                if media_type == "video" and poster_bytes:
+                    try:
+                        poster_key_cand = storage.build_object_key(
+                            category=f"users/{current_user.id}/posters",
+                            filename="poster.jpg",
+                            content_type="image/jpeg",
+                        )
+                        poster_stored = await storage.put_bytes(
+                            poster_bytes,
+                            object_key=poster_key_cand,
+                            content_type="image/jpeg",
+                        )
+                        new_poster_key = poster_stored.object_key
+                        thumbnail_url = poster_stored.public_url
+                    except Exception:
+                        new_poster_key = None
+
             meta_dict: dict[str, Any] = {
                 "user_id": current_user.id,
                 "title": clean_title,
@@ -1282,41 +1559,55 @@ async def complete_asset_direct_upload(
             }
             if eff_team_id:
                 meta_dict["team_id"] = eff_team_id
+            _attach_probed_media_meta(meta_dict, probed_meta)
 
-            # Serialize concurrent DB registration on PostgreSQL without a UNIQUE constraint on object_key.
-            if _is_postgres(db):
-                await db.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
-                    {"k": f"upload_complete:{object_key}"},
+            try:
+                # Serialize concurrent DB registration on PostgreSQL without a UNIQUE constraint on object_key.
+                if _is_postgres(db):
+                    await db.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                        {"k": f"upload_complete:{object_key}"},
+                    )
+                existing_after = await db.scalar(select(Asset).where(Asset.object_key == object_key))
+                if existing_after is not None:
+                    resp_existing = _existing_asset_response(existing_after)
+                    await db.rollback()
+                    if new_poster_key:
+                        await cleanup_orphan_storage_keys(storage, [new_poster_key])
+                    return resp_existing
+
+                asset = Asset(
+                    canvas_id=None,
+                    media_type=media_type,
+                    storage_provider=storage.name,
+                    object_key=object_key,
+                    public_url=public_url,
+                    thumbnail_url=thumbnail_url,
+                    mime_type=effective_ct,
+                    file_size=head.size,
+                    meta=meta_dict,
                 )
-            existing_after = await db.scalar(select(Asset).where(Asset.object_key == object_key))
-            if existing_after is not None:
-                resp_existing = _existing_asset_response(existing_after)
-                await db.rollback()
-                return resp_existing
+                db.add(asset)
+                await db.commit()
+                await db.refresh(asset)
+            except BaseException:
+                try:
+                    await db.rollback()
+                except BaseException:
+                    pass
+                # Clean up ONLY newly created poster_key; NEVER delete the user's uploaded object_key.
+                if new_poster_key:
+                    await cleanup_orphan_storage_keys(storage, [new_poster_key])
+                raise
 
-            asset = Asset(
-                canvas_id=None,
-                media_type=media_type,
-                storage_provider=storage.name,
-                object_key=object_key,
-                public_url=public_url,
-                thumbnail_url=thumbnail_url,
-                mime_type=effective_ct,
-                file_size=head.size,
-                meta=meta_dict,
-            )
-            db.add(asset)
-            await db.commit()
-            await db.refresh(asset)
-
-            return {
+            resp_done: dict[str, Any] = {
                 "id": asset.id,
                 "media_type": media_type,
                 "title": clean_title,
                 "url": public_url,
                 "thumbnail_url": thumbnail_url or public_url,
             }
+            return _attach_probed_media_meta(resp_done, meta_dict)
         finally:
             await _release_upload_complete_redis_lock(redis_lock)
 
@@ -1570,6 +1861,448 @@ async def _resolve_url_bytes(
         except Exception:
             return None, ""
     return None, ""
+
+
+def _build_attachment_content_disposition(
+    raw_filename: str | None, fallback_ext: str = ""
+) -> str:
+    base = Path((raw_filename or "").replace("\\", "/")).name
+    base = re.sub(r'[\x00-\x1f\x7f\\/:*?"<>|]+', "_", base).strip(" .")
+    if not base:
+        base = "download"
+    clean_fallback = (fallback_ext or "").strip()
+    if clean_fallback and not clean_fallback.startswith("."):
+        clean_fallback = f".{clean_fallback}"
+    if clean_fallback and not re.fullmatch(r"\.[A-Za-z0-9]{1,16}", clean_fallback):
+        clean_fallback = ""
+    cur_suffix = Path(base).suffix
+    if not re.fullmatch(r"\.[A-Za-z0-9]{1,16}", cur_suffix) and clean_fallback:
+        base = f"{base}{clean_fallback}"
+    p_base = Path(base)
+    valid_ext = (
+        p_base.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", p_base.suffix) else ""
+    )
+    if len(base) > 200:
+        if valid_ext:
+            max_stem_len = max(1, 200 - len(valid_ext))
+            stem = p_base.stem[:max_stem_len].rstrip(" .") or "download"
+            base = f"{stem}{valid_ext}"
+        else:
+            base = base[:200].rstrip(" .") or "download"
+    p = Path(base)
+    ascii_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", p.stem).strip("_-") or "download"
+    ascii_suffix = p.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", p.suffix) else ""
+    ascii_name = f"{ascii_stem}{ascii_suffix}"
+    utf8_quoted = quote(base, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_quoted}'
+
+
+def _node_output_contains_url(out: Any, target_url: str) -> bool:
+    if not isinstance(out, dict):
+        return False
+    for key in (
+        "url",
+        "dubbed_video_url",
+        "thumbnail_url",
+        "last_frame_url",
+        "subtitle_srt_url",
+        "subtitle_source_srt_url",
+    ):
+        if str(out.get(key) or "").strip() == target_url:
+            return True
+    versions = out.get("versions")
+    if isinstance(versions, list):
+        for v in versions:
+            if not isinstance(v, dict):
+                continue
+            for vkey in ("url", "dubbed_video_url", "thumbnail_url"):
+                if str(v.get(vkey) or "").strip() == target_url:
+                    return True
+    return False
+
+
+def _safe_download_mime(raw_mime: str | None, ext: str = "") -> str:
+    clean = (raw_mime or "").split(";", 1)[0].strip().lower()
+    if clean and clean not in _DISALLOWED_UPLOAD_MIME_TYPES:
+        return clean
+    if ext:
+        guessed = _EXT_TO_MIME.get(ext.lower()) or mimetypes.guess_type(f"f{ext}")[0]
+        if guessed and guessed.lower() not in _DISALLOWED_UPLOAD_MIME_TYPES:
+            return guessed.lower()
+    return "application/octet-stream"
+
+
+@router.get("/download-proxy")
+async def download_asset_proxy(
+    url: str | None = Query(default=None, max_length=4096),
+    asset_id: str | None = Query(default=None, max_length=128),
+    filename: str | None = Query(default=None, max_length=255),
+    canvas_id: str | None = Query(default=None, max_length=128),
+    node_id: str | None = Query(default=None, max_length=128),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Authorized same-origin attachment proxy streaming internal storage or SSRF-safe media bytes."""
+    clean_asset_id = (asset_id or "").strip() or None
+    clean_url = (url or "").strip() or None
+    clean_canvas_id = (canvas_id or "").strip() or None
+    clean_node_id = (node_id or "").strip() or None
+    if not clean_asset_id and not clean_url:
+        raise HTTPException(status_code=400, detail="请提供 url 或 asset_id")
+
+    storage = get_storage_provider()
+    resolved_obj_key: str | None = None
+    target_http_url: str | None = None
+    fallback_name = (filename or "").strip() or None
+    hinted_mime: str | None = None
+
+    if clean_asset_id is not None:
+        asset = await db.get(Asset, clean_asset_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="素材不存在")
+        meta = dict(asset.meta or {})
+        accessible_tids = await get_user_team_ids(db, current_user.id)
+        is_own = await is_asset_owner(
+            db,
+            asset,
+            meta,
+            current_user.id,
+            accessible_team_ids=accessible_tids,
+        )
+        is_team_vis = (
+            True
+            if is_own
+            else await is_team_asset_visible(
+                db,
+                asset,
+                meta,
+                accessible_tids=accessible_tids,
+            )
+        )
+        if not is_own and not is_team_vis:
+            raise HTTPException(status_code=404, detail="素材不存在")
+
+        hinted_mime = asset.mime_type
+        if not fallback_name:
+            fallback_name = str(meta.get("title") or "").strip() or Path(
+                asset.object_key or asset.public_url
+            ).name
+        cand_key = extract_storage_object_key(
+            asset.public_url,
+            object_key=asset.object_key,
+            storage=storage,
+        )
+        if cand_key is not None:
+            resolved_obj_key = cand_key
+        elif (asset.public_url or "").strip().lower().startswith(("http://", "https://")):
+            target_http_url = asset.public_url.strip()
+        else:
+            raise HTTPException(status_code=404, detail="无法定位素材源文件")
+    else:
+        assert clean_url is not None
+        low_u = clean_url.lower()
+        if low_u.startswith(("javascript:", "vbscript:", "data:", "file:", "blob:", "ftp:")):
+            raise HTTPException(status_code=400, detail="不支持的下载地址")
+
+        is_internal = is_internal_storage_url(clean_url, storage=storage) or clean_url.startswith(
+            "/static/storage/"
+        )
+        if is_internal:
+            cand_key = extract_storage_object_key(clean_url, storage=storage)
+            if cand_key is None:
+                raise HTTPException(status_code=403, detail="无权下载非法的内部存储路径")
+            eff_canvas_id: str | None = None
+            if clean_canvas_id:
+                cvs = await db.get(Canvas, clean_canvas_id)
+                if await has_canvas_access(db, cvs, current_user.id):
+                    eff_canvas_id = clean_canvas_id
+            if not await is_storage_object_key_authorized(
+                cand_key,
+                db=db,
+                requester_user_id=current_user.id,
+                canvas_id=eff_canvas_id,
+                allow_unauthenticated_same_canvas=False,
+            ):
+                raise HTTPException(status_code=403, detail="无权下载该存储素材")
+            resolved_obj_key = cand_key
+            if not fallback_name:
+                fallback_name = Path(cand_key).name
+        elif low_u.startswith(("http://", "https://")):
+            if not await is_safe_remote_http_url(clean_url):
+                raise HTTPException(status_code=400, detail="不支持下载该外部地址")
+            ext_url_authorized = False
+            if clean_canvas_id:
+                cvs = await db.get(Canvas, clean_canvas_id)
+                if await has_canvas_access(db, cvs, current_user.id):
+                    if clean_node_id:
+                        target_nd_out = await db.scalar(
+                            select(CanvasNode.output).where(
+                                CanvasNode.id == clean_node_id,
+                                CanvasNode.canvas_id == clean_canvas_id,
+                            )
+                        )
+                        if _node_output_contains_url(target_nd_out, clean_url):
+                            ext_url_authorized = True
+                    else:
+                        cvs_node_outs = (
+                            await db.scalars(
+                                select(CanvasNode.output).where(
+                                    CanvasNode.canvas_id == clean_canvas_id
+                                )
+                            )
+                        ).all()
+                        if any(_node_output_contains_url(o, clean_url) for o in cvs_node_outs):
+                            ext_url_authorized = True
+                        else:
+                            cvs_ast_hit = await db.scalar(
+                                select(Asset.id)
+                                .where(
+                                    Asset.canvas_id == clean_canvas_id,
+                                    Asset.public_url == clean_url,
+                                )
+                                .limit(1)
+                            )
+                            if cvs_ast_hit is not None:
+                                ext_url_authorized = True
+            elif clean_node_id:
+                target_nd = await db.get(CanvasNode, clean_node_id)
+                if target_nd is not None:
+                    target_cvs = await db.get(Canvas, target_nd.canvas_id)
+                    if await has_canvas_access(
+                        db, target_cvs, current_user.id
+                    ) and _node_output_contains_url(target_nd.output, clean_url):
+                        ext_url_authorized = True
+            if not ext_url_authorized:
+                cand_assets = list(
+                    (
+                        await db.scalars(
+                            select(Asset).where(Asset.public_url == clean_url).limit(20)
+                        )
+                    ).all()
+                )
+                if cand_assets:
+                    accessible_tids = await get_user_team_ids(db, current_user.id)
+                    for cand_a in cand_assets:
+                        cand_meta = dict(cand_a.meta or {})
+                        if await is_asset_owner(
+                            db,
+                            cand_a,
+                            cand_meta,
+                            current_user.id,
+                            accessible_team_ids=accessible_tids,
+                        ) or await is_team_asset_visible(
+                            db,
+                            cand_a,
+                            cand_meta,
+                            accessible_tids=accessible_tids,
+                        ):
+                            ext_url_authorized = True
+                            break
+            if not ext_url_authorized:
+                raise HTTPException(
+                    status_code=403, detail="无权代理下载未关联当前账号或画布的外部地址"
+                )
+            target_http_url = clean_url
+            if not fallback_name:
+                fallback_name = Path(clean_url.split("?", 1)[0]).name or "download"
+        else:
+            raise HTTPException(status_code=400, detail="不支持的下载地址")
+
+    # Release DB read transaction strictly BEFORE streaming bytes over disk / network.
+    await release_readonly_tx(db)
+
+    base_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    }
+
+    if resolved_obj_key is not None:
+        obj_ext = Path(resolved_obj_key).suffix.lower()
+        eff_mime = _safe_download_mime(hinted_mime, obj_ext)
+        disp = _build_attachment_content_disposition(
+            filename or fallback_name or Path(resolved_obj_key).name, obj_ext
+        )
+
+        # 1. Local storage -> direct async chunked disk stream
+        if isinstance(storage, LocalStorageProvider) or (
+            getattr(storage, "name", "") == "local" and hasattr(storage, "_resolve_safe_path")
+        ):
+            try:
+                local_path = storage._resolve_safe_path(resolved_obj_key)  # type: ignore[attr-defined]
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail="非法的存储对象路径") from exc
+            if not isinstance(local_path, Path) or not local_path.is_file():
+                raise HTTPException(status_code=404, detail="素材文件不存在")
+            file_size = (await asyncio.to_thread(local_path.stat)).st_size
+
+            async def _local_stream() -> AsyncIterator[bytes]:
+                fp = await asyncio.to_thread(open, local_path, "rb")
+                try:
+                    while True:
+                        chunk = await asyncio.to_thread(fp.read, _DOWNLOAD_PROXY_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    await asyncio.to_thread(fp.close)
+
+            return StreamingResponse(
+                _local_stream(),
+                media_type=eff_mime,
+                headers={
+                    **base_headers,
+                    "Content-Disposition": disp,
+                    "Content-Length": str(file_size),
+                },
+            )
+
+        # 2. Cloud storage -> stream via short-lived presigned GET URL (falls back to get_bytes if unsupported)
+        presigned_get: str | None = None
+        try:
+            presigned_get = await storage.create_presigned_get(
+                resolved_obj_key, expires_seconds=300
+            )
+        except Exception:
+            presigned_get = None
+
+        if isinstance(presigned_get, str) and presigned_get.strip().lower().startswith(
+            ("http://", "https://")
+        ):
+            client = create_ssrf_safe_async_client(
+                timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+                follow_redirects=False,
+                allow_configured_storage=True,
+            )
+            try:
+                req = client.build_request("GET", presigned_get.strip())
+                resp = await client.send(req, stream=True)
+            except Exception as exc:
+                await client.aclose()
+                raise HTTPException(status_code=502, detail="读取存储文件失败") from exc
+            if resp.status_code != 200:
+                status_c = resp.status_code
+                await resp.aclose()
+                await client.aclose()
+                raise HTTPException(
+                    status_code=404 if status_c == 404 else 502,
+                    detail="素材文件不存在或暂不可用",
+                )
+            resp_ct = _safe_download_mime(resp.headers.get("content-type") or eff_mime, obj_ext)
+            resp_headers: dict[str, str] = {
+                **base_headers,
+                "Content-Disposition": disp,
+            }
+            clen = resp.headers.get("content-length")
+            if clen and clen.isdigit():
+                resp_headers["Content-Length"] = clen
+
+            async def _cloud_stream() -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in resp.aiter_bytes(chunk_size=_DOWNLOAD_PROXY_CHUNK_BYTES):
+                        yield chunk
+                finally:
+                    with contextlib.suppress(Exception):
+                        await resp.aclose()
+                    with contextlib.suppress(Exception):
+                        await client.aclose()
+
+            return StreamingResponse(_cloud_stream(), media_type=resp_ct, headers=resp_headers)
+
+        # Fallback: direct SDK `get_bytes` (e.g. mock providers without presigned GET)
+        try:
+            raw_bytes = await storage.get_bytes(resolved_obj_key, max_bytes=MAX_VIDEO_BYTES)
+        except StorageObjectTooLargeError as exc:
+            raise HTTPException(status_code=413, detail="文件超过代理下载大小上限") from exc
+        if raw_bytes is None:
+            raise HTTPException(status_code=404, detail="素材文件不存在")
+        return Response(
+            content=raw_bytes,
+            media_type=eff_mime,
+            headers={
+                **base_headers,
+                "Content-Disposition": disp,
+                "Content-Length": str(len(raw_bytes)),
+            },
+        )
+
+    # 3. External public HTTP(S) URL -> SSRF-safe streaming proxy with redirect validation
+    assert target_http_url is not None
+    client = create_ssrf_safe_async_client(
+        timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+        follow_redirects=False,
+    )
+    current_url = target_http_url
+    resp_ext: httpx.Response | None = None
+    try:
+        for _hop in range(4):
+            if is_internal_storage_url(current_url, storage=storage):
+                raise HTTPException(status_code=403, detail="禁止重定向到内部存储地址")
+            if not await is_safe_remote_http_url(current_url):
+                raise HTTPException(status_code=400, detail="不支持下载该外部地址")
+            req = client.build_request("GET", current_url)
+            cand_resp = await client.send(req, stream=True)
+            if cand_resp.status_code in (301, 302, 303, 307, 308):
+                loc = cand_resp.headers.get("location", "").strip()
+                await cand_resp.aclose()
+                if not loc:
+                    raise HTTPException(status_code=502, detail="目标文件重定向异常")
+                current_url = urljoin(current_url, loc)
+                continue
+            resp_ext = cand_resp
+            break
+    except HTTPException:
+        await client.aclose()
+        raise
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail="下载远程文件失败") from exc
+
+    if resp_ext is None:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail="目标文件重定向次数过多")
+    if resp_ext.status_code != 200:
+        status_c = resp_ext.status_code
+        await resp_ext.aclose()
+        await client.aclose()
+        raise HTTPException(
+            status_code=404 if status_c == 404 else 502,
+            detail="无法获取目标文件",
+        )
+
+    clen_ext = resp_ext.headers.get("content-length")
+    if clen_ext and clen_ext.isdigit() and int(clen_ext) > MAX_VIDEO_BYTES:
+        await resp_ext.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=413, detail="文件超过代理下载大小上限")
+
+    ext_suffix = Path(current_url.split("?", 1)[0]).suffix.lower()
+    ext_mime = _safe_download_mime(resp_ext.headers.get("content-type") or hinted_mime, ext_suffix)
+    disp_ext = _build_attachment_content_disposition(
+        filename or fallback_name or Path(current_url.split("?", 1)[0]).name or "download",
+        ext_suffix,
+    )
+    ext_headers: dict[str, str] = {
+        **base_headers,
+        "Content-Disposition": disp_ext,
+    }
+    if clen_ext and clen_ext.isdigit():
+        ext_headers["Content-Length"] = clen_ext
+
+    async def _remote_stream() -> AsyncIterator[bytes]:
+        transferred = 0
+        try:
+            async for chunk in resp_ext.aiter_bytes(chunk_size=_DOWNLOAD_PROXY_CHUNK_BYTES):
+                transferred += len(chunk)
+                if transferred > MAX_VIDEO_BYTES:
+                    raise RuntimeError("下载文件体积超过限制")
+                yield chunk
+        finally:
+            with contextlib.suppress(Exception):
+                await resp_ext.aclose()
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
+    return StreamingResponse(_remote_stream(), media_type=ext_mime, headers=ext_headers)
 
 
 @router.post("/batch-zip")

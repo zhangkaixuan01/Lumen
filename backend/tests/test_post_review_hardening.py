@@ -1005,8 +1005,12 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
             run_after = await db2.get(AgentRun, "run_tier")
             assert v2_after is not None and t2_after is not None and run_after is not None
             assert v2_after.config["model"] == "volcengine:doubao-seedance-2-5-flash"
-            assert "model_source" not in v2_after.config
+            assert v2_after.config["model_source"] == "user"
             assert t2_after.result_payload["model_spec"] == "volcengine:doubao-seedance-2-5-flash"
+            assert (
+                t2_after.result_payload["user_overrode_model"]
+                == "volcengine:doubao-seedance-2-5-flash"
+            )
             assert t2_after.result_payload["estimated_cny"] == 1.5
             # Total reserved_cny recomputed to 1.5 + 1.5 = 3.0 (down from 4.0)!
             assert run_after.state["cost"]["reserved_cny"] == 3.0

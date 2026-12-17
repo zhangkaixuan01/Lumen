@@ -46,6 +46,7 @@ import {
   updateUserPreferencesApi,
   uploadAssetApi,
 } from '@/api';
+import { buildUploadedNodeOutput } from '@/api/library';
 import {
   FloatingDeleteConfirmationCards,
   FloatingWaitingApprovalCard,
@@ -1953,24 +1954,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           const nid = addNode(resolvedModality, pos, {
             title: cleanName,
             executionMode: 'manual',
-            params: { is_uploaded: true },
-            output: {
-              asset_id: uploaded.id,
-              url: uploaded.url,
-              thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-              mime_type: resolvedMime,
-              active_version: 1,
-              versions: [
-                {
-                  version: 1,
-                  prompt: `上传素材: ${file.name}`,
-                  created_at: new Date().toISOString(),
-                  url: uploaded.url,
-                  thumbnail_url: uploaded.thumbnail_url || uploaded.url,
-                  mime_type: resolvedMime,
-                },
-              ],
-            },
+            params: { is_uploaded: true, source: 'upload' },
+            output: buildUploadedNodeOutput(uploaded, {
+              file,
+              mimeType: resolvedMime,
+              prompt: `上传素材: ${file.name}`,
+            }),
           });
           if (!nid) continue;
           setNodeRuntime(nid, { status: 'done', progress: 100 });
@@ -2196,6 +2185,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
     setRejectingRunId(runId);
     try {
+      await flushPendingNodeMutations();
+      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       await rejectRunGenerationsApi(originCanvasId, runId);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const rt = useRuntimeStore.getState();

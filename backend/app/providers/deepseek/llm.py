@@ -21,7 +21,12 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 
 from app.core.config import Settings
-from app.providers.base import LLMProvider, TextGenerationRequest, TextGenerationResult
+from app.providers.base import (
+    LLMProvider,
+    TextGenerationRequest,
+    TextGenerationResult,
+    coerce_enum_str,
+)
 from app.services.usage_audit import begin_audit
 
 DeepSeekEffort = Literal["none", "low", "high", "max"]
@@ -473,7 +478,8 @@ def _check_deepseek_response_error(
         if isinstance(response, dict)
         else getattr(response, "error", None)
     )
-    status_low = str(resp_status or "").strip().lower()
+    status_str = coerce_enum_str(resp_status)
+    status_low = status_str.lower()
     if resp_err is not None or status_low == "failed":
         err_code = (
             resp_err.get("code")
@@ -486,7 +492,7 @@ def _check_deepseek_response_error(
             else getattr(resp_err, "message", None)
         )
         detail = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
-            resp_err or f"status={resp_status}"
+            resp_err or f"status={status_str}"
         )
         exc = RuntimeError(f"DeepSeek response failed: {detail}")
         req_id = _extract_vendor_request_id(response)
@@ -515,14 +521,15 @@ def _check_deepseek_response_error(
             if out_text is not None
             else _extract_deepseek_text_only(response)
         )
-        if not effective_text or str(inc_reason or "").strip().lower() == "content_filter":
-            detail = str(inc_reason or inc_details or "incomplete")
+        inc_reason_str = coerce_enum_str(inc_reason)
+        if not effective_text or inc_reason_str.lower() == "content_filter":
+            detail = inc_reason_str or (str(inc_details) if inc_details else "") or "incomplete"
             exc = RuntimeError(f"DeepSeek response incomplete: {detail}")
             req_id = _extract_vendor_request_id(response)
             if req_id:
                 exc.vendor_request_id = req_id  # type: ignore[attr-defined]
-            if inc_reason is not None and str(inc_reason).strip():
-                exc.code = str(inc_reason).strip()  # type: ignore[attr-defined]
+            if inc_reason_str:
+                exc.code = inc_reason_str  # type: ignore[attr-defined]
             raise exc
 
 

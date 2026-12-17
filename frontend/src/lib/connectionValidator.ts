@@ -7,6 +7,7 @@ import {
   isSeedance25FlagshipModel,
   isSeedance25FlashModel,
   isSeedAudio15Model,
+  isVoiceCloneAudioModel,
   resolveCanonicalNodeModel,
 } from '@/config/models';
 import type {
@@ -40,6 +41,7 @@ export const MAX_IMAGE_REFS_FOR_HAPPYWAN = 50;
 export const MAX_AUDIO_REFS_FOR_HAPPYWAN = 10;
 export const MAX_VIDEO_REFS_FOR_HAPPYWAN = 10;
 export const MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3;
+export const MAX_AUDIO_REFS_FOR_VOICE_CLONE = 1;
 export const MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6;
 export const SEED_AUDIO_1_5_MODEL_ID = 'volcengine:doubao-seed-audio-1-5-261128';
 
@@ -308,6 +310,22 @@ export function asEdgeSlotKind(raw: unknown): EdgeSlotKind | undefined {
     : undefined;
 }
 
+export function isDerivedEdge(edge: LumenEdge | null | undefined): boolean {
+  const data = edge?.data;
+  if (!data || typeof data !== 'object') return false;
+  if (typeof data.relation === 'string' && data.relation.trim().toLowerCase() === 'derived') {
+    return true;
+  }
+  const nestedMeta = (data.edge_meta ?? data.edgeMeta) as Record<string, unknown> | undefined;
+  if (nestedMeta && typeof nestedMeta === 'object') {
+    const rel = nestedMeta.relation;
+    if (typeof rel === 'string' && rel.trim().toLowerCase() === 'derived') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ConnectionValidationResult {
   ok: boolean;
   reason?: string;
@@ -358,7 +376,11 @@ export function resolveEffectiveAudioPurposeForValidation(
   target: LumenMediaNode,
 ): 'music' | 'voice' | 'sfx' | 'separate' | 'dubbing' {
   const params = target.data.params;
-  const is15 = isSeedAudio15Model(resolveCanonicalNodeModel('audio', target.data.model));
+  const canonicalAudioModel = resolveCanonicalNodeModel('audio', target.data.model);
+  if (isVoiceCloneAudioModel(canonicalAudioModel)) {
+    return 'voice';
+  }
+  const is15 = isSeedAudio15Model(canonicalAudioModel);
   const rawP = String(params?.purpose ?? '').trim().toLowerCase();
   const rawTask = String(params?.audio_task_type ?? '').trim().toLowerCase();
   const isSeparateToken = (v: string) =>
@@ -532,6 +554,7 @@ export function validateCanvasConnection(opts: {
       continue;
     }
     if (e.target !== targetId) continue;
+    if (isDerivedEdge(e)) continue;
     const sn = nodeMap.get(e.source);
     if (sn && sn.type === 'mediaNode') {
       incoming.push({ edge: e, sourceNode: sn });
@@ -1044,7 +1067,9 @@ export function validateCanvasConnection(opts: {
   // 4. Target = AUDIO
   if (dstMod === 'audio') {
     const audModel = resolveCanonicalNodeModel('audio', targetNode.data.model);
+    const isVoiceClone = isVoiceCloneAudioModel(audModel);
     const isAudio15 = isSeedAudio15Model(audModel);
+    const audioModelLabel = getShortNodeModelLabel('audio', audModel);
     const purpose = resolveEffectiveAudioPurposeForValidation(targetNode);
     const tParamsA = targetNode.data.params ?? {};
     const rawTaskA = String(tParamsA.audio_task_type ?? '').trim().toLowerCase();
@@ -1073,6 +1098,41 @@ export function validateCanvasConnection(opts: {
     const existingAudCnt = incoming.filter((i) => i.sourceNode.data.modality === 'audio').length;
     const existingVidCnt = incoming.filter((i) => i.sourceNode.data.modality === 'video').length;
 
+    if (isVoiceClone) {
+      if (srcMod === 'video') {
+        return {
+          ok: false,
+          reason: '专业声音复刻仅接收纯音频节点，请先在视频节点点击「提取音轨」',
+        };
+      }
+      if (srcMod === 'image') {
+        return {
+          ok: false,
+          reason: `${audioModelLabel} 仅支持文本台词与纯音频参考，不支持接入参考图片`,
+        };
+      }
+      if (srcMod === 'text') {
+        return { ok: true };
+      }
+      if (srcMod === 'audio') {
+        if (existingAudCnt >= MAX_AUDIO_REFS_FOR_VOICE_CLONE) {
+          return {
+            ok: false,
+            reason: `${audioModelLabel} 最多接入 ${MAX_AUDIO_REFS_FOR_VOICE_CLONE} 段参考音频（推荐 3~20 秒清晰人声）`,
+          };
+        }
+        const rawP = String(tParamsA.purpose ?? '').trim().toLowerCase();
+        const needsVoicePurpose = rawP !== 'voice' || rawTaskA !== 'generate';
+        return {
+          ok: true,
+          resolvedSlot: 'reference',
+          ...(needsVoicePurpose
+            ? { targetParamsPatch: { purpose: 'voice', audio_task_type: 'generate' } }
+            : {}),
+        };
+      }
+    }
+
     if (srcMod === 'video') {
       if (effTaskA === 'separate') {
         return { ok: false, reason: '音频分轨模式仅支持接入 1 段音频，不支持接入视频' };
@@ -1095,6 +1155,7 @@ export function validateCanvasConnection(opts: {
       const srcH = Number(srcOutRec.height ?? 0);
       if (
         srcRes === '4k' ||
+        srcRes === '2160p' ||
         (Number.isFinite(srcW) && Number.isFinite(srcH) && srcW > 0 && srcH > 0 && srcW * srcH > 2086876)
       ) {
         return {
@@ -1109,14 +1170,18 @@ export function validateCanvasConnection(opts: {
           : typeof rawSrcDur === 'string' && rawSrcDur.trim() !== ''
             ? Number(rawSrcDur)
             : Number.NaN;
+      let effSrcDur = parsedSrcDur;
+      if (Number.isFinite(effSrcDur) && effSrcDur > 3600) {
+        effSrcDur = effSrcDur / 1000;
+      }
       if (
-        Number.isFinite(parsedSrcDur) &&
-        parsedSrcDur > 0 &&
-        (parsedSrcDur < 4 || parsedSrcDur > 360)
+        Number.isFinite(effSrcDur) &&
+        effSrcDur > 0 &&
+        (effSrcDur < 3.95 || effSrcDur > 360.05)
       ) {
         return {
           ok: false,
-          reason: `Seed Audio 1.5 参考/翻配视频时长需在 4 ~ 360 秒之间（当前约 ${Math.round(parsedSrcDur)}s）`,
+          reason: `Seed Audio 1.5 参考/翻配视频时长需在 4 ~ 360 秒之间（当前约 ${Math.round(effSrcDur)}s）`,
         };
       }
       if (!isAudio15) {
@@ -1164,7 +1229,14 @@ export function validateCanvasConnection(opts: {
       if (existingImgCnt > 0) {
         return { ok: false, reason: '音频节点已接入参考图片，不能同时混用参考音频' };
       }
-      if (!isAudio15 && (purpose === 'music' || purpose === 'sfx')) {
+      const hasExplicitPurpose = Boolean(String(tParamsA.purpose ?? '').trim());
+      let effPurposeForAud = purpose;
+      const autoVoicePatch: Record<string, unknown> = {};
+      if (!hasExplicitPurpose && effTaskA !== 'separate') {
+        effPurposeForAud = 'voice';
+        autoVoicePatch.purpose = 'voice';
+      }
+      if (!isAudio15 && (effPurposeForAud === 'music' || effPurposeForAud === 'sfx')) {
         return {
           ok: false,
           reason: 'Seed Audio 1.0 音乐/音效模式不支持参考音频克隆（音色克隆请将用途切为「语音」）',
@@ -1182,9 +1254,9 @@ export function validateCanvasConnection(opts: {
           .find(Boolean) ?? '';
       const hasActiveTargetVoice =
         effTaskA === 'generate' &&
-        purpose !== 'music' &&
-        purpose !== 'sfx' &&
-        purpose !== 'separate' &&
+        effPurposeForAud !== 'music' &&
+        effPurposeForAud !== 'sfx' &&
+        effPurposeForAud !== 'separate' &&
         Boolean(rawTargetVoice) &&
         rawTargetVoice.toLowerCase() !== 'auto';
       const maxAud = isAudio15 ? MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 : MAX_AUDIO_REFS_FOR_AUDIO_CLONE;
@@ -1198,7 +1270,11 @@ export function validateCanvasConnection(opts: {
             : `参考音频/音色克隆最多支持 ${maxAud} 段音频`,
         };
       }
-      return { ok: true, resolvedSlot: 'reference' };
+      return {
+        ok: true,
+        resolvedSlot: 'reference',
+        ...(Object.keys(autoVoicePatch).length > 0 ? { targetParamsPatch: autoVoicePatch } : {}),
+      };
     }
   }
 
@@ -1289,7 +1365,7 @@ export function getCompatibleDropCreateCandidates(
           desc: '使用 Seed Audio 1.5 看视频生成对白/旁白/音效',
           initialPatch: {
             model: SEED_AUDIO_1_5_MODEL_ID,
-            params: { purpose: 'voice', audio_task_type: 'generate', include_video: true },
+            params: { purpose: 'voice', audio_task_type: 'generate', include_video: false },
           },
           edgeSlot: 'video_ref',
         },
@@ -1392,6 +1468,17 @@ export function getCompatibleDropCreateCandidates(
   }
   // m === 'audio'
   const audModel = resolveCanonicalNodeModel('audio', anchorNode.data.model);
+  if (isVoiceCloneAudioModel(audModel)) {
+    return [
+      { modality: 'text', label: '接入台词 / 脚本文本', desc: '输入要复刻朗读的新台词文本' },
+      {
+        modality: 'audio',
+        label: '接入参考人声音频',
+        desc: '接入 1 段 3~20 秒清晰人声用于专业声音复刻',
+        edgeSlot: 'reference',
+      },
+    ];
+  }
   const isAudio15 = isSeedAudio15Model(audModel);
   const purpose = resolveEffectiveAudioPurposeForValidation(anchorNode);
   const rawTaskA = String(anchorNode.data.params?.audio_task_type ?? '').trim().toLowerCase();

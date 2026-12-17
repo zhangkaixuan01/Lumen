@@ -69,6 +69,7 @@ import { useCanvasHotkeys } from '@/hooks/useCanvasHotkeys';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
+import { buildUploadedNodeOutput } from '@/api/library';
 import { updateCanvasCommentApi } from '@/api/workspace';
 import {
   createCanvasCommentApi,
@@ -84,6 +85,7 @@ import { getClientId } from '@/lib/clientId';
 import {
   type DropCreateCandidate,
   getCompatibleDropCreateCandidates,
+  isDerivedEdge,
   validateCanvasConnection,
 } from '@/lib/connectionValidator';
 import { dispatchCommentsToAgent } from '@/lib/dispatchCommentToAgent';
@@ -1437,6 +1439,7 @@ function CanvasInner() {
     const existingSources = new Set<string>();
     for (const ed of curEdges) {
       if (ed.target !== sess.targetNodeId) continue;
+      if (isDerivedEdge(ed)) continue;
       const srcMod = nodeModalityById.get(ed.source);
       if (srcMod && allowedSet.has(srcMod as 'text' | 'image' | 'video' | 'audio')) {
         if (!chosenSet.has(ed.source)) {
@@ -2285,24 +2288,12 @@ function CanvasInner() {
           {
             title: file.name.slice(0, 32),
             executionMode: 'manual',
-            params: { is_uploaded: true },
-            output: {
-              asset_id: uploaded.id,
-              url: uploaded.url,
-              thumbnail_url: uploaded.thumbnail_url,
-              ...(file.type ? { mime_type: file.type } : {}),
-              active_version: 1,
-              versions: [
-                {
-                  version: 1,
-                  prompt: `拖入上传: ${file.name}`,
-                  created_at: new Date().toISOString(),
-                  url: uploaded.url,
-                  thumbnail_url: uploaded.thumbnail_url,
-                  ...(file.type ? { mime_type: file.type } : {}),
-                },
-              ],
-            },
+            params: { is_uploaded: true, source: 'upload' },
+            output: buildUploadedNodeOutput(uploaded, {
+              file,
+              mimeType: file.type || undefined,
+              prompt: `拖入上传: ${file.name}`,
+            }),
           },
         );
         if (nid) {

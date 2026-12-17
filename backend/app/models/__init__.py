@@ -24,6 +24,7 @@ from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
 from app.models.user import User
+from app.models.voice_clone import UserVoiceClone
 
 __all__ = [
     "AgentRun",
@@ -50,5 +51,6 @@ __all__ = [
     "User",
     "UserMcpConnector",
     "UserNotification",
+    "UserVoiceClone",
     "WorkflowTemplate",
 ]

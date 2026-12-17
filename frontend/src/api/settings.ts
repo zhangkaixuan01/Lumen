@@ -4,6 +4,9 @@ export type ProviderSettingKey =
   | 'deepseek_api_key'
   | 'volcengine_ark_api_key'
   | 'volcengine_speech_api_key'
+  | 'volcengine_speech_app_id'
+  | 'volcengine_speech_access_token'
+  | 'volcengine_icl_speaker_id'
   | 'dashscope_api_key'
   | 'dashscope_endpoint';
 
@@ -18,6 +21,42 @@ export interface ProviderSettingsData {
   ark_enabled: boolean;
   speech_enabled: boolean;
   dashscope_enabled: boolean;
+  dashscope_audio_enabled?: boolean;
+  volcengine_icl_enabled?: boolean;
+  volcengine_icl_train_enabled?: boolean;
+}
+
+export interface MappedProviderRuntimeStatus {
+  loaded: true;
+  deepseekEnabled: boolean;
+  arkEnabled: boolean;
+  speechEnabled: boolean;
+  dashscopeEnabled: boolean;
+  dashscopeAudioEnabled: boolean;
+  volcengineIclEnabled: boolean;
+  volcengineIclTrainEnabled: boolean;
+  volcengineIclSpeakerId?: string;
+}
+
+export function mapProviderSettingsToRuntimeStatus(
+  res: ProviderSettingsData,
+): MappedProviderRuntimeStatus {
+  const iclSpeaker = res.fields?.volcengine_icl_speaker_id?.value?.trim() || undefined;
+  const speechAppConfigured = Boolean(res.fields?.volcengine_speech_app_id?.configured);
+  const speechTokenConfigured = Boolean(res.fields?.volcengine_speech_access_token?.configured);
+  return {
+    loaded: true,
+    deepseekEnabled: Boolean(res.deepseek_enabled),
+    arkEnabled: Boolean(res.ark_enabled),
+    speechEnabled: Boolean(res.speech_enabled),
+    dashscopeEnabled: Boolean(res.dashscope_enabled),
+    dashscopeAudioEnabled: Boolean(res.dashscope_audio_enabled ?? res.dashscope_enabled),
+    volcengineIclEnabled: res.volcengine_icl_enabled ?? Boolean(res.speech_enabled),
+    volcengineIclTrainEnabled:
+      res.volcengine_icl_train_enabled ??
+      Boolean(speechAppConfigured && speechTokenConfigured),
+    volcengineIclSpeakerId: iclSpeaker,
+  };
 }
 
 export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> {

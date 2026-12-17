@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { fetchProviderSettingsApi } from '@/api';
+import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/api';
 import { ForceChangePasswordModal } from '@/components/auth/ForceChangePasswordModal';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { RequestEditPermissionModal } from '@/components/common/RequestEditPermissionModal';
@@ -117,6 +117,10 @@ export function App() {
         arkEnabled: false,
         speechEnabled: false,
         dashscopeEnabled: false,
+        dashscopeAudioEnabled: false,
+        volcengineIclEnabled: false,
+        volcengineIclTrainEnabled: false,
+        volcengineIclSpeakerId: undefined,
       });
       return;
     }
@@ -136,13 +140,7 @@ export function App() {
     fetchProviderSettingsApi()
       .then((res) => {
         if (cancelled) return;
-        useRuntimeStore.getState().setProviderStatus({
-          loaded: true,
-          deepseekEnabled: Boolean(res.deepseek_enabled),
-          arkEnabled: Boolean(res.ark_enabled),
-          speechEnabled: Boolean(res.speech_enabled),
-          dashscopeEnabled: Boolean(res.dashscope_enabled),
-        });
+        useRuntimeStore.getState().setProviderStatus(mapProviderSettingsToRuntimeStatus(res));
       })
       .catch(() => {});
     return () => {

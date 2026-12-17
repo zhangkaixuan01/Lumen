@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AudioLines,
   Camera,
   Captions,
   ChevronDown,
@@ -311,7 +312,10 @@ export function VideoStudioModal() {
     });
   };
 
-  const finalizeVideoClipSuccess = async (res: NodeVideoClipResponse) => {
+  const finalizeVideoClipSuccess = async (
+    res: NodeVideoClipResponse,
+    customSuccessText?: string,
+  ) => {
     if (activeCanvasId) {
       try {
         const detail = await fetchCanvasDetail(activeCanvasId);
@@ -324,9 +328,11 @@ export function VideoStudioModal() {
       }
     }
 
-    const createdNodeIds = (res.items ?? [])
+    const fromItems = (res.items ?? [])
       .map((it) => it.node_id)
       .filter((id): id is string => Boolean(id));
+    const createdNodeIds =
+      fromItems.length > 0 ? fromItems : res.node_id ? [res.node_id] : [];
 
     for (const nid of createdNodeIds) {
       setNodeRuntime(nid, {
@@ -351,7 +357,7 @@ export function VideoStudioModal() {
       requestViewportFocus({ nodeIds: createdNodeIds, highlight: true, ts: Date.now() });
     }
 
-    const successText = '零模型消耗 · 已无损导出剪辑视频节点';
+    const successText = customSuccessText || '零模型消耗 · 已无损导出剪辑视频节点';
     showToast(successText, 'success');
     setComposerBanner({ kind: 'delivered', agentText: successText });
   };
@@ -459,6 +465,34 @@ export function VideoStudioModal() {
       await finalizeVideoClipSuccess(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '导出修剪片段失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      setBusy(false);
+      setBusyMessage('');
+    }
+  };
+
+  const handleExtractAudioTrack = async () => {
+    if (!guardWritable() || busy) return;
+    const safeStart = Math.max(0, Math.min(inSec, Math.max(0, videoDuration - 0.2)));
+    const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
+    setBusy(true);
+    setBusyMessage('正在无损提取选段纯音轨 (WAV)...');
+    try {
+      const res = await clipVideoNodeApi(activeNode.id, {
+        mode: 'extract_audio',
+        start_sec: Number(safeStart.toFixed(2)),
+        end_sec: Number(safeEnd.toFixed(2)),
+        output_format: 'wav',
+        save_to_canvas: true,
+      });
+      await finalizeVideoClipSuccess(
+        res,
+        '零模型消耗 · 已提取选段纯音频节点 (WAV)，可直接连入声音复刻',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '提取选段音轨失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
@@ -1517,6 +1551,19 @@ export function VideoStudioModal() {
                       }
                       ariaLabel="出点终点"
                     />
+                  </div>
+
+                  <div className="border-t border-line/70 pt-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || !canEditActiveCanvas || !isRealVideo}
+                      onClick={() => void handleExtractAudioTrack()}
+                      icon={<AudioLines className="h-3.5 w-3.5" />}
+                      className="w-full"
+                    >
+                      提取选段音轨 (WAV)
+                    </Button>
                   </div>
                 </div>
 

@@ -377,13 +377,16 @@ export async function exportCanvasRoughCutApi(
 }
 
 export interface NodeVideoClipPayload {
-  mode: 'trim' | 'split' | 'burn_subtitles';
+  mode: 'trim' | 'split' | 'burn_subtitles' | 'extract_audio';
   start_sec?: number;
   end_sec?: number | null;
   split_count?: number;
   segments?: { start_sec: number; end_sec: number; title?: string }[];
   subtitle_node_id?: string | null;
   subtitle_srt?: string | null;
+  output_format?: 'wav' | 'mp3';
+  volume_gain_db?: number;
+  normalize_loudness?: boolean;
   save_to_canvas?: boolean;
 }
 
@@ -391,13 +394,22 @@ export interface NodeVideoClipItem {
   url: string;
   thumbnail_url?: string | null;
   node_id: string | null;
+  node_type?: 'video' | 'audio' | string;
   title: string;
   duration_seconds: number;
   size_bytes: number;
+  mime_type?: string;
 }
 
 export interface NodeVideoClipResponse {
   items: NodeVideoClipItem[];
+  node_id?: string | null;
+  node_type?: 'video' | 'audio' | string;
+  url?: string;
+  title?: string;
+  duration_seconds?: number;
+  size_bytes?: number;
+  mime_type?: string;
 }
 
 export async function clipVideoNodeApi(
@@ -421,6 +433,8 @@ export interface NodeAudioClipPayload {
   fade_out_sec?: number;
   volume_gain_db?: number;
   normalize_loudness?: boolean;
+  speed?: number;
+  pitch_semitones?: number;
   output_format?: 'mp3' | 'wav';
   dialogue_hint?: string | null;
   save_to_canvas?: boolean;
@@ -549,5 +563,78 @@ export async function applyVideoBreakdownApi(
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '铺入分镜拉片画布节点失败'));
+  return res.json();
+}
+
+export interface CancelTaskItemResponse {
+  status: string;
+  task_id: string;
+  run_id: string;
+  node_id?: string | null;
+  node_status?: string | null;
+  already_terminal?: boolean;
+  woke_run?: boolean;
+}
+
+export async function cancelTaskItemApi(
+  canvasId: string,
+  runId: string,
+  taskId: string,
+): Promise<CancelTaskItemResponse> {
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+    {
+      method: 'POST',
+      headers: authHeaders(),
+    },
+  );
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '放弃该生成任务失败'));
+  return res.json();
+}
+
+export interface ForceStopRunResponse {
+  status: string;
+  run_id: string;
+  landing_count?: number;
+  landing_titles?: string[];
+  abandoned_count?: number;
+}
+
+export async function forceStopRunApi(
+  canvasId: string,
+  runId: string,
+): Promise<ForceStopRunResponse> {
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/runs/${encodeURIComponent(runId)}/stop?force=true`,
+    {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ force: true }),
+    },
+  );
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '强制停止任务失败'));
+  return res.json();
+}
+
+export interface CancelNodeGenerationResponse {
+  status: string;
+  node_id: string;
+  node_status?: string | null;
+  cancelled_task_ids?: string[];
+  woke_run?: boolean;
+}
+
+export async function cancelNodeGenerationApi(
+  canvasId: string,
+  nodeId: string,
+): Promise<CancelNodeGenerationResponse> {
+  const res = await fetch(
+    `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/${encodeURIComponent(nodeId)}/cancel-generation`,
+    {
+      method: 'POST',
+      headers: authHeaders(),
+    },
+  );
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '取消节点生成失败'));
   return res.json();
 }
