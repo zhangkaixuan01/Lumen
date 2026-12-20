@@ -50,6 +50,18 @@ from app.storage.base import StorageObjectTooLargeError, cleanup_orphan_storage_
 router = APIRouter(prefix="/canvases", tags=["canvas-shares"])
 
 
+def _scrub_private_style_preset_ids(pb: Any) -> Any:
+    """Strip user/team private `stl_*` style/format preset IDs on public share or cross-user clone."""
+    if not isinstance(pb, dict):
+        return pb
+    cleaned = dict(pb)
+    for key in ("preset_style_id", "preset_format_id"):
+        val = cleaned.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith("stl_"):
+            cleaned.pop(key, None)
+    return cleaned
+
+
 @router.post("/{canvas_id}/share")
 async def enable_canvas_share_link(
     canvas_id: str,
@@ -108,6 +120,10 @@ async def get_shared_canvas_readonly(
             safe_settings["character_cards"],
             strip_personal_voice_clone_urls=True,
         )
+    if isinstance(safe_settings.get("production_bible"), dict):
+        safe_settings["production_bible"] = _scrub_private_style_preset_ids(
+            safe_settings["production_bible"]
+        )
     out.settings = safe_settings
     return out
 
@@ -155,6 +171,10 @@ async def clone_canvas_to_personal(
     src_edges = list(src.edges)
 
     is_cross_user_clone = src_user_id != current_user.id
+    if is_cross_user_clone and isinstance(cloned_settings.get("production_bible"), dict):
+        cloned_settings["production_bible"] = _scrub_private_style_preset_ids(
+            cloned_settings["production_bible"]
+        )
 
     _PARAM_URL_KEYS = (
         "first_frame_url",

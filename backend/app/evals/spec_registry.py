@@ -52,8 +52,11 @@ _cached_snapshot: dict[str, Any] | None = None
 
 def invalidate_spec_snapshot_cache() -> None:
     """Clear the process-level snapshot cache (primarily for unit tests)."""
+    from app.agents.knowledge.catalog import invalidate_knowledge_catalog_cache
+
     global _cached_snapshot
     _cached_snapshot = None
+    invalidate_knowledge_catalog_cache()
 
 
 def _canonical_json(payload: Any) -> str:
@@ -89,14 +92,27 @@ def _extract_prompt_surface() -> tuple[dict[str, Any], str]:
     return surface, _sha256_json(surface)
 
 
-def _extract_skills_surface() -> tuple[dict[str, Any], dict[str, str]]:
+def _extract_skills_surface(*, force_reload: bool = False) -> tuple[dict[str, Any], dict[str, str]]:
+    from app.agents.knowledge.catalog import (
+        compute_knowledge_card_digests,
+        compute_knowledge_catalog_sha256,
+        load_builtin_style_cards,
+    )
+
     skill_order = list(SKILL_CARDS.keys())
     cards = {name: str(SKILL_CARDS[name]) for name in skill_order}
     skills_hashes = {name: _sha256_text(content) for name, content in cards.items()}
+    builtin_cards = load_builtin_style_cards(force_reload=force_reload)
+    catalog_sha = compute_knowledge_catalog_sha256()
+    card_digests = compute_knowledge_card_digests()
+    skills_hashes["knowledge_catalog"] = catalog_sha
     surface = {
         "index_lines": SKILL_INDEX_LINES,
         "order": skill_order,
         "cards": cards,
+        "knowledge_catalog_sha256": catalog_sha,
+        "knowledge_catalog_count": len(builtin_cards),
+        "knowledge_card_digests": card_digests,
     }
     return surface, skills_hashes
 
@@ -227,7 +243,7 @@ def build_current_agent_spec_snapshot(*, force_refresh: bool = False) -> dict[st
         return copy.deepcopy(_cached_snapshot)
 
     prompt_surface, prompt_hash = _extract_prompt_surface()
-    skills_surface, skills_hashes = _extract_skills_surface()
+    skills_surface, skills_hashes = _extract_skills_surface(force_reload=force_refresh)
     tools_surface, tools_hashes = _extract_tools_surface()
     routing_surface, routing_hash = _extract_routing_surface()
 
@@ -307,6 +323,22 @@ def _snapshot_to_components(snapshot: dict[str, Any]) -> list[tuple[str, str, st
     for skill_name in sorted(cards.keys()):
         if skill_name not in seen_skills:
             components.append(("skills", f"skill.{skill_name}", str(cards[skill_name] or "")))
+    if "knowledge_catalog_sha256" in skills:
+        kc_lines = [
+            f"count={skills.get('knowledge_catalog_count', 0)}",
+            f"sha256={skills.get('knowledge_catalog_sha256', '')}",
+        ]
+        raw_digests = skills.get("knowledge_card_digests")
+        if isinstance(raw_digests, dict) and raw_digests:
+            for k in sorted(raw_digests.keys()):
+                kc_lines.append(f"{k}:{raw_digests[k]}")
+        components.append(
+            (
+                "skills",
+                "skill._knowledge_catalog",
+                "\n".join(kc_lines),
+            )
+        )
 
     tools = snapshot.get("tools") if isinstance(snapshot.get("tools"), dict) else {}
     tool_defs = tools.get("definitions") if isinstance(tools.get("definitions"), dict) else {}

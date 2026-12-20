@@ -17,6 +17,7 @@ from app.agents.character_cards import (
     merge_character_cards,
     merge_production_bible,
 )
+from app.agents.context import _escape_memory_guidance_tags
 from app.agents.ops.serializers import (
     _as_str_list,
     _coerce_param_bool,
@@ -551,9 +552,11 @@ def _build_polish_system_prompt(
             if "flash" in low_im
             else "Seedream 5.5"
         )
-        is_ld = bool(params.get("layer_decomposition")) and not (is_qwen_img or is_wan_img)
+        is_ld = _coerce_param_bool(params.get("layer_decomposition")) and not (
+            is_qwen_img or is_wan_img
+        )
         is_trans = (
-            bool(params.get("transparent_bg"))
+            _coerce_param_bool(params.get("transparent_bg"))
             or str(params.get("background") or "").strip().lower() == "transparent"
         ) and not (is_qwen_img or is_wan_img)
         if is_ld:
@@ -1241,6 +1244,30 @@ async def polish_node_prompt_endpoint(
 
     prompt_parts: list[str] = [f"用户原始草稿：\n{clean_prompt}"]
 
+    low_im_polish = (node_model_spec or "").strip().lower()
+    is_qwen_or_wan_im = "qwen-image" in low_im_polish or (
+        "wan2.7-image" in low_im_polish
+        or ("wan2.7" in low_im_polish and "image" in low_im_polish)
+    )
+    is_ld = (
+        eff_modality == "image"
+        and _coerce_param_bool(eff_params.get("layer_decomposition"))
+        and not is_qwen_or_wan_im
+    )
+    is_trans = (
+        eff_modality == "image"
+        and (
+            _coerce_param_bool(eff_params.get("transparent_bg"))
+            or str(eff_params.get("background") or "").strip().lower() == "transparent"
+        )
+        and not is_qwen_or_wan_im
+    )
+    img_studio_mode = (
+        str(eff_params.get("studio_mode") or eff_params.get("image_process_mode") or "")
+        .strip()
+        .lower()
+    )
+
     if eff_modality == "image":
         i_ctx_bits: list[str] = []
         if node_model_spec:
@@ -1249,12 +1276,9 @@ async def polish_node_prompt_endpoint(
             i_ctx_bits.append(f"- 画幅：{eff_params['ratio']}")
         if eff_params.get("size") or eff_params.get("resolution"):
             i_ctx_bits.append(f"- 分辨率：{eff_params.get('size') or eff_params.get('resolution')}")
-        if bool(eff_params.get("layer_decomposition")):
+        if is_ld:
             i_ctx_bits.append("- 模式：图层拆解 (layer_decomposition)")
-        elif (
-            bool(eff_params.get("transparent_bg"))
-            or str(eff_params.get("background") or "").strip().lower() == "transparent"
-        ):
+        elif is_trans:
             i_ctx_bits.append("- 背景：透明底 (transparent)")
         if ref_map_str:
             i_ctx_bits.append(
@@ -1377,20 +1401,63 @@ async def polish_node_prompt_endpoint(
         if a_ctx_bits:
             prompt_parts.append("当前音频节点参考素材状态：\n" + "\n".join(a_ctx_bits))
 
-    if production_bible:
-        bible_bits: list[str] = []
-        if production_bible.get("default_ratio"):
-            bible_bits.append(f"- 默认画幅：{production_bible['default_ratio']}")
-        if production_bible.get("visual_style") and eff_modality in ("image", "video", "text"):
-            bible_bits.append(f"- 全片视觉风格：{production_bible['visual_style']}")
-        if production_bible.get("negative_constraints"):
-            bible_bits.append(
-                f"- 全片严禁元素（润色中绝不可引入）：{production_bible['negative_constraints']}"
+    skip_polish_bible = (
+        _coerce_param_bool(eff_params.get("ignore_production_bible"))
+        or is_sep_audio
+        or (eff_modality == "audio" and purpose == "voice" and not is_sa15)
+        or (
+            eff_modality == "image"
+            and (
+                is_ld
+                or is_trans
+                or _coerce_param_bool(eff_params.get("transparent_bg"))
+                or str(eff_params.get("background") or "").strip().lower() == "transparent"
+                or img_studio_mode in ("erase", "cutout", "relight", "multi_angle")
             )
-        if production_bible.get("audio_pacing") and eff_modality in ("audio", "video"):
-            bible_bits.append(f"- 声音与节奏规范：{production_bible['audio_pacing']}")
+        )
+    )
+    if production_bible and not skip_polish_bible:
+        def _esc_pb(val: Any) -> str:
+            return _escape_memory_guidance_tags(str(val or "").strip())
+
+        bible_bits: list[str] = []
+        pb_ratio = _esc_pb(production_bible.get("default_ratio"))
+        pb_visual = _esc_pb(production_bible.get("visual_style"))
+        pb_color = _esc_pb(production_bible.get("color_palette"))
+        pb_light = _esc_pb(production_bible.get("lighting"))
+        pb_cam = _esc_pb(production_bible.get("camera_language"))
+        pb_safe = _esc_pb(production_bible.get("safe_zones"))
+        pb_neg = _esc_pb(production_bible.get("negative_constraints"))
+        pb_aud = _esc_pb(production_bible.get("audio_pacing"))
+
+        if pb_ratio and eff_modality in ("image", "video"):
+            bible_bits.append(f"- 默认画幅：{pb_ratio}")
+        if pb_visual and eff_modality in ("image", "video", "text"):
+            bible_bits.append(f"- 全片视觉介质基调：{pb_visual}")
+        if pb_color and eff_modality in ("image", "video"):
+            bible_bits.append(f"- 参考色板与光影：{pb_color}")
+        if pb_light and pb_light != pb_color and eff_modality in ("image", "video"):
+            bible_bits.append(f"- 参考布光基调：{pb_light}")
+        if pb_cam and eff_modality in ("image", "video"):
+            bible_bits.append(
+                "- 参考镜头语言（请按本镜具体景别灵活取舍，切勿违背单镜单一主导运镜）："
+                f"{pb_cam}"
+            )
+        if pb_safe and eff_modality in ("image", "video"):
+            bible_bits.append(
+                "- 参考版式负空间规范（仅终端海报/成片适用，请用纯构图几何与虚化留白表达，"
+                f"禁写任何UI图标名词）：{pb_safe}"
+            )
+        if pb_neg and eff_modality != "audio":
+            bible_bits.append(f"- 全片审美避坑：{pb_neg}")
+        if pb_aud and eff_modality in ("audio", "video"):
+            bible_bits.append(f"- 声音与节奏参考：{pb_aud}")
         if bible_bits:
-            prompt_parts.append("画布全片创作圣经（必须严格对齐）：\n" + "\n".join(bible_bits))
+            prompt_parts.append(
+                "画布默认创作圣经参考（仅当用户原始草稿未另行指定独立画风、光影或异质媒介时自然贴合；"
+                "若用户原始草稿已明确要求其他画风或跨界混搭，无条件以用户原始草稿为准，切勿强扭回旧圣经）：\n"
+                + "\n".join(bible_bits)
+            )
 
     if memory_lines:
         prompt_parts.append(

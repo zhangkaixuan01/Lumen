@@ -245,15 +245,15 @@ def test_44_canvas_ops_catalog_matches_batch_executor_ast() -> None:
 def test_all_60_golden_yaml_datasets_validate_cleanly() -> None:
     cases, errors = validate_all_yaml_datasets()
     assert errors == [], f"YAML validation errors: {errors}"
-    assert len(cases) == 67
+    assert len(cases) == 69
     by_suite: dict[str, int] = {}
     for c in cases:
         by_suite[c.suite] = by_suite.get(c.suite, 0) + 1
     assert by_suite["smoke"] == 10
     assert by_suite["core_canvas"] == 25
-    assert by_suite["multimodal_pe"] == 17
+    assert by_suite["multimodal_pe"] == 19
     assert by_suite["safety_boundary"] == 15
-    assert len({c.case_key for c in cases}) == 67
+    assert len({c.case_key for c in cases}) == 69
 
     # Round-trip export check on smoke suite
     smoke_cases = [c for c in cases if c.suite == "smoke"]
@@ -1467,7 +1467,7 @@ async def test_admin_evals_api_rbac_single_active_409_cancel_git_yaml_readonly_a
             # 4) Sync YAML + git_yaml read-only enforcement + clone + export
             r_sync = await client.post("/api/v1/admin/evals/cases/sync-yaml", headers=h_admin)
             assert r_sync.status_code == 200
-            assert r_sync.json()["created"] == 67
+            assert r_sync.json()["created"] == 69
 
             r_cases = await client.get("/api/v1/admin/evals/cases?suite=smoke", headers=h_admin)
             assert r_cases.status_code == 200

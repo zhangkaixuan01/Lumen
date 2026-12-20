@@ -795,6 +795,13 @@ async def _persist_run_state(
                     if str(cid or "").strip()
                 )
             )
+            state["explicit_style_card_ids"] = list(
+                dict.fromkeys(
+                    str(sid).strip()
+                    for sid in list(getattr(deps, "explicit_style_card_ids", None) or [])
+                    if str(sid or "").strip()
+                )
+            )[:3]
             state["selected_node_ids"] = list(
                 dict.fromkeys(
                     str(sid).strip()

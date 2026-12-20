@@ -1,0 +1,931 @@
+cards:
+  - style_id: wong_kar_wai
+    kind: style
+    category: cinema_auteur
+    title: 王家卫 × 杜可风 · 迷离霓虹抽帧港风
+    aliases:
+      - 王家卫
+      - Wong Kar-wai
+      - 杜可风
+      - Christopher Doyle
+      - 王家卫风
+      - 墨镜王美学
+      - 杜可风摄影
+      - 抽帧港风
+      - 迷离港风
+      - 王氏都市暧昧
+    tags:
+      - 王家卫
+      - 杜可风
+      - 抽帧慢门
+      - 迷离港风
+      - 青绿暗部
+      - 暖琥珀霓虹
+      - 前景遮挡窥视
+      - 光轨拖影
+      - 亚热带潮湿夜
+      - 都市孤独暧昧
+      - step-printing
+      - wong kar-wai
+    summary_l0: 杜可风手持广角与慢快门抽帧光轨，幽暗青绿荧光阴影碰撞暖琥珀绯红霓虹，门框镜面遮挡窥视都市孤独暧昧。
+    default_ratio: "16:9"
+    bible_medium_anchor: 高感光35mm彩色负片冲印质感，幽深青绿荧光暗部碰撞浓郁暖琥珀与绯红高光，粗粝有机银盐颗粒与潮湿柔焦光晕
+    optical_and_color: 60%幽暗青绿/墨绿老式日光灯阴影作环境底色，30%钨丝灯暖琥珀色温包裹人物肤色，10%高饱和绯红或钠黄霓虹作视觉焦点；冷暖异源色温同框不妥协混合，潮湿空气与玻璃表面产生柔和红色胶片光晕漫射（Halation）。
+    camera_and_staging: 偏好24mm-35mm广角贴近人物制造亲密疏离感，利用门框、百叶帘、走廊墙角或梳妆镜形成三分之一前景虚化遮挡窥视构图（Frame-within-a-frame）；标志性慢快门抽帧印片（Step-printing 8-12fps）令擦肩人流化作流动光轨，主角在微颤残影中保持眼神停驻。
+    pacing_and_sound: 打破线性因果的情绪切片剪辑，常用跳切、尾帧定格与声画错位私语独白（L-Cut）；低沉大提琴弦乐或慵懒拉丁波莱罗舞曲骤然切入，叠合老吊扇转动、挂钟滴答与深夜街头雨声。
+    shot_prompt_formula: "[28mm广角近景/窥视中景] + [门框/珠帘/镜面虚化前景遮挡三分之一画幅] + [人物微侧神情克制与丝绸复古衣料潮湿微光] + [暗部幽青荧光撞面部暖琥珀钨丝侧逆光] + [慢快门抽帧残影拖尾与35mm粗颗粒胶片冲印]"
+    positive_guardrails: 人物主体面部骨相与眼神焦点须保持清晰可读，仅令背景或擦肩路人产生慢门流光拖影；保留温润真实肤质与深邃暗部层次，避免全画面模糊或廉价紫粉数码滤镜泛滥。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 冷青绿荧光暗部与暖琥珀钨丝高光是否形成鲜明异源色温碰撞而非平庸紫粉涂抹
+      - 门框、镜面或织物前景遮挡是否自然建立窥视纵深且未遮挡核心眼神戏
+      - 慢快门光轨拖影是否主次分明、主体五官结构与胶片颗粒依然扎实稳定
+
+  - style_id: wes_anderson
+    kind: style
+    category: cinema_auteur
+    title: 韦斯·安德森 × 罗伯特·约曼 · 正交对称马卡龙童话
+    aliases:
+      - 韦斯安德森
+      - 韦斯·安德森
+      - Wes Anderson
+      - 罗伯特约曼
+      - Robert Yeoman
+      - 对称美学电影
+      - 马卡龙配色电影
+      - 欧陆童话粉彩风
+      - 强迫症中心对称
+    tags:
+      - 韦斯安德森
+      - 中心对称构图
+      - 正交平面透视
+      - 马卡龙粉彩
+      - 高明度复古色
+      - 90度机械横摇
+      - 垂直俯拍平铺
+      - 微缩剧场剖面
+      - 冷面幽默
+      - wes anderson
+      - planimetric symmetry
+    summary_l0: 罗伯特·约曼40mm镜头90°正交平面中心几何对称，高明度马卡龙粉彩配色，搭配机械直线横移、急甩横摇与垂直俯拍陈列。
+    default_ratio: "16:9"
+    bible_medium_anchor: 细腻复古35mm彩色胶片冲印质感，高明度马卡龙粉彩与暖奶油底色均衡配比，漫射柔光低阴影反差与温润哑光胶片色阶
+    optical_and_color: 高明度中低反差粉彩色板：千禧茱萸粉、薄荷青、芥末鹅黄与粉雾蓝按60-30-10严格色块配比；采用大面积柔和漫射顶侧光消除生硬浓黑投影，阴影区仍保留温润色彩纯度，特种纸、天鹅绒与漆木呈现微缩模型般考究哑光肌理。
+    camera_and_staging: 罗伯特·约曼标志性40mm镜头正交平面构图（Planimetric Staging）：摄影机光轴与背景墙面严格呈90°垂直，人物居中直视镜头或精准分列中轴两侧；运镜仅用水平机械直线横移、90°急甩横摇（Whip Pan）与绝对垂直90°俯拍器物平铺特写（Overhead Knolling Insert）。
+    pacing_and_sound: 节拍器般干脆精准的章节式硬切，角色动作如发条剧场般顿挫克制；清脆羽管键琴、拨弦乐器与三角铁轻快节拍同步卡点，环境拟音干净清脆如精装立体绘本翻页。
+    shot_prompt_formula: "[40mm正交平视全景/90度绝对垂直俯拍特写] + [严格中轴几何对称建筑立面或复古车厢剖面] + [人物居中冷面端坐与考究复古制服细节] + [茱萸粉/薄荷绿/芥末黄高明度色块与均匀漫射柔光] + [机械直线横移或90度干脆横摇]"
+    positive_guardrails: 水平线与垂直建筑线条必须严格横平竖直对齐画框边缘，左右几何与色块视觉配重均衡且保留真实手工织物纸张肌理，避免歪斜透视畸变或荧光塑料色过曝。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 光轴是否与背景墙面严格90度正交垂直、中轴线左右几何与色块配重严谨对称
+      - 粉彩色系是否保持温润复古胶片明度而非刺眼数码荧光饱和度
+      - 横移或急甩横摇轨迹是否呈现精密机械直线感、零随意手持呼吸晃动
+
+  - style_id: christopher_nolan
+    kind: style
+    category: cinema_auteur
+    title: 克里斯托弗·诺兰 × 范·霍特玛 · IMAX 65mm 冷峻银盐实拍
+    aliases:
+      - 诺兰
+      - 克里斯托弗诺兰
+      - 克里斯托弗·诺兰
+      - Christopher Nolan
+      - 霍伊特范霍特玛
+      - Hoyte van Hoytema
+      - 诺兰IMAX风
+      - 诺兰实拍工业美学
+      - 银盐冷峻硬派巨制
+    tags:
+      - 诺兰
+      - 范霍特玛
+      - IMAX65mm
+      - 大画幅浅景深
+      - 冷峻银盐钢蓝
+      - 实拍重工业物理
+      - 时空交叉剪辑
+      - 谢帕德音阶
+      - 刚性外挂机位
+      - christopher nolan
+      - hoyte van hoytema
+    summary_l0: 范·霍特玛IMAX 65mm大画幅极浅景深与冷钢蓝银盐光化学实拍质感，刚性载具外挂震颤视角，配谢帕德音阶多时空交叉剪辑。
+    default_ratio: "16:9"
+    bible_medium_anchor: IMAX 65mm大画幅光化学胶片冲印质感，冷峻钢蓝青灰与低饱和暖琥珀实拍银盐影调，高解析微反差与深邃纯净黑位
+    optical_and_color: 冷峻理性的光化学负片色彩科学：60%冷钢蓝、板岩灰与深邃暗部构建宏大工业地理空间，辅以真实阴天漫射天光或钨丝仪表盘暖琥珀微光；坚持自然实用光源与高动态范围银盐阶调，彻底摒弃虚假霓虹渲染。
+    camera_and_staging: 范·霍特玛标志性IMAX 65mm大画幅贴近肖像：凭借超大底片物理极浅景深在辽阔实景中剥离出极具压迫感的人物面部微表情；结合重型刚性载具外挂机位（Hard-mount Rig）捕捉真实气动震颤与巨构实拍空间纵深。
+    pacing_and_sound: 多时空尺度平行交叉剪辑（Cross-cutting）持续收紧叙事倒计时；标志性谢帕德音阶（Shepard Tone）无限攀升错觉与秒针滴答节拍融进厚重管风琴与铜管低频音墙。
+    shot_prompt_formula: "[IMAX 65mm大画幅中近景/载具刚性外挂主观镜] + [冷峻克制的人物骨相细节或重工业舱体混凝土巨构实景] + [大底物理极浅景深柔化辽阔远景] + [冷钢蓝自然阴天侧光与局部钨丝暖琥珀反差] + [沉稳推进或载具高频真实气动震颤]"
+    positive_guardrails: 坚持真实重工业金属磨损、织物纹路与自然大气物理光学，严守大画幅浅景深真实焦平面过渡，避免漂浮虚假发光粒子或轻飘失重的CG塑料质感。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 画面是否呈现IMAX大画幅冷钢蓝银盐光化学实拍质感、零廉价荧光数码味
+      - 近景人物是否在极浅物理景深下与宏大真实工业或地理背景形成清晰纵深剥离
+      - 载具与物理碎片运动是否具备沉重质量惯性与真实空气阻力
+
+  - style_id: villeneuve_deakins
+    kind: style
+    category: cinema_auteur
+    title: 维伦纽瓦 × 罗杰·迪金斯 · 巨物极简剪影与大气透视
+    aliases:
+      - 维伦纽瓦
+      - 丹尼斯维伦纽瓦
+      - Denis Villeneuve
+      - 罗杰迪金斯
+      - Roger Deakins
+      - 格雷格弗雷泽
+      - 巨物极简科幻风
+      - 沙尘浓雾巨构美学
+      - 迪金斯减法布光
+    tags:
+      - 维伦纽瓦
+      - 罗杰迪金斯
+      - 巨物极简主义
+      - 粗野主义巨构
+      - 单色大气透视
+      - 沙尘浓雾剪影
+      - 悬殊比例构图
+      - 单源漫射柔光
+      - 压迫感极缓推进
+      - denis villeneuve
+      - roger deakins
+    summary_l0: 迪金斯单源漫射减法布光与单色沙尘浓雾大气透视，1:100悬殊粗野主义巨物几何剪影构图，配冰川般沉缓推进与低频轰鸣。
+    default_ratio: "21:9"
+    bible_medium_anchor: 大画幅低颗粒高动态电影底片洗印质感，单色沙金赭石或冷灰雾白统一色域，丝滑漫射空气阶调与深邃纯净暗部黑位
+    optical_and_color: 迪金斯极简减法布光：单场锁定高纯度单色域（铺天盖地的沙暴钠黄赭石、荒原铅灰白雾或深海冷青），利用浓重沙尘水雾形成强烈大气透视（Atmospheric Perspective）由近及远层层递减反差；坚持单一超大面柔和顶光或背光，将人物雕琢为纯粹黑色几何剪影。
+    camera_and_staging: 粗野主义巨物比例构图（Brutalist Monolithic Scale）：令渺小人体（占画幅不足5%）立于百米高倾斜混凝土巨墙、瀚海沙脊或悬浮几何巨构之下；偏好球面定焦镜头零畸变开阔远景，配合冰川般极缓匀速推进或高空垂直俯视凝视。
+    pacing_and_sound: 摒弃碎切，赋予每个巨构空间长达6-10秒的沉静呼吸凝视；低频胸腔共振金属轰鸣、古老喉音吟唱与风沙摩擦声在空旷声场中缓慢积蓄神圣压迫感。
+    shot_prompt_formula: "[超宽银幕球面镜头超远景/极简几何中远景] + [1:100悬殊比例下渺小人物黑色剪影对峙粗野主义混凝土巨构或浩瀚沙海] + [浓重单色沙尘或冷雾层叠大气透视] + [单一漫射天顶逆光勾勒极简锋利边缘] + [沉缓无震颤匀速直线推进]"
+    positive_guardrails: 严格控制画面视觉元素极度纯粹克制，保持巨型建筑体块几何边缘锋利笔直与雾气浓度由近及远平滑物理衰减，避免细碎杂乱装饰物破坏巨物崇高比例。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 人物与巨构或地貌是否形成悬殊极简比例压迫且无多余琐碎杂物干扰
+      - 沙尘或浓雾是否遵循近处暗实、远处淡亮的大气透视物理衰减梯度
+      - 光线是否由单一漫射源统领全局且黑色剪影轮廓干净利落
+
+  - style_id: quentin_tarantino
+    kind: style
+    category: cinema_auteur
+    title: 昆汀·塔伦蒂诺 × 罗伯特·理查德森 · 70s 磨坊胶片与急推变焦
+    aliases:
+      - 昆汀
+      - 昆汀塔伦蒂诺
+      - 昆汀·塔伦蒂诺
+      - Quentin Tarantino
+      - 罗伯特理查德森
+      - Robert Richardson
+      - 70s磨坊电影风
+      - 昆汀复古暴力美学
+      - 后备箱仰拍风
+    tags:
+      - 昆汀
+      - 罗伯特理查德森
+      - 70s磨坊胶片
+      - 后备箱极低仰角
+      - 复古急推变焦
+      - 顶逆强白光晕
+      - 高饱和暖黄猩红
+      - 裂像镜远近双焦
+      - 美式荒漠对峙
+      - quentin tarantino
+      - crash zoom
+    summary_l0: 70年代磨坊柯达35mm高饱和暖黄深红胶片与理查德森顶逆强白轮廓光晕，融合后备箱极低仰角、裂像镜双焦与复古急推变焦。
+    default_ratio: "21:9"
+    bible_medium_anchor: 1970年代柯达35mm变形宽银幕厚重胶片冲印，高饱和暖金赭黄与浓郁深红高反差撞色，粗粝银盐颗粒与硬朗黑位
+    optical_and_color: 浓郁复古磨坊电影色板：炙热暖金、烤烟棕黄与高纯度深红形成强烈戏剧碰撞；罗伯特·理查德森标志性顶逆超亮聚光（Hot Top-Backlight）在人物肩发边缘与飘浮烟尘上打出耀眼纯白过曝轮廓光晕，面部保留硬朗侧影。
+    camera_and_staging: 2.39:1变形宽银幕张力构图：标志性汽车后备箱或地面极低仰角群像俯视镜头（Trunk POV Shot）、裂像镜（Split-Diopter）令极近前景侧脸与远处背景对手同时锐利合焦，以及转折瞬间的复古机械急推变焦（Crash Zoom）直怼眼部特写。
+    pacing_and_sound: 漫长紧绷的日常闲聊对峙蓄力，骤然引爆极短促凌厉的动作高潮；黑胶唱针落盘底噪、冲浪摇滚电吉他或意式西部口哨配乐与清脆皮革金属拟音碰撞出荒诞张力。
+    shot_prompt_formula: "[变形宽银幕极低仰角群像/裂像镜远近双焦构图] + [复古皮衣西装人物居高临下冷酷凝视与硬朗骨相] + [美式复古卡座餐厅或荒漠公路纵深] + [强烈顶逆纯白轮廓光穿透烟尘撞高饱和暖金阴影] + [骤然复古急推变焦锁死眼神特写]"
+    positive_guardrails: 保持变形宽银幕椭圆焦外散景与70年代光化学胶片厚重色彩密度，裂像构图或急推变焦终点焦点须精准咬住人物瞳孔，避免轻浮数码HDR假亮感。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 顶逆强白轮廓光晕与高饱和暖金深红70年代磨坊胶片色阶是否浓郁厚重
+      - 极低仰角群像或远近双焦对峙构图是否具备强烈戏剧压迫力
+      - 复古急推变焦或抽拔动作是否干脆利落且终点眼部焦点扎实不糊
+
+  - style_id: david_fincher
+    kind: style
+    category: cinema_auteur
+    title: 大卫·芬奇 × 克罗嫩威斯 · 冷青黄绿精密暗调与同速锁定运镜
+    aliases:
+      - 大卫芬奇
+      - 大卫·芬奇
+      - David Fincher
+      - 杰夫克罗嫩威斯
+      - Jeff Cronenweth
+      - 达吕斯康第
+      - Darius Khondji
+      - 芬奇冷峻心理悬疑
+      - 手术刀暗调罪案风
+    tags:
+      - 大卫芬奇
+      - 冷峻心理惊悚
+      - 黄绿冷青暗调
+      - 顶光眼窝藏影
+      - 同速机械锁定
+      - 低饱和精密暗部
+      - 零晃动手术刀运镜
+      - 罪案审讯压抑光
+      - david fincher
+      - jeff cronenweth
+      - clinical thriller
+    summary_l0: 冰冷低饱和病态黄绿与冷钢青精密暗调，实用顶灯压深眼窝阴影遮蔽情绪，配合零呼吸晃动、与主体同速机械锁定的全知运镜。
+    default_ratio: "21:9"
+    bible_medium_anchor: 高动态大画幅数字电影低噪点纯净暗调质感，低饱和黄绿与冷钢青灰双色调色，细腻阶调暗部与零光晕冷冽锐利结像
+    optical_and_color: 手术刀式低饱和冷冽色板：剔除一切温暖红粉，全局笼罩在冷钢青蓝、阴湿灰绿与老式荧光管病态芥末黄之中；大量使用无正面补光的实用顶灯（吊灯/审讯台灯）垂直下照，令眉弓在双眼投下深邃眼窝阴影以隐藏真实心理活动。
+    camera_and_staging: 27mm-40mm零畸变球面定焦端正几何构图；芬奇标志性「零人类呼吸感」机械全知机位：三脚架或数控导轨以与人物转头、行走、车辆滑行完全一致的角速度精密同步横移俯仰（Locked-velocity Tracking），绝无一丝多余手持抖动。
+    pacing_and_sound: 精密咬合的对话正反打与冷酷视线匹配切镜；极低频工业电子脉冲暗流（Sub-bass Drone）叠合键盘敲击、雨刷摩擦与荧光灯镇流器微弱电流嗡鸣。
+    shot_prompt_formula: "[超宽银幕球面定焦端正中近景/俯视几何全景] + [人物神情紧绷克制置于现代审讯室或档案室严整线条中] + [单一实用顶灯垂直下照压深眼窝阴影与冷青黄绿低饱和环境] + [与人物位移角速度完全一致的平滑数控导轨横移推进]"
+    positive_guardrails: 暗部必须极度纯净无杂色噪斑且物体边缘结像冷峻锐利，严禁出现手持微晃、浪漫柔焦光晕或艳丽赛博霓虹干扰精密冷冽基调。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 色温是否严格锁定在低饱和冷钢青与病态芥末黄绿区间、无暖红杂色溢出
+      - 实用顶光几何是否自然压深眼窝阴影并保持暗部纯净有层次
+      - 运镜是否如数控导轨般绝对平稳、与主体运动同速锁定零多余抖动
+
+  - style_id: stanley_kubrick
+    kind: style
+    category: cinema_auteur
+    title: 斯坦利·库布里克 × 约翰·奥尔科特 · 单灭点纵深对称与物理实用光
+    aliases:
+      - 库布里克
+      - 斯坦利库布里克
+      - 斯坦利·库布里克
+      - Stanley Kubrick
+      - 约翰奥尔科特
+      - John Alcott
+      - 单点透视走廊
+      - 库布里克凝视
+      - 蔡司f0.7烛火美学
+    tags:
+      - 库布里克
+      - 单灭点透视
+      - 18mm超广角对称
+      - 走廊纵深构图
+      - 库布里克凝视
+      - 实用烛火光衰
+      - 冷白几何顶光
+      - 斯坦尼康贴地跟拍
+      - 极缓宿命拉远
+      - stanley kubrick
+      - one-point perspective
+    summary_l0: 18mm广角严格单灭点走廊纵深对称，蔡司f/0.7纯实用烛火物理衰减或几何冷白顶光，结合贴地斯坦尼康与宿命感极缓拉镜。
+    default_ratio: "16:9"
+    bible_medium_anchor: 35mm高清晰球面胶片冲印质感，冷冽象牙白与深沉绯红暖金高纯度对比，真实自然物理光衰阶调与细腻银盐暗部层次
+    optical_and_color: 两种极致物理真实布光范式：一是效仿蔡司Planar 50mm f/0.7纯烛火实拍，仅靠画面内多枝烛台发出2000K浓郁琥珀暖光并向四周深黑按平方反比自然衰减；二是现代空间大面积冷白几何发光顶棚均匀漫射，映衬高纯度猩红或钴蓝陈设。
+    camera_and_staging: 18mm-24mm超广角球面镜头严格单灭点纵深对称（One-Point Perspective）：走廊墙线、天花板格栅与地毯几何花纹如放射尺规般精准汇聚于画面正中心灭点；配合低机位斯坦尼康高速贴地尾随，或人物微低头翻眼直视镜头的「库布里克凝视」接十秒极缓宿命拉远。
+    pacing_and_sound: 冷酷克制的长镜头持续凝视制造幽闭空间异化感；古典巴洛克弦乐或微音程不协和合唱与空旷大厅清晰脚步回响形成深层心理寒意。
+    shot_prompt_formula: "[18mm超广角严格单灭点中心对称构图] + [宏大几何走廊或古典宫廷厅堂汇聚线正中央的人物端立直视] + [纯画面内烛火琥珀平方反比光衰或几何发光顶棚冷白照明] + [低机位斯坦尼康平滑贴地跟进或极缓匀速直线拉远]"
+    positive_guardrails: 单灭点空间所有透视汇聚直线必须笔直交汇于画心而无鱼眼桶形弯曲，实用烛光或发光顶棚明暗过渡严格符合真实物理衰减，避免虚假平涂补光。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 空间纵深墙线与天花板地砖是否严格笔直交汇于画面正中心单灭点
+      - 烛火或几何发光顶棚是否呈现真实物理明暗衰减而无悬浮假补光
+      - 缓拉或贴地斯坦尼康跟拍是否保持冰冷绝对稳定、传递宿命审视感
+
+  - style_id: alfred_hitchcock
+    kind: style
+    category: cinema_auteur
+    title: 希区柯克 × 罗伯特·伯克斯 · 窥视蒙太奇与滑动变焦悬疑
+    aliases:
+      - 希区柯克
+      - 阿尔弗雷德希区柯克
+      - 阿尔弗雷德·希区柯克
+      - Alfred Hitchcock
+      - 罗伯特伯克斯
+      - Robert Burks
+      - 希区柯克滑动变焦
+      - 眩晕透视悬疑风
+      - 古典心理悬疑大师
+    tags:
+      - 希区柯克
+      - 滑动变焦
+      - 眩晕透视拉伸
+      - 窥视主观蒙太奇
+      - 楼梯斜线硬影
+      - 特艺彩色高饱和
+      - 高空垂直俯视
+      - 眼神窄条硬光
+      - 致命证物特写
+      - alfred hitchcock
+      - dolly zoom
+    summary_l0: 库里肖夫主观窥视蒙太奇与特艺彩色翡翠绿/警示红心理编码，楼梯栏杆对角硬影切割结合标志性滑动变焦眩晕透视与证物推轨。
+    default_ratio: "16:9"
+    bible_medium_anchor: 经典特艺三色染印Technicolor 35mm胶片质感，浓郁翡翠绿与深猩红高饱和色彩冲印，柔润丝光高光与戏剧化深邃硬反差
+    optical_and_color: 特艺彩色（Technicolor）心理符号调色：以浓郁祖母绿、迷雾青灰与突发警示猩红构建潜意识焦虑；采用高对比硬聚光透过楼梯扶手、窗棂或门缝投射出锋利对角线几何囚笼条纹影，并在人物眼部单拉一条窄光带（Eye-light）凸显惊恐瞳孔。
+    camera_and_staging: 纯粹视觉悬念语法：标志性滑动变焦（Dolly Zoom / Vertigo Effect，机位后拉同时焦段急推，令前景人物大小不变而背景螺旋楼梯或走廊深渊剧烈拉伸坍缩）；结合高处鸟瞰俯拍渺小孤立身躯、隔窗长焦主观窥视，以及直怼钥匙/酒杯等证物的推轨特写。
+    pacing_and_sound: 精密「凝视主观镜→危机逼近细节→面部微反应」三联切镜无限延长悬念倒计时；尖锐顿弓高音弦乐与沉寂室内的脚步钟摆声骤然对撞。
+    shot_prompt_formula: "[高空垂直俯视螺旋楼梯全景/人物中近景配眼部窄条硬光] + [楼梯扶手或窗格对角线硬影切割墙面空间] + [特艺彩色翡翠绿冷灰衣着与猩红证物焦点] + [机位后退同步长焦推进的滑动变焦空间拉伸或直推证物极特写]"
+    positive_guardrails: 栏杆与窗格硬投影边缘须清晰锐利并贴合真实三维墙面转折，特艺彩色浓郁厚重而不溢色，人物眼部窄光带准确点亮瞳孔焦点。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3-omni
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 楼梯或窗格斜射硬影是否构成几何心理压迫且人物眼神窄光精准醒目
+      - 特艺彩色冲印质感与心理暗示主色（翡翠绿/猩红）是否浓郁协调
+      - 滑动变焦透视拉伸或证物推轨特写是否精准聚焦悬念中心而不失焦崩坏
+
+  - style_id: steven_spielberg
+    kind: style
+    category: cinema_auteur
+    title: 斯皮尔伯格 × 雅努什·卡明斯基 · 尘埃体积逆光与一镜三层调度
+    aliases:
+      - 斯皮尔伯格
+      - 史蒂文斯皮尔伯格
+      - 史蒂文·斯皮尔伯格
+      - Steven Spielberg
+      - 卡明斯基
+      - Janusz Kaminski
+      - 斯皮尔伯格奇观逆光
+      - 仰角惊奇脸
+      - 院线温情奇观美学
+    tags:
+      - 斯皮尔伯格
+      - 卡明斯基
+      - 体积尘埃逆光束
+      - 一镜到底三层调度
+      - 仰角惊奇推轨
+      - 门窗梦幻强背光
+      - 银盐高光柔晕
+      - 镜面反射双像
+      - 温情奇观叙事
+      - steven spielberg
+      - janusz kaminski
+    summary_l0: 卡明斯基高雾度尘埃体积逆光束与银盐柔光漫射，前中后三层群像一镜到底走位演进，结合低仰角惊奇缓推（Spielberg Face）。
+    default_ratio: "21:9"
+    bible_medium_anchor: 35mm院线宽银幕胶片结合柔光滤镜冲印质感，深邃午夜群青暗部衬托温暖琥珀与银白高光，莹润高光漫射光晕与细腻银盐颗粒
+    optical_and_color: 卡明斯基标志性体积背光美学：在微雾尘埃空间中从门洞、探照车灯或高窗后方打入强烈银白或暖金逆光束（Volumetric God-rays），漂浮微尘颗粒晶莹可见，高光经柔光网产生温润漫射光晕；午夜群青冷调夜色与室内2800K琥珀台灯形成童话般温暖庇护感。
+    camera_and_staging: 大师级纵深一镜到底走位（Choreographed Oners）：通过演员与摇臂滑轨精密联动，单镜头内无缝完成「前中后三层群像全景→双人中景→单人特写」的景别流转；标志性低仰角缓慢推近抬头屏息凝望奇观的人物面庞（Spielberg Face），善用眼镜或车窗反射叠现奇观与反应。
+    pacing_and_sound: 由静谧好奇铺垫层层推向恢弘情感共鸣的院线呼吸韵律；温暖圆号、竖琴与宽广弦乐交响主题随仰角缓推同步升腾。
+    shot_prompt_formula: "[超宽银幕低仰角中近景/前中后三层纵深全景] + [人物微仰头屏息凝望且瞳孔清晰映出微光] + [门廊或林间穿透薄雾与漂浮微尘的强烈银白暖金丁达尔逆光束] + [摇臂联动滑轨平滑推近完成全景到面部特写的流转]"
+    positive_guardrails: 强逆光体积光束须具备清晰光锥几何边界与真实悬浮微尘颗粒，同时人物面部保留柔和反射补光看清细腻惊奇神情，避免面部死黑或全屏泛白雾化。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 穿透薄雾尘埃的逆光光束是否层次通透且高光漫射温润不死白
+      - 前中后三层人物空间纵深走位与视线引导是否清晰自然
+      - 低仰角缓推中的人物眼神高光与微表情感染力是否饱满稳定
+
+  - style_id: ridley_scott_cyber
+    kind: style
+    category: cinema_auteur
+    title: 雷德利·斯科特 × 乔丹·克罗嫩威斯 · 重工业酸雨蒸汽赛博黑色
+    aliases:
+      - 雷德利斯科特
+      - 雷德利·斯科特
+      - Ridley Scott
+      - 乔丹克罗嫩威斯
+      - Jordan Cronenweth
+      - 重工业赛博朋克
+      - 古典银翼黑色科幻
+      - 酸雨蒸汽赛博风
+    tags:
+      - 雷德利斯科特
+      - 重工业赛博朋克
+      - 酸雨蒸汽夜
+      - 旋转探照丁达尔
+      - 百叶窗硬光柱
+      - 变形宽银幕蓝眩光
+      - 潮湿柏油倒影
+      - 复古未来巨构
+      - 外露管线重机械
+      - ridley scott
+      - industrial cyberpunk
+    summary_l0: 乔丹·克罗嫩威斯重工业巨构酸雨夜光学，飞艇旋转探照灯刺破百叶窗与多层街头蒸汽形成移动丁达尔光束及变形宽银幕水平蓝眩光。
+    default_ratio: "21:9"
+    bible_medium_anchor: 变形宽银幕35mm高反差暗调胶片质感，深邃煤黑阴影穿透冷钢青蓝与暖琥珀高光散射，湿润镜面高光阶调与厚重工业银盐颗粒
+    optical_and_color: 乔丹·克罗嫩威斯古典重工业赛博布光：拒绝廉价高饱和紫粉平涂，以70%浓重煤黑与湿冷钢青为底，利用窗外飞艇或巨塔旋转探照灯刺破百叶窗与室内烟雾，形成缓慢扫过面部的锋利丁达尔硬光柱（Moving Shafts of Light），搭配变形镜头水平冰蓝眩光与积水霓虹碎影。
+    camera_and_staging: 2.39:1变形宽银幕长焦与广角交替：地面低仰角仰拍高耸入云的重工业金字塔外露管线巨构、密集排气口喷涌的多层白蒸汽柱与连绵酸雨；人物立于幽暗高挑室内窗前，同轴逆光勾勒湿发风衣轮廓，推轨在层层雨帘与全息雾气间沉稳穿行。
+    pacing_and_sound: 宿命感十足的沉缓凝视诗意节拍；复古模拟合成器（CS-80铜管音色）恢弘悠长旋律交织连绵暴雨敲击铁皮、远处重型推进器低鸣与老旧回响广播。
+    shot_prompt_formula: "[变形宽银幕纵深中景/仰拍重工业巨构远景] + [潮湿风衣人物或密布外露管线的复古未来巨型建筑街巷] + [连绵酸雨、多层地面排气白蒸汽与积水柏油镜面倒影] + [窗外旋转探照硬光柱穿透百叶窗烟雾拉出水平冰蓝眩光] + [沉缓平滑推轨]"
+    positive_guardrails: 雨丝、地面喷涌蒸汽与旋转探照光柱须分层交织产生真实三维光学体积感，建筑与器物保留厚重铸铁油污磨损细节，避免轻浮卡通荧光紫粉涂抹。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 旋转探照光柱穿透烟雾与百叶窗的体积丁达尔效应及水平冰蓝眩光是否真实锐利
+      - 色调是否为深沉重工业煤黑钢青配局部暖琥珀、而非廉价网红紫粉溢色
+      - 多层酸雨、地面排气蒸汽与潮湿金属柏油反射是否具备扎实物理厚度
+
+  - style_id: zhang_yimou
+    kind: style
+    category: cinema_auteur
+    title: 张艺谋 × 赵小丁 · 东方极简主色仪式与中轴阵列美学
+    aliases:
+      - 张艺谋
+      - Zhang Yimou
+      - 赵小丁
+      - Zhao Xiaoding
+      - 顾长卫
+      - Gu Changwei
+      - 国师东方色彩美学
+      - 水墨太极武侠风
+      - 高墙深院红灯美学
+      - 东方单色阵列美学
+    tags:
+      - 张艺谋
+      - 东方仪式美学
+      - 单一主色统领
+      - 中轴绝对对称
+      - 深宅大院框景
+      - 水墨黑白灰
+      - 朱砂正红漫天
+      - 群像阵列动势
+      - 升格水滴飞袖
+      - zhang yimou
+      - oriental color ritual
+    summary_l0: 高纯度单一东方主色（朱砂红/水墨黑/胡杨金/竹翠）统领整场视觉，深宅大院严格中轴对称框景，配120fps升格水滴飞袖阵列动势。
+    default_ratio: "21:9"
+    bible_medium_anchor: 35mm东方浓墨重彩胶片冲印质感，极简高纯度单一主色（正朱红/玄墨黑/暖金/竹翠）统领全局色域，细腻高反差阶调与厚重暗部
+    optical_and_color: 高概念章节主色统领法则：单场严格收敛至单一极致东方色域（漫天胡杨正黄、压城玄甲墨黑、高墙宫灯朱砂红或水墨灰白太极阴阳），占画幅70%以上；利用高墙天井垂直漫射阴天天光勾勒青砖黛瓦与湿润青石板银白水光，或大逆光打透重重纱幔飞叶。
+    camera_and_staging: 恢弘中式礼制建筑空间构图：深宅大院重重门廊严格中轴对称（Axial Courtyard Framing）与高空垂直俯拍太极/棋盘几何阵列；结合120fps高速升格摄影捕捉雨珠击破水面、水袖卷起落叶、千支羽箭齐发的东方写意流体动势。
+    pacing_and_sound: 庄重肃穆的阵列静默对峙与爆发式写意韵律动作交替；密集阵列大鼓、青铜编钟、古琴断弦声与千人甲胄踏步回响构成震撼东方仪式节拍。
+    shot_prompt_formula: "[超宽银幕严格中轴对称深院大全景/120fps高速升格微距特写] + [青砖飞檐大院或水墨山川中衣袂飘举的人物与严整阵列] + [高纯度单一主色（朱砂红/玄墨黑/胡杨金）纯粹统领70%色域] + [天井漫射顶光或强逆光穿透纱幔雨帘] + [庄重固定凝视或升格流体跟拍]"
+    positive_guardrails: 全场色彩须高度克制纯粹、严禁五颜六色杂乱撞色稀释主色仪式感，古建斗拱青砖与丝绸水袖垂坠褶皱须符合真实物理重力与传统形制。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 单场色彩是否由单一高纯度东方主色或水墨黑白灰纯粹统领、零杂色污染
+      - 中式院落门廊或群像阵列是否符合严格中轴几何对称与空间纵深
+      - 丝绸水袖、雨滴水花或漫天落叶运动是否展现写意升格流体韵律
+
+  - style_id: tsui_hark_wuxia
+    kind: style
+    category: cinema_auteur
+    title: 徐克 · 港式新武侠超广角斜倾透视与风沙疾剪美学
+    aliases:
+      - 徐克
+      - Tsui Hark
+      - 徐老怪新武侠
+      - 港产新武侠
+      - New Wave Wuxia
+      - 大漠客栈新武侠风
+      - 港式奇诡浪漫武侠
+      - 徐克快剪江湖美学
+    tags:
+      - 徐克
+      - 港式新武侠
+      - 18mm超广角斜角
+      - 兵器逼镜大透视
+      - 大漠风沙客栈
+      - 逆光飞叶白绫
+      - 极速凌厉快切
+      - 奇诡江湖意气
+      - 狂风衣袍翻卷
+      - tsui hark
+      - hk new wave wuxia
+    summary_l0: 18-20mm超广角大斜角侵略性透视与刀剑逼镜张力，大漠风沙或幽林白绫硬逆光翻飞，配0.5-1.5秒凌厉动势短促快切与激昂民乐。
+    default_ratio: "21:9"
+    bible_medium_anchor: 港产35mm宽银幕胶片高反差冲印质感，炽烈赭黄暖金与寒夜幽蓝冷调强烈碰撞，凌厉银盐粗颗粒与锐利冷白高光结像
+    optical_and_color: 豪迈冷暖极端戏剧反差：白昼大漠烈日下高反差金黄风沙与猎猎红旗，夜晚幽深藏蓝月色穿破残破窗纸，配篝火油灯跳动暖橙侧逆光；刀剑锋刃刻意打出锐利冷白寒芒，漫天烟尘、飞雪与飘荡白绫在硬逆光中层层透亮。
+    camera_and_staging: 极具侵略性的18mm-20mm超广角大斜角构图（Aggressive Dutch Tilt）：刀尖枪锋直抵镜头前数厘米产生夸张近大远小纵深张力；摄影机贴地急推、绕木柱高速环摇或自竹梢俯冲而下，人物飞身旋刺间衣袍与发丝随鼓风机狂风猎猎翻卷。
+    pacing_and_sound: 0.5-1.5秒极速短促动作分切（Kinetic Rapid Montage），借招式动势方向与兵器交击点无缝接镜；高亢唢呐、急促琵琶轮指叠合破空狂风、竹叶撕裂与清脆金铁铮鸣。
+    shot_prompt_formula: "[超宽银幕18mm超广角大斜角仰拍/兵器逼镜大透视构图] + [侠客凌空旋身劈刺与狂风翻卷的劲装发丝] + [黄沙漫卷荒漠木栈或残叶飞舞幽暗竹林] + [强烈侧逆光打亮漫天烟尘与刀锋冷白寒光] + [贴地急推或绕身高速旋转跟拍]"
+    positive_guardrails: 大透视武打动作须保持人体重心发力连贯与冷兵器金属刃身刚性笔直不弯曲变形，风沙飞叶与衣袍翻飞方向须与主风向物理一致。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 18mm超广角大斜角透视与兵器近大远小空间张力是否凌厉果敢
+      - 冷兵器刃口几何是否刚硬笔直、人体腾挪发力姿态物理连贯不扭曲
+      - 狂风吹拂衣袍、发丝与漫天飞沙落叶的流体动向是否统一充沛
+
+  - style_id: koreeda_iwai
+    kind: style
+    category: cinema_auteur
+    title: 是枝裕和 / 岩井俊二 · 日系自然漫射光与盛夏逆光空气感
+    aliases:
+      - 是枝裕和
+      - Hirokazu Kore-eda
+      - 岩井俊二
+      - Shunji Iwai
+      - 筱田升
+      - Noboru Shinoda
+      - 山崎裕
+      - Yutaka Yamazaki
+      - 日系空气感电影
+      - 日式海滨木屋日常风
+      - 日系青春治愈胶片
+    tags:
+      - 是枝裕和
+      - 岩井俊二
+      - 日系空气感
+      - 榻榻米漫射自然光
+      - 盛夏高调逆光
+      - 微过曝清透胶片
+      - 青柠翠绿海蓝
+      - 坐姿平视长镜
+      - 生活流治愈美学
+      - kore-eda
+      - shunji iwai
+    summary_l0: 榻榻米木廊纸门漫射自然柔光结合筱田升盛夏高调逆光微过曝空气感，淡青嫩绿富士胶片色阶，配坐姿齐平温和长镜与蝉鸣风铃。
+    default_ratio: "16:9"
+    bible_medium_anchor: 日系富士35mm清透自然色胶片冲印质感，高明度淡青天蓝、草木嫩绿与温润米白基调，高光微过曝柔晕与细腻呼吸感银盐颗粒
+    optical_and_color: 双脉合一的日系自然光美学：室内沿袭是枝裕和零人工造作布光，纯靠老木屋缘侧走廊与障子纸门过滤进来的柔和漫射天光包裹温润原木与棉麻；室外沿袭岩井俊二×筱田升盛夏高调逆光（High-key Backlit Overexposure），地面反光托亮清透面庞，发丝与白衬衫边缘泛起柔和透明光晕。
+    camera_and_staging: 35mm-50mm标准焦段日常谦逊视角：室内采用传统榻榻米坐姿齐平低机位（Tatami-level Eye-line）透过拉门安静旁观家人围坐备餐；室外旷野海堤采用轻盈手持呼吸跟拍，任海风自然吹动窗纱、麦浪与额前碎发。
+    pacing_and_sound: 不疾不徐的生活流长镜头穿插晒棉被、切西瓜、屋檐雨水滴落等诗意枕头空镜（Pillow Shots）；盛夏蝉鸣、玻璃风铃、电车驶过与清澈钢琴单音自然流淌。
+    shot_prompt_formula: "[50mm榻榻米坐姿平视中景/35mm盛夏海堤轻盈手持跟拍] + [身着素雅棉麻白衣人物自然低头交谈或迎风伫立] + [日式木廊庭院绿荫或海滨晴空草坡] + [柔和纸门漫射天光或盛夏高调逆光微过曝发丝光晕] + [安静固定凝视或微风呼吸感轻缓横移]"
+    positive_guardrails: 保持清透低对比自然肤色与棉麻原木真实哑光肌理，高光柔润通透而不丢失云层与白衣织物暗纹细节，避免浓重HDR磨皮艳丽假色。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 光线是否呈现纯粹自然漫射天光或清透高调逆光空气感、零影棚硬光造作感
+      - 富士胶片淡青嫩绿与原木米白色阶是否温润清透低侵略性
+      - 微风拂动发丝、窗纱与日常细微肢体动作是否松弛自然
+
+  - style_id: bong_joon_ho
+    kind: style
+    category: cinema_auteur
+    title: 奉俊昊 / 朴赞郁 · 垂直阶层建筑切割构图与冷暖反讽美学
+    aliases:
+      - 奉俊昊
+      - Bong Joon-ho
+      - 朴赞郁
+      - Park Chan-wook
+      - 洪坰杓
+      - Hong Kyung-pyo
+      - 丁正勋
+      - Chung Chung-hoon
+      - 韩国作者黑色悬疑
+      - 垂直阶层空间构图
+      - 韩影精密场面调度
+    tags:
+      - 奉俊昊
+      - 朴赞郁
+      - 垂直阶层构图
+      - 建筑几何分割
+      - 半地下幽绿暗调
+      - 豪宅暖木反差
+      - 楼梯纵深隐喻
+      - 精密横移转折
+      - 黑色幽默惊悚
+      - bong joon-ho
+      - park chan-wook
+    summary_l0: 建筑立柱窗框与垂直楼梯将画幅切割为权力阶层分界线，半地下阴湿荧光绿与极简豪宅2700K胡桃木暖光强烈对立，调度精密冷峻。
+    default_ratio: "21:9"
+    bible_medium_anchor: 大画幅65mm宽银幕精细电影底片洗印质感，阴湿冷青翡翠绿与温润暖琥珀强烈双色温对立，高锐度微反差结像与沉稳纯净黑位
+    optical_and_color: 空间阶级二元光学：底层半地下室与暴雨街巷采用老旧荧光管阴湿幽绿与泥水青灰色温；顶层现代主义豪宅或古典密室采用通透落地窗天光配2700K暖琥珀隐藏灯带、精致胡桃木与丝绒壁纸温润光泽，同框冷暖明暗界线直指权力鸿沟。
+    camera_and_staging: 建筑几何权力分割构图：利用落地窗框、墙角立柱、屏风或垂直楼梯将同一画幅中的不同阶层人物硬性切割在左右或上下独立格子里（人物越过分割线即宣告权力侵入或反转）；运镜极具数学精密感，匀速升降横移结合突发对称居中定格。
+    pacing_and_sound: 黑色荒诞喜剧轻快节奏在毫厘间急转直下坠入冰冷惊悚；古典巴洛克华尔兹弦乐重奏与倾盆暴雨、地下室管道渗水声形成辛辣反讽。
+    shot_prompt_formula: "[超宽银幕建筑几何分割中全景] + [玻璃立柱或垂直楼梯将人物精准分割于上下或明暗两半独立空间] + [半地下潮湿绿灰杂物或极简豪宅清水混凝土胡桃木肌理] + [阴冷荧光绿与2700K暖琥珀阶层色温对峙] + [精密匀速垂直升降或横向穿过分割线]"
+    positive_guardrails: 建筑立柱、阶梯与落地窗框几何分割线须笔直锐利且明确承载人物空间权力关系，清水混凝土、潮湿瓷砖与高档木饰面材质对比鲜明真实。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 建筑立柱、窗框或垂直楼梯是否在构图上清晰切割出人物高低权力关系
+      - 阴湿冷青绿与暖琥珀胡桃木两组空间色温对立是否精准分明
+      - 横向或垂直轨道调度是否干脆果断、严丝合缝贴合空间转折
+
+  - style_id: tim_burton
+    kind: style
+    category: cinema_auteur
+    title: 蒂姆·波顿 · 哥特表现主义歪斜童话与幽蓝暖橙怪诞美学
+    aliases:
+      - 蒂姆波顿
+      - 蒂姆·波顿
+      - Tim Burton
+      - 波顿哥特童话
+      - 怪诞哥特暗黑童话
+      - 表现主义螺旋哥特风
+      - 蒂姆波顿怪诞美学
+    tags:
+      - 蒂姆波顿
+      - 哥特暗黑童话
+      - 德国表现主义
+      - 歪斜螺旋几何
+      - 黑白条纹锻铁
+      - 苍白烟熏眼窝
+      - 月光幽蓝南瓜橙
+      - 枯树古堡迷雾
+      - 怪诞凄美浪漫
+      - tim burton
+      - gothic fairy tale
+    summary_l0: 德国表现主义歪斜尖顶与螺旋锻铁黑白条纹几何，苍白肤质深陷烟熏眼窝角色，清冷月光普鲁士蓝迷雾碰撞南瓜烛火暖橙。
+    default_ratio: "16:9"
+    bible_medium_anchor: 哥特暗调35mm低饱和胶片冲印质感，午夜幽蓝灰紫冷调底色点缀暖橙与瓷白高反差，浓郁墨黑暗角与细腻手工银盐颗粒肌理
+    optical_and_color: 经典波顿冷暖童话对比：70%笼罩在清冷月光普鲁士蓝、墓园铅灰与紫罗兰薄雾中，辅以20%高反差纯黑与瓷白条纹，10%跳出温暖南瓜灯橙黄或玫瑰深红作情感温度锚点；侧顶硬月光勾勒瘦削轮廓与地面拉长的扭曲树影。
+    camera_and_staging: 致敬德国表现主义（German Expressionism）戏剧实景几何：不对称歪斜尖顶阁楼、卷曲螺旋锻铁大门、虬结枯枝与黑白棋盘格竖条纹廊道；广角微仰角放大古堡耸立感，摇臂穿过飘雪迷雾缓推至苍白面庞、深眼圈却眼神纯真忧郁的主角近景。
+    pacing_and_sound: 俏皮轻盈与凄美孤寂交织的童话圆舞曲节拍；八音盒钢片琴（Celesta）、空灵童声合唱与管风琴滑音伴随枯叶踏雪声流转。
+    shot_prompt_formula: "[24mm广角哥特童话全景/近景肖像] + [苍白肤质深烟熏眼窝忧郁角色或歪斜尖顶螺旋锻铁古堡枯林] + [黑白条纹织物与薄雾飘雪细节] + [清冷月光幽蓝背光碰撞窗内烛火南瓜暖橙] + [摇臂穿越锻铁树影轻盈弧线缓推]"
+    positive_guardrails: 哥特歪斜建筑与螺旋铁艺须具备手工舞台实景雕塑木石质感而非扁平贴图，人物苍白妆容须保留细腻真实皮肤纹理与灵动眼神光。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 歪斜尖顶、螺旋锻铁与黑白条纹是否准确呈现表现主义哥特童话几何
+      - 幽蓝月光迷雾与局部暖橙烛火的冷暖比例是否幽邃典雅
+      - 布景器物与人物造型是否具备精致实景微缩雕塑手工质感
+
+  - style_id: terrence_malick
+    kind: style
+    category: cinema_auteur
+    title: 泰伦斯·马力克 × 卢贝兹基 · 魔术时刻逆光眩光与超广角贴地诗学
+    aliases:
+      - 马力克
+      - 泰伦斯马力克
+      - 泰伦斯·马力克
+      - Terrence Malick
+      - 卢贝兹基
+      - 艾曼努尔卢贝兹基
+      - Emmanuel Lubezki
+      - 魔术时刻电影美学
+      - 超广角自然意识流
+    tags:
+      - 泰伦斯马力克
+      - 卢贝兹基
+      - 魔术时刻黄金光
+      - 低角度大逆光眩光
+      - 18mm超广角游弋
+      - 贴地失重追随
+      - 麦浪树冠空镜
+      - 哲思耳语独白
+      - 零人工纯自然光
+      - terrence malick
+      - emmanuel lubezki
+    summary_l0: 卢贝兹基零人工灯具教条，专取日落魔术时刻低角度大逆光真实镜头眩光，16-20mm超广角斯坦尼康贴地失重游弋与自然哲思空镜。
+    default_ratio: "21:9"
+    bible_medium_anchor: 65mm纯粹自然光负片冲印质感，日落魔术时刻琥珀暖金与暮色靛蓝柔美交融，温润有机玻璃镜头光晕与通透高宽容度银盐阶调
+    optical_and_color: 卢贝兹基严苛纯自然光教条：拒绝一切人工灯具，专取日落前后20分钟「魔术时刻（Magic Hour）」天空穹顶无影柔光，或地平线极低角度金红斜阳贴着草尖水面直射镜头，激发出温润有机的球面玻璃光晕与彩虹眩光（Organic Lens Flare），背阴暗部仍保柔顺透明细节。
+    camera_and_staging: 16mm-20mm超广角无畸变定焦挂载斯坦尼康失重游弋（Weightless Roaming Camera）：机位贴近腰腹或草丛高度，以流体般自由轨迹紧随奔跑指尖拂过麦穗、仰望树冠漏光或涉入溪流的人物背影，既贴近呼吸又将个体融于辽阔天地穹苍。
+    pacing_and_sound: 自由意识流跳切与声画错位（L-Cut/J-Cut），随时切入风吹树冠、飞鸟掠空、水下微光等宇宙自然空镜；轻柔耳语式哲学独白浮于管弦圣咏与风声流水之上。
+    shot_prompt_formula: "[超宽银幕18mm超广角腰部低机位贴近游弋构图] + [人物在旷野麦浪或林间溪畔自由转身、指尖掠过草叶] + [地平线低角度落日穿透发丝草尖激发真实温润镜头眩光与暮色靛蓝天穹] + [斯坦尼康如风般失重流畅环绕追随]"
+    positive_guardrails: 超广角边缘须保持球面直线矫正无鱼眼弯曲，逆光眩光须源于画面真实太阳方位且通透自然，严禁影棚硬光痕迹或数码假光斑贴图。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 光线是否100%呈现魔术时刻低角度金暖斜阳或天穹漫射光、零人工补光痕迹
+      - 18mm超广角低机位游弋是否兼具贴近人物亲密感与辽阔天地纵深
+      - 风吹麦浪、水面波光与有机玻璃镜头眩光是否灵动连贯
+
+  - style_id: guillermo_del_toro
+    kind: style
+    category: cinema_auteur
+    title: 吉尔莫·德尔·托罗 · 铜绿琥珀古典暗黑奇幻与发条雕花美学
+    aliases:
+      - 陀螺导演
+      - 吉尔莫德尔托罗
+      - 吉尔莫·德尔·托罗
+      - Guillermo del Toro
+      - 达恩劳斯特森
+      - Dan Laustsen
+      - 陀螺暗黑奇幻美学
+      - 铜绿琥珀古典童话
+    tags:
+      - 吉尔莫德尔托罗
+      - 陀螺暗黑奇幻
+      - 幽深孔雀铜绿
+      - 蜂蜡琥珀暖金
+      - 黄铜齿轮发条
+      - 青苔石雕迷宫
+      - 连续弧形滑轨
+      - 维多利亚哥特
+      - 古典油画明暗
+      - guillermo del toro
+      - dark fairy tale
+    summary_l0: 幽深孔雀铜绿冷暗部与蜂蜡烛火琥珀暖金双色油画碰撞，精密黄铜发条齿轮与渗水青苔石雕肌理，配永不停歇的呼吸感弧形滑轨。
+    default_ratio: "16:9"
+    bible_medium_anchor: 古典油画质感暗调彩色电影底片冲印，幽深孔雀铜绿冷暗部与浓郁琥珀暖金双色互补，油润高光光泽与深沉细腻暗部阶调
+    optical_and_color: 标志性双色互补古典油画布光：环境大面积沉入深海孔雀青、氧化铜绿与冷月幽蓝暗影，核心人物与神秘器物则由2200K蜂蜡烛火、壁炉或黄铜油灯笼罩出浓郁琥珀金与深猩红暖光；渗水石壁、琥珀树脂与雕花黄铜表面泛出伦勃朗式温润油亮高光。
+    camera_and_staging: 永不停歇的呼吸感弧形运动摄影（Floating Curved Crane & Dolly）：摄影机几乎从不死板静止，始终沿优雅圆润弧线穿过雕花石拱门、旋转黄铜发条齿轮或覆满青苔的地下石阶迷宫，层层揭示潜藏在阴影中的奇幻生灵与哥特建筑细部。
+    pacing_and_sound: 如古老摇篮曲般深沉优雅的叙事韵律；忧伤手风琴与大提琴哼鸣旋律交织精密发条齿轮咬合、洞穴水滴回响、沉重石门摩擦与昆虫振翅拟音。
+    shot_prompt_formula: "[球面广角中近景/深邃雕花石拱门框景全景] + [古典奇幻角色或覆满青苔雕花石阶与精密黄铜发条齿轮机关] + [潮湿渗水石壁与飘浮微尘孢子] + [幽深孔雀铜绿冷暗部碰撞蜂蜡烛火琥珀金伦勃朗侧光] + [连续丝滑弧形滑轨穿门漫游]"
+    positive_guardrails: 青苔石雕、氧化黄铜齿轮与湿润生物表皮须具备厚重真实古董工艺肌理，铜绿与琥珀冷暖交界过渡油润饱满，避免网游风浮夸发光特效。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 幽深孔雀铜绿冷影与蜂蜡琥珀暖金的双色油画明暗对比是否浓郁协调
+      - 雕花黄铜发条、青苔古石等器物材质是否具备真实手工古董厚重感
+      - 连续弧形滑轨摇臂漫游是否流畅优雅、富有古典奇幻呼吸韵律
+
+  - style_id: jiang_wen_magic_realism
+    kind: style
+    category: cinema_auteur
+    title: 姜文 × 赵非/谢征宇 · 华语烈日浓金胶片与浪漫魔幻现实主义
+    aliases:
+      - 姜文
+      - Jiang Wen
+      - 赵非
+      - 谢征宇
+      - 姜文式魔幻现实
+      - 华语浪漫荒诞美学
+      - 艳阳屋顶奔跑风
+      - 北方烈日浓金胶片
+    tags:
+      - 姜文
+      - 魔幻现实主义
+      - 北方烈日暖金
+      - 高饱和浓郁胶片
+      - 广角仰拍屋顶
+      - 密集机锋快切
+      - 浪漫荒诞气魄
+      - 蒸汽火车铜管
+      - 青瓦红砖艳阳
+      - jiang wen
+      - chinese magic realism
+    summary_l0: 北方烈日炙烤下的高饱和暖金红蓝柯达胶片颗粒，24mm广角低仰角连绵青瓦屋顶奔跑与长桌对峙，配高密度机锋对切与豪迈铜管。
+    default_ratio: "21:9"
+    bible_medium_anchor: 高饱和暖调35mm宽银幕柯达胶片冲印质感，炙热艳阳金黄、赭红与晴空湛蓝浓烈碰撞，颗粒饱满阳刚且明暗硬朗高反差
+    optical_and_color: 生机勃勃的艳阳高反差色彩：摒弃阴郁灰暗，以盛夏北方正午刺眼金色烈日、滚烫红砖灰瓦、灿烂向日葵黄与深邃靛蓝天幕构成浓郁油画般胶片饱和度；硬朗顶侧阳光在汗水饱满的古铜肤色、蒸汽白烟与黄铜乐器上打出耀眼高光。
+    camera_and_staging: 充满荷尔蒙与飞扬想象力的动势构图：24mm广角低机位大仰角将人物拍得顶天立地（连绵青瓦屋顶纵情奔跑、铁轨骏马齐驱或长桌举杯剑拔弩张对峙）；配合高速平行横移轨道车与干脆利落的轴线正反打急切。
+    pacing_and_sound: 连珠炮般高密度机锋对白乒乓快切（0.8-1.5秒凌厉接镜），写实叙事中骤然跃入超现实诗意狂想镜头；激昂进行曲铜管乐、浪漫圆号交响与蒸汽火车汽笛豪迈共振。
+    shot_prompt_formula: "[超宽银幕24mm低仰角动势中景/连绵青瓦屋顶大全景] + [意气风发的人物纵情奔跑跃起或长桌紧绷对峙与汗水织物肌理] + [北方艳阳高照下的灰瓦烟囱、芦苇铁轨或民国街巷] + [炽烈暖金硬阳光与高饱和红黄蓝胶片反差] + [高速平行轨道追拍或干脆跳切]"
+    positive_guardrails: 阳光须呈现真实烈日硬朗阴影与浓郁光化学胶片金黄密度而非发白褪色，人物神态与肢体爆发力须饱满昂扬，避免阴沉萎靡灰暗滤镜。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+        - kling:kling-4.5-preview
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 画面是否充盈炙热北方烈日暖金高饱和胶片质感且明暗硬朗通透
+      - 24mm低仰角构图与屋顶旷野纵深是否传递出昂扬浪漫荒诞气魄
+      - 高速平行轨道追拍与人物爆发动作是否干脆有力、节奏铿锵

@@ -18,6 +18,7 @@ import {
   Loader2,
   MessageSquare,
   MoreHorizontal,
+  Palette,
   Plug,
   RotateCcw,
   Settings,
@@ -53,6 +54,7 @@ import type {
   LumenNode,
   MessageAttachmentItem,
   ReceptionMessage,
+  SelectedStyleRef,
 } from '@/types/canvas';
 
 export interface SendPromptOptions {
@@ -61,6 +63,9 @@ export interface SendPromptOptions {
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];
   characterIds?: string[];
+  styleRefs?: SelectedStyleRef[];
+  styleCardIds?: string[];
+  styleTitles?: string[];
   commentIds?: string[];
 }
 
@@ -365,8 +370,20 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {cleanText}
             </div>
 
-            {(inferredMarks > 0 || (m.commentIds && m.commentIds.length > 0)) && (
+            {(inferredMarks > 0 ||
+              (m.styleTitles && m.styleTitles.length > 0) ||
+              (m.commentIds && m.commentIds.length > 0)) && (
               <div className="flex flex-wrap items-center gap-1.5">
+                {m.styleTitles?.map((stTitle, stIdx) => (
+                  <span
+                    key={`${m.id}_style_${stIdx}`}
+                    title={`本轮风格/媒介参考：${stTitle}`}
+                    className="inline-flex items-center gap-1 rounded-[6px] border border-accent/25 bg-accent-soft/60 px-2 py-0.5 text-[11px] font-medium text-accent"
+                  >
+                    <Palette className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    <span className="max-w-[168px] truncate">{stTitle}</span>
+                  </span>
+                ))}
                 {inferredMarks > 0 && (
                   <span
                     onMouseEnter={() => {
@@ -522,6 +539,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       pointAnchor: prevUserMsg.pointAnchor,
                       rawAnnotations: prevUserMsg.rawAnnotations,
                       characterIds: prevUserMsg.characterIds,
+                      styleCardIds: prevUserMsg.styleCardIds,
+                      styleTitles: prevUserMsg.styleTitles,
                       commentIds: prevUserMsg.commentIds,
                     })
                   }
@@ -1109,6 +1128,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         pointAnchor: prevMessage.pointAnchor,
                         rawAnnotations: prevMessage.rawAnnotations,
                         characterIds: prevMessage.characterIds,
+                        styleCardIds: prevMessage.styleCardIds,
+                        styleTitles: prevMessage.styleTitles,
                         commentIds: prevMessage.commentIds,
                       });
                     }}

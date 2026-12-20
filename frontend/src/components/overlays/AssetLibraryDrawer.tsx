@@ -4,6 +4,8 @@ import {
   Bookmark,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   FileText,
@@ -13,8 +15,11 @@ import {
   Image as ImageIcon,
   LayoutTemplate,
   Music,
+  Palette,
   Pencil,
+  Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   Users,
@@ -27,11 +32,13 @@ import {
   createAssetFolderApi,
   deleteAssetApi,
   deleteAssetFolderApi,
+  deleteStyleCardApi,
   deleteTemplateApi,
   downloadBatchZipApi,
   duplicateAssetApi,
   fetchAssetFoldersApi,
   fetchAssetsApi,
+  fetchStyleCardsApi,
   fetchTemplatesApi,
   updateAssetApi,
   updateTemplateApi,
@@ -39,6 +46,10 @@ import {
 } from '@/api';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import {
+  StyleCardEditorModal,
+  type StyleCardEditorMode,
+} from '@/components/overlays/StyleCardEditorModal';
 import {
   Badge,
   Button,
@@ -59,16 +70,389 @@ import { useTeamStore } from '@/store/useTeamStore';
 import type {
   AssetItem,
   NodeModality,
+  ProductionBibleData,
   SpaceType,
+  StyleCardCategory,
+  StyleCardItem,
   WorkflowTemplateItem,
   WorkflowTemplateNodeSpec,
 } from '@/types/canvas';
 
 type TemplateScopeFilter = 'all' | 'mine' | 'team';
 
+type StyleFilterChipId =
+  | 'all'
+  | 'mine_team'
+  | StyleCardCategory;
+
+const STYLE_FILTER_CHIPS: { id: StyleFilterChipId; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'mine_team', label: '我的/团队' },
+  { id: 'media_format', label: '体裁媒介' },
+  { id: 'cinema_auteur', label: '电影大师' },
+  { id: 'film_genre', label: '影视纪实' },
+  { id: 'animation_acg', label: '动漫潮玩' },
+  { id: 'short_drama_social', label: '微短剧' },
+  { id: 'commercial_tvc', label: '商业广告' },
+  { id: 'fine_art_editorial', label: '艺术插画' },
+];
+
+const BIBLE_META_KEYS = new Set([
+  'preset_style_id',
+  'preset_format_id',
+  'preset_managed_keys',
+  'fallback_default_ratio',
+  'updated_at',
+]);
+
+const BIBLE_NON_CONTENT_KEYS = new Set([
+  'preset_managed_keys',
+  'fallback_default_ratio',
+  'updated_at',
+]);
+
+function hasActiveProductionBible(bible?: ProductionBibleData | null): boolean {
+  if (!bible || typeof bible !== 'object') return false;
+  const knownKeys = [
+    'visual_style',
+    'default_ratio',
+    'color_palette',
+    'lighting',
+    'camera_language',
+    'safe_zones',
+    'audio_pacing',
+    'negative_constraints',
+    'preset_style_id',
+    'preset_format_id',
+  ] as const;
+  for (const k of knownKeys) {
+    const val = bible[k];
+    if (typeof val === 'string' && val.trim()) return true;
+  }
+  for (const [k, v] of Object.entries(bible)) {
+    if (BIBLE_NON_CONTENT_KEYS.has(k)) continue;
+    if (typeof v === 'string' && v.trim()) return true;
+  }
+  return false;
+}
+
+function resolveProductionBibleSubtitle(bible?: ProductionBibleData | null): string {
+  if (!bible || typeof bible !== 'object') return '已设定全局创作圣经规范';
+  const primary = [
+    bible.visual_style,
+    bible.safe_zones,
+    bible.lighting,
+    bible.camera_language,
+    bible.color_palette,
+    bible.negative_constraints,
+    bible.audio_pacing,
+  ];
+  for (const val of primary) {
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  for (const [k, v] of Object.entries(bible)) {
+    if (BIBLE_META_KEYS.has(k) || k === 'default_ratio') continue;
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '已设定全局创作圣经规范';
+}
+
+function buildProductionBibleFromStyleCard(
+  card: StyleCardItem,
+  prevBible?: ProductionBibleData | null,
+  knownCardsMap?: ReadonlyMap<string, StyleCardItem>,
+  opts?: { unset?: boolean },
+): ProductionBibleData | null {
+  const unset = Boolean(opts?.unset);
+  const rawPrevManaged = new Set(
+    Array.isArray(prevBible?.preset_managed_keys)
+      ? prevBible.preset_managed_keys.filter(
+          (k): k is string => typeof k === 'string' && Boolean(k.trim()),
+        )
+      : [],
+  );
+  const hasFallbackDefaultRatio = rawPrevManaged.has('fallback_default_ratio');
+  const prevManaged = new Set(
+    Array.from(rawPrevManaged).filter((k) => k !== 'fallback_default_ratio'),
+  );
+  const prevFormatId = prevBible?.preset_format_id?.trim() || undefined;
+  const prevStyleId = prevBible?.preset_style_id?.trim() || undefined;
+
+  // Clone all unmanaged custom/manual non-empty keys from prevBible
+  const base: ProductionBibleData = {};
+  if (prevBible && typeof prevBible === 'object') {
+    for (const [k, v] of Object.entries(prevBible)) {
+      if (BIBLE_META_KEYS.has(k) || prevManaged.has(k)) continue;
+      if (k === 'default_ratio' && hasFallbackDefaultRatio) continue;
+      if (v === undefined || v === null || v === '') continue;
+      if (typeof v === 'string' && !v.trim()) continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      base[k] = v;
+    }
+  }
+
+  let nextFormatId: string | undefined;
+  let nextStyleId: string | undefined;
+  if (card.kind === 'format') {
+    nextFormatId = unset ? undefined : card.style_id;
+    nextStyleId = prevStyleId === card.style_id ? undefined : prevStyleId;
+  } else {
+    nextStyleId = unset ? undefined : card.style_id;
+    nextFormatId = prevFormatId === card.style_id ? undefined : prevFormatId;
+  }
+  if (unset) {
+    if (nextFormatId === card.style_id) nextFormatId = undefined;
+    if (nextStyleId === card.style_id) nextStyleId = undefined;
+  }
+
+  const resolveCard = (id?: string): StyleCardItem | undefined => {
+    if (!id) return undefined;
+    if (id === card.style_id) return card;
+    return knownCardsMap?.get(id);
+  };
+  const formatCard = resolveCard(nextFormatId);
+  const styleCard = resolveCard(nextStyleId);
+
+  const getPrevManagedStr = (key: string): string | undefined => {
+    if (!prevManaged.has(key) || !prevBible) return undefined;
+    const raw = prevBible[key];
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+  const stripUnsetPacing = (mergedRaw?: string): string | undefined => {
+    const trimmed = mergedRaw?.trim();
+    if (!trimmed) return undefined;
+    const rawTarget = card.pacing_and_sound?.trim();
+    if (!unset || !rawTarget) return trimmed;
+
+    const target220 = rawTarget.slice(0, 220).trim();
+    const target240 = rawTarget.slice(0, 240).trim();
+
+    if (trimmed === rawTarget || trimmed === target220 || trimmed === target240) {
+      return undefined;
+    }
+
+    if (card.kind === 'format') {
+      for (const cand of [rawTarget, target220]) {
+        if (cand && trimmed.startsWith(`${cand}；`)) {
+          const rest = trimmed.slice(cand.length + 1).trim();
+          return rest ? rest.slice(0, 220) : undefined;
+        }
+      }
+      if (
+        rawTarget.length >= 239 &&
+        trimmed.endsWith('；') &&
+        rawTarget.startsWith(trimmed.slice(0, -1))
+      ) {
+        return undefined;
+      }
+      return trimmed;
+    }
+
+    for (const cand of [rawTarget, target220]) {
+      if (cand && trimmed.endsWith(`；${cand}`)) {
+        const rest = trimmed.slice(0, -(cand.length + 1)).trim();
+        return rest ? rest.slice(0, 220) : undefined;
+      }
+    }
+    if (trimmed.length >= 239 && trimmed.endsWith('；')) {
+      const rest = trimmed.slice(0, -1).trim();
+      return rest ? rest.slice(0, 220) : undefined;
+    }
+    let sepIdx = trimmed.indexOf('；');
+    while (sepIdx !== -1) {
+      const suffix = trimmed.slice(sepIdx + 1).trim();
+      if (
+        suffix &&
+        (rawTarget.startsWith(suffix) || target220.startsWith(suffix)) &&
+        sepIdx + 1 + rawTarget.length >= 240
+      ) {
+        const rest = trimmed.slice(0, sepIdx).trim();
+        return rest ? rest.slice(0, 220) : undefined;
+      }
+      sepIdx = trimmed.indexOf('；', sepIdx + 1);
+    }
+    return trimmed;
+  };
+
+  const preset: Record<string, string> = {};
+  const hasFormatAxis = Boolean(nextFormatId);
+  const hasStyleAxis = Boolean(nextStyleId);
+
+  const fmtRatio =
+    formatCard?.default_ratio?.trim() ||
+    (hasFormatAxis && !formatCard ? getPrevManagedStr('default_ratio') : undefined);
+  const stlRatio =
+    styleCard?.default_ratio?.trim() ||
+    (hasStyleAxis && !styleCard
+      ? (() => {
+          const prevR = getPrevManagedStr('default_ratio');
+          if (unset && card.kind === 'format' && card.default_ratio?.trim() === prevR) {
+            return undefined;
+          }
+          return prevR;
+        })()
+      : undefined);
+  const mergedRatio = fmtRatio || stlRatio;
+  if (mergedRatio) preset.default_ratio = mergedRatio;
+
+  const fmtSafeZones =
+    formatCard?.safe_zones_and_specs?.trim().slice(0, 240) ||
+    (hasFormatAxis && !formatCard ? getPrevManagedStr('safe_zones') : undefined);
+  const stlSafeZones =
+    styleCard?.safe_zones_and_specs?.trim().slice(0, 240) ||
+    (hasStyleAxis && !styleCard
+      ? (() => {
+          const prevSz = getPrevManagedStr('safe_zones');
+          if (
+            unset &&
+            card.kind === 'format' &&
+            card.safe_zones_and_specs?.trim().slice(0, 240) === prevSz
+          ) {
+            return undefined;
+          }
+          return prevSz;
+        })()
+      : undefined);
+  const mergedSafeZones = fmtSafeZones || stlSafeZones;
+  if (mergedSafeZones) preset.safe_zones = mergedSafeZones;
+
+  const stlVisual =
+    styleCard?.bible_medium_anchor?.trim().slice(0, 80) ||
+    (hasStyleAxis && !styleCard ? getPrevManagedStr('visual_style') : undefined);
+  const fmtVisual =
+    formatCard?.bible_medium_anchor?.trim().slice(0, 80) ||
+    (hasFormatAxis && !formatCard && !hasStyleAxis
+      ? (() => {
+          const prevVs = getPrevManagedStr('visual_style');
+          if (
+            unset &&
+            card.kind === 'style' &&
+            card.bible_medium_anchor?.trim().slice(0, 80) === prevVs
+          ) {
+            return undefined;
+          }
+          return prevVs;
+        })()
+      : undefined);
+  const mergedVisual = stlVisual || fmtVisual;
+  if (mergedVisual) preset.visual_style = mergedVisual;
+
+  const stlColor =
+    styleCard?.optical_and_color?.trim().slice(0, 240) ||
+    (hasStyleAxis && !styleCard ? getPrevManagedStr('color_palette') : undefined);
+  const fmtColor =
+    formatCard?.optical_and_color?.trim().slice(0, 240) ||
+    (hasFormatAxis && !formatCard && !hasStyleAxis
+      ? (() => {
+          const prevCp = getPrevManagedStr('color_palette');
+          if (prevCp) {
+            if (
+              unset &&
+              card.kind === 'style' &&
+              card.optical_and_color?.trim().slice(0, 240) === prevCp
+            ) {
+              return undefined;
+            }
+            return prevCp;
+          }
+          const prevLt = getPrevManagedStr('lighting');
+          if (
+            unset &&
+            card.kind === 'style' &&
+            card.optical_and_color?.trim().slice(0, 240) === prevLt
+          ) {
+            return undefined;
+          }
+          return prevLt;
+        })()
+      : undefined);
+  const mergedColor = stlColor || fmtColor;
+  if (mergedColor) preset.color_palette = mergedColor;
+
+  const stlCamera =
+    styleCard?.camera_and_staging?.trim().slice(0, 240) ||
+    (hasStyleAxis && !styleCard ? getPrevManagedStr('camera_language') : undefined);
+  const fmtCamera =
+    formatCard?.camera_and_staging?.trim().slice(0, 240) ||
+    (hasFormatAxis && !formatCard && !hasStyleAxis
+      ? (() => {
+          const prevCam = getPrevManagedStr('camera_language');
+          if (
+            unset &&
+            card.kind === 'style' &&
+            card.camera_and_staging?.trim().slice(0, 240) === prevCam
+          ) {
+            return undefined;
+          }
+          return prevCam;
+        })()
+      : undefined);
+  const mergedCamera = stlCamera || fmtCamera;
+  if (mergedCamera) preset.camera_language = mergedCamera;
+
+  const fmtPacing =
+    formatCard?.pacing_and_sound?.trim() ||
+    (hasFormatAxis && !formatCard && (!prevStyleId || unset)
+      ? stripUnsetPacing(getPrevManagedStr('audio_pacing'))
+      : undefined);
+  const stlPacing =
+    styleCard?.pacing_and_sound?.trim() ||
+    (hasStyleAxis && !styleCard && (!prevFormatId || unset)
+      ? stripUnsetPacing(getPrevManagedStr('audio_pacing'))
+      : undefined);
+  if (fmtPacing && stlPacing) {
+    preset.audio_pacing = `${fmtPacing}；${stlPacing}`.slice(0, 240);
+  } else if (fmtPacing || stlPacing) {
+    preset.audio_pacing = (fmtPacing || stlPacing)!.slice(0, 220);
+  } else if ((hasFormatAxis && !formatCard) || (hasStyleAxis && !styleCard)) {
+    const fallbackAp = stripUnsetPacing(getPrevManagedStr('audio_pacing'));
+    if (fallbackAp) {
+      preset.audio_pacing = fallbackAp.slice(0, hasFormatAxis && hasStyleAxis ? 240 : 220);
+    }
+  }
+
+  const primaryAxisKeys = !unset
+    ? new Set(
+        card.kind === 'format'
+          ? ['default_ratio', 'safe_zones']
+          : ['visual_style', 'color_palette', 'camera_language'],
+      )
+    : null;
+
+  const next: ProductionBibleData = { ...base };
+  const managedKeys: string[] = [];
+  for (const [pk, pv] of Object.entries(preset)) {
+    if (!pv) continue;
+    const lockedInBase = pk in base && !primaryAxisKeys?.has(pk);
+    if (!lockedInBase) {
+      next[pk] = pv;
+      managedKeys.push(pk);
+    }
+  }
+
+  if (nextStyleId) next.preset_style_id = nextStyleId;
+  if (nextFormatId) next.preset_format_id = nextFormatId;
+  if (managedKeys.length > 0) {
+    next.preset_managed_keys = managedKeys;
+  }
+
+  if (!hasActiveProductionBible(next)) {
+    return null;
+  }
+
+  next.updated_at = new Date().toISOString();
+  return next;
+}
+
 type PendingLibraryAction =
   | {
-      kind: 'template' | 'asset' | 'history_item' | 'asset_folder' | 'move_asset_team';
+      kind:
+        | 'template'
+        | 'asset'
+        | 'history_item'
+        | 'asset_folder'
+        | 'move_asset_team'
+        | 'style_card';
       id: string;
       name: string;
     }
@@ -151,9 +535,18 @@ export function AssetLibraryDrawer({
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const showToast = useRuntimeStore((s) => s.showToast);
+  const composerStyleRefs = useRuntimeStore((s) => s.composerStyleRefs);
+  const attachComposerStyleRef = useRuntimeStore((s) => s.attachComposerStyleRef);
+  const removeComposerStyleRef = useRuntimeStore((s) => s.removeComposerStyleRef);
 
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
+  const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
+  const activeCanvasTeamId = useCanvasStore(
+    (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.team_id ?? null,
+  );
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const productionBible = useCanvasStore((s) => s.canvasSettings?.production_bible);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
   const addNode = useCanvasStore((s) => s.addNode);
   const applyWorkflowTemplate = useCanvasStore((s) => s.applyWorkflowTemplate);
 
@@ -162,23 +555,40 @@ export function AssetLibraryDrawer({
   const activeTeamId = useTeamStore((s) => s.activeTeamId);
   const teams = useTeamStore((s) => s.teams);
   const loadTeams = useTeamStore((s) => s.loadTeams);
-  const effectiveTeamId =
-    activeTeamId || teams.find((t) => t.is_default)?.id || teams[0]?.id || '';
+  const effectiveTeamId = useMemo(() => {
+    const isValidTeam = (tid?: string | null): tid is string =>
+      Boolean(tid && (teams.length === 0 || teams.some((t) => t.id === tid)));
+    if (activeSpaceType === 'team' && isValidTeam(activeCanvasTeamId)) {
+      return activeCanvasTeamId;
+    }
+    if (isValidTeam(activeTeamId)) {
+      return activeTeamId;
+    }
+    return teams.find((t) => t.is_default)?.id || teams[0]?.id || '';
+  }, [activeSpaceType, activeCanvasTeamId, activeTeamId, teams]);
 
   const [spaceScope, setSpaceScope] = useState<SpaceType>('personal');
   const [mediaFilter, setMediaFilter] = useState<string>('');
   const [searchKw, setSearchKw] = useState('');
-  const [submittedSearchKw, setSubmittedSearchKw] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
   const [addingFolder, setAddingFolder] = useState(false);
 
-  // Assets, History & Templates state
+  // Assets, History, Templates & Styles state
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [historyProjectScope, setHistoryProjectScope] = useState<'current' | 'all'>('all');
   const [templates, setTemplates] = useState<WorkflowTemplateItem[]>([]);
   const [templateScope, setTemplateScope] = useState<TemplateScopeFilter>('all');
+  const [styleCards, setStyleCards] = useState<StyleCardItem[]>([]);
+  const [styleFilter, setStyleFilter] = useState<StyleFilterChipId>('all');
+  const [expandedStyleIds, setExpandedStyleIds] = useState<Record<string, boolean>>({});
+  const [updatingBible, setUpdatingBible] = useState(false);
+  const [styleEditorState, setStyleEditorState] = useState<{
+    open: boolean;
+    mode: StyleCardEditorMode;
+    card: StyleCardItem | null;
+  }>({ open: false, mode: 'create', card: null });
 
   // Unified Multi-Select & Batch Action state across all 3 tabs
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -202,10 +612,23 @@ export function AssetLibraryDrawer({
   const cancellingFolderRef = useRef(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const reloadSeqRef = useRef(0);
-  const submittedSearchKwRef = useRef(submittedSearchKw);
-  submittedSearchKwRef.current = submittedSearchKw;
+  const reloadAbortRef = useRef<AbortController | null>(null);
+  const knownStyleCardsRef = useRef<Map<string, StyleCardItem>>(new Map());
+  const warmedStyleScopeRef = useRef('');
+  const updatingBibleRef = useRef(false);
+  const prevTabRef = useRef<LibraryTab>(activeTab);
+  const submittedSearchKwRef = useRef('');
   const lastAssetsTickRef = useRef(libraryRefreshTicks.assets);
   const lastTemplatesTickRef = useRef(libraryRefreshTicks.templates);
+  const lastStylesTickRef = useRef(libraryRefreshTicks.styles);
+  const styleWarmScopeKey = useMemo(
+    () =>
+      `${currentUserId ?? ''}:${teams
+        .map((t) => t.id)
+        .sort()
+        .join(',')}:${libraryRefreshTicks.styles}`,
+    [currentUserId, teams, libraryRefreshTicks.styles],
+  );
 
   useEscapeLayer(
     assetDrawerOpen,
@@ -249,6 +672,9 @@ export function AssetLibraryDrawer({
       setMultiSelectMode(false);
       setSelectedAssetIds([]);
       setSelectedTemplateIds([]);
+      setStyleEditorState({ open: false, mode: 'create', card: null });
+      setSearchKw('');
+      submittedSearchKwRef.current = '';
       return;
     }
     const onDown = (e: PointerEvent) => {
@@ -297,6 +723,9 @@ export function AssetLibraryDrawer({
   }, [assetDrawerOpen, isAuthenticated, teams.length, loadTeams]);
 
   const reloadCurrentTab = async (overrideQuery?: string, opts?: { silent?: boolean }) => {
+    reloadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    reloadAbortRef.current = ctrl;
     const reqSeq = ++reloadSeqRef.current;
     const silent = Boolean(opts?.silent);
     const effectiveKw = (
@@ -329,7 +758,7 @@ export function AssetLibraryDrawer({
             q: effectiveKw || undefined,
           }),
         ]);
-        if (reqSeq !== reloadSeqRef.current) return;
+        if (ctrl.signal.aborted || reqSeq !== reloadSeqRef.current) return;
         const validIds = new Set(list.map((a) => a.id));
         setFolders(flds);
         setAssets(list);
@@ -366,7 +795,7 @@ export function AssetLibraryDrawer({
           savedOnly: false,
           q: effectiveKw || undefined,
         });
-        if (reqSeq !== reloadSeqRef.current) return;
+        if (ctrl.signal.aborted || reqSeq !== reloadSeqRef.current) return;
         const validIds = new Set(list.map((a) => a.id));
         setAssets(list);
         setLoadError(null);
@@ -391,7 +820,7 @@ export function AssetLibraryDrawer({
         });
       } else if (tab === 'templates') {
         const list = await fetchTemplatesApi(tplScope, teamId || null);
-        if (reqSeq !== reloadSeqRef.current) return;
+        if (ctrl.signal.aborted || reqSeq !== reloadSeqRef.current) return;
         const validIds = new Set(list.map((t) => t.id));
         setTemplates(list);
         setLoadError(null);
@@ -415,16 +844,55 @@ export function AssetLibraryDrawer({
           }
           return prev;
         });
+      } else if (tab === 'styles') {
+        const categoryParam =
+          styleFilter !== 'all' && styleFilter !== 'mine_team' ? styleFilter : undefined;
+        const res = await fetchStyleCardsApi({
+          scope: 'all',
+          category: categoryParam,
+          q: effectiveKw || undefined,
+          signal: ctrl.signal,
+        });
+        for (const it of res.items) {
+          knownStyleCardsRef.current.set(it.style_id, it);
+        }
+        if (!categoryParam && !effectiveKw) {
+          warmedStyleScopeRef.current = styleWarmScopeKey;
+        }
+        if (ctrl.signal.aborted || reqSeq !== reloadSeqRef.current) return;
+        const list =
+          styleFilter === 'mine_team'
+            ? res.items.filter((it) => it.space_type !== 'official')
+            : res.items;
+        const validIds = new Set(list.map((c) => c.style_id));
+        setStyleCards(list);
+        setLoadError(null);
+        setPendingLibraryAction((prev) => {
+          if (!prev) return null;
+          if (prev.kind === 'style_card') {
+            return validIds.has(prev.id) ? prev : null;
+          }
+          return prev;
+        });
       }
     } catch (err) {
-      if (reqSeq !== reloadSeqRef.current) return;
+      if (
+        ctrl.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        reqSeq !== reloadSeqRef.current
+      ) {
+        return;
+      }
       if (!silent) {
         const msg = err instanceof Error ? err.message : '加载列表失败，请重试';
         setLoadError(msg);
         showToast(msg, 'warning');
       }
     } finally {
-      if (reqSeq === reloadSeqRef.current) {
+      if (reloadAbortRef.current === ctrl) {
+        reloadAbortRef.current = null;
+      }
+      if (!ctrl.signal.aborted && reqSeq === reloadSeqRef.current) {
         setLoading(false);
       }
     }
@@ -433,9 +901,20 @@ export function AssetLibraryDrawer({
   const reloadCurrentTabRef = useRef(reloadCurrentTab);
   reloadCurrentTabRef.current = reloadCurrentTab;
 
+  // Reset cross-tab search state BEFORE reloadCurrentTab effect whenever activeTab changes from ANY caller
+  useEffect(() => {
+    if (prevTabRef.current !== activeTab) {
+      prevTabRef.current = activeTab;
+      setSearchKw('');
+      submittedSearchKwRef.current = '';
+    }
+  }, [activeTab]);
+
   useEffect(() => {
     if (!assetDrawerOpen) {
       reloadSeqRef.current += 1;
+      reloadAbortRef.current?.abort();
+      reloadAbortRef.current = null;
       setLoading(false);
       setLoadError(null);
       return;
@@ -445,6 +924,8 @@ export function AssetLibraryDrawer({
     void reloadCurrentTab();
     return () => {
       reloadSeqRef.current += 1;
+      reloadAbortRef.current?.abort();
+      reloadAbortRef.current = null;
     };
   }, [
     assetDrawerOpen,
@@ -454,8 +935,62 @@ export function AssetLibraryDrawer({
     activeFolder,
     historyProjectScope,
     templateScope,
+    styleFilter,
     effectiveTeamId,
     activeCanvasId,
+  ]);
+
+  useEffect(() => {
+    if (!assetDrawerOpen || activeTab !== 'styles') return;
+    const nextKw = searchKw.trim();
+    if (nextKw === submittedSearchKwRef.current) return;
+    const timer = window.setTimeout(() => {
+      submittedSearchKwRef.current = nextKw;
+      void reloadCurrentTabRef.current(nextKw);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [searchKw, assetDrawerOpen, activeTab]);
+
+  const activePresetStyleId = productionBible?.preset_style_id?.trim() || '';
+  const activePresetFormatId = productionBible?.preset_format_id?.trim() || '';
+
+  useEffect(() => {
+    if (!assetDrawerOpen || activeTab !== 'styles' || !isAuthenticated) return;
+    const missingStyle =
+      Boolean(activePresetStyleId) && !knownStyleCardsRef.current.has(activePresetStyleId);
+    const missingFormat =
+      Boolean(activePresetFormatId) && !knownStyleCardsRef.current.has(activePresetFormatId);
+    if (!missingStyle && !missingFormat) return;
+    if (warmedStyleScopeRef.current === styleWarmScopeKey) return;
+    const isUnfilteredReloadActive =
+      (styleFilter === 'all' || styleFilter === 'mine_team') &&
+      !searchKw.trim() &&
+      !submittedSearchKwRef.current.trim();
+    if (isUnfilteredReloadActive) return;
+
+    const warmCtrl = new AbortController();
+    void fetchStyleCardsApi({ scope: 'all', signal: warmCtrl.signal })
+      .then((res) => {
+        for (const it of res.items) {
+          knownStyleCardsRef.current.set(it.style_id, it);
+        }
+        if (!warmCtrl.signal.aborted) {
+          warmedStyleScopeRef.current = styleWarmScopeKey;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      warmCtrl.abort();
+    };
+  }, [
+    assetDrawerOpen,
+    activeTab,
+    isAuthenticated,
+    activePresetStyleId,
+    activePresetFormatId,
+    styleFilter,
+    searchKw,
+    styleWarmScopeKey,
   ]);
 
   useEffect(() => {
@@ -471,6 +1006,13 @@ export function AssetLibraryDrawer({
     if (!assetDrawerOpen || activeTab !== 'templates') return;
     void reloadCurrentTabRef.current(submittedSearchKwRef.current, { silent: true });
   }, [libraryRefreshTicks.templates, assetDrawerOpen, activeTab]);
+
+  useEffect(() => {
+    if (libraryRefreshTicks.styles === lastStylesTickRef.current) return;
+    lastStylesTickRef.current = libraryRefreshTicks.styles;
+    if (!assetDrawerOpen || activeTab !== 'styles') return;
+    void reloadCurrentTabRef.current(submittedSearchKwRef.current, { silent: true });
+  }, [libraryRefreshTicks.styles, assetDrawerOpen, activeTab]);
 
   const filteredTemplates = useMemo(() => {
     const kw = searchKw.trim().toLowerCase();
@@ -689,6 +1231,8 @@ export function AssetLibraryDrawer({
         return '删除模板';
       case 'batch_templates':
         return '批量删除模板';
+      case 'style_card':
+        return '删除风格卡';
       case 'asset_folder':
         return '删除目录';
       case 'history_item':
@@ -711,6 +1255,8 @@ export function AssetLibraryDrawer({
         return `确定要删除自定义模板「${pendingLibraryAction.name}」吗？删除后将无法恢复。`;
       case 'batch_templates':
         return `确定要批量删除已选中的 ${pendingLibraryAction.ids.length} 个工作流模板吗？删除后将无法恢复。`;
+      case 'style_card':
+        return `确定要删除自定义风格卡「${pendingLibraryAction.name}」吗？删除后将无法恢复。`;
       case 'asset_folder':
         return `确定要删除目录「${pendingLibraryAction.name}」吗？目录内的素材不会被删除，仍可在「全部目录」中查看。`;
       case 'history_item':
@@ -769,7 +1315,6 @@ export function AssetLibraryDrawer({
             setEditTemplateDesc('');
             setEditTemplateTags('');
             setSearchKw('');
-            setSubmittedSearchKw('');
             submittedSearchKwRef.current = '';
             openLibraryDrawer(true, next);
           }}
@@ -781,11 +1326,17 @@ export function AssetLibraryDrawer({
               icon: <LayoutTemplate className="h-3 w-3 shrink-0" />,
             },
             {
+              value: 'styles',
+              label: '风格',
+              icon: <Palette className="h-3 w-3 shrink-0" />,
+            },
+            {
               value: 'history',
-              label: '生成历史',
+              label: '历史',
               icon: <History className="h-3 w-3 shrink-0" />,
             },
           ]}
+          className="[&>button]:gap-1 [&>button]:px-2"
         />
 
         <IconButton
@@ -826,6 +1377,147 @@ export function AssetLibraryDrawer({
           >
             上传
           </Button>
+        </div>
+      )}
+
+      {/* Active Canvas Production Bible Bar + Search & Filters for Styles */}
+      {activeTab === 'styles' && (
+        <div className="mt-2.5 space-y-2">
+          {hasActiveProductionBible(productionBible) && (
+            <div className="flex items-center justify-between gap-2 rounded-[10px] border border-accent/30 bg-accent-soft/45 px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="h-3 w-3 shrink-0 text-accent" />
+                  <span className="text-[11px] font-semibold text-accent">
+                    当前画布基调
+                  </span>
+                  {productionBible?.default_ratio?.trim() && (
+                    <Badge tone="accent" className="!px-1.5 !py-0 !text-[10px]">
+                      {productionBible.default_ratio.trim()}
+                    </Badge>
+                  )}
+                </div>
+                <div
+                  title={resolveProductionBibleSubtitle(productionBible)}
+                  className="mt-0.5 truncate text-[11.5px] text-fg"
+                >
+                  {resolveProductionBibleSubtitle(productionBible)}
+                </div>
+              </div>
+
+              {canEditActiveCanvas && (
+                <button
+                  type="button"
+                  disabled={updatingBible}
+                  onClick={() => {
+                    if (updatingBibleRef.current || updatingBible) return;
+                    updatingBibleRef.current = true;
+                    const prevSnap = JSON.stringify(
+                      useCanvasStore.getState().canvasSettings?.production_bible ??
+                        productionBible ??
+                        null,
+                    );
+                    setUpdatingBible(true);
+                    void updateCanvasSettings({ production_bible: null })
+                      .then((ok) => {
+                        if (ok) {
+                          const afterBible =
+                            useCanvasStore.getState().canvasSettings?.production_bible;
+                          if (!hasActiveProductionBible(afterBible)) {
+                            showToast('已清除当前画布基调', 'info');
+                          } else if (JSON.stringify(afterBible ?? null) !== prevSnap) {
+                            showToast(
+                              '已清除画布级覆盖，当前恢复继承所属项目文件夹基调',
+                              'info',
+                            );
+                          } else {
+                            showToast(
+                              '当前基调继承自所属项目文件夹，画布级无额外覆盖',
+                              'info',
+                            );
+                          }
+                        }
+                      })
+                      .finally(() => {
+                        updatingBibleRef.current = false;
+                        setUpdatingBible(false);
+                      });
+                  }}
+                  className="shrink-0 rounded-[6px] border border-line bg-panel/90 px-2 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg disabled:opacity-45 cursor-pointer"
+                >
+                  清除
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5">
+            <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 transition-colors focus-within:border-accent focus-within:bg-panel">
+              <Search className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+              <input
+                type="text"
+                value={searchKw}
+                onChange={(e) => setSearchKw(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    const nextKw = searchKw.trim();
+                    submittedSearchKwRef.current = nextKw;
+                    void reloadCurrentTab(nextKw);
+                  }
+                }}
+                placeholder="搜导演流派、光学色彩、媒介..."
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
+              />
+              {searchKw && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchKw('');
+                    submittedSearchKwRef.current = '';
+                    void reloadCurrentTab('');
+                  }}
+                  className="text-fg-faint hover:text-fg cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={() =>
+                setStyleEditorState({ open: true, mode: 'create', card: null })
+              }
+              className="shrink-0 !px-2.5"
+            >
+              萃取/新建
+            </Button>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {STYLE_FILTER_CHIPS.map((chip) => (
+              <Chip
+                key={chip.id}
+                active={styleFilter === chip.id}
+                onClick={() => {
+                  const nextKw = searchKw.trim();
+                  const kwChanged = nextKw !== submittedSearchKwRef.current;
+                  submittedSearchKwRef.current = nextKw;
+                  if (styleFilter !== chip.id) {
+                    setStyleFilter(chip.id);
+                  } else if (kwChanged) {
+                    void reloadCurrentTab(nextKw);
+                  }
+                }}
+                className="shrink-0 !h-[25px] !px-2.5 !text-[11.5px]"
+              >
+                {chip.label}
+              </Chip>
+            ))}
+          </div>
         </div>
       )}
 
@@ -896,7 +1588,6 @@ export function AssetLibraryDrawer({
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   const nextKw = searchKw.trim();
-                  setSubmittedSearchKw(nextKw);
                   submittedSearchKwRef.current = nextKw;
                   void reloadCurrentTab(nextKw);
                 }
@@ -909,7 +1600,6 @@ export function AssetLibraryDrawer({
                 type="button"
                 onClick={() => {
                   setSearchKw('');
-                  setSubmittedSearchKw('');
                   submittedSearchKwRef.current = '';
                   void reloadCurrentTab('');
                 }}
@@ -1129,7 +1819,7 @@ export function AssetLibraryDrawer({
           </div>
         )}
         {loading ? (
-          activeTab === 'templates' ? (
+          activeTab === 'templates' || activeTab === 'styles' ? (
             <div className="space-y-2.5">
               <Skeleton className="h-24 w-full rounded-[10px]" />
               <Skeleton className="h-24 w-full rounded-[10px]" />
@@ -1141,6 +1831,362 @@ export function AssetLibraryDrawer({
               <Skeleton className="h-32 w-full rounded-[10px]" />
               <Skeleton className="h-32 w-full rounded-[10px]" />
               <Skeleton className="h-32 w-full rounded-[10px]" />
+            </div>
+          )
+        ) : activeTab === 'styles' ? (
+          styleCards.length === 0 ? (
+            <EmptyState
+              icon={<Palette className="h-5 w-5" />}
+              title={
+                searchKw.trim()
+                  ? '未找到匹配的风格或媒介规范'
+                  : styleFilter === 'mine_team'
+                    ? '暂无个人或团队专属风格卡'
+                    : '暂无匹配的风格知识卡'
+              }
+              description={
+                searchKw.trim()
+                  ? '请尝试更换关键词，或点击右上角「+ 萃取/新建」上传参考图提炼专属基因。'
+                  : '上传品牌 Lookbook 或勾选画布代表帧，一键萃取专属色板光影与版式基因；也可从官方精品卡复制定制。'
+              }
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Sparkles className="h-3.5 w-3.5" />}
+                  onClick={() =>
+                    setStyleEditorState({ open: true, mode: 'create', card: null })
+                  }
+                >
+                  AI 萃取 / 新建风格卡
+                </Button>
+              }
+              className="py-8"
+            />
+          ) : (
+            <div className="space-y-2.5">
+              {styleCards.map((card) => {
+                const isAttached = composerStyleRefs.some(
+                  (r) => r.style_id === card.style_id,
+                );
+                const isBibleActive =
+                  productionBible?.preset_style_id === card.style_id ||
+                  productionBible?.preset_format_id === card.style_id;
+                const isExpanded = Boolean(expandedStyleIds[card.style_id]);
+                const matchedTeamName =
+                  card.space_type === 'team' && teams.length > 1 && card.team_id
+                    ? teams.find((t) => t.id === card.team_id)?.name
+                    : undefined;
+
+                return (
+                  <div
+                    key={card.style_id}
+                    className={`rounded-[11px] border bg-panel p-3 transition-colors ${
+                      isAttached || isBibleActive
+                        ? 'border-accent/45 ring-1 ring-accent-ring'
+                        : 'border-line hover:border-line-strong'
+                    }`}
+                  >
+                    {/* Header: Title + Edit/Delete Icon Buttons */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+                          <span className="truncate">{card.title}</span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {card.space_type === 'team' ? (
+                            <Badge tone="info">
+                              <Users className="h-2.5 w-2.5" />
+                              <span className="max-w-[116px] truncate">
+                                {matchedTeamName ? `团队 · ${matchedTeamName}` : '团队'}
+                              </span>
+                            </Badge>
+                          ) : card.space_type === 'personal' ? (
+                            <Badge tone="accent">个人</Badge>
+                          ) : (
+                            <Badge tone="neutral">官方</Badge>
+                          )}
+
+                          <Badge tone="neutral">{card.category_label}</Badge>
+
+                          {card.default_ratio && (
+                            <Badge tone="neutral">{card.default_ratio}</Badge>
+                          )}
+
+                          {isBibleActive && <Badge tone="ok">当前基调</Badge>}
+                        </div>
+                      </div>
+
+                      {(card.can_edit || card.can_delete) && (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {card.can_edit && (
+                            <IconButton
+                              size="xs"
+                              title="编辑风格卡"
+                              onClick={() =>
+                                setStyleEditorState({
+                                  open: true,
+                                  mode: 'edit',
+                                  card,
+                                })
+                              }
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </IconButton>
+                          )}
+                          {card.can_delete && (
+                            <IconButton
+                              size="xs"
+                              tone="danger"
+                              title="删除风格卡"
+                              onClick={() =>
+                                setPendingLibraryAction({
+                                  kind: 'style_card',
+                                  id: card.style_id,
+                                  name: card.title,
+                                })
+                              }
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </IconButton>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Preview Thumbnails Strip */}
+                    {card.preview_image_urls && card.preview_image_urls.length > 0 && (
+                      <div className="mt-2 flex items-center gap-1.5 overflow-x-auto">
+                        {card.preview_image_urls.slice(0, 4).map((url, idx) => (
+                          <div
+                            key={`${card.style_id}_thumb_${idx}`}
+                            className="h-14 w-14 shrink-0 overflow-hidden rounded-[7px] border border-line bg-control"
+                          >
+                            <MediaThumbPreview
+                              url={url}
+                              modality="image"
+                              alt={`${card.title} 样图 ${idx + 1}`}
+                              className="h-full w-full object-cover"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Summary L0 */}
+                    {card.summary_l0 && (
+                      <p className="mt-2 text-[12px] leading-relaxed text-fg-muted">
+                        {card.summary_l0}
+                      </p>
+                    )}
+
+                    {/* Expandable Details */}
+                    {isExpanded && (
+                      <div className="mt-2.5 space-y-1.5 rounded-[8px] border border-line bg-control/45 p-2.5 text-[11.5px] leading-relaxed">
+                        {card.optical_and_color && (
+                          <div>
+                            <span className="font-semibold text-fg">色板光影：</span>
+                            <span className="text-fg-muted">
+                              {card.optical_and_color}
+                            </span>
+                          </div>
+                        )}
+                        {card.camera_and_staging && (
+                          <div>
+                            <span className="font-semibold text-fg">镜头调度：</span>
+                            <span className="text-fg-muted">
+                              {card.camera_and_staging}
+                            </span>
+                          </div>
+                        )}
+                        {card.safe_zones_and_specs && (
+                          <div>
+                            <span className="font-semibold text-fg">版式负空间：</span>
+                            <span className="text-fg-muted">
+                              {card.safe_zones_and_specs}
+                            </span>
+                          </div>
+                        )}
+                        {card.pacing_and_sound && (
+                          <div>
+                            <span className="font-semibold text-fg">节拍声效：</span>
+                            <span className="text-fg-muted">
+                              {card.pacing_and_sound}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Action Bar */}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-line/70 pt-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedStyleIds((prev) => ({
+                            ...prev,
+                            [card.style_id]: !prev[card.style_id],
+                          }))
+                        }
+                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-fg-faint hover:text-fg cursor-pointer"
+                      >
+                        <span>{isExpanded ? '收起详情' : '展开详情'}</span>
+                        {isExpanded ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          title="基于此卡参数复制定制为个人或团队专属卡"
+                          onClick={() =>
+                            setStyleEditorState({
+                              open: true,
+                              mode: 'fork',
+                              card,
+                            })
+                          }
+                          className="inline-flex h-6.5 items-center gap-1 rounded-[6px] border border-line bg-control/75 px-2 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>复制定制</span>
+                        </button>
+
+                        {canEditActiveCanvas && (
+                          <button
+                            type="button"
+                            disabled={updatingBible}
+                            title={
+                              isBibleActive
+                                ? '当前已设为画布基调（再次点击取消该维度基调）'
+                                : '将此风格/媒介规范写入当前画布创作圣经基调'
+                            }
+                            onClick={() => {
+                              if (updatingBibleRef.current || updatingBible) return;
+                              updatingBibleRef.current = true;
+                              const prevSnap = JSON.stringify(
+                                useCanvasStore.getState().canvasSettings?.production_bible ??
+                                  productionBible ??
+                                  null,
+                              );
+                              let wasActive = isBibleActive;
+                              setUpdatingBible(true);
+                              void updateCanvasSettings((prev) => {
+                                const curBible = prev.production_bible;
+                                wasActive =
+                                  curBible?.preset_style_id === card.style_id ||
+                                  curBible?.preset_format_id === card.style_id;
+                                return {
+                                  production_bible: buildProductionBibleFromStyleCard(
+                                    card,
+                                    curBible,
+                                    knownStyleCardsRef.current,
+                                    { unset: wasActive },
+                                  ),
+                                };
+                              })
+                                .then((ok) => {
+                                  if (ok) {
+                                    if (!wasActive) {
+                                      showToast(
+                                        `已将「${card.title}」设为当前画布基调`,
+                                        'success',
+                                      );
+                                    } else {
+                                      const afterBible =
+                                        useCanvasStore.getState().canvasSettings
+                                          ?.production_bible;
+                                      const stillHasThisPreset =
+                                        afterBible?.preset_style_id === card.style_id ||
+                                        afterBible?.preset_format_id === card.style_id;
+                                      if (!stillHasThisPreset) {
+                                        showToast(
+                                          `已取消「${card.title}」的画布基调`,
+                                          'info',
+                                        );
+                                      } else if (
+                                        JSON.stringify(afterBible ?? null) !== prevSnap
+                                      ) {
+                                        showToast(
+                                          `已清除「${card.title}」的画布级覆盖，当前继承所属项目文件夹基调`,
+                                          'info',
+                                        );
+                                      } else {
+                                        showToast(
+                                          `「${card.title}」继承自所属项目文件夹基调，画布级无额外覆盖`,
+                                          'info',
+                                        );
+                                      }
+                                    }
+                                  }
+                                })
+                                .finally(() => {
+                                  updatingBibleRef.current = false;
+                                  setUpdatingBible(false);
+                                });
+                            }}
+                            className={`inline-flex h-6.5 items-center gap-1 rounded-[6px] border px-2 text-[11px] font-medium transition-colors disabled:opacity-45 cursor-pointer ${
+                              isBibleActive
+                                ? 'border-ok/35 bg-ok/12 text-ok hover:border-ok/55'
+                                : 'border-line bg-control/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                            }`}
+                          >
+                            {isBibleActive && <Check className="h-3 w-3" />}
+                            <span>{isBibleActive ? '已设基调' : '设为基调'}</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={!canEditActiveCanvas && !isAttached}
+                          title={
+                            !canEditActiveCanvas && !isAttached
+                              ? '当前画布为只读浏览模式，申请编辑权限后可添加本轮风格参考'
+                              : isAttached
+                                ? '已添加到本轮提问参考（再次点击移除）'
+                                : '仅作为下一条对话任务的风格参考，不修改全局画布基调'
+                          }
+                          onClick={() => {
+                            if (isAttached) {
+                              removeComposerStyleRef(card.style_id);
+                              showToast('已移除本轮风格参考', 'info');
+                              return;
+                            }
+                            if (!canEditActiveCanvas) return;
+                            const outcome = attachComposerStyleRef({
+                              style_id: card.style_id,
+                              title: card.title,
+                              kind: card.kind,
+                              space_type: card.space_type,
+                              default_ratio: card.default_ratio ?? null,
+                            });
+                            if (outcome === 'limit') {
+                              showToast('单轮最多同时附加 3 项风格/媒介参考', 'warning');
+                            } else {
+                              showToast('已添加本轮风格参考', 'success');
+                            }
+                          }}
+                          className={`inline-flex h-6.5 items-center gap-1 rounded-[6px] border px-2 text-[11px] font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
+                            isAttached
+                              ? 'border-accent/45 bg-accent-soft text-accent'
+                              : 'border-accent/25 bg-accent-soft/45 text-accent hover:border-accent/45 hover:bg-accent-soft'
+                          }`}
+                        >
+                          {isAttached ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Palette className="h-3 w-3" />
+                          )}
+                          <span>本轮参考</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )
         ) : activeTab === 'templates' ? (
@@ -1660,7 +2706,7 @@ export function AssetLibraryDrawer({
       </div>
 
       {/* Unified Multi-Select Batch Action Footer across Assets / Templates / History */}
-      {multiSelectMode && (
+      {multiSelectMode && activeTab !== 'styles' && (
         <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <Button
@@ -1846,6 +2892,20 @@ export function AssetLibraryDrawer({
               .finally(() => {
                 setBatchDeleting(false);
               });
+          } else if (target.kind === 'style_card') {
+            void deleteStyleCardApi(target.id)
+              .then(() => {
+                knownStyleCardsRef.current.delete(target.id);
+                removeComposerStyleRef(target.id);
+                showToast(`已删除风格卡「${target.name}」`, 'success');
+                return reloadCurrentTab();
+              })
+              .catch((err) => {
+                showToast(
+                  err instanceof Error ? err.message : '删除风格卡失败',
+                  'warning',
+                );
+              });
           } else if (target.kind === 'asset_folder') {
             void deleteAssetFolderApi(
               target.id,
@@ -1903,6 +2963,32 @@ export function AssetLibraryDrawer({
                   .showToast(err instanceof Error ? err.message : '删除素材失败', 'warning');
               });
           }
+        }}
+      />
+
+      <StyleCardEditorModal
+        open={styleEditorState.open}
+        mode={styleEditorState.mode}
+        initialCard={styleEditorState.card}
+        onClose={() =>
+          setStyleEditorState((prev) => ({ ...prev, open: false }))
+        }
+        onSaved={(saved) => {
+          knownStyleCardsRef.current.set(saved.style_id, saved);
+          if (
+            useRuntimeStore
+              .getState()
+              .composerStyleRefs.some((r) => r.style_id === saved.style_id)
+          ) {
+            attachComposerStyleRef({
+              style_id: saved.style_id,
+              title: saved.title,
+              kind: saved.kind,
+              space_type: saved.space_type,
+              default_ratio: saved.default_ratio ?? null,
+            });
+          }
+          void reloadCurrentTab();
         }}
       />
     </div>,

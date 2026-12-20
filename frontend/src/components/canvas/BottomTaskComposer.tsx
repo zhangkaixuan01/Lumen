@@ -22,6 +22,7 @@ import {
   Lock,
   MapPin,
   Mic,
+  Palette,
   PanelRightOpen,
   Paperclip,
   PenTool,
@@ -124,6 +125,7 @@ import type {
   LumenNode,
   MessageAttachmentItem,
   NodeModality,
+  SelectedStyleRef,
 } from '@/types/canvas';
 
 function escapeRegExp(raw: string): string {
@@ -367,6 +369,9 @@ interface RetryPromptPayload {
   focusedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
+  styleRefs?: SelectedStyleRef[];
+  styleCardIds?: string[];
+  styleTitles?: string[];
   commentIds?: string[];
   rawAnnotations?: Record<string, unknown>[];
   attachments?: MessageAttachmentItem[];
@@ -677,10 +682,13 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
   const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
+  const composerStyleRefs = useRuntimeStore((s) => s.composerStyleRefs);
   const excludedSelectedIds = useRuntimeStore((s) => s.excludedSelectedIds);
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const removeComposerStyleRef = useRuntimeStore((s) => s.removeComposerStyleRef);
+  const clearComposerStyleRefs = useRuntimeStore((s) => s.clearComposerStyleRefs);
   const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
   const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
   const excludeSelectedNodeId = useRuntimeStore((s) => s.excludeSelectedNodeId);
@@ -714,6 +722,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
   const [stoppingRun, setStoppingRun] = useState(false);
   const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
+  const [submittingSendCount, setSubmittingSendCount] = useState(0);
+  const isSubmittingSend = submittingSendCount > 0;
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1032,6 +1042,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   useEffect(() => {
     if (!canEditActiveCanvas) {
       stopDictation({ discardPending: true });
+      clearComposerStyleRefs();
       setExpanded(false);
       setPlusPopoverOpen(false);
       setModelPopoverOpen(false);
@@ -1040,7 +1051,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setGenModePopoverOpen(false);
       setAtMatch(null);
     }
-  }, [canEditActiveCanvas, stopDictation]);
+  }, [canEditActiveCanvas, clearComposerStyleRefs, stopDictation]);
 
   const activeThreadId = useCanvasStore((s) => s.activeThreadId);
   const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
@@ -1138,13 +1149,17 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   );
 
   const hasComposerClearable =
-    composerDraft.length > 0 || refItems.length > 0 || Boolean(pointAnchor);
+    composerDraft.length > 0 ||
+    refItems.length > 0 ||
+    composerStyleRefs.length > 0 ||
+    Boolean(pointAnchor);
 
   const handleClearComposer = useCallback(() => {
     stopDictation({ discardPending: true });
     resetPromptHistory();
     setText('');
     clearComposerRefNodes();
+    clearComposerStyleRefs();
     selectedCanvasIds.forEach(excludeSelectedNodeId);
     setPointAnchor(null);
     setAtMatch(null);
@@ -1157,6 +1172,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     });
   }, [
     clearComposerRefNodes,
+    clearComposerStyleRefs,
     excludeSelectedNodeId,
     resetPromptHistory,
     selectedCanvasIds,
@@ -1475,11 +1491,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     (
       rawMessage: string,
       opts?: {
+        fromComposer?: boolean;
         bypassByok?: boolean;
         explicitNodeIds?: string[];
         explicitFocusedNodeIds?: string[];
         explicitAnchor?: { x: number; y: number } | null;
         explicitCharacterIds?: string[];
+        explicitStyleRefs?: SelectedStyleRef[];
+        explicitStyleCardIds?: string[];
+        explicitStyleTitles?: string[];
         explicitCommentIds?: string[];
         explicitAnnotations?: Record<string, unknown>[];
         explicitAttachments?: MessageAttachmentItem[];
@@ -1491,30 +1511,37 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const submitTaskToReception = async (
     rawMessage: string,
     opts?: {
+      fromComposer?: boolean;
       bypassByok?: boolean;
       explicitNodeIds?: string[];
       explicitFocusedNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
+      explicitStyleRefs?: SelectedStyleRef[];
+      explicitStyleCardIds?: string[];
+      explicitStyleTitles?: string[];
       explicitCommentIds?: string[];
       explicitAnnotations?: Record<string, unknown>[];
       explicitAttachments?: MessageAttachmentItem[];
       explicitThreadId?: string;
     },
   ): Promise<boolean> => {
-    stopDictation({ discardPending: true });
+    const isFromComposer = Boolean(opts?.fromComposer);
+    if (isFromComposer) {
+      stopDictation({ discardPending: true });
+    }
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return false;
     }
-    const selIds = opts?.explicitNodeIds ?? refItems.map((r) => r.id);
+    const selIds = opts?.explicitNodeIds ?? (isFromComposer ? refItems.map((r) => r.id) : []);
     const selIdSet = new Set(selIds);
     const focusedIds = (
       opts?.explicitFocusedNodeIds !== undefined
         ? opts.explicitFocusedNodeIds
-        : opts?.explicitNodeIds !== undefined
-          ? []
-          : ambientSelectedIds
+        : isFromComposer && opts?.explicitNodeIds === undefined
+          ? ambientSelectedIds
+          : []
     ).filter((id) => !selIdSet.has(id));
     const trimmedRaw = rawMessage.trim();
     const clean =
@@ -1557,7 +1584,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       );
       rt.setAgentCursor(null);
       setActiveRun(targetRid, 'cancelled', stopTid);
-      setText('');
+      if (isFromComposer) {
+        setText('');
+      }
       if (targetRid) {
         const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
         if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
@@ -1584,7 +1613,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       return true;
     }
 
-    const anchor = opts?.explicitAnchor !== undefined ? opts.explicitAnchor : pointAnchor;
+    const anchor =
+      opts?.explicitAnchor !== undefined
+        ? opts.explicitAnchor
+        : isFromComposer
+          ? pointAnchor
+          : null;
     const canvasSnap = useCanvasStore.getState();
     const latestCharacterCards = mergeActiveCharacterCards(
       canvasSnap.folderCharacterCards,
@@ -1592,7 +1626,33 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     );
     const referencedCharacterIds =
       opts?.explicitCharacterIds ??
-      extractReferencedCharacterIds(clean, latestCharacterCards, mentionedCharacterIdsRef.current);
+      extractReferencedCharacterIds(
+        clean,
+        latestCharacterCards,
+        isFromComposer ? mentionedCharacterIdsRef.current : new Map<string, string>(),
+      );
+    const fromComposerStyles =
+      isFromComposer &&
+      opts?.explicitStyleRefs === undefined &&
+      opts?.explicitStyleCardIds === undefined;
+    const submittedStyleRefs: SelectedStyleRef[] =
+      opts?.explicitStyleRefs !== undefined
+        ? opts.explicitStyleRefs
+        : fromComposerStyles
+          ? [...useRuntimeStore.getState().composerStyleRefs]
+          : [];
+    const submittedStyleCardIds: string[] =
+      submittedStyleRefs.length > 0
+        ? submittedStyleRefs.map((r) => r.style_id)
+        : opts?.explicitStyleCardIds && opts.explicitStyleCardIds.length > 0
+          ? opts.explicitStyleCardIds.slice(0, 3)
+          : [];
+    const submittedStyleTitles: string[] =
+      submittedStyleRefs.length > 0
+        ? submittedStyleRefs.map((r) => r.title)
+        : opts?.explicitStyleTitles && opts.explicitStyleTitles.length > 0
+          ? opts.explicitStyleTitles.slice(0, 3)
+          : [];
     const rawAnnotations =
       opts?.explicitAnnotations && opts.explicitAnnotations.length > 0
         ? opts.explicitAnnotations
@@ -1606,11 +1666,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (opts?.explicitAttachments && opts.explicitAttachments.length > 0) {
       for (const att of opts.explicitAttachments) {
         wireAttachments.push({ ...att });
-        if (att.node_id) {
+        if (isFromComposer && att.node_id) {
           consumedUploadNodeIds.add(att.node_id);
         }
       }
-    } else {
+    } else if (isFromComposer) {
       for (const nid of selIds) {
         const att = uploadedAttachmentsByNodeIdRef.current.get(nid);
         if (att) {
@@ -1619,9 +1679,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         }
       }
     }
-    for (const nid of selIds) {
-      if (uploadedAttachmentsByNodeIdRef.current.has(nid)) {
-        consumedUploadNodeIds.add(nid);
+    if (isFromComposer) {
+      for (const nid of selIds) {
+        if (uploadedAttachmentsByNodeIdRef.current.has(nid)) {
+          consumedUploadNodeIds.add(nid);
+        }
       }
     }
 
@@ -1635,10 +1697,20 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setPendingByokAction(() =>
         submitTaskToReceptionRef.current(clean, {
           bypassByok: true,
+          fromComposer: isFromComposer,
           explicitNodeIds: selIds,
           explicitFocusedNodeIds: focusedIds,
           explicitAnchor: anchor,
           explicitCharacterIds: referencedCharacterIds,
+          ...(submittedStyleRefs.length > 0
+            ? { explicitStyleRefs: submittedStyleRefs }
+            : {}),
+          ...(submittedStyleCardIds.length > 0
+            ? { explicitStyleCardIds: submittedStyleCardIds }
+            : {}),
+          ...(submittedStyleTitles.length > 0
+            ? { explicitStyleTitles: submittedStyleTitles }
+            : {}),
           explicitCommentIds,
           explicitAnnotations: rawAnnotations,
           explicitAttachments: wireAttachments.length > 0 ? wireAttachments : undefined,
@@ -1770,6 +1842,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
         characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+        ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
+        ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
         ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations
           ? { rawAnnotations, annotationCount: rawAnnotations.length }
@@ -1798,28 +1872,37 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       ...(focusedIds.length > 0 ? { focusedNodeIds: focusedIds } : {}),
       pointAnchor: anchor ?? undefined,
       characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+      ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
+      ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
+      ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
       ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
       ...(rawAnnotations ? { rawAnnotations } : {}),
       ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
     });
-    mentionLinkedNodesRef.current.clear();
-    mentionedCharacterIdsRef.current.clear();
-    if (!opts?.explicitNodeIds) {
+    if (isFromComposer) {
+      mentionLinkedNodesRef.current.clear();
+      mentionedCharacterIdsRef.current.clear();
       clearComposerRefNodes();
       clearExcludedSelectedIds();
+      if (
+        submittedStyleRefs.length > 0 ||
+        useRuntimeStore.getState().composerStyleRefs.length > 0
+      ) {
+        clearComposerStyleRefs();
+      }
+      resetPromptHistory();
+      setText('');
+      setAtMatch(null);
+      setPointAnchor(null);
+      setExpanded(false);
     }
-
-    resetPromptHistory();
-    setText('');
-    setAtMatch(null);
-    setPointAnchor(null);
     setLastFailedText(null);
-    setExpanded(false);
     setComposerBanner({
       kind: 'delivered',
       agentText: 'Agent 已收到你的指令，正在规划处理…',
     });
 
+    setSubmittingSendCount((c) => c + 1);
     try {
       await flushPendingNodeMutations();
       const rtPreFlight = useRuntimeStore.getState();
@@ -1854,6 +1937,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         pointAnchor: anchor,
         viewportRect: resolveViewportFlowRect(),
         ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+        ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
@@ -1949,6 +2033,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       }
       return false;
     } finally {
+      setSubmittingSendCount((c) => Math.max(0, c - 1));
       cancelledLaunchIdsRef.current.delete(launchId);
       if (pendingLaunchByThreadRef.current.get(launchKey) === launchId) {
         pendingLaunchByThreadRef.current.delete(launchKey);
@@ -2429,8 +2514,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
   };
 
-  const hasRefs = refItems.length > 0 || Boolean(pointAnchor);
-  const canSend = uploadingCount === 0 && (composerDraft.trim().length > 0 || refItems.length > 0);
+  const hasRefs =
+    refItems.length > 0 || composerStyleRefs.length > 0 || Boolean(pointAnchor);
+  const canSend =
+    !isSubmittingSend &&
+    uploadingCount === 0 &&
+    (composerDraft.trim().length > 0 || refItems.length > 0);
   const floatingHasInteractivePrompt = Boolean(
     floatingAgentCard?.clientActions?.some(
       (a) => a.action === 'ask_specs' || a.action === 'compare_candidates',
@@ -2465,10 +2554,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
   const handleRetryFromBanner = useCallback((info: RetryPromptPayload) => {
     void submitTaskToReceptionRef.current(info.text, {
+      fromComposer: false,
       explicitNodeIds: info.selectedNodeIds ?? [],
       explicitFocusedNodeIds: info.focusedNodeIds ?? [],
       explicitAnchor: info.pointAnchor,
       explicitCharacterIds: info.characterIds,
+      explicitStyleRefs: info.styleRefs,
+      explicitStyleCardIds: info.styleCardIds,
+      explicitStyleTitles: info.styleTitles,
       explicitCommentIds: info.commentIds,
       explicitAnnotations: info.rawAnnotations,
       explicitAttachments: info.attachments,
@@ -2584,6 +2677,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     return false;
                   }
                   const ok = await submitTaskToReception(promptText, {
+                    fromComposer: false,
                     ...(explicitNodeIds !== undefined ? { explicitNodeIds } : {}),
                     ...(sendOpts?.focusedNodeIds !== undefined
                       ? { explicitFocusedNodeIds: sendOpts.focusedNodeIds }
@@ -2593,6 +2687,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       : {}),
                     ...(sendOpts?.characterIds !== undefined
                       ? { explicitCharacterIds: sendOpts.characterIds }
+                      : {}),
+                    ...(sendOpts?.styleRefs !== undefined
+                      ? { explicitStyleRefs: sendOpts.styleRefs }
+                      : {}),
+                    ...(sendOpts?.styleCardIds !== undefined
+                      ? { explicitStyleCardIds: sendOpts.styleCardIds }
+                      : {}),
+                    ...(sendOpts?.styleTitles !== undefined
+                      ? { explicitStyleTitles: sendOpts.styleTitles }
                       : {}),
                     ...(sendOpts?.commentIds !== undefined
                       ? { explicitCommentIds: sendOpts.commentIds }
@@ -2632,6 +2735,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     prev ? { ...prev, suggestions: undefined } : null,
                   );
                   void submitTaskToReception(sug, {
+                    fromComposer: false,
                     ...(floatingAgentCard.threadId
                       ? { explicitThreadId: floatingAgentCard.threadId }
                       : {}),
@@ -2749,6 +2853,44 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     ))}
                     {refItems.length > 3 && (
                       <Badge tone="neutral">+{refItems.length - 3}</Badge>
+                    )}
+                    {composerStyleRefs.slice(0, 1).map((sref) => (
+                      <span
+                        key={sref.style_id}
+                        onClick={(e) => e.stopPropagation()}
+                        title={`本轮${sref.kind === 'format' ? '媒介规范' : '风格'}参考：${sref.title}`}
+                        className={`inline-flex h-6 items-center gap-1 rounded-full border border-accent/35 bg-accent-soft pr-1 pl-2 text-[11px] font-medium text-accent ${
+                          isSubmittingSend ? 'opacity-65' : ''
+                        }`}
+                      >
+                        <Palette className="h-3 w-3 shrink-0" />
+                        <span className="max-w-[92px] truncate">{sref.title}</span>
+                        <button
+                          type="button"
+                          disabled={isSubmittingSend}
+                          title="移除该风格参考"
+                          aria-label={`移除风格参考 ${sref.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeComposerStyleRef(sref.style_id);
+                          }}
+                          className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-accent/80 hover:bg-accent/15 hover:text-accent disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                    {composerStyleRefs.length > 1 && (
+                      <span
+                        onClick={(e) => e.stopPropagation()}
+                        title={composerStyleRefs
+                          .slice(1)
+                          .map((s) => s.title)
+                          .join('、')}
+                        className="inline-flex shrink-0"
+                      >
+                        <Badge tone="accent">+{composerStyleRefs.length - 1}</Badge>
+                      </span>
                     )}
                     {pointAnchor && (
                       <Badge tone="accent" className="gap-1">
@@ -2937,9 +3079,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     <Tooltip label="清空输入">
                       <button
                         type="button"
+                        disabled={isSubmittingSend}
                         onClick={handleClearComposer}
                         aria-label="清空输入"
-                        className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                        className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" strokeWidth={2} />
                       </button>
@@ -2953,6 +3096,32 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       hasComposerClearable ? 'pr-7' : ''
                     }`}
                   >
+                    {composerStyleRefs.map((sref) => (
+                      <span
+                        key={sref.style_id}
+                        onClick={(e) => e.stopPropagation()}
+                        title={`本轮${sref.kind === 'format' ? '媒介规范' : '风格'}参考：${sref.title}${sref.default_ratio ? ` (${sref.default_ratio})` : ''}`}
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-accent/35 bg-accent-soft pr-1.5 pl-2 text-[12px] font-medium text-accent ${
+                          isSubmittingSend ? 'opacity-65' : ''
+                        }`}
+                      >
+                        <Palette className="h-3 w-3 shrink-0" />
+                        <span className="max-w-[144px] truncate">{sref.title}</span>
+                        <button
+                          type="button"
+                          disabled={isSubmittingSend}
+                          title="移除该风格参考"
+                          aria-label={`移除风格参考 ${sref.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeComposerStyleRef(sref.style_id);
+                          }}
+                          className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-accent/80 transition-colors hover:bg-accent/15 hover:text-accent disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
                     {refItems.map((item) => (
                       <RefThumbCard
                         key={item.id}
@@ -3099,7 +3268,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         return;
                       }
                       if (!canSend) return;
-                      void submitTaskToReception(composerDraft);
+                      void submitTaskToReception(composerDraft, { fromComposer: true });
                     }
                   }}
                   rows={1}
@@ -3135,6 +3304,24 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           >
                             <Paperclip className="h-4 w-4 shrink-0 text-fg-muted" />
                             <span>上传参考素材</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlusPopoverOpen(false);
+                              openLibraryDrawer(true, 'styles');
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2.5">
+                              <Palette className="h-4 w-4 shrink-0 text-fg-muted" />
+                              <span>导演与美术风格库</span>
+                            </span>
+                            {composerStyleRefs.length > 0 && (
+                              <span className="rounded-[5px] border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] leading-none text-accent tabular-nums">
+                                {composerStyleRefs.length}
+                              </span>
+                            )}
                           </button>
                           <div className="my-1 border-t border-line" />
                           <McpPlusMenuSection onCloseMenu={() => setPlusPopoverOpen(false)} />
@@ -3466,7 +3653,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         aria-label="发送"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void submitTaskToReception(composerDraft);
+                          void submitTaskToReception(composerDraft, { fromComposer: true });
                         }}
                         className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                       >
@@ -3564,6 +3751,15 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const retryCommentIds =
         info.commentIds && info.commentIds.length > 0 ? info.commentIds : undefined;
       const referencedCharacterIds = info.characterIds ?? [];
+      const retryStyleRefs = info.styleRefs ?? [];
+      const retryStyleCardIds =
+        retryStyleRefs.length > 0
+          ? retryStyleRefs.map((r) => r.style_id)
+          : (info.styleCardIds ?? []).slice(0, 3);
+      const retryStyleTitles =
+        retryStyleRefs.length > 0
+          ? retryStyleRefs.map((r) => r.title)
+          : (info.styleTitles ?? []).slice(0, 3);
 
       const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const launchKey = targetThreadId || '__default__';
@@ -3583,6 +3779,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
           pointAnchor: anchor ?? undefined,
           characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+          ...(retryStyleCardIds.length > 0 ? { styleCardIds: retryStyleCardIds } : {}),
+          ...(retryStyleTitles.length > 0 ? { styleTitles: retryStyleTitles } : {}),
           ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations
             ? { rawAnnotations, annotationCount: rawAnnotations.length }
@@ -3613,6 +3811,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           cancelledLaunchIdsRef.current.has(launchId) ||
           rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
         ) {
+          if (useCanvasStore.getState().activeCanvasId === originCanvasId && targetThreadId) {
+            rtPreFlight.removeThreadMessage(targetThreadId, tempMsgId);
+            if (!targetHasLiveRun) {
+              rtPreFlight.clearThreadStreaming(targetThreadId, 'pending');
+            }
+          }
           return;
         }
         const effectiveGenMode = resolveEffectiveGenerationMode(
@@ -3631,6 +3835,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           pointAnchor: anchor,
           viewportRect: resolveViewportFlowRect(),
           ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+          ...(retryStyleCardIds.length > 0 ? { styleCardIds: retryStyleCardIds } : {}),
           ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
         });

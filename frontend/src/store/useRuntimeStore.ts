@@ -39,6 +39,7 @@ import {
   type NodeStatus,
   type ProductionBibleData,
   type ReceptionMessage,
+  type SelectedStyleRef,
   type TaskBoardItem,
   type ThreadContextUsage,
   type ViewportSuggestion,
@@ -186,6 +187,9 @@ export interface LastSubmittedPromptInfo {
   focusedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
+  styleRefs?: SelectedStyleRef[];
+  styleCardIds?: string[];
+  styleTitles?: string[];
   commentIds?: string[];
   rawAnnotations?: Record<string, unknown>[];
   attachments?: MessageAttachmentItem[];
@@ -207,7 +211,7 @@ export interface ProviderRuntimeStatus {
   klingEnabled: boolean;
 }
 
-export type LibraryTab = 'assets' | 'templates' | 'history';
+export type LibraryTab = 'assets' | 'templates' | 'styles' | 'history';
 export type ImageStudioTool =
   | 'crop'
   | 'split'
@@ -826,6 +830,20 @@ export function parseServerThreadMessage(
   const characterIds = Array.isArray(meta.character_ids)
     ? meta.character_ids.map(String).filter(Boolean)
     : undefined;
+  const styleCardIds = Array.isArray(meta.style_card_ids)
+    ? meta.style_card_ids
+        .map(String)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+    : undefined;
+  const styleTitles = Array.isArray(meta.style_titles)
+    ? meta.style_titles
+        .map(String)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+    : undefined;
   const commentIds = Array.isArray(meta.comment_ids)
     ? meta.comment_ids.map(String).filter(Boolean)
     : undefined;
@@ -936,6 +954,8 @@ export function parseServerThreadMessage(
     rawAnnotations:
       rawAnnotationItems && rawAnnotationItems.length > 0 ? rawAnnotationItems : undefined,
     characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
+    styleCardIds: styleCardIds && styleCardIds.length > 0 ? styleCardIds : undefined,
+    styleTitles: styleTitles && styleTitles.length > 0 ? styleTitles : undefined,
     commentIds: commentIds && commentIds.length > 0 ? commentIds : undefined,
     entityLinks,
     annotationCount: rawAnns > 0 ? rawAnns : undefined,
@@ -988,7 +1008,7 @@ interface RuntimeStoreState {
   // AI-Native Agent runtime state
   pendingConfirmations: AgentConfirmItem[];
   confirmingRequestIds: Record<string, boolean>;
-  libraryRefreshTicks: { assets: number; templates: number };
+  libraryRefreshTicks: { assets: number; templates: number; styles: number };
   runCostByRunId: Record<string, AgentCostState>;
   queuedSteers: QueuedSteerItem[];
   threadContextUsage: Record<string, ThreadContextUsage>;
@@ -1055,6 +1075,7 @@ interface RuntimeStoreState {
   composerDraft: string;
   composerRefNodeIds: string[];
   composerMentionLinkedNodeIds: string[];
+  composerStyleRefs: SelectedStyleRef[];
   excludedSelectedIds: string[];
 
   // Interactive canvas reference-picking mode (multi-select eligible upstream nodes on canvas)
@@ -1163,7 +1184,7 @@ interface RuntimeStoreState {
   clearThreadStreaming: (threadId?: string, expectedRunId?: string) => void;
   markRunMessagesReverted: (runId: string) => void;
   patchRunChangesetSummary: (runId: string, summary: AgentChangesetSummary) => void;
-  bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'all') => void;
+  bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'styles' | 'all') => void;
   upsertPendingConfirmation: (item: AgentConfirmItem) => void;
   setConfirmingRequest: (requestId: string, busy: boolean) => void;
   setPendingConfirmationError: (requestId: string, errorMsg: string | null | undefined) => void;
@@ -1251,6 +1272,10 @@ interface RuntimeStoreState {
   setComposerMentionLinkedNodes: (nodeIds: string[]) => void;
   removeComposerMentionLinkedNode: (nodeId: string) => void;
   clearComposerMentionLinkedNodes: () => void;
+  attachComposerStyleRef: (ref: SelectedStyleRef) => 'attached' | 'duplicate' | 'limit';
+  setComposerStyleRefs: (refs: SelectedStyleRef[]) => void;
+  removeComposerStyleRef: (styleId: string) => void;
+  clearComposerStyleRefs: () => void;
   excludeSelectedNodeId: (nodeId: string) => void;
   includeSelectedNodeId: (nodeId: string) => void;
   clearExcludedSelectedIds: () => void;
@@ -1711,6 +1736,8 @@ function isReceptionMessageStructurallySame(
   if (!deepValueEqual(prev.selectedNodeIds ?? [], next.selectedNodeIds ?? [])) return false;
   if (!deepValueEqual(prev.focusedNodeIds ?? [], next.focusedNodeIds ?? [])) return false;
   if (!deepValueEqual(prev.characterIds ?? [], next.characterIds ?? [])) return false;
+  if (!deepValueEqual(prev.styleCardIds ?? [], next.styleCardIds ?? [])) return false;
+  if (!deepValueEqual(prev.styleTitles ?? [], next.styleTitles ?? [])) return false;
   if (!deepValueEqual(prev.commentIds ?? [], next.commentIds ?? [])) return false;
   if (!deepValueEqual(prev.pointAnchor ?? null, next.pointAnchor ?? null)) return false;
   if (!deepValueEqual(prev.rawAnnotations ?? [], next.rawAnnotations ?? [])) return false;
@@ -2063,7 +2090,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
 
   pendingConfirmations: [],
   confirmingRequestIds: {},
-  libraryRefreshTicks: { assets: 0, templates: 0 },
+  libraryRefreshTicks: { assets: 0, templates: 0, styles: 0 },
   runCostByRunId: {},
   queuedSteers: [],
   threadContextUsage: {},
@@ -2123,6 +2150,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   composerDraft: '',
   composerRefNodeIds: [],
   composerMentionLinkedNodeIds: [],
+  composerStyleRefs: [],
   excludedSelectedIds: [],
   refPickSession: null,
   wireDragSession: null,
@@ -3344,6 +3372,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           kind === 'templates' || kind === 'all'
             ? state.libraryRefreshTicks.templates + 1
             : state.libraryRefreshTicks.templates,
+        styles:
+          kind === 'styles' || kind === 'all'
+            ? state.libraryRefreshTicks.styles + 1
+            : state.libraryRefreshTicks.styles,
       },
     })),
 
@@ -4210,6 +4242,70 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) => id !== nodeId),
     })),
   clearComposerMentionLinkedNodes: () => set({ composerMentionLinkedNodeIds: [] }),
+
+  attachComposerStyleRef: (ref) => {
+    const cleanId = (ref?.style_id || '').trim();
+    const cleanTitle = (ref?.title || '').trim();
+    if (!cleanId || !cleanTitle) return 'limit';
+    const cur = get().composerStyleRefs;
+    const dupIdx = cur.findIndex((item) => item.style_id === cleanId);
+    if (dupIdx >= 0) {
+      const updated: SelectedStyleRef = {
+        style_id: cleanId,
+        title: cleanTitle,
+        kind: ref.kind === 'format' ? 'format' : 'style',
+        space_type: ref.space_type,
+        default_ratio: ref.default_ratio ?? null,
+      };
+      set({
+        composerStyleRefs: cur.map((item, idx) => (idx === dupIdx ? updated : item)),
+      });
+      return 'duplicate';
+    }
+    if (cur.length >= 3) {
+      return 'limit';
+    }
+    set({
+      composerStyleRefs: [
+        ...cur,
+        {
+          style_id: cleanId,
+          title: cleanTitle,
+          kind: ref.kind === 'format' ? 'format' : 'style',
+          space_type: ref.space_type,
+          default_ratio: ref.default_ratio ?? null,
+        },
+      ],
+    });
+    return 'attached';
+  },
+
+  setComposerStyleRefs: (refs) => {
+    const deduped: SelectedStyleRef[] = [];
+    const seen = new Set<string>();
+    for (const r of refs) {
+      const sid = (r?.style_id || '').trim();
+      const title = (r?.title || '').trim();
+      if (!sid || !title || seen.has(sid)) continue;
+      seen.add(sid);
+      deduped.push({
+        style_id: sid,
+        title,
+        kind: r.kind === 'format' ? 'format' : 'style',
+        space_type: r.space_type,
+        default_ratio: r.default_ratio ?? null,
+      });
+      if (deduped.length >= 3) break;
+    }
+    set({ composerStyleRefs: deduped });
+  },
+
+  removeComposerStyleRef: (styleId) =>
+    set((s) => ({
+      composerStyleRefs: s.composerStyleRefs.filter((r) => r.style_id !== styleId),
+    })),
+
+  clearComposerStyleRefs: () => set({ composerStyleRefs: [] }),
 
   excludeSelectedNodeId: (nodeId) =>
     set((s) =>
@@ -5150,6 +5246,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               composerDraft: '',
               composerRefNodeIds: [],
               composerMentionLinkedNodeIds: [],
+              composerStyleRefs: [],
               excludedSelectedIds: [],
               refPickSession: null,
               wireDragSession: null,
@@ -5242,6 +5339,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       composerDraft: '',
       composerRefNodeIds: [],
       composerMentionLinkedNodeIds: [],
+      composerStyleRefs: [],
       excludedSelectedIds: [],
       refPickSession: null,
       wireDragSession: null,

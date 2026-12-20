@@ -1,7 +1,7 @@
 import { memo } from 'react';
-import { Layers, Loader2, MapPin, RotateCcw, X } from 'lucide-react';
+import { Layers, Loader2, MapPin, Palette, RotateCcw, X } from 'lucide-react';
 import { getModalityIcon } from '@/components/chat/chatHelpers';
-import type { LumenNode, NodeModality } from '@/types/canvas';
+import type { LumenNode, NodeModality, SelectedStyleRef } from '@/types/canvas';
 
 export interface UploadedAssetPayload {
   id: string;
@@ -27,9 +27,12 @@ export interface ComposerAttachmentStripProps {
   composerRefNodeIds: string[];
   nodesById: Map<string, LumenNode>;
   attachedFiles: AttachedComposerFile[];
+  styleRefs?: SelectedStyleRef[];
   pointAnchor?: { x: number; y: number } | null;
+  disabled?: boolean;
   onFocusNode: (nodeId: string) => void;
   onRemoveRefChip: (nodeId: string) => void;
+  onRemoveStyleRef?: (styleId: string) => void;
   onRetryFile: (fileId: string) => void;
   onRemoveFile: (fileId: string) => void;
   onClearPointAnchor?: () => void;
@@ -42,20 +45,53 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
   composerRefNodeIds,
   nodesById,
   attachedFiles,
+  styleRefs,
   pointAnchor,
+  disabled = false,
   onFocusNode,
   onRemoveRefChip,
+  onRemoveStyleRef,
   onRetryFile,
   onRemoveFile,
   onClearPointAnchor,
   className,
 }: ComposerAttachmentStripProps) {
-  if (effectiveRefIds.length === 0 && attachedFiles.length === 0 && !pointAnchor) {
+  if (
+    effectiveRefIds.length === 0 &&
+    attachedFiles.length === 0 &&
+    (!styleRefs || styleRefs.length === 0) &&
+    !pointAnchor
+  ) {
     return null;
   }
 
   return (
     <div className={`flex flex-wrap items-center gap-1.5 pb-0.5 ${className ?? ''}`}>
+      {/* Per-Turn Style / Media Format Reference Pills */}
+      {styleRefs?.map((sref) => (
+        <div
+          key={sref.style_id}
+          title={`本轮${sref.kind === 'format' ? '媒介规范' : '风格'}参考：${sref.title}${sref.default_ratio ? ` (${sref.default_ratio})` : ''}`}
+          className={`inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-accent/35 bg-accent-soft/75 pr-1.5 pl-2 text-[12px] font-medium text-accent ${
+            disabled ? 'opacity-65' : ''
+          }`}
+        >
+          <Palette className="h-3 w-3 shrink-0 text-accent" strokeWidth={1.75} />
+          <span className="max-w-[144px] truncate">{sref.title}</span>
+          {onRemoveStyleRef && (
+            <button
+              type="button"
+              disabled={disabled}
+              title="移除该本轮风格参考"
+              aria-label={`移除风格参考 ${sref.title}`}
+              onClick={() => onRemoveStyleRef(sref.style_id)}
+              className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-accent/80 transition-colors hover:bg-accent/15 hover:text-accent disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
+      ))}
       {/* Point-and-Mark Coordinate Anchor Chip */}
       {pointAnchor && (
         <div
@@ -69,9 +105,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
           {onClearPointAnchor && (
             <button
               type="button"
+              disabled={disabled}
               title="移除坐标锚点"
               onClick={onClearPointAnchor}
-              className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+              className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
             >
               <X className="h-3 w-3" strokeWidth={1.75} />
             </button>
@@ -104,9 +141,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
               </button>
               <button
                 type="button"
+                disabled={disabled}
                 title="从本次提问移除"
                 onClick={() => onRemoveRefChip(rid)}
-                className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
               >
                 <X className="h-3 w-3" strokeWidth={1.75} />
               </button>
@@ -156,9 +194,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
             </div>
             <button
               type="button"
+              disabled={disabled}
               title="从本次提问移除"
               onClick={() => onRemoveRefChip(rid)}
-              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity group-hover/rref:opacity-100 hover:bg-control hover:text-fg cursor-pointer"
+              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity group-hover/rref:opacity-100 hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45 group-hover/rref:disabled:opacity-45 cursor-pointer"
             >
               <X className="h-2.5 w-2.5" strokeWidth={2} />
             </button>
@@ -219,9 +258,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
               {item.status === 'error' && (
                 <button
                   type="button"
+                  disabled={disabled}
                   title={item.error ? `${item.error}（点击重试）` : '上传失败，点击重试'}
                   onClick={() => onRetryFile(item.id)}
-                  className="absolute inset-0 flex items-center justify-center bg-danger/85 text-white transition-opacity hover:opacity-95 cursor-pointer"
+                  className="absolute inset-0 flex items-center justify-center bg-danger/85 text-white transition-opacity hover:opacity-95 disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
@@ -230,9 +270,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
 
             <button
               type="button"
+              disabled={disabled}
               title="移除该附件"
               onClick={() => onRemoveFile(item.id)}
-              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity group-hover/fref:opacity-100 hover:bg-control hover:text-fg cursor-pointer"
+              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity group-hover/fref:opacity-100 hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45 group-hover/fref:disabled:opacity-45 cursor-pointer"
             >
               <X className="h-2.5 w-2.5" strokeWidth={2} />
             </button>

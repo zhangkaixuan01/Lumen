@@ -12,7 +12,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.character_cards import MAX_CHARACTER_CARDS, sanitize_character_cards
+from app.agents.character_cards import (
+    MAX_CHARACTER_CARDS,
+    merge_production_bible,
+    sanitize_character_cards,
+    sanitize_production_bible,
+)
 from app.agents.memory import MAX_FOLDER_MEMORIES, sanitize_memory_items
 from app.api.deps import (
     can_manage_folder,
@@ -295,6 +300,7 @@ async def update_folder(
             raise HTTPException(status_code=400, detail="文件夹名称不能为空")
         folder.name = clean_name
 
+    prev_pb = (folder.settings or {}).get("production_bible")
     if payload.settings is not None:
         raw_settings = dict(payload.settings)
         if is_manager:
@@ -307,6 +313,10 @@ async def update_folder(
                 inc_settings["character_cards"] = sanitize_character_cards(
                     inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
                 )
+            if "production_bible" in inc_settings:
+                inc_settings["production_bible"] = sanitize_production_bible(
+                    inc_settings["production_bible"]
+                )
         else:
             inc_settings = {}
             if "memories" in raw_settings and raw_settings["memories"] is not None:
@@ -317,6 +327,10 @@ async def update_folder(
                 inc_settings["character_cards"] = sanitize_character_cards(
                     raw_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
                 )
+            if "production_bible" in raw_settings:
+                inc_settings["production_bible"] = sanitize_production_bible(
+                    raw_settings["production_bible"]
+                )
         if inc_settings or is_manager:
             merged = {**dict(folder.settings or {}), **inc_settings}
             folder.settings = merged
@@ -325,6 +339,38 @@ async def update_folder(
     folder.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(folder)
+
+    new_folder_pb = (folder.settings or {}).get("production_bible")
+    if new_folder_pb != prev_pb:
+        try:
+            child_rows = (
+                await db.execute(
+                    select(Canvas.id, Canvas.settings).where(Canvas.folder_id == folder.id)
+                )
+            ).all()
+            for cid, c_settings in child_rows:
+                eff_pb = merge_production_bible(
+                    new_folder_pb,
+                    (c_settings or {}).get("production_bible")
+                    if isinstance(c_settings, dict)
+                    else None,
+                )
+                await publish_canvas_event(
+                    cid,
+                    CanvasEvent(
+                        type="canvas.settings.updated",
+                        canvas_id=cid,
+                        data={
+                            "scope": "folder",
+                            "folder_id": folder.id,
+                            "production_bible": eff_pb,
+                            "settings": {"production_bible": eff_pb},
+                        },
+                    ),
+                )
+        except Exception:
+            pass
+
     return await _serialize_folder(db, folder, current_user.id)
 
 

@@ -6,6 +6,7 @@ export * from './shares';
 export * from './canvasElements';
 export * from './agentRuns';
 export * from './library';
+export * from './styles';
 export * from './collaboration';
 export * from './audit';
 export * from './timeline';

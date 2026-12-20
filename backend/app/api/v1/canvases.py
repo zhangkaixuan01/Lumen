@@ -1805,27 +1805,47 @@ async def update_canvas(
     for ev in (*cancel_events, *revoke_events):
         await _safe_publish(ev.canvas_id, ev)
 
-    if production_bible_changed:
-        try:
-            eff_folder_bible = None
-            if canvas.folder_id:
-                fld_pb = await db.get(CanvasFolder, canvas.folder_id)
-                if fld_pb is not None:
-                    eff_folder_bible = (fld_pb.settings or {}).get("production_bible")
-            eff_bible = merge_production_bible(
-                eff_folder_bible,
-                (canvas.settings or {}).get("production_bible"),
-            )
-            await publish_canvas_event(
-                canvas.id,
-                CanvasEvent(
-                    type="canvas.settings.updated",
-                    canvas_id=canvas.id,
-                    data={"production_bible": eff_bible},
-                ),
-            )
-        except Exception:
-            pass
+    eff_bible: dict[str, Any] | None = None
+    should_compute_eff_bible = (
+        production_bible_changed
+        or old_folder_id != canvas.folder_id
+        or canvas.folder_id is not None
+    )
+    if should_compute_eff_bible:
+        old_folder_bible = None
+        if old_folder_id and old_folder_id != canvas.folder_id:
+            old_fld = await db.get(CanvasFolder, old_folder_id)
+            if old_fld is not None:
+                old_folder_bible = (old_fld.settings or {}).get("production_bible")
+        eff_folder_bible = None
+        if canvas.folder_id:
+            fld_pb = await db.get(CanvasFolder, canvas.folder_id)
+            if fld_pb is not None:
+                eff_folder_bible = (fld_pb.settings or {}).get("production_bible")
+        eff_bible = merge_production_bible(
+            eff_folder_bible,
+            (canvas.settings or {}).get("production_bible"),
+        )
+        folder_bible_changed = (
+            old_folder_id != canvas.folder_id and old_folder_bible != eff_folder_bible
+        )
+        if production_bible_changed or folder_bible_changed:
+            try:
+                await publish_canvas_event(
+                    canvas.id,
+                    CanvasEvent(
+                        type="canvas.settings.updated",
+                        canvas_id=canvas.id,
+                        data={"production_bible": eff_bible},
+                    ),
+                )
+            except Exception:
+                pass
+    else:
+        eff_bible = merge_production_bible(
+            None,
+            (canvas.settings or {}).get("production_bible"),
+        )
 
     threads = (
         await db.scalars(
@@ -1833,6 +1853,8 @@ async def update_canvas(
         )
     ).all()
     out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
+    if eff_bible is not None or "production_bible" in (out.settings or {}):
+        out.settings = {**(out.settings or {}), "production_bible": eff_bible}
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
     return out

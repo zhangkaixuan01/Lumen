@@ -276,7 +276,9 @@ async def _is_project_asset_visible(
 
 async def search_workspace(
     ctx: RunContext[AgentDeps],
-    scope: Literal["nodes", "assets", "templates", "characters", "history", "project", "sfx"],
+    scope: Literal[
+        "nodes", "assets", "templates", "characters", "history", "project", "sfx", "styles"
+    ],
     query: str = "",
     node_type: str | None = None,
     status: str | None = None,
@@ -296,6 +298,8 @@ async def search_workspace(
     - project: 跨画布检索所属项目（或同空间）其他画布的设定与素材（返回可复用的 asset_id）
     - sfx: 检索内置音效库（支持 query 关键词及 category="transition"|"impact"|"riser"|
       "ui"|"accent"|"ambience" 分类），返回可直接用于 edit_timeline / export_rough_cut 的 sfx://<id>
+    - styles: 检索导演/影视/微短剧/番剧漫剧/商业广告/美术流派与海报宣传片等展示体裁知识库
+      （支持复合词同时命中媒介+流派、用 '|' 一次查多风格比稿及 category 筛选；可与 load_skill 同轮并行调用）
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -328,6 +332,64 @@ async def search_workspace(
     async with deps.op_lock:
         db = deps.db
         q = (query or "").strip().lower()
+
+        if scope == "styles":
+            from app.agents.knowledge.catalog import (
+                format_style_search_response,
+                search_style_cards,
+            )
+            from app.services.style_library import load_accessible_user_style_cards
+
+            canvas_for_styles = (
+                await db.get(Canvas, deps.canvas_id)
+                if (db is not None and deps.canvas_id)
+                else None
+            )
+            only_tid_styles = (
+                canvas_for_styles.team_id
+                if (
+                    canvas_for_styles is not None
+                    and canvas_for_styles.space_type == "team"
+                    and canvas_for_styles.team_id
+                )
+                else None
+            )
+            custom_cards = await load_accessible_user_style_cards(
+                db,
+                deps.requester_user_id,
+                only_team_id=only_tid_styles,
+            )
+            eff_style_cat = norm_category or (norm_folder.lower() if norm_folder else None)
+            inferred_kind: Literal["style", "format"] | None = None
+            if node_type and node_type.strip().lower() in ("style", "format"):
+                inferred_kind = node_type.strip().lower()  # type: ignore[assignment]
+
+            style_res = search_style_cards(
+                query=query,
+                category=eff_style_cat,
+                kind=inferred_kind,
+                extra_cards=custom_cards,
+            )
+            hit_cnt = (
+                style_res.total_matches
+                if style_res.is_listing_mode
+                else len(style_res.full_cards) + len(style_res.summary_cards)
+            )
+            await emit_step(
+                deps,
+                tool="search_workspace",
+                summary=f"查阅风格与媒介知识库「{query or eff_style_cat or '全部'}」命中 {hit_cnt} 项",
+                tool_call_id=tc_id,
+            )
+            eff_settings = getattr(deps.models, "settings", None) if deps.models else None
+            body_styles = format_style_search_response(
+                style_res,
+                query=query,
+                category=eff_style_cat,
+                offset=safe_off,
+                settings=eff_settings,
+            )
+            return _with_reminder(body_styles)
 
         if scope == "sfx":
             from app.services.sfx_catalog import SFX_CATEGORIES, SFX_CATEGORY_LABELS, search_sfx

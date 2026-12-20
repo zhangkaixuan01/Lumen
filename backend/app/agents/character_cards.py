@@ -130,6 +130,15 @@ _BIBLE_SKIP_EXTRA_KEYS = frozenset(
         "audio_pacing",
         "sound",
         "music_style",
+        "style_id",
+        "format_id",
+        "preset_style_id",
+        "preset_format_id",
+        "preset_managed_keys",
+        "overwrite_preset",
+        "op",
+        "type",
+        "scope",
         "updated_at",
         "created_at",
         "updated_by",
@@ -574,12 +583,29 @@ def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
     if not any((default_ratio, visual_style, negative_constraints, audio_pacing)) and not extra_fields:
         return None
     updated_at = str(norm_raw.get("updated_at") or "").strip()[:64] or datetime.now(UTC).isoformat()
+    preset_meta: dict[str, Any] = {}
+    p_sid = str(norm_raw.get("preset_style_id") or "").strip()[:64]
+    p_fid = str(norm_raw.get("preset_format_id") or "").strip()[:64]
+    raw_managed = norm_raw.get("preset_managed_keys")
+    if p_sid:
+        preset_meta["preset_style_id"] = p_sid
+    if p_fid:
+        preset_meta["preset_format_id"] = p_fid
+    if isinstance(raw_managed, (list, tuple)):
+        clean_mk = [
+            str(mk).strip()
+            for mk in raw_managed
+            if str(mk or "").strip() and _SNAKE_CASE_KEY_RE.match(str(mk).strip())
+        ][:16]
+        if clean_mk:
+            preset_meta["preset_managed_keys"] = clean_mk
     return {
         "default_ratio": default_ratio,
         "visual_style": visual_style,
         "negative_constraints": negative_constraints,
         "audio_pacing": audio_pacing,
         **extra_fields,
+        **preset_meta,
         "updated_at": updated_at,
     }
 
@@ -598,12 +624,77 @@ def merge_production_bible(
     if c_pb is None:
         return dict(f_pb)
 
-    merged = dict(f_pb)
-    for k, v in c_pb.items():
-        if k == "updated_at":
-            continue
-        if v not in (None, ""):
-            merged[k] = v
+    c_managed = {
+        str(k).strip()
+        for k in (c_pb.get("preset_managed_keys") or [])
+        if str(k or "").strip()
+    }
+    c_has_fallback_ratio = ("fallback_default_ratio" in c_managed) or (
+        not c_pb.get("preset_style_id")
+        and not c_pb.get("preset_format_id")
+        and c_managed == {"default_ratio"}
+        and c_pb.get("default_ratio") == "16:9"
+    )
+    c_real_managed = c_managed - (
+        {"default_ratio", "fallback_default_ratio"} if c_has_fallback_ratio else set()
+    )
+    c_has_preset = bool(
+        c_pb.get("preset_style_id") or c_pb.get("preset_format_id") or c_real_managed
+    )
+    f_managed = {
+        str(k).strip()
+        for k in (f_pb.get("preset_managed_keys") or [])
+        if str(k or "").strip()
+    }
+
+    if c_has_preset:
+        merged: dict[str, Any] = {
+            k: v
+            for k, v in f_pb.items()
+            if k not in f_managed
+            and k not in ("preset_style_id", "preset_format_id", "preset_managed_keys")
+        }
+        for k, v in c_pb.items():
+            if k in ("updated_at", "preset_managed_keys"):
+                continue
+            if v not in (None, "", [], {}):
+                merged[k] = v
+        eff_c_managed = set(c_managed)
+        if c_has_fallback_ratio and f_pb.get("default_ratio"):
+            merged["default_ratio"] = f_pb["default_ratio"]
+            if "fallback_default_ratio" in f_managed:
+                eff_c_managed.add("fallback_default_ratio")
+            else:
+                eff_c_managed.discard("fallback_default_ratio")
+            if "default_ratio" in f_managed:
+                eff_c_managed.add("default_ratio")
+            else:
+                eff_c_managed.discard("default_ratio")
+        if eff_c_managed:
+            merged["preset_managed_keys"] = sorted(eff_c_managed)
+        else:
+            merged.pop("preset_managed_keys", None)
+    else:
+        merged = dict(f_pb)
+        rem_managed = set(f_managed)
+        for k, v in c_pb.items():
+            if k in ("updated_at", "preset_managed_keys"):
+                continue
+            if k == "default_ratio" and c_has_fallback_ratio and f_pb.get("default_ratio"):
+                continue
+            if v not in (None, "", [], {}):
+                merged[k] = v
+                rem_managed.discard(k)
+                if k == "default_ratio":
+                    rem_managed.discard("fallback_default_ratio")
+        if c_has_fallback_ratio and not f_pb.get("default_ratio") and c_pb.get("default_ratio"):
+            rem_managed.update(("default_ratio", "fallback_default_ratio"))
+        elif c_has_fallback_ratio and "fallback_default_ratio" not in f_managed:
+            rem_managed.discard("fallback_default_ratio")
+        if rem_managed:
+            merged["preset_managed_keys"] = sorted(rem_managed)
+        else:
+            merged.pop("preset_managed_keys", None)
 
     f_ts = str(f_pb.get("updated_at") or "")
     c_ts = str(c_pb.get("updated_at") or "")

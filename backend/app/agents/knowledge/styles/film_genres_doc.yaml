@@ -1,0 +1,777 @@
+cards:
+  - style_id: classic_film_noir
+    kind: style
+    category: film_genre
+    title: 1940s 好莱坞经典黑白银盐黑色电影 (Classic Film Noir)
+    aliases:
+      - 经典黑色电影
+      - 黑白黑色电影
+      - Classic Film Noir
+      - 1940s黑白侦探片
+      - 好莱坞古典黑色电影
+      - 约翰奥尔顿布光
+      - John Alton
+      - Gregg Toland
+      - 明暗对照黑白胶片
+      - 黑色电影
+    tags:
+      - 经典黑色电影
+      - 1940s黑白胶片
+      - 银盐明暗对照
+      - 70%浓墨暗部
+      - 百叶窗条纹硬影
+      - 荷兰斜角构图
+      - 礼帽风衣侦探
+      - 香烟薄雾逆光
+      - 深焦黑白摄影
+      - classic film noir
+      - chiaroscuro monochrome
+    summary_l0: 1940s全色黑白银盐胶片零彩度灰阶，70%浓墨暗部极端明暗对照，弗涅尔斜射硬光切割百叶窗条纹影与失衡荷兰斜角深焦构图。
+    default_ratio: "4:3"
+    bible_medium_anchor: 1940年代全色黑白35mm硝酸银盐胶片质感，零彩度纯单色灰阶，70%浓墨深黑与璀璨银白高光极端明暗对照，细腻有机银盐颗粒
+    optical_and_color: 约翰·奥尔顿式极端明暗对照（Chiaroscuro Low-Key）：全片严守纯粹黑白银盐零彩度，70%以上画幅隐入浓墨重黑负空间；采用未加柔光的弗涅尔透镜硬聚光低角度斜射，穿过百叶窗、消防梯或雨夜街灯，在墙面与人物半脸切割出刀锋般黑白条纹囚笼投影，另配强轮廓光点亮缭绕烟雾与潮湿沥青。
+    camera_and_staging: 4:3学院画幅（1.37:1）高密度深焦构图（28mm小光圈前中后全清晰）：结合10°-20°失衡荷兰斜角（Dutch Angle）与楼梯间高低仰俯对峙；风衣礼帽侦探或丝缎神秘女子半隐于明暗交界线，仅露一双锐利眼睛。
+    pacing_and_sound: 宿命倒叙开场与冷硬讥诮画外音独白；暗夜忧郁弱音器爵士小号、低沉萨克斯与皮鞋敲击湿石板回响交织。
+    shot_prompt_formula: "[复古近方画幅28mm深焦纯黑白低仰角/荷兰斜角中景] + [礼帽风衣人物半脸隐入浓黑阴影、指尖烟雾缭绕] + [1940年代雨夜街巷消防梯或百叶窗办公室] + [单一弗涅尔斜射硬光切割出锋利黑白条纹影与湿石板银白反光] + [沉稳固定或冷峻缓推]"
+    positive_guardrails: 必须保持100%纯粹黑白银盐灰阶无任何偏色杂彩，硬光投影边缘锐利如刀且浓黑暗部扎实干净，保留羊毛呢料与丝缎真实银盐反光质感。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 画面是否为纯粹零彩度黑白银盐灰阶且浓墨暗部占比达65%-75%
+      - 百叶窗或建筑斜射硬影是否边缘锋利、准确构成几何明暗切割
+      - 烟雾轮廓光与潮湿街面银白高光是否通透有层次而不发灰
+
+  - style_id: neo_noir_thriller
+    kind: style
+    category: film_genre
+    title: 现代都市犯罪新黑色悬疑 (Contemporary Neo-Noir Thriller)
+    aliases:
+      - 新黑色电影
+      - Neo-Noir
+      - Neo Noir Thriller
+      - 现代都市犯罪悬疑
+      - 迈克尔曼夜拍风
+      - Michael Mann
+      - Robert Elswit
+      - 午夜公路犯罪惊悚
+      - 地下车库暗夜悬疑
+      - 现代黑色电影
+    tags:
+      - 新黑色电影
+      - 现代都市犯罪
+      - 地下车库钠灯
+      - 病态黄绿冷钢蓝
+      - 隔车窗长焦窥视
+      - 午夜高架公路
+      - 潮湿柏油反光
+      - 都市孤狼潜伏
+      - 压抑暗夜张力
+      - neo-noir thriller
+      - modern urban crime
+    summary_l0: 现代午夜都市地下车库荧光青绿、高架桥高压钠灯橘黄与写字楼冷钢蓝交织，135mm长焦隔着雨珠车窗与后视镜压抑窥视。
+    default_ratio: "21:9"
+    bible_medium_anchor: 现代高感光大画幅数字电影暗夜实拍质感，高压钠灯琥珀黄绿与冷钢蓝深沉色温对撞，暗部层次清晰低噪且高光锐利冷冽
+    optical_and_color: 现代大都会午夜双色温现实主义：摒弃复古黑白与浮夸紫粉赛博，真实还原现代城市地下车库老旧荧光管病态青绿、高架桥高压钠灯浑浊橘黄与玻璃幕墙写字楼冷钢蓝的三重夜景交织；车内仅靠仪表盘微光与掠过挡风玻璃的路灯流光间歇扫亮人物冷峻侧脸。
+    camera_and_staging: 100mm-180mm长焦空间压缩与隔窗窥视构图：摄影机置于车外或街对角，透过挂满雨珠与街灯倒影的前挡风玻璃、后视镜局部切框凝视驾驶座人物紧绷神情；或以宽银幕远景将孤立车辆置于空旷高架立交与混凝土立柱迷宫之中。
+    pacing_and_sound: 极度克制压抑的静默潜伏跟踪节奏，突发写实短促动作爆发；极简电子低频脉冲合成器叠合深夜轮胎碾过湿滑路面、转向灯滴答与对讲机电流声。
+    shot_prompt_formula: "[超宽银幕135mm长焦车外隔窗特写/空旷地下车库纵深全景] + [驾驶座神情冷冽人物与前挡风玻璃雨珠街灯流动反射叠影] + [潮湿混凝土立柱车库或午夜高架公路] + [高压钠灯橘黄与冷钢蓝阴影交替掠过面部] + [沉稳阻尼缓推或同速跟车滑行]"
+    positive_guardrails: 车窗玻璃须同时呈现真实外部路灯半透明倒影与车内清晰眼神焦点，夜景暗部保持现代高感光纯净层次，避免混入科幻全息招牌或复古黑白滤镜。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 高压钠灯橘黄、车库荧光青绿与写字楼冷钢蓝夜景是否符合现代真实都市光学
+      - 隔车窗或后视镜切框构图与长焦压缩是否营造出强烈现代犯罪窥视压迫感
+      - 暗夜高光不炸裂且车内阴影中的面部骨相细节依然冷峻清晰
+
+  - style_id: hk_90s_crime_film
+    kind: style
+    category: film_genre
+    title: 90s 港产警匪江湖胶片 (90s Hong Kong Crime & Triad Cinema)
+    aliases:
+      - 90年代港片
+      - 港产警匪片
+      - 杜琪峰
+      - Johnnie To
+      - 刘伟强
+      - Andrew Lau
+      - 黄金年代港产江湖片
+      - 银河映像警匪风
+      - 旧楼天台对峙港风
+      - 九龙警匪胶片美学
+    tags:
+      - 90年代港片
+      - 港产警匪江湖
+      - 富士青绿粗颗粒
+      - 九龙窄巷天台
+      - 大排档日光灯
+      - 三角拔枪对峙
+      - 手持呼吸追逐
+      - 潮湿唐楼铁闸
+      - 宿命江湖情义
+      - 90s hk crime
+      - hong kong triad cinema
+    summary_l0: 90年代富士35mm粗颗粒胶片翡翠青绿暗部撞大排档暖黄硬光，九龙唐楼窄巷与天线天台空间，结合宿命三角对峙与呼吸感手持追逐。
+    default_ratio: "16:9"
+    bible_medium_anchor: 1990年代港产富士35mm高速负片冲印质感，标志性翡翠青绿暗部偏色搭配暖黄钨丝高光，粗犷浓郁银盐颗粒与硬朗明暗反差
+    optical_and_color: 纯正90年代港产胶片洗印色调：富士高速负片暗部特有的冷峻翡翠青绿（Fuji Cyan-Emerald Cast）笼罩潮湿后巷与天台水泥地，与茶餐厅裸露日光灯惨白、神龛红光及大排档钨丝暖黄激烈碰撞；别于王家卫的唯美慢门暧昧，光影更粗粝硬朗、棱角分明。
+    camera_and_staging: 高密度香港垂直城市空间调度：逼仄唐楼天井楼梯仰俯透视、密布电视天线与水箱的旧楼天台风口对峙，以及银河映像标志性「静立三角站位宿命对峙（Triangular Standoff Blocking）」骤接九龙窄巷贴身手持急促奔跑追拍。
+    pacing_and_sound: 暴风雨前死寂定格对视瞬间引爆极速交叉跳切追逐；苍凉电吉他与复古合成器主题旋律叠合天台呼啸风声、大排档鼎沸人声、警笛远鸣与清脆金属机械声响。
+    shot_prompt_formula: "[宽画幅28mm九龙窄巷纵深手持跟拍/旧楼天台三角静立对峙全景] + [身着90年代复古皮衣西装神色凝重的警探人物与汗水胡茬细节] + [密布铁闸霓虹招牌的潮湿唐楼后巷或天线林立天台] + [富士胶片翡翠青绿暗部撞钨丝暖黄顶侧硬光] + [紧贴背影呼吸感疾跑跟拍或凌厉急推眼神]"
+    positive_guardrails: 保持90年代香港唐楼铁窗、水磨石楼梯与旧街景写实市井烟火细节，富士青绿粗颗粒须扎实硬朗，避免变成慢门拖影文艺爱情片或未来科幻风。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - kling:kling-4.5-preview
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 是否准确还原90年代富士35mm粗颗粒与翡翠青绿暗部配钨丝暖黄硬朗港片味
+      - 天台天线水箱、唐楼窄巷铁闸等老香港垂直建筑环境细节是否考据写实
+      - 三角站位对峙的宿命张力或后巷手持追逐的呼吸临场感是否紧凑有力
+
+  - style_id: chinese_historical_drama
+    kind: style
+    category: film_genre
+    title: 中式古典历史考据正剧 (Classical Chinese Historical Prestige Drama)
+    aliases:
+      - 中式历史正剧
+      - 古典历史考据剧
+      - 历史正剧
+      - 东方古装正剧美学
+      - 礼制庙堂古装风
+      - 古建烛火考据影调
+      - 低饱和古装正剧
+      - Chinese Historical Drama
+    tags:
+      - 中式历史正剧
+      - 古典礼制考据
+      - 矿物低饱和灰调
+      - 窗棂漫射天光
+      - 纯烛火物理光衰
+      - 重门屏风框景
+      - 黄金螺旋构图
+      - 沉稳轨道仪态
+      - 古琴庙堂气象
+      - chinese historical drama
+      - classical oriental cinema
+    summary_l0: 严守古代窗棂漫射天光与青铜油灯烛火真实物理衰减，矿物赭石墨灰低饱和古画色调，重门纱屏风框景纵深与端庄礼制仪态。
+    default_ratio: "21:9"
+    bible_medium_anchor: 考据级古典电影数字胶片洗印质感，矿物赭石、松烟墨灰与茶褐低饱和雅致古画色阶，柔和漫射过渡与自然渐晕深沉暗部
+    optical_and_color: 严守古代真实自然光源逻辑：杜绝现代影棚平涂大白光，白昼仅凭木格花窗与天井引入柔和漫射天光（5600K清冷青灰与室内深色楠木形成沉静明暗梯度），夜晚纯粹依托案头青铜油灯、宫灯烛火发出2200K温暖琥珀光并按物理距离自然没入深沉墨色阴影。
+    camera_and_staging: 东方礼制建筑空间纵深与三分/黄金螺旋构图：善用大殿立柱、雕花隔扇门、山水纱屏风建立三至四重框中框空间层次；人物衣冠形制端方庄重，摄影机以沉稳克制的水平慢速横移或中轴端正推进展现庙堂权谋与君子气度。
+    pacing_and_sound: 藏锋于静的留白对弈节拍，重眼神潜台词微反应与熏香煮茶礼仪细节；苍古悠远古琴、陶埙、编磬余韵融入殿外雨打芭蕉、更漏滴水与衣袂摩挲同期声。
+    shot_prompt_formula: "[超宽银幕多重木格门廊与山水纱屏风框景中全景] + [衣冠考据端方的人物执礼对坐与织锦玉佩暗纹细节] + [古朴榫卯殿堂案几青铜博山炉青烟袅袅] + [窗棂斜射清冷漫射天光或案头油灯琥珀暖光自然衰减] + [沉稳庄重水平轨道极缓横移]"
+    positive_guardrails: 古建榫卯梁柱、青铜漆器与交领服饰织锦须具备厚重历史考据质感，严守低饱和矿物古画色阶与真实窗光烛火衰减，避免高饱和荧光影楼糖水色调。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 室内光线是否严格来自窗棂天光或油灯烛火并呈现真实物理明暗衰减、无平涂假白光
+      - 服饰织锦、漆木器物与古建空间是否保持低饱和矿物古画质感而非艳俗影楼色
+      - 重门屏风框景纵深与人物端庄礼制仪态调度是否沉稳考究
+
+  - style_id: oriental_xianxia_fantasy
+    kind: style
+    category: film_genre
+    title: 东方仙侠云海玄幻影视 (Oriental Xianxia Celestial Fantasy)
+    aliases:
+      - 东方仙侠
+      - 仙侠玄幻
+      - Xianxia Fantasy
+      - 仙侠云海美学
+      - 东方玄幻影视风
+      - 清透仙气古风奇幻
+      - 天青流金仙界风
+      - 云海琼阁修仙美学
+    tags:
+      - 东方仙侠
+      - 云海玄幻影视
+      - 高空瑞利散射
+      - 天青月白流金
+      - 清透仙气逆光
+      - 丝绸飘带流体
+      - 悬浮仙山琼阁
+      - 御风摇臂升降
+      - 缥缈空灵美学
+      - oriental xianxia
+      - celestial chinese fantasy
+    summary_l0: 高空云海瑞利散射清透仙气逆光，天青、月白与破云流金淡雅配色，多层真丝披帛无重力S型流体与悬浮奇峰琼阁大摇臂升降。
+    default_ratio: "21:9"
+    bible_medium_anchor: 高动态清透奇幻电影光学洗印质感，天青、月白、浅缃金与霞光淡雅色阶，高空清透散射柔光晕染与通透轻盈明暗过渡
+    optical_and_color: 高空云层瑞利散射清透光学（Celestial Rayleigh Scattering）：以60%清冽天青与云雾月白铺陈无垠空灵基底，30%温润玉色漫射柔光托亮清透肤质，10%破云晨曦流金点亮轮廓；强侧逆仙气晨光穿透薄纱广袖与翻涌云海，折射出柔和晶莹光晕。
+    camera_and_staging: 天地逍遥大空间纵深调度：奇峰悬瀑、浮空飞檐琼阁与浩瀚翻滚云海构建三层奇幻地理；大摇臂与航拍视角自云端俯冲环绕推近立于崖畔的修长身影，多层真丝轻纱披帛在气流中展现轻盈无重力的S型流体舒展。
+    pacing_and_sound: 旷远飘逸的云雾流淌慢镜与灵动剑诀瞬发快镜张弛交替；空灵洞箫、竖琴泛音与清越古筝滑音交织高山松涛、云海风吟与清脆剑鸣。
+    shot_prompt_formula: "[超宽银幕高空航拍环绕全景/逆光清透近景] + [身着天青月白多层真丝广袖人物立于悬瀑奇峰云崖、发丝披帛随风轻舞] + [翻涌立体云海与隐现浮空飞檐琼阁] + [破云晨曦流金大逆光打透薄纱边缘与云雾丁达尔光束] + [失重感大摇臂丝滑螺旋上升推近]"
+    positive_guardrails: 轻纱丝绸须呈现真实半透明织物经纬与柔顺空气动力学飘逸感，云海须具备三维积云体积光影层次，避免廉价塑料盔甲或刺眼五彩特效光污染。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 天青、月白与晨曦流金色调是否清透雅致、无刺眼网游高饱和光污染
+      - 高空立体云海的散射体积光与多层薄纱透光质感是否真实轻盈
+      - 披帛发丝流体摆动与云端摇臂升降运镜是否飘逸连贯
+
+  - style_id: shaw_brothers_king_hu
+    kind: style
+    category: film_genre
+    title: 胡金铨古典山水禅意武侠 (King Hu Zen Landscape Wuxia)
+    aliases:
+      - 胡金铨
+      - 胡金铨武侠
+      - King Hu
+      - King Hu Wuxia
+      - 邵氏武侠
+      - Shaw Brothers Wuxia
+      - 空山竹林禅意武侠
+      - 邵氏古典山水武侠
+      - 国画留白写意武侠
+    tags:
+      - 胡金铨
+      - 禅意山水武侠
+      - 竹林迷雾留白
+      - 静极思动节奏
+      - 国画散点构图
+      - 林间斜阳光柱
+      - 京剧板鼓切镜
+      - 古刹荒野客栈
+      - 极速腾跃交锋
+      - king hu wuxia
+      - zen bamboo martial arts
+    summary_l0: 空山翠竹与乳白山岚国画大留白远景，林冠高处金色斜阳光柱，深得京剧神髓的「静默凝神对峙→四帧极速凌厉交锋」禅意节奏。
+    default_ratio: "21:9"
+    bible_medium_anchor: 1970年代伊士曼35mm宽银幕胶片冲印质感，苍翠竹青、雾白与古木赭褐国画设色基调，柔和散射银盐颗粒与温润古典阶调
+    optical_and_color: 中国山水画「气韵生动」自然光学：苍莽翠竹林海或空山溪谷间弥漫乳白晨雾（60%雾白与竹青留白），一束高角度金色斜阳刺破竹叶冠层拉出清透斜长光柱；人物素麻皂衣、竹斗笠与寒铁剑身在幽暗林荫与斑驳光斑间若隐若现。
+    camera_and_staging: 2.35:1变形宽银幕国画立轴长卷留白构图：别于徐克的贴脸斜角狂风，胡金铨讲究开阔幽深竹林大远景留白与树干前景纵深遮挡；标志性「静极思动」调度——双方隔林长时间纹丝不动凝神对峙，刹那间腾跃踏枝掠过画框，仅用数帧残影完成一击即分。
+    pacing_and_sound: 深得京剧武场身段神髓的「亮相静默（风吹竹叶沙沙）→急促交锋（半秒凌厉3切）→收势定格」韵律；清脆京剧板鼓、木鱼点拍、孤寂竹笛与山涧流水空谷鸟鸣相生。
+    shot_prompt_formula: "[变形宽银幕空山翠竹大远景留白构图] + [头戴竹斗笠身着素麻劲装的侠客隔雾静立修竹之间] + [高耸幽深竹海弥漫乳白山岚与缓落竹叶] + [林冠高处斜射暖金阳光穿透薄雾形成清透光束] + [凝神静止长镜骤接极速腾跃掠镜横移]"
+    positive_guardrails: 构图须保留充沛中国山水画云雾林间留白意境，翠竹竿身垂直挺拔层次分明，动静转换干脆克制，避免浮夸发光气功波或杂乱狂风碎切。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 竹林溪谷与乳白山岚是否营造出国画般清幽留白纵深与林间斜阳光柱
+      - 伊士曼古典胶片竹青赭褐色彩是否温润沉静、零现代玄幻浮夸光效
+      - 静默凝神对峙与骤然凌厉掠镜交锋的禅意动静节奏是否鲜明
+
+  - style_id: nostalgic_80s_90s_china_era
+    kind: style
+    category: film_genre
+    title: 80s/90s 中国年代怀旧烟火影视 (80s/90s Nostalgic Chinese Era Cinema)
+    aliases:
+      - 80年代90年代怀旧风
+      - 中国年代剧
+      - 中国年代剧影调
+      - 怀旧年代感
+      - 国营厂大院怀旧风
+      - 暖黄家属院年代感
+      - 筒子楼市井烟火胶片
+      - 八九十年代复古国风
+      - Nostalgic 90s China
+    tags:
+      - 80年代怀旧
+      - 90年代中国烟火
+      - 筒子楼半绿漆墙
+      - 暖黄钨丝灯泡
+      - 国营厂大院
+      - 二八单车搪瓷缸
+      - 午后斜阳微尘
+      - 复古暖调胶片
+      - 市井温情年代剧
+      - nostalgic 90s china
+      - chinese period cinema
+    summary_l0: 午后金色斜阳穿透梧桐微尘与筒子楼半截豆绿漆墙、2700K拉线白炽灯暖黄柔晕，搪瓷二八单车真实年代包浆与温情平视长镜。
+    default_ratio: "16:9"
+    bible_medium_anchor: 复古国产年代35mm暖调彩色胶片冲印质感，浓郁琥珀暖黄、复古豆绿与砖红暖褐怀旧色阶，温润高光微晕与细腻岁月银盐颗粒
+    optical_and_color: 充满时代记忆温度的暖调现实主义色板：午后四点金灿斜阳穿过梧桐树叶与纱窗微尘洒在斑驳红砖家属楼上，室内标志性「半截豆绿油漆墙裙+泛黄白灰墙」配拉线白炽钨丝灯泡（2700K浓郁暖黄）与老式显像管电视微弱蓝白荧光，光影温厚浓郁充满生活包浆。
+    camera_and_staging: 35mm-50mm富有人情味的平视群像与弄堂走廊纵深构图：透过晾晒花布床单、老木窗框或铁艺阳台捕捉邻里街坊乘凉闲谈、青年骑二八自行车掠过林荫厂区大道；运镜采用沉稳克制的轨道缓移与温和摇镜，让真实年代器物自然入画。
+    pacing_and_sound: 绵长舒缓、略带岁月温度的叙事呼吸；老式收音机播音、二八单车清脆车铃、煤炉水壶蒸汽哨音、夏日蝉鸣与手风琴口琴怀旧旋律交织。
+    shot_prompt_formula: "[宽画幅35mm平视走廊/家属院林荫巷道纵深中全景] + [身着八九十年代纯棉衬衫或工装人物自然松弛生活姿态] + [半截豆绿漆墙筒子楼、搪瓷茶缸、二八单车与红砖院落] + [午后暖金斜阳穿透浮尘或拉线钨丝灯暖黄柔晕] + [温和轨道缓推或平行跟移]"
+    positive_guardrails: 老墙漆面斑驳包浆、水磨石地面、搪瓷二八单车与棉纺衣料须严格符合八九十年代中国真实生活考据，严禁混入现代智能手机、LED筒灯或欧式装修元素。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 半截绿漆墙、红砖家属院、二八单车等器物空间是否考据纯正无现代穿帮物件
+      - 午后暖金斜阳或2700K拉线白炽灯是否营造出温厚胶片岁月包浆感
+      - 人物神态衣着与平视镜头运动是否自然质朴、富有市井生活烟火气息
+
+  - style_id: a24_elevated_folk_horror
+    kind: style
+    category: film_genre
+    title: A24 独立白昼民俗与心理异化悬疑 (A24 Elevated Daylight Folk Horror)
+    aliases:
+      - A24悬疑美学
+      - A24恐怖片
+      - A24 Folk Horror
+      - 白昼民俗恐怖
+      - 阿里艾斯特
+      - Ari Aster
+      - 罗伯特艾格斯
+      - Robert Eggers
+      - Pawel Pogorzelski
+      - 独立高智心理恐怖
+    tags:
+      - A24电影美学
+      - 白昼民俗悬疑
+      - 刺眼正午反差恐怖
+      - 中心静止大远景
+      - 极缓窒息推镜
+      - 180度倒置俯拍
+      - 亚麻野花诡异感
+      - 荒原冷雾木屋
+      - 心理异化压迫
+      - a24 folk horror
+      - daylight dread
+    summary_l0: 刺眼正午漂白日光配亚麻野花明媚色调或荒原铅灰冷雾的反差诡异感，严格中心对称静止大远景凝视与极慢窒息推近、180°倒置航拍。
+    default_ratio: "16:9"
+    bible_medium_anchor: 独立电影Panavision大画幅柔高光胶片冲印质感，漂白日光米白粉彩或荒原铅灰冷雾低对比色阶，高光微漫射与冷冽细腻银盐颗粒
+    optical_and_color: 颠覆传统黑夜鬼片的「白昼无处躲藏」反差光学（Daylight Dread）：在晴朗正午极亮顶光下将天空与白色亚麻长袍轻微过曝漂白，搭配高明度野花鹅黄、矢车菊蓝与浆果红，以明媚田园色调反衬诡异民俗仪式；或采用阴冷铅灰晨雾包裹古老原木建筑，彻底摒弃廉价幽灵绿光。
+    camera_and_staging: 令人毛骨悚然的几何仪式感构图：严格中心对称静止大远景（木制三角尖顶建筑或旷野长桌端居正中），配合长达15秒几乎无法察觉的极慢匀速压迫推近（Imperceptible Creepy Push-in），以及180°天旋地转倒置航拍俯视道路或森林。
+    pacing_and_sound: 拒绝廉价一惊一乍跳吓，依靠超长不切镜凝视累积窒息心理焦虑；诡异整齐的群体急促呼吸、古老弦乐刺耳摩擦泛音与次声波低频震颤直击神经。
+    shot_prompt_formula: "[35mm严格中心对称静止大远景/180度垂直倒置航拍] + [身着素白刺绣亚麻长袍人群静止排列于草甸三角木屋或迷雾森林前] + [盛夏野花草地或古老原木符纹质感] + [刺眼正午漂白顶光高光微漫射或阴冷铅灰浓雾自然光] + [极度缓慢匀速直线窒息推近]"
+    positive_guardrails: 通过端庄对称构图、明亮自然白昼光与人物反常静止姿态制造高级心理寒意，保持真实亚麻织物、野花草木与原木肌理，严禁低俗血腥怪兽贴脸。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 明媚刺眼正午白昼光或铅灰晨雾是否干净克制、无俗套恐怖片阴绿鬼火
+      - 中心对称三角建筑或人群静止远景构图是否具备诡异仪式几何感
+      - 极慢匀速推进或倒置俯拍运镜是否平稳克制、持续累积心理压迫
+
+  - style_id: post_apocalyptic_wasteland
+    kind: style
+    category: film_genre
+    title: 末日废土柴油朋克狂暴公路 (Post-Apocalyptic Dieselpunk Wasteland)
+    aliases:
+      - 末日废土
+      - 末日废土风
+      - 废土柴油朋克
+      - Dieselpunk Wasteland
+      - 乔治米勒
+      - George Miller
+      - John Seale
+      - 狂暴废土公路美学
+      - 沙尘暴重金属战车
+      - 高饱和橙蓝废土
+    tags:
+      - 末日废土
+      - 柴油朋克
+      - 高饱和沙尘橙蓝
+      - 改装锈蚀战车
+      - 中心十字锁定构图
+      - 贴地车载高速追拍
+      - 滚滚黑烟烈焰
+      - 荒漠戈壁狂飙
+      - 重金属机械磨损
+      - post-apocalyptic wasteland
+      - dieselpunk road
+    summary_l0: 炽烈铬橙沙尘暴与深钴蓝天空高饱和互补撞色，锈蚀焊接V8改装战车重金属肌理，中心十字准星锁定构图配贴地车载摇臂高速震颤追拍。
+    default_ratio: "21:9"
+    bible_medium_anchor: 高饱和高反差宽银幕电影胶片冲印质感，炽烤铬橙铁锈金与深邃钴蓝强烈互补撞色，硬朗明暗边缘与粗犷锐利银盐颗粒
+    optical_and_color: 约翰·西尔高饱和废土反常规调色：一改传统废土的死灰暗褐，将戈壁沙丘与遮天沙尘暴推向炽烈铬橙与铁锈红金，与高空烈日钴蓝天幕或深蓝冷夜形成极致橙蓝互补高反差；正午无遮挡极硬顶阳在镀铬排气管、风镜与油污金属上打出刺眼硬反光。
+    camera_and_staging: 乔治·米勒「中心十字准星锁定法则（Center-Framed Crosshair Staging）」：即便在高频快切的高速追逐中，核心视觉焦点始终死死锚定于画幅正中心以免视线迷失；利用贴地车载重型摇臂紧贴旋转尖刺车轮与机械增压进气口同速高速追拍，结合抽帧加速强化狂暴动势。
+    pacing_and_sound: 肾上腺素狂飙的密集鼓点快切连缀，每次切镜焦点精准在画心无缝接力；咆哮V8机械增压轰鸣、狂暴战鼓重击、金属撞击撕裂与沙暴狂风怒号震耳欲聋。
+    shot_prompt_formula: "[超宽银幕24mm贴地车载低仰角中心构图] + [铆钉锈蚀焊接改装V8重型战车疾驰扬起漫天沙尘滚滚黑烟、核心主体锁定画幅正中心] + [辽阔龟裂盐碱荒漠或遮天沙暴风墙] + [炙烈高饱和铬橙沙海撞深钴蓝晴空与烈日金属硬反光] + [高速同速贴地震颤追拍]"
+    positive_guardrails: 改装战车焊接钢板、液压连杆、轮胎抓地扬尘尾流与火焰黑烟须具备沉重真实内燃机工业物理惯性，主体稳锁画心，避免轻飘玩具车失重感。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 炽烈铬橙沙尘与深钴蓝天幕是否形成高饱和废土互补撞色而非脏灰褪色
+      - 高速运动主体是否锚定画面正中心且车轮扬尘具备沉重物理质量惯性
+      - 锈蚀铆钉钢板、镀铬排气管与油污皮具细节是否硬核扎实
+
+  - style_id: hard_scifi_space_opera
+    kind: style
+    category: film_genre
+    title: 硬核太空科幻写实工业 (Hard Sci-Fi Realistic Orbital & Deep Space)
+    aliases:
+      - 硬核太空科幻
+      - 硬科幻
+      - Hard Sci-Fi
+      - 写实航天硬科幻
+      - 近地轨道太空长镜
+      - NASA工业风硬科幻
+      - 真空写实深空美学
+      - 太空歌剧写实风
+    tags:
+      - 硬核太空科幻
+      - 真空零散射强光
+      - 绝对漆黑深空
+      - NASA写实航天工业
+      - 隔热金箔空间站
+      - 头盔面罩地球反射
+      - 失重三维旋转长镜
+      - 无声真空物理
+      - 地球瑞利蓝弧
+      - hard sci-fi space
+      - orbital realism
+    summary_l0: 严苛真空零散射6000K极硬纯白日照与绝对漆黑深空对比，地球蔚蓝云层反照补光，精密航天金箔舱体与失重连续三维旋转一镜到底。
+    default_ratio: "21:9"
+    bible_medium_anchor: 65mm高动态无损IMAX写实光学质感，真空零散射纯白强光与绝对纯黑暗部极端对比，零雾化高锐度结像与清冽冰蓝冷白还原
+    optical_and_color: 严苛外太空真空物理布光（Zero-Atmosphere Vacuum Optics）：太空中绝无大气雾气与五彩烟尘，无遮挡太阳投射出刀割般零衰减6000K极硬纯白直射光，背光侧瞬间坠入绝对漆黑深空，仅由下方蔚蓝地球云层反照（Earthshine）为宇航服背阴面补上一层柔和幽蓝天光。
+    camera_and_staging: 卢贝兹基与库布里克式轨道写实调度：全自由度零重力连续三维旋转长镜头（6-DOF Zero-G Continuous Long Take），由宏大空间站太阳能翼与聚酰亚胺隔热金箔舱体远景，平滑穿行贴近宇航员头盔面罩极近景，弧形面罩清晰映出蓝色地球弧线与姿态推进器冷气喷流。
+    pacing_and_sound: 失重漂浮的优雅静谧与突发旋转危机强烈反差；严守真空零传声物理铁律——舱外撞击完全静音，仅保留头盔内部骨传导沉重呼吸、心跳与无线电咔嗒杂音。
+    shot_prompt_formula: "[超宽银幕零重力连续三维旋转构图] + [身着精密多层白宇航服的宇航员或覆盖金色隔热膜的模块化轨道空间站桁架] + [下方壮丽蔚蓝地球大气薄弧与绝对漆黑无雾深空] + [真空零散射纯白极硬日照与地球蔚蓝反射补光、头盔面罩清晰倒影] + [失重无阻尼平滑漂浮环绕推近]"
+    positive_guardrails: 深空背景必须绝对纯净漆黑无虚假烟雾光柱，光影分界极端硬朗且地球大气层边缘呈现真实蓝色散射薄弧，避免软科幻彩色星云与有声大气火球。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 外太空是否遵循真空零散射极硬白光与纯黑阴影物理法则、无虚假空气烟雾
+      - 空间站太阳能翼、隔热金箔桁架与宇航服面罩反射是否具备真实航天工程精度
+      - 人物与器物漂浮旋转是否符合零重力动量守恒平滑惯性
+
+  - style_id: bbc_nature_macro_doc
+    kind: style
+    category: film_genre
+    title: BBC 自然地理史诗与探针微距纪录片 (BBC Natural History & Probe Macro Doc)
+    aliases:
+      - BBC自然纪录片
+      - BBC纪录片风
+      - BBC Nature Documentary
+      - 自然微距纪录片
+      - 国家地理自然史诗
+      - 野生动物超长焦纪录片
+      - 探针镜头微观生态
+      - 自然生态纪录片美学
+    tags:
+      - BBC自然纪录片
+      - 600mm超长焦压缩
+      - 24mm探针贴地微距
+      - 破晓黄金侧逆光
+      - 露珠绒毛透射光
+      - 陀螺仪航拍奇观
+      - 120fps高速生态凝结
+      - 原生纯净自然色
+      - 微观丛林史诗
+      - bbc nature documentary
+      - macro wildlife
+    summary_l0: 600mm超长焦空间压缩散景与24mm防水探针贴地昆虫仰视极微距，破晓黄金侧逆光打透绒毛翅脉晨露，配陀螺仪航拍与120fps高速凝结。
+    default_ratio: "16:9"
+    bible_medium_anchor: RED高动态原生自然色彩纪录片光学质感，零人为偏色滤镜真实还原生态绿意、冰蓝与晨昏暖金，纤毫毕现的高解析微锐度结像
+    optical_and_color: 敬畏自然的原生高动态光学：拒绝任何风格化假色偏，精准捕捉破晓与黄昏低角度黄金侧逆光（Golden-Hour Translucent Rim Light），打透野生动物蓬松绒毛边缘、昆虫半透明翅脉、蜘蛛丝晨露折射与冬日呼出白气；雨林树冠漏光与雪原天光均保持清澈通透原色。
+    camera_and_staging: 两极极限特种生态镜头：一是600mm超长焦大光圈将荒原兽群空间纵深剧烈压缩并化开柔润虚化前景草叶；二是24mm广角探针微距镜头（Probe Macro Lens）深入苔藓落叶层底部，以昆虫仰视视角将菌菇露珠拍出参天巨树般的微观奇观，辅以陀螺仪极稳高空俯冲航拍。
+    pacing_and_sound: 航拍地貌宏大建置→潜伏屏息慢镜观察→120fps高速捕食或绽放瞬间爆发的三段式生命叙事；高灵敏度微距拟音（甲虫爬行、露珠滴落、冰川开裂）融合恢弘管弦交响与沉稳解说留白。
+    shot_prompt_formula: "[600mm超长焦极浅景深平视特写/24mm探针镜头贴地苔藓昆虫仰视角微距] + [野生生灵灵动眼神绒毛或微观菌菇昆虫晶莹露珠肌理] + [虚化前景草叶与辽阔原始生境纵深] + [破晓黄金侧逆光打透毛发翅脉与水珠高光折射] + [陀螺仪极稳平滑追踪或120fps高速凝结微动]"
+    positive_guardrails: 羽毛鳞片、昆虫复眼与植物叶脉露珠须达到光学微距级真实生物解剖准确度，动物步态呼吸符合野生天性，严禁拟人化卡通表情或过度饱和假风景色。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 超长焦空间压缩散景或探针贴地微观仰视透视是否具有专业特种生态摄影真实感
+      - 侧逆自然光穿透动物绒毛、半透明翅脉与露珠折射是否通透细腻
+      - 野生生物解剖结构与动态步态是否自然准确、零卡通拟人变形
+
+  - style_id: found_footage_mockumentary
+    kind: style
+    category: film_genre
+    title: 手持伪纪录片与临场直击纪实风 (Found Footage & Observational Cinéma Vérité)
+    aliases:
+      - 伪纪录片
+      - 伪纪录片风
+      - 手持纪实风
+      - Found Footage
+      - Mockumentary
+      - Cinéma Vérité
+      - 第一人称现场实录
+      - 直接电影临场纪实
+      - 突发直击跟拍风
+    tags:
+      - 手持伪纪录片
+      - 临场直接电影
+      - 肩扛呼吸微晃
+      - 突发急甩追焦
+      - 自动曝光明暗过渡
+      - 杂色现场混合光
+      - 门廊偶发遮挡
+      - 零配乐同期环境声
+      - 高真实在场感
+      - found footage
+      - cinema verite
+    summary_l0: 零人工美化现场混合色温与自动光圈明暗适应，肩扛呼吸微晃、突发反应慢半拍急甩横摇接短暂呼吸追焦，零配乐纯同期环境底噪。
+    default_ratio: "16:9"
+    bible_medium_anchor: 真实纪实摄影机现场直出光学介质质感，未经修饰的日光与室内荧光灯原生混合色温，微锐深焦电子结像与高感光暗部自然噪点
+    optical_and_color: 零人工美化纯现场可用光（Raw Available Mixed Light）：完整保留办公日光灯偏青绿、走廊白炽灯偏暖黄与窗外阴天偏冷蓝未经调色抹平的真实色温冲撞；镜头从暗处摇向亮窗时呈现摄影机自动光圈0.4秒短暂微过曝再迅速压回正常的真实测光反应。
+    camera_and_staging: 极具「摄影师肉身在场感」的反应式手持调度（Reactive Operator Presence）：自然肩扛呼吸微晃，突发声响或事件发生时摄影机本能慢半拍急甩横摇（Reactive Whip-Pan）寻找目标，伴随电动变焦急推与0.3秒短暂呼吸追焦（Autofocus Hunt）重新锁实焦点，常隔着半掩门框或人群肩膀抢拍。
+    pacing_and_sound: 拒绝唯美正反打与煽情配乐，以粗粝单机长镜头或现场跳切推进；零背景音乐，全靠机顶指向麦捕捉高临场感房间混响、衣物摩擦、急促呼吸与街头环境底噪。
+    shot_prompt_formula: "[横幅肩扛眼平高度手持纪实中景] + [人物未经摆拍的自然真实神态动作与擦肩路人局部偶发遮挡] + [未经修饰的日常街道或室内走廊实景与荧光自然混合色温] + [保持轻微手持呼吸晃动，随突发动作急甩横摇并经历短暂微追焦后锁实主体]"
+    positive_guardrails: 全画幅呈现纯净无遮挡的现场实拍光学画面，四角与边缘视野通透洁净；手持呼吸微晃与急甩追焦保持自然克制、主体焦点清晰可读。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 混合现场自然光与荧光灯是否完全去除电影影棚布光造作痕迹
+      - 肩扛呼吸微晃、慢半拍反应式急甩与短暂追焦是否传递出真实摄影师在场感
+      - 画面是否干净纯粹、无伪造乱码取景框文字水印污染
+
+  - style_id: millennial_vhs_y2k_dv
+    kind: style
+    category: film_genre
+    title: 千禧 Y2K 磁带 MiniDV 与机顶直闪复古 (Millennial Y2K VHS & CCD Camcorder)
+    aliases:
+      - 千禧Y2K复古
+      - Y2K DV
+      - VHS磁带风
+      - MiniDV家庭录像风
+      - CCD直闪千禧风
+      - Retro Camcorder
+      - 90年代末滑板DV风
+      - Y2K复古磁带画质
+    tags:
+      - 千禧Y2K
+      - VHS磁带质感
+      - MiniDV复古
+      - 4:3标清画幅
+      - CCD机顶直闪硬光
+      - 鱼眼滑板仰拍
+      - 扫描线边缘色散
+      - 模拟磁带色偏
+      - 千禧街头亚文化
+      - y2k vhs aesthetic
+      - minidv camcorder
+    summary_l0: 4:3窄画幅千禧CCD摄像机与VHS磁带介质，隔行扫描微纹与RGB红青边缘色散，机顶氙气灯正面硬直闪配0.3x滑板鱼眼极低仰角。
+    default_ratio: "4:3"
+    bible_medium_anchor: 千禧年家用CCD磁带摄像机与VHS模拟信号介质质感，微偏品红青蓝磁带色偏、柔和隔行扫描纹理与高光边缘轻微RGB横向色散
+    optical_and_color: 早期消费级CCD与磁带模拟光学特征：高光处呈现CCD电荷轻微垂直溢光与物体边缘柔和RGB红青横向错位渗色（Chroma Bleed），暗部带灰紫磁带噪点底色；夜间或室内采用机顶氙气灯正面硬直闪（Direct On-Camera Flash），令前景人物油亮锐利、身后紧贴浓黑投影而背景迅速压暗。
+    camera_and_staging: 4:3复古标清窄画幅：标志性0.3x超广角鱼眼附加镜（Skate Fisheye）贴近地面极低仰角怼近拍摄街头滑板青年、千禧潮酷穿搭或复古卧室聚会，边缘呈自然球面桶状透视张力；配合手持随性晃动与早期电动变焦杆生硬变速急推。
+    pacing_and_sound: 千禧MTV与街头滑板录像带式的生猛跳切节奏与倒带停顿感；融合千禧Breakbeat碎拍电子乐、模拟磁带嘶嘶底噪（Tape Hiss）、滑板轮撞地与变焦马达微响。
+    shot_prompt_formula: "[复古近方画幅0.3x鱼眼超广角极低仰角怼近构图] + [千禧Y2K街头穿搭人物夸张透视张力姿态] + [千禧音像店/地下通道/复古CRT卧室场景] + [机顶正面硬直闪打亮主体并迅速压暗背景、高光边缘轻微RGB红青磁带色散与细腻扫描线肌理] + [手持随性跟拍或电动变焦急推]"
+    positive_guardrails: 纯粹依靠真实CCD机顶直闪光比、鱼眼透视张力与细腻磁带色散还原千禧影像质感，全画幅四周保持洁净无瑕的连续光学实景，广角下人物五官结构端正清晰自然。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 4:3画幅、机顶正面直闪硬光比与轻微RGB磁带边缘色散是否地道还原千禧CCD介质
+      - 鱼眼超广角低仰角透视张力是否自然生动、主体面部未畸变崩坏
+      - 画面是否保持纯净、未幻觉生成乱码日期文字或大面积损坏条块遮挡主体
+
+  - style_id: korean_melodrama_romance
+    kind: style
+    category: film_genre
+    title: 韩式唯美纯爱与初雪奶油散景美学 (Korean Melodrama & Winter Bokeh Romance)
+    aliases:
+      - 韩式唯美爱情
+      - 韩剧纯爱风
+      - 韩影纯爱风
+      - Korean Melodrama
+      - 初雪奶油散景风
+      - 韩系浪漫电影感
+      - 秋冬暖光治愈韩剧风
+      - 唯美散景纯爱美学
+    tags:
+      - 韩式唯美爱情
+      - 85mm大光圈浅景深
+      - 初雪街灯圆润散景
+      - 暖金发丝逆光
+      - 清透自然肤质
+      - 眼神指尖微特写
+      - 秋冬大衣围巾
+      - 雨伞双人近景
+      - 宿命纯爱留白
+      - korean melodrama
+      - romantic bokeh cinema
+    summary_l0: 85mm-135mm T1.4大光圈将飘落初雪与街灯融化为硕大圆润奶油散景，清冷蓝灰暮色碰撞3000K蜜糖暖金发丝逆光，聚焦指尖眼神微距演技。
+    default_ratio: "16:9"
+    bible_medium_anchor: 柔润高宽容度院线浪漫电影光学洗印质感，清透象牙暖白搭配秋冬驼棕、深藏蓝与蜜糖暖金，丝滑焦外过渡与温润高光柔晕
+    optical_and_color: 温柔包裹感浪漫肖像布光：以清冷冬日蓝灰黄昏或秋日林荫为环境底色，利用路灯、咖啡馆暖窗或斜阳从侧后方打出3000K蜜糖暖金发丝轮廓光（Warm Hair-Rim Light），正面以超大柔光面均匀漫射提亮清透自然血色面庞，飘雪与细雨在逆光下化作层层晶莹光点。
+    camera_and_staging: 85mm-135mm T1.4人像大光圈定焦深情凝视：极浅景深将背景远处车灯、树影与街灯融化为硕大圆润奶油散景光斑（Creamy Circular Bokeh）；善用同撑一把透明雨伞的双人紧凑近景、隔着起雾玻璃窗的视线交汇，以及微颤指尖轻触、睫毛落雪与冬日呵出白气的细腻情感特写。
+    pacing_and_sound: 绵长细腻的情感留白慢节奏，正反打长久停留于欲言又止的微润眼神；清澈原声木吉他、温柔钢琴弦乐交织踩雪咯吱声、细雨敲伞与轻浅呼吸声。
+    shot_prompt_formula: "[85mm T1.4大光圈极浅景深双人近景/眼神睫毛微特写] + [身着驼色羊绒大衣围巾人物深情凝望与清透自然肤质微表情] + [飘落初雪或细雨湿润的冬夜坡道街巷] + [清冷蓝调暮色撞暖金街灯发丝逆光与硕大圆润奶油焦外光斑] + [轻柔呼吸感极缓横移推进]"
+    positive_guardrails: 人物肤质须清透温润且保留真实眼周卧蚕、唇纹与羊绒织物绒毛细节，焦外光斑圆润自然过渡，避免假面塑料磨皮或甜腻艳粉过曝。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - minimax:MiniMax-H3
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 85mm大光圈奶油虚化圆润散景与3000K暖金发丝逆光是否温柔通透
+      - 清冷蓝灰暮色与驼棕暖光人物肤色对比是否干净克制不甜腻艳俗
+      - 眼神微澜、呵出白气或初雪落肩的细微情感演技是否自然动人
+
+  - style_id: epic_war_immersion
+    kind: style
+    category: film_genre
+    title: 沉浸式战地实录与留银窄快门美学 (Bleach-Bypass Immersive War Cinematography)
+    aliases:
+      - 战地实录风
+      - 沉浸式战地实录
+      - 沉浸式战争电影
+      - Bleach-Bypass War
+      - 留银冲洗战地风
+      - 战壕一镜到底实录
+      - 45度窄快门战地摄影
+      - 写实硬核战争美学
+    tags:
+      - 沉浸式战地实录
+      - 留银冲洗冷铁灰
+      - 45度窄快门角
+      - 泥水火花高锐凝结
+      - 战壕贴身一镜到底
+      - 低饱和高银盐反差
+      - 硝烟照明弹逆光
+      - 气浪冲击震颤
+      - 战地纪实压迫
+      - bleach bypass war
+      - immersive trench cinema
+    summary_l0: ENR留银冲洗大幅压降饱和度的冷铁灰泥褐高银盐反差，45°窄快门角刀割般高锐度凝结飞溅泥水火星，配战壕贴身一镜到底与耳鸣声景。
+    default_ratio: "21:9"
+    bible_medium_anchor: 35mm留银冲洗ENR银盐胶片质感，大幅抽离饱和度的冷铁灰、泥褐与橄榄暗绿基调，极高银盐微反差、深黑暗部与粗粝硬朗颗粒
+    optical_and_color: 卡明斯基ENR留银冲洗（Bleach-Bypass Silver Retention）与战壕自然光美学：胶片保留金属银盐层令色彩饱和度压降60%，整体笼罩在冷峻铅铁灰、湿泥褐与硝烟苍白之中，唯独爆炸烈焰、曳光或夜空缓降照明弹（Parachute Flare）扯出刺眼惨白橘红高反差硬光与剧烈移动长影。
+    camera_and_staging: 标志性45°-90°窄快门角摄影（45-Degree Shutter Angle）：彻底剥除常规180°快门的柔和运动模糊，令空中飞溅的每一粒泥块、雨水与炸裂火星均呈刀割般高锐度颗粒凝结顿挫感；齐胸低机位战壕贴身跟拍或斯坦尼康伪一镜到底紧咬士兵背影穿越浓烟焦土，伴随气浪真实震颤。
+    pacing_and_sound: 死寂泥泞潜伏与突发窒息火力压制无缝衔接；重型冲击波后瞬间抽空全部环境音仅留高频耳鸣（Tinnitus Silence Drop）与沉重闷喘，随后拉回泥水跋涉与冷冽弦乐悲歌。
+    shot_prompt_formula: "[超宽银幕28mm战壕齐胸低机位贴身一镜跟拍] + [满脸泥浆汗水神情紧绷的士兵猫腰穿行于泥泞弹坑木桩间] + [浓重硝烟焦土与高空照明弹或阴云惨淡天光] + [留银冲洗低饱和冷铁灰泥褐高反差银盐影调 + 45度窄快门角高锐度凝结飞溅泥水火星颗粒]"
+    positive_guardrails: 飞溅泥水土块与火星必须在窄快门下粒粒分明高锐度凝结而非柔顺拖尾，钢盔粗呢军服与湿泥质感沉重写实，避免高饱和商业动作片艳丽火光色调。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 留银冲洗冷铁灰泥褐低饱和高银盐反差是否冷峻厚重、零艳丽塑料色
+      - 飞溅泥水、尘土与火花是否呈现45度窄快门角特有的高锐度颗粒凝结感
+      - 低机位战壕贴身一镜跟拍与硝烟体积层次是否具备强烈战地临场真实感

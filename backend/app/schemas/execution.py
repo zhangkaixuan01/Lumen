@@ -30,6 +30,7 @@ __all__ = [
 
 
 _COMMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_STYLE_CARD_ID_PATTERN = re.compile(r"^(?:(?!stl_)[a-z0-9_]{3,48}|stl_[A-Za-z0-9_-]{4,56})$")
 
 
 class ReceptionPromptRequest(BaseModel):
@@ -85,6 +86,11 @@ class ReceptionPromptRequest(BaseModel):
         max_length=20,
         description="Optional explicit character card IDs referenced via @Character.",
     )
+    style_card_ids: list[str] = Field(
+        default_factory=list,
+        max_length=3,
+        description="Optional explicit official or custom style/format card IDs attached for this turn.",
+    )
     client_id: str | None = Field(
         default=None,
         max_length=128,
@@ -110,6 +116,28 @@ class ReceptionPromptRequest(BaseModel):
                 if len(cleaned) >= 50:
                     break
         return cleaned
+
+    @field_validator("style_card_ids", mode="before")
+    @classmethod
+    def validate_style_card_ids(cls, v: Any) -> list[str]:
+        if not isinstance(v, (list, tuple)):
+            raise ValueError("style_card_ids must be a list")
+        if len(v) > 20:
+            raise ValueError("Too many style_card_ids (max 20)")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            if not isinstance(raw, str):
+                raise ValueError("Invalid style_card_id type")
+            s = raw.strip()
+            if not s:
+                continue
+            if not _STYLE_CARD_ID_PATTERN.fullmatch(s):
+                raise ValueError(f"Invalid style_card_id format: {s[:32]}")
+            if s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        return cleaned[:3]
 
     @field_validator("point_anchor", "viewport_rect")
     @classmethod

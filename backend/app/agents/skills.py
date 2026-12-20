@@ -300,9 +300,12 @@ SKILL_CARDS: dict[str, str] = {
     "storyboard": (
         "【Skill · storyboard 全片制片圣经、多镜头串联与多轨粗剪规范】\n"
         "- **立项第一步：固化全片制片圣经 (`upsert_production_bible`)**：\n"
-        '  - 调用 `canvas_ops([{op:"upsert_production_bible", scope?:"canvas"|"project", '
-        'default_ratio:"9:16", visual_style:"...", negative_constraints:"...", audio_pacing:"..."}])`'
-        '（跨集/多画布项目传 `scope:"project"` 共享至项目文件夹）；'
+        '  - 多镜头成片或系列套图调用 `canvas_ops([{op:"upsert_production_bible", scope?:"canvas"|"project", '
+        'style_id?:"...", format_id?:"...", overwrite_preset?:false, '
+        'default_ratio?:"9:16", visual_style?:"...", negative_constraints?:"...", audio_pacing?:"..."}])`'
+        '（可用 `search_workspace(scope="styles")` 检索 `style_id`/`format_id` 预设并按用户要求覆写；'
+        '跨集项目传 `scope:"project"`；单图/单视频自由探索勿写全局圣经，'
+        '异质试验节点可在 `params` 设 `ignore_production_bible:true`）；'
         "圣经常驻黑板 Zone 4，确保全片多镜色调、镜头语言与审美禁区前后如一。\n"
         "- **角色/资产锚点固化与全生命周期管理 (`upsert_character_card` / `delete_character_card`)**：\n"
         "  - 从零原创角色先用纯零图 Seedream T2I 生成核心定妆图，"

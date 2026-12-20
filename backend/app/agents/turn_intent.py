@@ -519,6 +519,7 @@ def classify_turn_intent(
     has_attachments: bool = False,
     has_spatial_annotations: bool = False,
     has_assigned_comments: bool = False,
+    has_style_cards: bool = False,
     selected_count: int = 0,
     referenced_node_count: int = 0,
     resume_reason: str | None = None,
@@ -562,6 +563,8 @@ def classify_turn_intent(
         return TurnIntent("creative", ["spatial_annotations"])
     if has_assigned_comments:
         return TurnIntent("creative", ["assigned_comments"])
+    if has_style_cards:
+        return TurnIntent("creative", ["style_cards"])
     if selected_count > 0:
         return TurnIntent("creative", [f"selected:{selected_count}"])
     if referenced_node_count > 0:

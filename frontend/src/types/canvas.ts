@@ -290,7 +290,157 @@ export interface ProductionBibleData {
   visual_style?: string;
   negative_constraints?: string;
   audio_pacing?: string;
+  color_palette?: string;
+  lighting?: string;
+  camera_language?: string;
+  safe_zones?: string;
+  preset_style_id?: string;
+  preset_format_id?: string;
+  preset_managed_keys?: string[];
   updated_at?: string;
+  [key: string]: unknown;
+}
+
+export type StyleCardKind = 'style' | 'format';
+export type StyleCardSpaceType = 'official' | 'personal' | 'team';
+export type StyleCardCategory =
+  | 'media_format'
+  | 'cinema_auteur'
+  | 'film_genre'
+  | 'animation_acg'
+  | 'short_drama_social'
+  | 'commercial_tvc'
+  | 'fine_art_editorial';
+
+export interface StyleCardRecommendedModels {
+  image: string[];
+  video: string[];
+  audio: string[];
+}
+
+export interface StyleCardItem {
+  style_id: string;
+  space_type: StyleCardSpaceType;
+  owner_user_id?: string | null;
+  team_id?: string | null;
+  forked_from_style_id?: string | null;
+  kind: StyleCardKind;
+  category: StyleCardCategory;
+  category_label: string;
+  title: string;
+  aliases: string[];
+  tags: string[];
+  summary_l0: string;
+  default_ratio?: string | null;
+  bible_medium_anchor: string;
+  optical_and_color: string;
+  camera_and_staging: string;
+  pacing_and_sound: string;
+  safe_zones_and_specs: string;
+  shot_prompt_formula: string;
+  positive_guardrails: string;
+  recommended_models: StyleCardRecommendedModels;
+  available_recommended_models?: StyleCardRecommendedModels;
+  inspect_checklist: string[];
+  preview_image_urls: string[];
+  can_edit: boolean;
+  can_delete: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface StyleCardCreatePayload {
+  space_type?: 'personal' | 'team';
+  team_id?: string | null;
+  kind?: StyleCardKind;
+  category?: StyleCardCategory | string;
+  title: string;
+  aliases?: string[];
+  tags?: string[];
+  summary_l0?: string;
+  default_ratio?: string | null;
+  bible_medium_anchor: string;
+  optical_and_color?: string;
+  camera_and_staging?: string;
+  pacing_and_sound?: string;
+  safe_zones_and_specs?: string;
+  shot_prompt_formula?: string;
+  positive_guardrails?: string;
+  recommended_models?: StyleCardRecommendedModels | null;
+  inspect_checklist?: string[];
+  forked_from_style_id?: string | null;
+  inherit_fork_previews?: boolean;
+  preview_asset_ids?: string[];
+  preview_canvas_id?: string | null;
+  preview_node_ids?: string[];
+}
+
+export interface StyleCardUpdatePayload {
+  space_type?: 'personal' | 'team';
+  team_id?: string | null;
+  kind?: StyleCardKind;
+  category?: StyleCardCategory | string;
+  title?: string;
+  aliases?: string[];
+  tags?: string[];
+  summary_l0?: string;
+  default_ratio?: string | null;
+  bible_medium_anchor?: string;
+  optical_and_color?: string;
+  camera_and_staging?: string;
+  pacing_and_sound?: string;
+  safe_zones_and_specs?: string;
+  shot_prompt_formula?: string;
+  positive_guardrails?: string;
+  recommended_models?: StyleCardRecommendedModels | null;
+  inspect_checklist?: string[];
+  preview_asset_ids?: string[];
+  preview_canvas_id?: string | null;
+  preview_node_ids?: string[];
+}
+
+export interface StyleCardExtractPayload {
+  asset_ids?: string[];
+  canvas_id?: string | null;
+  node_ids?: string[];
+  hint_text?: string;
+  preferred_kind?: StyleCardKind | null;
+  auto_save?: boolean;
+  space_type?: 'personal' | 'team';
+  team_id?: string | null;
+}
+
+export interface StyleCardDraft {
+  kind: StyleCardKind;
+  category: StyleCardCategory;
+  title: string;
+  aliases: string[];
+  tags: string[];
+  summary_l0: string;
+  default_ratio?: string | null;
+  bible_medium_anchor: string;
+  optical_and_color: string;
+  camera_and_staging: string;
+  pacing_and_sound: string;
+  safe_zones_and_specs: string;
+  shot_prompt_formula: string;
+  positive_guardrails: string;
+  recommended_models?: StyleCardRecommendedModels;
+  inspect_checklist?: string[];
+}
+
+export interface StyleCardExtractResponse {
+  draft: StyleCardDraft;
+  source_image_count: number;
+  saved?: StyleCardItem | null;
+}
+
+export interface SelectedStyleRef {
+  style_id: string;
+  title: string;
+  kind: StyleCardKind;
+  space_type: StyleCardSpaceType;
+  default_ratio?: string | null;
 }
 
 export interface CanvasSettingsData {
@@ -588,6 +738,8 @@ export interface ReceptionMessage {
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
   characterIds?: string[];
+  styleCardIds?: string[];
+  styleTitles?: string[];
   commentIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];

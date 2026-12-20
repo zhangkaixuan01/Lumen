@@ -22,6 +22,7 @@ from app.api.v1 import (
     settings,
     sfx,
     shares,
+    styles,
     teams,
     timeline,
     voice_clones,
@@ -38,6 +39,7 @@ api_router.include_router(notifications.router)
 api_router.include_router(folders.router)
 api_router.include_router(assets.router)
 api_router.include_router(library.router)
+api_router.include_router(styles.router)
 api_router.include_router(canvases.router)
 api_router.include_router(canvas_elements.router)
 api_router.include_router(shares.router)

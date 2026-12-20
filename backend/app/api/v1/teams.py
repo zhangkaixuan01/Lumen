@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
@@ -39,6 +41,7 @@ from app.models.collaboration import (
 )
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
+from app.models.style_card import UserStyleCard
 from app.models.team import Team, TeamMember, generate_team_invite_code
 from app.models.user import User
 from app.schemas.canvas import TeamCreate, TeamRead, TeamUpdate
@@ -47,6 +50,8 @@ from app.services.library_ops import (
     json_text_field,
     soft_delete_asset_in_place,
 )
+from app.storage import get_storage_provider
+from app.storage.auth import extract_storage_object_key, normalize_storage_object_key
 
 router = APIRouter(prefix="/teams", tags=["teams"])
 
@@ -537,6 +542,15 @@ async def remove_team_member(
         )
         .values(user_id=team.owner_id, updated_at=now_utc)
     )
+    await db.execute(
+        update(UserStyleCard)
+        .where(
+            UserStyleCard.team_id == team.id,
+            UserStyleCard.space_type == "team",
+            UserStyleCard.user_id == member_user_id,
+        )
+        .values(user_id=team.owner_id, updated_at=now_utc)
+    )
 
     # Reassign departing member's team WorkflowTemplates & team Assets to `team.owner_id`
     is_pg = _is_postgres(db)
@@ -828,6 +842,21 @@ async def delete_team(
         flag_modified(ast, "meta")
         ast.updated_at = now_utc
 
+    team_style_cards = list(
+        (
+            await db.scalars(
+                select(UserStyleCard).where(UserStyleCard.team_id == team.id)
+            )
+        ).all()
+    )
+    orphan_style_previews: list[tuple[str, str]] = []
+    for sc_row in team_style_cards:
+        for raw_u in list(sc_row.preview_image_urls or []):
+            u_str = str(raw_u or "").strip()
+            if u_str:
+                orphan_style_previews.append((sc_row.id, u_str))
+        await db.delete(sc_row)
+
     for uid in member_uids:
         if uid:
             queue_user_revocation(db, str(uid), "team_deleted")
@@ -835,6 +864,21 @@ async def delete_team(
     await db.delete(team)
     await db.commit()
     await flush_pending_user_revocations(db)
+
+    if orphan_style_previews:
+        with contextlib.suppress(Exception):
+            storage = get_storage_provider()
+            for sid, raw_u in orphan_style_previews:
+                prefix = f"styles/{sid}/"
+                obj_key = extract_storage_object_key(raw_u, storage=storage)
+                if not obj_key:
+                    stripped = unquote(raw_u.split("?", 1)[0].split("#", 1)[0]).lstrip("/")
+                    idx_sp = stripped.lower().find(prefix.lower())
+                    if idx_sp == 0 or (idx_sp > 0 and stripped[idx_sp - 1] == "/"):
+                        obj_key = normalize_storage_object_key(stripped[idx_sp:])
+                if obj_key and obj_key.startswith(prefix) and len(obj_key.split("/")) == 3:
+                    with contextlib.suppress(Exception):
+                        await storage.delete(obj_key)
 
     for ev in cancel_events:
         await _safe_publish(ev.canvas_id, ev)

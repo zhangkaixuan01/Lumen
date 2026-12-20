@@ -4476,10 +4476,15 @@ async def execute_node_directly(
         await _report_progress(15, "正在准备上下文与生成参数...")
 
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
-        bible_default_ratio = str((production_bible or {}).get("default_ratio") or "").strip()
+        ignore_pb = _coerce_bool(params.get("ignore_production_bible"), False)
+        bible_default_ratio = (
+            ""
+            if ignore_pb
+            else str((production_bible or {}).get("default_ratio") or "").strip()
+        )
         ratio = explicit_ratio or bible_default_ratio or "16:9"
         transparent_bg = bool(
-            params.get("transparent_bg")
+            _coerce_bool(params.get("transparent_bg"), False)
             or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
         )
         raw_wm = params.get("watermark")
@@ -5571,16 +5576,33 @@ async def execute_node_directly(
                         if anchor_lines_img:
                             effective_prompt = f"{effective_prompt}\n\n" + "\n".join(anchor_lines_img)
 
-                    if production_bible:
+                    _img_studio_mode = str(
+                        params.get("studio_mode") or params.get("image_process_mode") or ""
+                    ).strip().lower()
+                    _img_transparent = bool(
+                        transparent_bg
+                        or _coerce_bool(params.get("transparent_bg"), False)
+                        or str(params.get("background") or "").strip().lower() == "transparent"
+                    )
+                    _img_skip_bible = bool(
+                        _coerce_bool(params.get("ignore_production_bible"), False)
+                        or resolved_mask
+                        or bbox_constraint_block
+                        or point_tags
+                        or _img_transparent
+                        or _img_studio_mode in ("erase", "cutout", "relight", "multi_angle")
+                        or re.search(r"<\s*(?:point|bbox)\b", effective_prompt, re.IGNORECASE)
+                    )
+                    if production_bible and not _img_skip_bible:
                         bible_style = str(production_bible.get("visual_style") or "").strip()
                         if bible_style and bible_style[:80] not in effective_prompt:
                             effective_prompt = (
-                                f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:300]}]"
+                                f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:160]}]"
                             )
                         bible_neg = str(production_bible.get("negative_constraints") or "").strip()
                         if bible_neg and bible_neg[:80] not in effective_prompt:
                             effective_prompt = (
-                                f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
+                                f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:160]}]"
                             )
 
                     if bbox_constraint_block:
@@ -7114,21 +7136,29 @@ async def execute_node_directly(
                             effective_prompt = f"{effective_prompt}\n\n" + "\n".join(
                                 anchor_lines_vid
                             )
+                    _is_seedance_25_26 = is_seedance_provider and any(
+                        tok in (model_id or "").lower() for tok in ("2-5", "2.5", "2-6", "2.6")
+                    )
                     if (
                         production_bible
+                        and not _coerce_bool(params.get("ignore_production_bible"), False)
                         and not is_seedance_edit_or_extend
                         and not suppress_extra_vid_anchors
                     ):
-                        bible_style = str(production_bible.get("visual_style") or "").strip()
-                        if bible_style and bible_style[:80] not in effective_prompt:
-                            effective_prompt = (
-                                f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:300]}]"
-                            )
-                        bible_neg = str(production_bible.get("negative_constraints") or "").strip()
-                        if bible_neg and bible_neg[:80] not in effective_prompt:
-                            effective_prompt = (
-                                f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:300]}]"
-                            )
+                        if not first_frame:
+                            bible_style = str(production_bible.get("visual_style") or "").strip()
+                            if bible_style and bible_style[:80] not in effective_prompt:
+                                effective_prompt = (
+                                    f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:160]}]"
+                                )
+                        if not _is_seedance_25_26:
+                            bible_neg = str(
+                                production_bible.get("negative_constraints") or ""
+                            ).strip()
+                            if bible_neg and bible_neg[:80] not in effective_prompt:
+                                effective_prompt = (
+                                    f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:160]}]"
+                                )
 
                 vid_req_kwargs: dict[str, Any] = {
                     "model_id": model_id,

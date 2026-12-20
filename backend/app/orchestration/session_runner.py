@@ -66,6 +66,7 @@ from app.agents.context import (
     schedule_background_precompact,
 )
 from app.agents.deps import AgentDeps, RunCostTracker, normalize_generation_mode
+from app.agents.knowledge.catalog import get_builtin_style_card
 from app.agents.ops.serializers import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
@@ -1458,6 +1459,37 @@ def _format_queued_steers_notes(
             cname = char_name_by_id.get(cid_s)
             char_labels.append(f"@{cname}" if cname else cid_s)
 
+        style_steer_titles: list[str] = []
+        valid_steer_style_ids: list[str] = []
+        for raw_stid in list(s.get("style_card_ids") or [])[:3]:
+            stid_s = str(raw_stid or "").strip()
+            if stid_s:
+                if stid_s not in valid_steer_style_ids:
+                    valid_steer_style_ids.append(stid_s)
+                if stid_s in deps.explicit_style_card_ids:
+                    deps.explicit_style_card_ids.remove(stid_s)
+                deps.explicit_style_card_ids.append(stid_s)
+        deps.explicit_style_card_ids = deps.explicit_style_card_ids[-3:]
+        for raw_st_lbl in list(s.get("style_titles") or [])[:3]:
+            st_lbl_s = (
+                _escape_memory_guidance_tags(str(raw_st_lbl or ""))
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .replace("「", "[")
+                .replace("」", "]")
+                .replace("|", "/")
+                .strip()
+            )
+            st_lbl_s = re.sub(r"\s+", " ", st_lbl_s)
+            if st_lbl_s and st_lbl_s not in style_steer_titles:
+                style_steer_titles.append(st_lbl_s)
+        if not style_steer_titles and valid_steer_style_ids:
+            for stid_s in valid_steer_style_ids:
+                b_card = get_builtin_style_card(stid_s)
+                fallback_lbl = b_card.title if b_card is not None else "已选参考风格卡"
+                if fallback_lbl not in style_steer_titles:
+                    style_steer_titles.append(fallback_lbl)
+
         s_cids = [
             str(cid).strip()
             for cid in list(s.get("comment_ids") or [])[:20]
@@ -1472,6 +1504,8 @@ def _format_queued_steers_notes(
         seg_bits: list[str] = []
         if txt:
             seg_bits.append(txt)
+        if style_steer_titles:
+            seg_bits.append("本轮指定参考风格: " + "、".join(f"「{t}」" for t in style_steer_titles))
         if sel_labels:
             seg_bits.append("新选中节点: " + "、".join(sel_labels))
         if char_labels:
@@ -1989,6 +2023,7 @@ async def _conclude_run(
                     leftover_focused: list[str] = []
                     leftover_atts: list[dict[str, Any]] = []
                     leftover_chars: list[str] = []
+                    leftover_style_ids: list[str] = []
                     leftover_anns: list[dict[str, Any]] = []
                     leftover_vp: dict[str, float] | None = None
                     leftover_pt: Any = None
@@ -2005,6 +2040,12 @@ async def _conclude_run(
                         for cid_item in list(x.get("character_ids") or []):
                             if cid_item and str(cid_item) not in leftover_chars:
                                 leftover_chars.append(str(cid_item))
+                        for stid_item in list(x.get("style_card_ids") or []):
+                            stid_clean = str(stid_item or "").strip()
+                            if stid_clean:
+                                if stid_clean in leftover_style_ids:
+                                    leftover_style_ids.remove(stid_clean)
+                                leftover_style_ids.append(stid_clean)
                         for cmt_id_item in list(x.get("comment_ids") or []):
                             if cmt_id_item and str(cmt_id_item) not in leftover_comment_ids:
                                 leftover_comment_ids.append(str(cmt_id_item))
@@ -2019,12 +2060,14 @@ async def _conclude_run(
                             leftover_vp = cand_vp
                         if x.get("point_anchor") is not None:
                             leftover_pt = x.get("point_anchor")
+                    leftover_style_ids = leftover_style_ids[-3:]
 
                     if (
                         combined_goal
                         or leftover_atts
                         or leftover_anns
                         or leftover_chars
+                        or leftover_style_ids
                         or leftover_comment_ids
                     ):
                         follow_goal = combined_goal or (
@@ -2039,7 +2082,11 @@ async def _conclude_run(
                                     else (
                                         "请查看并处理附带的上传素材"
                                         if leftover_atts
-                                        else "请按指定的角色卡继续处理"
+                                        else (
+                                            "请按指定的角色卡继续处理"
+                                            if leftover_chars
+                                            else "请按指定的参考风格继续创作"
+                                        )
                                     )
                                 )
                             )
@@ -2058,6 +2105,7 @@ async def _conclude_run(
                                 else _sanitize_focused_node_ids(cfg.get("focused_node_ids"))
                             ),
                             "character_ids": leftover_chars or cfg.get("character_ids") or [],
+                            "style_card_ids": leftover_style_ids,
                             "comment_ids": leftover_comment_ids,
                             "attachments": leftover_atts,
                             "annotations": leftover_anns,
@@ -2367,6 +2415,11 @@ async def run_canvas_agent_session(
                     selected_node_ids=list(state.get("selected_node_ids") or []),
                     focused_node_ids=_sanitize_focused_node_ids(err_raw_focused),
                     explicit_character_ids=list(state.get("explicit_character_ids") or []),
+                    explicit_style_card_ids=list(
+                        state.get("explicit_style_card_ids")
+                        or run_cfg.get("style_card_ids")
+                        or []
+                    )[:3],
                     spatial_annotations=[
                         dict(a)
                         for a in list(state.get("spatial_annotations") or [])
@@ -2568,6 +2621,20 @@ async def run_canvas_agent_session(
                 if str(cid or "").strip()
             )
         )
+        raw_style_seq = [
+            *list(state.get("explicit_style_card_ids") or []),
+            *list(run_cfg.get("style_card_ids") or []),
+            *list(msg_meta.get("style_card_ids") or []),
+        ]
+        explicit_style_card_ids: list[str] = []
+        for raw_sid in raw_style_seq:
+            clean_sid = str(raw_sid or "").strip()
+            if not clean_sid:
+                continue
+            if clean_sid in explicit_style_card_ids:
+                explicit_style_card_ids.remove(clean_sid)
+            explicit_style_card_ids.append(clean_sid)
+        explicit_style_card_ids = explicit_style_card_ids[-3:]
         point_anchor = run_cfg.get("point_anchor") or msg_meta.get("point_anchor")
         saved_state_atts = [
             dict(a) for a in list(state.get("attachments") or []) if isinstance(a, dict)
@@ -2679,6 +2746,7 @@ async def run_canvas_agent_session(
             selected_node_ids=selected_node_ids,
             focused_node_ids=focused_node_ids,
             explicit_character_ids=explicit_character_ids,
+            explicit_style_card_ids=explicit_style_card_ids,
             point_anchor=point_anchor,
             spatial_annotations=spatial_annotations,
             assigned_comment_ids=assigned_comment_ids,
@@ -2925,6 +2993,14 @@ async def run_canvas_agent_session(
                     scid_s = str(scid or "").strip()
                     if scid_s and scid_s not in deps.explicit_character_ids:
                         deps.explicit_character_ids.append(scid_s)
+                for s_stid in list(qs_item.get("style_card_ids") or [])[:3]:
+                    s_stid_s = str(s_stid or "").strip()
+                    if s_stid_s:
+                        if s_stid_s in deps.explicit_style_card_ids:
+                            deps.explicit_style_card_ids.remove(s_stid_s)
+                        deps.explicit_style_card_ids.append(s_stid_s)
+                if deps.explicit_style_card_ids:
+                    deps.explicit_style_card_ids = deps.explicit_style_card_ids[-3:]
                 if "focused_node_ids" in qs_item:
                     focused_node_ids = _sanitize_focused_node_ids(
                         qs_item.get("focused_node_ids")
@@ -3673,6 +3749,10 @@ async def run_canvas_agent_session(
                     selected_count=len(eff_sel_repl),
                     referenced_node_count=len(ref_nodes),
                     resume_reason=resume_reason,
+                    has_style_cards=bool(
+                        deps.explicit_style_card_ids
+                        or any(s.get("style_card_ids") for s in queued_steers_now)
+                    ),
                 )
                 turn_intent = await _apply_probe_followup_if_needed(
                     db,
@@ -3936,6 +4016,10 @@ async def run_canvas_agent_session(
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     referenced_node_count=len(steer_ref_nodes),
                     resume_reason=resume_reason,
+                    has_style_cards=bool(
+                        deps.explicit_style_card_ids
+                        or any(s.get("style_card_ids") for s in queued_steers_now)
+                    ),
                 )
                 turn_intent = await _apply_probe_followup_if_needed(
                     db,
@@ -4117,6 +4201,7 @@ async def run_canvas_agent_session(
                 or s.get("annotations")
                 or s.get("comment_ids")
                 or s.get("character_ids")
+                or s.get("style_card_ids")
                 or s.get("selected_node_ids")
                 for s in queued_steers_now
             ):
@@ -4246,6 +4331,10 @@ async def run_canvas_agent_session(
                 selected_count=len(eff_sel_init),
                 referenced_node_count=len(ref_nodes),
                 resume_reason=resume_reason,
+                has_style_cards=bool(
+                    deps.explicit_style_card_ids
+                    or any(s.get("style_card_ids") for s in queued_steers_now)
+                ),
             )
             turn_intent = await _apply_probe_followup_if_needed(
                 db,
@@ -6375,6 +6464,12 @@ async def run_canvas_agent_session(
                             wa_rcfg[_list_key] = list(first_steer[_list_key])
                     if "focused_node_ids" in first_steer:
                         wa_st.pop("focused_node_ids", None)
+                    if (
+                        isinstance(first_steer.get("style_card_ids"), list)
+                        and first_steer["style_card_ids"]
+                    ):
+                        wa_rcfg["style_card_ids"] = list(first_steer["style_card_ids"])
+                        wa_st.pop("explicit_style_card_ids", None)
                     if "point_anchor" in first_steer:
                         wa_rcfg["point_anchor"] = first_steer.get("point_anchor")
                     if first_steer.get("viewport_rect") is not None:

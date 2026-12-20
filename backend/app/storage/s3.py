@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import threading
 from pathlib import Path
 from typing import Any
@@ -252,6 +253,23 @@ class S3CompatibleStorageProvider(StorageProvider):
             headers={"Content-Type": clean_ct},
             expires_seconds=int(expires_seconds),
         )
+
+    async def create_presigned_get(
+        self, object_key: str, *, expires_seconds: int = 900
+    ) -> str | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        eff_expires = max(60, int(expires_seconds))
+        client = await self._get_client()
+        raw_url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self.bucket, "Key": clean_key},
+            ExpiresIn=eff_expires,
+            HttpMethod="GET",
+        )
+        signed_url = await raw_url if inspect.isawaitable(raw_url) else raw_url
+        return str(signed_url) if signed_url else None
 
     async def delete(self, object_key: str) -> None:
         clean_key = normalize_storage_object_key(object_key)

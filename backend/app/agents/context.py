@@ -488,6 +488,14 @@ async def _load_canvas_node_title_map(
         return {}, set()
 
 
+def _sanitize_style_pill_title(raw: Any) -> str:
+    """Sanitize style pill title for history/steer lines (preserving `×` and `·` while blocking delimiter breakout)."""
+    escaped = _escape_memory_guidance_tags(str(raw or ""))
+    no_crlf = re.sub(r"[\r\n\t]+", " ", escaped)
+    safe_delims = no_crlf.replace("「", "[").replace("」", "]").replace("|", "/")
+    return re.sub(r"\s+", " ", safe_delims).strip()[:120]
+
+
 def _format_user_history_message(
     msg: Message,
     node_titles: dict[str, str] | None = None,
@@ -593,6 +601,30 @@ def _format_user_history_message(
     if raw_cids:
         notes.append("指派审片批注ID: " + "、".join(raw_cids))
 
+    raw_style_titles = [
+        clean_st
+        for st in list(meta.get("style_titles") or [])[:3]
+        if (clean_st := _sanitize_style_pill_title(st))
+    ]
+    if not raw_style_titles and meta.get("style_card_ids"):
+        from app.agents.knowledge.catalog import get_builtin_style_card
+
+        for raw_sid in list(meta.get("style_card_ids") or [])[:3]:
+            clean_sid = _sanitize_style_pill_title(raw_sid)
+            if not clean_sid:
+                continue
+            builtin_sc = get_builtin_style_card(clean_sid)
+            if builtin_sc is not None:
+                resolved_lbl = _sanitize_style_pill_title(builtin_sc.title) or clean_sid
+            elif clean_sid.lower().startswith("stl_") or "stl_" in clean_sid.lower():
+                resolved_lbl = "已选自定义风格卡"
+            else:
+                resolved_lbl = clean_sid
+            if resolved_lbl and resolved_lbl not in raw_style_titles:
+                raw_style_titles.append(resolved_lbl)
+    if raw_style_titles:
+        notes.append("当时选用参考风格: " + "、".join(f"「{t}」" for t in raw_style_titles))
+
     raw_pa = meta.get("point_anchor")
     if isinstance(raw_pa, dict) and ("x" in raw_pa or "cx" in raw_pa):
         try:
@@ -632,6 +664,13 @@ def _has_renderable_history_content(msg: Message) -> bool:
             or meta.get("annotations")
             or meta.get("spatial_annotations")
             or meta.get("comment_ids")
+            or any(
+                _sanitize_style_pill_title(x)
+                for x in [
+                    *(meta.get("style_titles") or [])[:3],
+                    *(meta.get("style_card_ids") or [])[:3],
+                ]
+            )
             or meta.get("point_anchor")
         )
     return bool(_format_folded_assistant_message(msg).strip())
@@ -2213,10 +2252,10 @@ async def search_thread_history(
     return out
 
 
-_OPEN_EXT_CONTENT_RE = re.compile(r"<\s*external_content\b", re.I)
-_CLOSE_MEM_GUIDANCE_RE = re.compile(r"<\s*/\s*memory-guidance\b(?:\s*(?=>))?", re.I)
-_CLOSE_EXT_CONTENT_RE = re.compile(r"<\s*/\s*external_content\b(?:\s*(?=>))?", re.I)
-_CLOSE_COMPACTED_SUM_RE = re.compile(r"<\s*/\s*compacted-summary\b(?:\s*(?=>))?", re.I)
+_OPEN_EXT_CONTENT_RE = re.compile(r"<\s*external_content(?![A-Za-z0-9])", re.I)
+_CLOSE_MEM_GUIDANCE_RE = re.compile(r"<\s*/\s*memory-guidance(?![A-Za-z0-9])(?:\s*(?=>))?", re.I)
+_CLOSE_EXT_CONTENT_RE = re.compile(r"<\s*/\s*external_content(?![A-Za-z0-9])(?:\s*(?=>))?", re.I)
+_CLOSE_COMPACTED_SUM_RE = re.compile(r"<\s*/\s*compacted-summary(?![A-Za-z0-9])(?:\s*(?=>))?", re.I)
 
 
 def _escape_memory_guidance_tags(text: str) -> str:
@@ -2788,6 +2827,7 @@ _BIBLE_FIELD_LABELS: dict[str, str] = {
     "forbidden": "全片审美禁区(禁用项)",
     "taboos": "全片审美禁区(禁用项)",
     "continuity_rules": "连戏与一致性铁律",
+    "safe_zones": "版式负空间与体裁结构",
     "target_audience": "目标受众",
     "platform": "发布平台",
     "notes": "导演补充备注",
@@ -2810,7 +2850,16 @@ def _render_production_bible_block(bible: Any) -> str:
     if not isinstance(bible, dict):
         return ""
     lines: list[str] = []
-    skip_meta_keys = {"updated_at", "created_at", "updated_by", "version", "id"}
+    skip_meta_keys = {
+        "updated_at",
+        "created_at",
+        "updated_by",
+        "version",
+        "id",
+        "preset_style_id",
+        "preset_format_id",
+        "preset_managed_keys",
+    }
     known_order = {k: idx for idx, k in enumerate(_BIBLE_FIELD_LABELS)}
     ordered_items = sorted(
         bible.items(),
@@ -2823,6 +2872,12 @@ def _render_production_bible_block(bible: Any) -> str:
     for raw_k, raw_v in ordered_items:
         k_str = str(raw_k or "").strip()
         if not k_str or k_str in skip_meta_keys or raw_v in (None, "", [], {}):
+            continue
+        if (
+            k_str == "lighting"
+            and str(bible.get("lighting") or "").strip()
+            == str(bible.get("color_palette") or "").strip()
+        ):
             continue
         label = _BIBLE_FIELD_LABELS.get(k_str, k_str)
         if isinstance(raw_v, (list, tuple)):
@@ -2841,7 +2896,8 @@ def _render_production_bible_block(bible: Any) -> str:
     if not lines:
         return ""
     return (
-        "【全片制片圣经 Production Bible（分镜/生图/生视频/配乐须严格遵循统一视觉与声音基调）】\n"
+        "【全片制片圣经 Production Bible（默认视觉与声音基调；"
+        "若用户当轮显式要求其他画风或跨界混搭则以当轮要求为准）】\n"
         + "\n".join(lines[:16])
     )
 
@@ -2919,6 +2975,7 @@ async def build_canvas_blackboard_and_diff(
         match_character_cards_in_prompt,
         render_character_cards_blackboard,
     )
+    from app.agents.ops.serializers import _coerce_param_bool
     from app.orchestration.direct_runner import (
         _is_derived_provenance_edge,
         compute_node_input_ref_mapping,
@@ -3001,6 +3058,43 @@ async def build_canvas_blackboard_and_diff(
     prod_bible_block = _render_production_bible_block(prod_bible)
     if prod_bible_block:
         sections.append(prod_bible_block)
+
+    explicit_style_ids = [
+        str(sid).strip()
+        for sid in list(getattr(deps, "explicit_style_card_ids", None) or [])[:3]
+        if str(sid or "").strip()
+    ]
+    if explicit_style_ids:
+        from app.agents.knowledge.catalog import format_style_card_for_agent
+        from app.services.style_library import resolve_style_card_by_id
+
+        req_uid_z4 = getattr(deps, "requester_user_id", None)
+        dep_models = getattr(deps, "models", None)
+        eff_settings_z4 = getattr(dep_models, "settings", None) if dep_models is not None else None
+        only_tid_z4 = (
+            canvas.team_id
+            if (canvas is not None and canvas.space_type == "team" and canvas.team_id)
+            else None
+        )
+        rendered_turn_styles: list[str] = []
+        for st_id_z4 in explicit_style_ids:
+            resolved_sc_z4 = await resolve_style_card_by_id(
+                db,
+                st_id_z4,
+                requester_user_id=req_uid_z4,
+                only_team_id=only_tid_z4,
+            )
+            if resolved_sc_z4 is not None:
+                rendered_turn_styles.append(
+                    format_style_card_for_agent(resolved_sc_z4, settings=eff_settings_z4)
+                )
+        if rendered_turn_styles:
+            sections.append(
+                "【本轮用户显式选定的参考风格/体裁（仅作用于本轮创作，不自动锁死全局圣经；"
+                "完整光学与构图配方已注入下方，无需再调 search_workspace 检索该卡；"
+                "若用户文字有额外个性化要求，以用户文字为准）】\n"
+                + "\n\n".join(rendered_turn_styles)
+            )
 
     explicit_char_set = {
         str(cid).strip() for cid in (explicit_character_ids or ()) if str(cid or "").strip()
@@ -3498,9 +3592,9 @@ async def build_canvas_blackboard_and_diff(
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:
                 spec_bits.append(f"参考图x{len(ref_imgs_cfg)}")
             img_bg_val = str(cfg_params.get("background") or "").strip().lower()
-            if bool(cfg_params.get("transparent_bg")) or img_bg_val == "transparent":
+            if _coerce_param_bool(cfg_params.get("transparent_bg")) or img_bg_val == "transparent":
                 spec_bits.append("透明底")
-            if bool(cfg_params.get("layer_decomposition")):
+            if _coerce_param_bool(cfg_params.get("layer_decomposition")):
                 spec_bits.append("图层拆解")
         elif n.node_type == "audio":
             aud_purpose = str(cfg_params.get("purpose") or "").strip()

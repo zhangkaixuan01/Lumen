@@ -43,10 +43,19 @@ entries:
       - **生成前确认摘要与对话收尾净化（`generate` + `runs.py` + 前端聊天栏）**：`generate` 支持 `plan_note` 一句话准备摘要随 `waiting_approval` 下发展示；修复待确认态发消息改派的即时流式切换与保序分隔留痕；清理单列选择卡重复胶囊与完成后常驻的任务进度历史面板。
 
   - tag: "v0005-domestic-models-4p-18s-and-multibrain"
-    match_latest_if_unmatched: true
+    match_latest_if_unmatched: false
     title: "四大国产厂商 18 款多模态模型扩展、多主脑 Agent 协同、三层自愈审片与方言润色版"
     changelog_md: |
       ### 本版核心能力与变更记录
       - **四大国产厂商 18 款模型矩阵与 Partial-BYOK 智能路由（`serializers.py` + `connection_validator.py` + `batch_executor.py` + `generation_tools.py`）**：全量接入火山方舟（`Seedance 2.6` + `Doubao Seed Evolving`）、阿里云百炼（`Qwen-Image 3.0 Pro`、`Wan 2.7 Image Pro`、`Wan 3.0 / Prime`、`Wan 2.2 S2V` 数字人口型直驱、`Qwen 3.8 Omni Flash`）、海螺 MiniMax（`MiniMax-H3`、`Hailuo 2.3 / Fast`、`Speech 2.8 HD/Turbo`、`Music 3.0`、`MiniMax-M4`）与快手可灵（`Kling 3.0 / Omni / 4.5 Preview`）；实现按已配置密钥自动级联选模、严格同厂 `economy` 降档保护及 1:1 前后端连线槽位校验对齐。
       - **多主脑 Agent 1M 上下文与无 DeepSeek 自愈回退（`canvas_agent.py` + `context.py` + `turn_intent.py` + `title_generator.py` + `search_tools.py`）**：支持 `volcengine:doubao-seed-evolving`（1M 上下文 + 原生视觉直读 + 5 档推理力度映射）作为可选 Agent 主脑（`minimax:MiniMax-M4` 定位为 1M 上下文画布文本推理节点模型而非 Agent 基础主脑），闲聊降档严格锁定在 `deepseek:*` 同厂内；无 DeepSeek Key 时会话自动命名、上下文压缩与方舟原生 `web_search` 无缝回退。
       - **三层自愈多模态审片、副语言 TTS 净化与跨厂提示词方言隔离（`perception.py` + `canvas_tools.py` + `video_breakdown.py` + `audio_clip.py` + `tts_prompt_sanitizer.py` + `nodes.py` + `skills.py`）**：补齐 `DeepSeek Flash -> Volcengine Ark VLM -> DashScope Qwen 3.8 Omni Flash` 三层图片/音视频审片、拉片与字幕转写链路；`polish-prompt` 与 3 大生成 Skill 严格隔离 Seedance 四通道符号、可灵 Omni `<<<image_1>>>`、百炼 `图1/视频1` 及 MiniMax Speech 2.8 `(laughs)/<#0.5#>` 方言；强化公开分享、跨用户克隆与模板保存的私有 `ark_asset_id`/`voice_clone_id` 脱敏。
+
+  - tag: "v0006-director-art-omnimedia-knowledge-engine"
+    match_latest_if_unmatched: true
+    title: "导演、美术与全媒介双维知识引擎及私有 Lookbook 萃取协同版"
+    changelog_md: |
+      ### 本版核心能力与变更记录
+      - **双维正交考据级知识底座（`app/agents/knowledge/` + `workspace_tools.py` + `prompt.py` Rule 11）**：保持 13 固定工具与既有 5 张引擎参数 Skill 零膨胀，新增 24 张展示媒介/体裁卡（电影、微短剧、番剧、动态漫剧、有声绘本、宣传片、TVC、竖屏信息流、裸眼 3D、海报 KV、3:4 套图等）与 86 张导演/影视/短剧/动漫/商业/美术流派卡（共 110 张正交精品卡）；`search_workspace(scope="styles")` 支持 `<0.2ms` 单次「媒介+流派」双桶联合召回、`'|'` 多风格批量比稿检索及按用户已配密钥动态裁剪推荐模型。
+      - **双层提示词物理隔离与零强制用户创作主权（`character_cards.py` + `batch_executor.py` + `direct_runner.py` + `nodes.py`）**：`upsert_production_bible` 支持 `style_id`/`format_id` 预设与 `preset_managed_keys` 无残留切换；底层 `direct_runner.py` 仅对 T2I/无首帧 T2V 注入简短介质底色锚点并自动豁免 I2V 首帧、局部蒙版、抠图拆层与工坊编辑；`/polish-prompt` 柔性参考画布圣经且无条件尊重用户异质画风草稿。
+      - **个人/团队私有 Lookbook 萃取与 Zone-4 胶囊零往返直注（`UserStyleCard` + `style_extractor.py` + `styles.py` + `context.py`）**：支持从参考样图或画布成片节点安全提炼私有/团队共享风格卡（禁裸 URL 防 SSRF、受控 WebP 缩略图防团队 403、`<external_content>` 沙箱防跨成员间接提示词注入），前端灵感库挂载当轮风格胶囊直注 Zone-4 黑板实现零检索往返出片。

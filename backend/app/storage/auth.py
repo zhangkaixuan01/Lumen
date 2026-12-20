@@ -458,6 +458,7 @@ async def is_storage_object_key_authorized(
     - `avatars/<owner_uid>/...`
     - `previews/timeline/<canvas_id>/...`
     - `previews/timeline_bundles/<canvas_id>/...`
+    - `styles/<style_id>/...`
     All other prefixes fail closed (`False`).
     """
     norm = normalize_storage_object_key(obj_key)
@@ -749,6 +750,39 @@ async def is_storage_object_key_authorized(
             return bool(await has_canvas_access(db, cvs, requester_user_id))
         if allow_unauthenticated_same_canvas and canvas_id and target_canvas_id == canvas_id:
             return True
+        return False
+
+    if prefix == "styles":
+        if len(parts) != 3 or not parts[1] or not requester_user_id or db is None:
+            return False
+        from app.models.style_card import UserStyleCard
+
+        style_row = await db.get(UserStyleCard, parts[1])
+        if style_row is None:
+            return False
+        style_prefix = f"styles/{style_row.id}/"
+        style_prefix_low = style_prefix.lower()
+        active_keys: set[str] = set()
+        for raw_u in list(style_row.preview_image_urls or []):
+            u_str = str(raw_u or "").strip()
+            if not u_str:
+                continue
+            cand_k = extract_storage_object_key(u_str)
+            if not cand_k:
+                stripped = unquote(u_str.split("?", 1)[0].split("#", 1)[0]).lstrip("/")
+                idx_sp = stripped.lower().find(style_prefix_low)
+                if idx_sp == 0 or (idx_sp > 0 and stripped[idx_sp - 1] == "/"):
+                    cand_k = normalize_storage_object_key(stripped[idx_sp:])
+            if cand_k:
+                active_keys.add(cand_k.lower())
+        if norm.lower() not in active_keys:
+            return False
+        if style_row.space_type == "personal":
+            return bool(style_row.user_id == requester_user_id)
+        if style_row.space_type == "team" and style_row.team_id:
+            return bool(
+                await is_team_member_or_owner(db, str(style_row.team_id), requester_user_id)
+            )
         return False
 
     # All other prefixes fail closed

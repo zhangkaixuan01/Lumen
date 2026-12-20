@@ -267,6 +267,7 @@ export interface TriggerCanvasReceptionRunOptions {
   commentIds?: string[];
   viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
   characterIds?: string[];
+  styleCardIds?: string[];
   clientId?: string;
 }
 
@@ -303,6 +304,9 @@ export async function triggerReceptionRun(
   const focusedIds = Array.from(
     new Set(rawFocusedIds.map((id) => id.trim()).filter(Boolean)),
   ).slice(0, 24);
+  const cleanStyleCardIds = Array.from(
+    new Set((options?.styleCardIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  ).slice(0, 3);
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -322,6 +326,7 @@ export async function triggerReceptionRun(
       comment_ids: options?.commentIds ?? [],
       viewport_rect: options?.viewportRect ?? null,
       character_ids: options?.characterIds ?? [],
+      ...(cleanStyleCardIds.length > 0 ? { style_card_ids: cleanStyleCardIds } : {}),
       client_id: options?.clientId ?? getClientId(),
     }),
   });

@@ -50,8 +50,8 @@ Multimodal creation has long been split between two rigid interaction paradigms:
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎬 Spatial AI Director & Character Consistency</h3>
-      <p>An AI creative director that directly orchestrates your canvas graph. Features 5-level adaptive thinking effort, live web search, 3-tier persistent memory, multimodal visual self-review, mid-run steering, atomic per-turn rollback, and reusable <code>@Character</code> cards for cross-shot identity anchoring.</p>
+      <h3>🎬 Spatial AI Director, Omnimedia Knowledge Engine & Character Continuity</h3>
+      <p>An AI creative director that directly orchestrates your canvas graph (switchable between <code>DeepSeek</code> and <code>Doubao Seed Evolving</code> brains). Ships with <b>110 researched orthogonal Format/Medium × Cinema/Commercial/ACG/Fine-Art Style knowledge cards</b>, VLM extraction of private/team Brand VI & Lookbook style cards, non-intrusive composer style pills, dual-axis <code>ProductionBible</code> continuity, reusable <code>@Character</code> identity & cloned-voice anchoring, and personal MCP connectors.</p>
     </td>
     <td width="50%" valign="top">
       <h3>⚡ Native 4-Modality Nodes & DAG Parallelism</h3>
@@ -74,8 +74,8 @@ Multimodal creation has long been split between two rigid interaction paradigms:
       <p>16kHz WebSocket streaming ASR (with automatic local browser speech fallback) integrated across the Agent Panel, persistent bottom task bar, node parameter consoles, and canvas markup toolbar.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🗂️ Dual-Space Collaboration, Review Pins & Templates</h3>
-      <p>Personal and Team workspaces with project folders, batch selection tools, custom cropped user avatars synced across live collaborator cursors and pinned review threads, granular edit-permission approvals, reusable <b>workflow templates</b>, public read-only share links, and one-click ZIP deliverables.</p>
+      <h3>🗂️ Dual-Space Collaboration, Style Library & Templates</h3>
+      <p>Personal and Team workspaces with project folders, batch selection tools, custom cropped user avatars synced across live collaborator cursors and pinned review threads, granular edit-permission approvals, reusable <b>workflow templates</b>, <b>private/team Brand VI style cards</b>, and <b>multi-engine voice clones</b>.</p>
     </td>
   </tr>
 </table>
@@ -117,13 +117,13 @@ flowchart TB
     end
 
     subgraph Runtime["Agent Orchestration & Distributed Workers"]
-        Agent["PydanticAI Spatial Director (Constant 12-Tool KV-Cache Harness · 3-Tier Memory)"]
+        Agent["PydanticAI Spatial Director (Constant 13-Tool KV-Cache Harness · Dual-Axis Knowledge Engine · 3-Tier Memory)"]
         Worker["ARQ Multimodal Worker (Redis Distributed Lease Locks · Orphan Self-Healing)"]
     end
 
     subgraph Infra["State Store & Multimodal Cloud Providers"]
         DB[("PostgreSQL 16 + Redis 7")]
-        Models["DeepSeek (/responses) · Volcengine Seedream / Seedance · Seed Audio"]
+        Models["DeepSeek · Volcengine Ark & Speech · Alibaba Bailian Wan / Qwen · MiniMax Hailuo · Kling"]
         Storage["Pluggable Object Storage (Local · Volcengine TOS · Aliyun OSS · S3 / R2)"]
     end
 
@@ -140,7 +140,7 @@ flowchart TB
 ```
 
 - **Fast Canvas Entry & Deferred Bundle Architecture**: Gallery views query lightweight metadata (`include_graph=false`), while opening a canvas hydrates topology, chat history, active runtime snapshots, and character cards in a single `/bootstrap` roundtrip—paired with idle studio chunk prewarming and lazy-mounted studio modals.
-- **KV-Prefix-Cache-Invariant Agent Harness**: A strictly constant system-prompt prefix and 12-tool signature—combined with dual-watermark (`120K / 160K`) progressive context compaction—maximizes LLM KV-cache hit rates across long multi-turn sessions.
+- **KV-Prefix-Cache-Invariant Harness & Sub-Millisecond Dual-Axis Knowledge Engine**: A strictly constant system-prompt prefix and 13-tool signature—combined with dual-watermark (`120K / 160K`) progressive context compaction—maximizes LLM KV-cache hit rates; paired with a pre-indexed **24 Format/Medium × 86 Director/Anime/Short-Drama/Commercial/Fine-Art Style** knowledge base (`<0.6ms` dual-axis search), VLM Lookbook extraction, and zero-roundtrip Zone-4 style-pill blackboard injection.
 - **Lossless Resumable Streaming & Self-Healing Jobs**: Unified SSE backed by Redis 7 Streams and `Last-Event-ID` cursor replay survives page reloads and network drops without losing events; ARQ workers coordinate via Redis lease locks with automatic orphaned-job recovery on restart.
 - **Decoupled Topology & High-Frequency Runtime Stores**: Undoable graph state (Zustand + Zundo temporal history) is cleanly separated from high-frequency streaming deltas and node progress, sustaining 60fps canvas panning/zooming alongside clean `Ctrl/Cmd + Z` undo history.
 
@@ -150,22 +150,22 @@ flowchart TB
 
 | Capability | Engine | Highlights |
 | :--- | :--- | :--- |
-| **Spatial Director Agent** | `DeepSeek V4 Pro` / `DeepSeek Flash` | Full-canvas spatial planning, 3-tier persistent memory, multimodal visual review, 5-level thinking effort, live web search & reading |
-| **Image Generation & Studio** | `Doubao Seedream` | Text-to-image, multi-image fusion, `1:1`–`21:9` aspect ratios, `1K / 2K / 4K` output, mask inpainting, relighting, cutout & 3D multi-angle synthesis |
-| **Cinematic Video Generation** | `Doubao Seedance` | Multi-ref video, image-to-video, **first-to-last frame transitions**, one-click last-frame continuation, native audio-video sync, `480P` draft & `1080P` master |
-| **Voice, Music & Dictation** | `Seed Audio` · `SAUC 2.0` | Multi-speaker expressive TTS (with auto-linked SRT subtitle nodes), BGM/SFX generation, lossless waveform trim & fades, 16kHz streaming ASR |
-| **Script & Storyboard Writing** | `Doubao Seed 2.1` / `DeepSeek` | Script expansion, structured shot breakdown, prompt polishing, fullscreen rich Markdown editor & multi-version diffing |
+| **Multi-Brain Spatial Director** | `DeepSeek V4 Pro` / `DeepSeek Flash` · `Doubao Seed Evolving` | Full-canvas spatial planning, 110-card dual-axis director & art knowledge base, 3-tier memory, native multimodal review, personal MCP connectors, live web search |
+| **Image Generation & Studio** | `Doubao Seedream 5.5 / 5.0 Pro` · `Wan 2.7 Image Pro` · `Qwen-Image 2.0 Pro` · `Z-Image Turbo` | Text-to-image, multi-ref identity fusion, bilingual poster typography, `1:1`–`21:9` aspect ratios, `1K / 2K / 4K`, mask inpainting, relighting, cutout, layer decomposition & 3D multi-angle |
+| **Cinematic Video Generation** | `Doubao Seedance 2.6 / 2.5 / 2.0` · `Kling 4.5 / v3 / O1` · `Wan 3.0 / 2.2-S2V / HappyWan` · `MiniMax Hailuo H3 / 2.3` | Multi-ref video, image-to-video, **first-to-last frame transitions**, audio lip-sync (`S2V`), video retake/extend, native audio-video sync, `480P` draft & `1080P` master |
+| **Voice, Cloning & Dictation** | `Seed Audio 1.5 / 1.0` · `Volcengine ICL 2.0` · `Qwen3-TTS-VC` · `CosyVoice v3` · `MiniMax Speech 2.8 / Music 3.0` · `SAUC 2.0` | 5–15s zero-shot voice cloning, multi-speaker expressive TTS (with auto-linked SRT subtitles), Foley SFX & vocal/instrumental BGM, lossless waveform trim/concat, 16kHz streaming ASR |
+| **Script, Bible & Style Extraction** | `Doubao Seed 2.1 Pro` · `Qwen3.6 Plus` · `DeepSeek` | Script expansion & shot breakdown, dual-axis `ProductionBible` continuity, VLM Brand VI / Lookbook style DNA extraction, prompt polishing & multi-version Markdown diffing |
 
 ---
 
 ## Security & Cost Guardrails
 
-- **Strict Per-User Key Isolation (BYOK)**: Each user configures personal DeepSeek, Volcengine, and Alibaba Bailian API keys under **Settings → Model Providers**. Credentials are encrypted at rest via Fernet symmetric encryption and isolated strictly per requester across both personal and team canvases.
+- **Strict Per-User Key Isolation (BYOK)**: Each user configures personal DeepSeek, Volcengine, Alibaba Bailian, MiniMax, and Kling API keys (plus personal remote MCP connector tokens) under **Settings → Model Providers**. Credentials are encrypted at rest via Fernet symmetric encryption and isolated strictly per requester across both personal and team canvases.
 - **Full-Stack Usage Audit & 3-Scope Cost Center (`#/audit`)**: Captures every LLM turn, thread compaction, VLM perception, image, video, audio, ASR, and web search invocation with **post-completion exact billing** from vendor `usage` meters, third-party `vendor_task_id` / `vendor_request_id` reconciliation, and CSV export. Strictly isolated at the API layer across **Personal**, **Team Owner** (team space only, member client IPs masked), and **Global Superadmin** (all users & client IP forensics).
 - **Default Superadmin Bootstrap & Mandatory First-Login Password Change**: Only on a completely empty database (`users` table empty) does Lumen automatically bootstrap superadmin `admin` with default password `admin` (overrideable via `BOOTSTRAP_ADMIN_PASSWORD` in `.env`) and `must_change_password=True`. All business APIs enforce a `403 PASSWORD_CHANGE_REQUIRED` hard gate until the user sets a new ≥ 6 non-whitespace character password; non-empty databases never auto-recreate or re-promote `admin`. Changing a password immediately invalidates older JWTs, and all users can update passwords anytime in **Settings → Profile**.
 - **Transparent Budgets & Human-in-the-Loop Approvals**: Live context-window meter, KV-cache hit ratio, and per-run cost estimation. In **Smart Approval** mode, high-cost batch generations and destructive edits pause automatically for explicit user confirmation before execution.
 - **Atomic Per-Turn Changeset Rollback**: Every Agent turn records a full graph transaction snapshot, allowing one-click non-destructive rollback with manual-edit conflict detection.
-- **Agent Evals & Spec Governance Center (`#/admin/evals`)**: Superadmin-only control plane for Agent quality governance. Captures immutable 4-surface Spec snapshots (prompts, skills, tools, routing) with manual Changelogs and Unified Diffs; ships 60 golden YAML cases across 4 suites executed inside an isolated in-memory SQLite / Redis / Storage / Mock-Media sandbox with dual-layer L1 deterministic assertions + L2 anti-injection LLM-as-a-Judge grading; converts production audit logs into scrubbed regression cases, backed by superadmin-only isolated Eval Settings strictly separated from user BYOK keys.
+- **Agent Evals & Spec Governance Center (`#/admin/evals`)**: Superadmin-only control plane for Agent quality governance. Captures immutable 4-surface Spec snapshots (prompts, skills including 110-card knowledge catalog fingerprints, tools, routing) with manual Changelogs and Unified Diffs; ships 69 golden YAML cases across 4 suites executed inside an isolated in-memory SQLite / Redis / Storage / Mock-Media sandbox with dual-layer L1 deterministic assertions + L2 anti-injection LLM-as-a-Judge grading; converts production audit logs into scrubbed regression cases, backed by superadmin-only isolated Eval Settings strictly separated from user BYOK keys.
 
 ---
 
@@ -277,18 +277,18 @@ Lumen/
 │   │   ├── layout/          # Resizable 3-pane workspace shell (Left Nav + Canvas + Right Agent Panel)
 │   │   ├── chat/            # Right-docked Agent Panel, approval cards, task board & voice ASR hook
 │   │   ├── canvas/          # Infinite canvas, region markup, 4-modality nodes (nodes/shared) & studios
-│   │   ├── overlays/        # Asset library, character cards, review comments, search, share & shortcuts
-│   │   └── settings/        # Profile, password change, avatar cropper, preferences, 3-tier memory & BYOK credentials
+│   │   ├── overlays/        # Asset & Style Inspiration Library, VLM Style Extractor modal, character cards, comments, share & shortcuts
+│   │   └── settings/        # Profile, password change, avatar cropper, preferences, 3-tier memory, MCP connectors & BYOK credentials
 │   └── store/               # Undoable graph topology store & high-frequency runtime stream store
 └── backend/
     ├── alembic/             # Database schema migrations
     └── app/
         ├── api/             # REST / Bootstrap / SSE / WebSocket routes & fine-grained RBAC dependencies
-        ├── services/        # Runtime snapshot aggregator & orphaned-job self-healing service
-        ├── agents/          # Spatial director prompts, constant 12-tool suite, graph changeset engine & vision perception
-        ├── evals/           # Immutable Spec snapshots, 60 golden YAML cases, isolated in-memory sandbox, L1+L2 graders & audit-to-case converter
-        ├── orchestration/   # Distributed lease locks, stream throttler, HITL state machine & direct node runner
-        ├── providers/       # DeepSeek (/responses & Search) and Volcengine (Ark / Seed Audio) adapters
+        ├── services/        # Runtime snapshot aggregator, orphan self-healing, voice cloning, private style library & VLM style extractor
+        ├── agents/          # Spatial director prompts, constant 13-tool suite, 110-card knowledge engine (knowledge/), changesets & vision perception
+        ├── evals/           # Immutable Spec snapshots, 69 golden YAML cases, isolated in-memory sandbox, L1+L2 graders & audit-to-case converter
+        ├── orchestration/   # Distributed lease locks, stream throttler, HITL state machine & cross-vendor dialect direct node runner
+        ├── providers/       # DeepSeek, Volcengine Ark/Speech, Alibaba Bailian, MiniMax Hailuo & Kling multimodal adapters
         └── storage/         # Local / TOS / OSS / S3 multi-cloud storage abstraction
 ```
 

@@ -1,0 +1,615 @@
+cards:
+  - style_id: apple_minimalist_industrial
+    kind: style
+    category: commercial_tvc
+    title: 极简科技工业暗棚微距流光光学
+    aliases:
+      - 苹果风
+      - Apple工业风
+      - 极简科技工业风
+      - 科技暗棚微距
+      - 阳极氧化铝流光
+      - 消费电子暗棚光学
+      - 工业硬件极简风
+      - Apple minimalist industrial
+      - dark studio tech macro
+      - industrial CMF lighting
+    tags:
+      - 极简科技
+      - 工业暗棚
+      - 阳极氧化铝
+      - 渐变柔光条
+      - CNC倒角
+      - 流光走线
+      - 探针微距
+      - 无影灰棚
+      - 钛金属喷砂
+      - Moco摇臂
+    summary_l0: 纯黑吸光暗场或无影灰棚，2米大型渐变柔光条匀速掠过阳极氧化铝与钛金属CNC倒角，拉出丝滑连续线性流光走线。
+    default_ratio: "16:9"
+    bible_medium_anchor: 极简工业硬件暗房微距商业摄影底色，深邃纯黑吸光或中性冷灰背板、5600K纯净冷白线性高光与微米级阳极氧化金属喷砂质感
+    optical_and_color: 严守90%无彩色与硬件原生CMF色板（深空黑、原色钛、星光银）；禁用点光源硬斑，采用2米长渐变扩散屏（Gradient Scrim）以5600K冷白光贴近金属弧面与CNC高光倒角匀速扫掠，在微喷砂表面拉出丝缎般平滑衰减的菲涅尔边缘线性流光。
+    camera_and_staging: 100mm微距探针镜头配合精密电控运动控制摇臂（Moco），f/8确保机身棱线锋利同时虚化远端；镜头紧贴0.5mm按键缝隙、曲面玻璃R角过渡与镜头镀膜环作零抖动匀速平行滑移或正交轴向揭示。
+    pacing_and_sound: 沉静充满精密机械阻尼的节奏：纯黑暗场中第一道冷白流光缓缓滑过棱线唤醒轮廓，随极简电子合成器低频脉冲与清脆微机械磁吸咬合声，平滑加速旋转落定正交几何角度。
+    shot_prompt_formula: "[100mm微距探针Moco镜头+纯黑吸光暗场或无影冷灰棚] + [硬件阳极氧化铝/原色钛金属微喷砂与CNC倒角曲面细节] + [5600K大型渐变柔光屏贴边扫出丝滑连续线性流光走线] + [零抖动精密电控匀速滑轨或轴向旋转]"
+    positive_guardrails: 机身几何直线与圆弧R角保持工业公差级笔直平滑，玻璃面板与光学镀膜反射仅呈现干净线性柔光带而无杂乱棚内灯架倒影；严禁五彩霓虹杂光污染纯净金属本色。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 金属微喷砂颗粒、CNC倒角亮边与玻璃镀膜的线性渐变流光是否平滑无杂乱光斑
+      - 工业圆角R过渡与直线中框是否严守机械几何精度、零波浪弯曲畸变
+      - Moco推轨与光带扫掠运动是否沉稳匀速、具备精密机械阻尼质感
+
+  - style_id: luxury_perfume_watch_blackgold
+    kind: style
+    category: commercial_tvc
+    title: 高奢香氛腕表黑金焦散折射光学
+    aliases:
+      - 高奢黑金
+      - 香水黑金焦散
+      - 奢华腕表光学
+      - 顶奢珠宝暗调微距
+      - 黑曜石金色焦散
+      - 香氛流金影调
+      - 机械表盘微距风
+      - luxury black gold caustics
+      - high luxury perfume watch
+      - obsidian gold refraction
+    tags:
+      - 高奢香氛
+      - 精密腕表
+      - 黑金美学
+      - 水波焦散
+      - Caustics
+      - 黑曜石镜面
+      - 切面水晶折射
+      - 1000fps升格水雾
+      - 陀飞轮微距
+      - 2800K琥珀金
+    summary_l0: 黑曜石镜面倒影暗场，2800K窄聚光束穿透切面水晶瓶身或水面折射流动金色焦散波纹（Caustics），配千帧升格水雾金粉流体。
+    default_ratio: "16:9"
+    bible_medium_anchor: 顶奢腕表香氛暗房高速光学摄影底色，浓邃黑曜石镜面纯黑暗部、2800K琥珀流金高光折射与高锐度水晶贵金属切面光泽
+    optical_and_color: 70%浓邃曜石黑、22%琥珀香槟金与8%铂金冷白针尖高光；采用硬质菲涅尔窄束聚光灯（Dedolight）斜穿高折射率切面水晶瓶身或微澜水面，在黑曜石镜面台面上投射流动的金色光学焦散波纹（Caustics），腕表机芯齿轮倒角施以光纤级锐利边缘追光。
+    camera_and_staging: 100mm微距镜头f/4浅景深贴近黑色反光台面低角度平拍（呈现本体与35%衰减清晰镜面倒影），穿梭于多切面玻璃棱镜、陀飞轮擒纵游丝与1000fps超高速升格悬浮的丝绸金色水雾微珠之间。
+    pacing_and_sound: 极致优雅的时间凝滞韵律：高速喷涌旋转的金色香雾在重拍瞬间平滑升格慢放至近乎悬浮，配低沉大提琴泛音、清脆水晶轻叩声与精密机械擒纵滴答声。
+    shot_prompt_formula: "[100mm微距浅景深+黑曜石镜面倒影台面] + [切面水晶瓶身琥珀液体或精密机械腕表陀飞轮齿轮] + [2800K硬质窄聚光穿透折射流动金色水波焦散Caustics] + [1000fps升格金粉水雾慢镜环绕]"
+    positive_guardrails: 水晶棱角折射与金色焦散光纹遵循真实斯涅尔光学路径，通透不发白雾化；贵金属表壳拉丝与镜面抛光分界锋利，黑曜石台面倒影克制清晰且纯黑暗部零灰雾噪点。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 切面水晶折射出的金色水波纹焦散（Caustics）与黑曜石镜面倒影是否通透锐利
+      - 贵金属拉丝抛光质感与表盘刻度或瓶口切面几何结构是否严谨零变形
+      - 升格水雾与悬浮金粉微粒的流体慢镜轨迹是否丝滑优雅
+
+  - style_id: beauty_skincare_dewy_macro
+    kind: style
+    category: commercial_tvc
+    title: 高端美妆护肤清透水光微距光学
+    aliases:
+      - 美妆水光微距
+      - 高端护肤光学
+      - 清透水光肌影调
+      - 精华液滴微距
+      - 蝶形美人光护肤风
+      - 水润瓷肌商业风
+      - 护肤品高调微距
+      - beauty skincare dewy macro
+      - clamshell beauty lighting
+      - cosmetic serum macro
+    tags:
+      - 美妆护肤
+      - 清透水光肌
+      - 精华液滴微距
+      - 真实毛孔肌理
+      - 次表面散射SSS
+      - 八角柔光箱
+      - 银白反光板
+      - 蝶形美人光
+      - 晶莹折射
+      - 珍珠白高调
+    summary_l0: 顶前大八角柔光箱配下颌银反光板（蝶形美人光），呈现带真实微细毛孔的次表面通透水润肤质与高黏度精华液滴晶莹折射。
+    default_ratio: "3:4"
+    bible_medium_anchor: 高端护肤美妆高调哈苏中画幅商业摄影底色，5400K清透珍珠白与裸粉瓷肌色阶、自然皮肤次表面透光感与晶莹水润高光
+    optical_and_color: 65%珍珠奶白与冰川浅米高调净底、25%健康通透暖象牙肤色与10%水光镜面高光；采用顶前大型八角双层柔光箱配合下颌弧形银白反光板（Clamshell蝶形美人光）柔化鼻下阴影，侧后方追加硬质逆光打穿半透明精华液滴与耳廓边缘皮肤次表面散射（SSS）。
+    camera_and_staging: 85mm中画幅人像镜头与105mm微距镜头交替，f/2.8-f/5.6柔润焦外过渡：极近捕捉指腹轻触水润脸颊弹性回弹、玻璃滴管悬垂高黏度晶莹精华珠坠落激起平滑同心涟漪，人物眼神澄澈松弛。
+    pacing_and_sound: 轻盈纯净的呼吸慢镜节奏：升格微距展现精华液拉丝延展与水珠滑过锁骨肌理，镜间采用柔润乳液水波匹配转场，配清脆水滴声、丝滑涂抹微拟音与空灵竖琴泛音。
+    shot_prompt_formula: "[85mm蝶形美人光脸部极近特写或105mm精华滴管微距] + [保留微细真实毛孔的通透水润肤质或高黏度晶莹液滴涟漪] + [八角柔光箱正面漫射+侧后逆光穿透液滴折射与皮肤SSS透光] + [轻柔呼吸感慢镜微推]"
+    positive_guardrails: 面部必须保留健康真实的微细毛孔、细小绒毛与自然唇纹肌理，绝不磨成塑料假蜡像脸；水光高光精准落于颧骨高点、鼻梁与水珠表面，避免全脸泛油腻脏灰反光。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - minimax:MiniMax-H3
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 皮肤在清透水润的同时是否保留真实微细毛孔与绒毛质感、零塑料假蜡像感
+      - 精华液滴与乳霜质地的黏稠张力及内部透光折射是否符合真实流体物理
+      - 蝶形美人光下的瞳孔眼神光与高调白净背景色温是否纯净无发黄发灰
+
+  - style_id: michelin_food_highspeed_tvc
+    kind: style
+    category: commercial_tvc
+    title: 米其林食欲系高速流体微距美食光学
+    aliases:
+      - 米其林高速美食
+      - 食欲系微距美食
+      - 高速美食TVC光学
+      - Phantom升格美食
+      - 餐饮舌尖微距风
+      - 酱汁飞溅高速摄影
+      - 暗调侧逆光美食
+      - Michelin high-speed food
+      - tabletop food cinematography
+      - Phantom high-speed culinary
+    tags:
+      - 高速美食
+      - 食欲光学
+      - 45度暖侧逆光
+      - 袅袅热蒸汽
+      - 汤汁琥珀油光
+      - 酱汁飞溅凝结
+      - 酥脆断口微距
+      - 1000fps升格
+      - 探针镜头
+      - 梅纳德焦香
+    summary_l0: 45°后侧3800K暖侧逆主光打透汤汁油光与袅袅热蒸汽，千帧高速升格凝结酱汁飞溅、烈火炙烤与酥脆断口碎屑微距。
+    default_ratio: "16:9"
+    bible_medium_anchor: 商业Tabletop高速美食暗调摄影底色，3800K诱人焦糖暖金侧逆光、高饱和天然鲜活食材原色与深邃压暗木石背景反差
+    optical_and_color: 严禁正面平光（正面光令食物干瘪失色）！铁律为后侧45°方向3800K暖调硬柔结合侧逆主光，瞬间打透肉汁琥珀油脂高光、鲜果晶莹水珠及深暗背景前升腾的袅袅白色热蒸汽，前暗侧以小型暖金反光卡轻补食材立体肌理。
+    camera_and_staging: 24mm广角探针镜头（Probe Lens）贴餐盘表面穿越洒落的海盐香料颗粒与炙烤火苗，配合100mm微距1000fps超高速升格：精准凝结刀刃切开酥脆外皮碎屑迸射、浓稠酱汁丝滑淋落拉丝与冰块坠入饮品气泡炸裂瞬间。
+    pacing_and_sound: 强烈变速冲击节奏（Speed Ramping）：抛洒切落动作凌厉切入，在汁水飞溅或芝士拉丝峰值骤然升格慢放凝结2秒；极近立体声放大滚油滋滋声、酥皮咔嚓碎裂声与炙烤火焰呼啸。
+    shot_prompt_formula: "[24mm探针贴盘穿越微距或100mm千帧升格特写] + [酥脆断口碎屑迸射/浓稠酱汁淋落油光/袅袅升腾热蒸汽物理瞬间] + [后侧45°暖金3800K侧逆主光+压暗深色木石背景] + [变速急切接超高速流体凝结]"
+    positive_guardrails: 食材色泽严守天然新鲜熟度（炙烤肉类焦褐梅纳德反应油润饱满、蔬果翠绿鲜亮），杜绝灰暗偏青冷色污染；飞溅汁水与热蒸汽遵循真实重力抛物线与流体涡旋，零粘连伪影。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 后侧45°暖逆光是否精准激发出汤汁油脂高光与暗背景前清晰升腾的热蒸汽
+      - 千帧升格下酱汁飞溅、酥屑迸落或气泡涌动的流体物理形态是否自然逼真
+      - 食材固有色泽是否鲜润诱人、无发灰偏青的生冷色偏
+
+  - style_id: automotive_dynamic_russian_arm
+    kind: style
+    category: commercial_tvc
+    title: 汽车俄罗斯臂动态追拍与暗棚腰线流光光学
+    aliases:
+      - 汽车动态追拍
+      - 俄罗斯臂追车
+      - Russian Arm汽车摄影
+      - 车企暗棚流光
+      - 沿海公路追车风
+      - 车身腰线光绘
+      - 超跑商业光学
+      - automotive Russian Arm
+      - car dynamic tracking studio
+      - automotive commercial optics
+    tags:
+      - 汽车广告
+      - 车企TVC
+      - 汽车追拍
+      - 俄罗斯臂
+      - Russian Arm
+      - 贴地同速跟拍
+      - 轮毂动态模糊
+      - 暗棚柔光天幕
+      - 车身流体腰线
+      - 黎明沿海公路
+      - CPL偏振消杂光
+      - 空气动力学
+    summary_l0: 黎明沿海公路俄罗斯臂超低机位同速追拍（车身锐利、轮毂与路面径向动态模糊）结合暗棚顶部巨型线性柔光勾勒车身金属腰线。
+    default_ratio: "21:9"
+    bible_medium_anchor: 旗舰汽车商业宽银幕电影摄影底色，深邃冷青蓝调环境撞车灯暖橙高光、高饱和多层珠光金属车漆反射与锐利空气动力学腰线
+    optical_and_color: 双场域精密光学：①外景严选破晓前20分钟冷蓝天穹与海平线金橙霞光同框的魔术时刻，开阔天空在金属车漆曲面上形成天然平滑渐变反射，CPL偏振镜滤除前挡玻璃杂光；②暗棚采用车顶12米整幅线性柔光天幕精准勾勒贯穿式流体腰线与矩阵车灯锋芒。
+    camera_and_staging: 车载俄罗斯陀螺仪摇臂（Russian Arm）配24mm-35mm镜头距柏油路面25cm超低机位同速锁定追拍：1/48s快门令高速飞驰的车身绝对锐利，而柏油路面、山崖与旋转轮毂拉出强烈速度感动态模糊（Motion Blur），顺势完成绕车头180°低空弧线变轨。
+    pacing_and_sound: 暗棚静谧蓄力与公路狂飙释放对切：暗棚内贯穿灯带逐颗点亮配低沉电机高频电流或引擎怠速轰鸣，瞬间硬切沿海弯道全速擦镜呼啸，轮胎抓地声与多普勒风切声横扫立体声场。
+    shot_prompt_formula: "[超宽银幕超低机位Russian Arm同速贴地追拍或暗棚12米柔光天幕微距] + [车身空气动力学腰线锐利锁定+旋转轮毂与柏油路面强烈速度动态模糊] + [黎明蓝调金霞车漆连续映射或暗棚顶部线性流光] + [低空180°绕车弧线变轨]"
+    positive_guardrails: 高速追拍中四轮必须稳固贴合路面高速旋转并带真实径向运动模糊（严防车轮静止如滑冰漂移），前后轴距、格栅与轮毂几何比例全程坚固零形变；车漆曲面反射平滑连续无破碎杂影。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 高速追拍时车身主体是否锐利清晰且旋转轮毂与路面具备真实速度感动态模糊
+      - 车身轴距比例、灯组对称性与车漆曲面线性高光走线是否平滑准确
+      - 轮胎贴地滚动轨迹是否扎实稳定、无悬空漂移或车身橡胶扭曲感
+
+  - style_id: streetwear_sports_kinetic_cut
+    kind: style
+    category: commercial_tvc
+    title: 运动潮牌16mm粗颗粒高燃街头动势快剪美学
+    aliases:
+      - 运动潮牌快剪
+      - 16mm街头运动风
+      - Nike风高燃运动
+      - 粗颗粒胶片体育风
+      - 街头篮球滑板影调
+      - 硬逆光汗水运动风
+      - 潮流球鞋机能风
+      - streetwear kinetic cut
+      - 16mm sports film style
+      - gritty athletic commercial
+    tags:
+      - 运动潮牌
+      - 16mm粗颗粒胶片
+      - 留银冲洗
+      - 硬逆光汗水
+      - 45度窄快门角
+      - 18mm极低仰角
+      - 肌肉爆发张力
+      - 鼓点变速硬切
+      - 街头球场
+      - 机能球鞋
+    summary_l0: Kodak 16mm粗颗粒留银胶片质感，硬逆光与45°窄快门角刀刻般凝结飞溅汗珠与肌肉爆发张力，18mm低仰角逼近配鼓点变速硬切。
+    default_ratio: "16:9"
+    bible_medium_anchor: Kodak 16mm留银冲洗运动胶片底色，浓郁有机银盐粗颗粒、高反差沉稳冷铁灰暗部撞球场钠灯暖琥珀与高锐度汗水高光
+    optical_and_color: 拒绝柔美磨皮，采用留银冲洗（Bleach Bypass）低饱和高反差胶片曲线：冷铁灰水泥暗部搭配高杆球场卤素射灯或落日强烈硬质逆光，在紧绷肌肉轮廓、飞散汗珠、急促呼吸白气与球鞋生胶底纹上切出钻石级硬朗高光。
+    camera_and_staging: 18mm-24mm超广角手持或SnorriCam身体绑定机位极低仰角侵略性逼近，开启45°窄快门角（高快门速度）彻底消除拖影，将急停变向鞋底擦地扬尘、腾空扣篮与挥拳瞬间飞溅的每一颗汗珠锐利凝结。
+    pacing_and_sound: 高肾上腺素节奏：粗重呼吸喘息与球鞋橡胶擦地吱呀声蓄力0.8秒，随808重低音鼓点展开1-1.5秒高频动势匹配硬切（甩镜Whip Pan接动作延续），穿插16mm胶片齿孔闪白跳帧。
+    shot_prompt_formula: "[18mm超广角极低仰角贴身逼近+45°窄快门高锐度凝结] + [运动员肌肉紧绷爆发姿态、飞溅汗珠与球鞋擦地扬尘细节] + [16mm粗颗粒留银高反差硬逆光轮廓切割] + [手持呼吸感急推或高速甩镜匹配硬切]"
+    positive_guardrails: 极限爆发动作下四肢关节发力轴向与重心支撑符合真实运动生物力学；保留真实粗粝皮肤毛孔、青筋张力与汗湿运动织物褶皱，球鞋底纹与缝线结构清晰不糊。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - kling:kling-v3
+        - kling:kling-v3-omni
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 硬逆光勾勒的飞溅汗珠、肌肉紧绷张力与16mm粗颗粒胶片质感是否充满原始爆发力
+      - 急停变向与腾空跳跃中的四肢关节解剖结构与重心支撑是否自然准确
+      - 窄快门高锐度凝结效果是否干脆利落、无糊团变形伪影
+
+  - style_id: lifestyle_tea_coffee_sunlit
+    kind: style
+    category: commercial_tvc
+    title: 新消费茶饮咖啡晨光树影松弛感光学
+    aliases:
+      - 新茶饮晨光风
+      - 精品咖啡阳光树影
+      - 松弛感饮品美学
+      - 夏日冰饮透光风
+      - 斑驳树影原木风
+      - 新消费生活方式影调
+      - 早C晚A清透光学
+      - sunlit tea coffee lifestyle
+      - dappled sunlight beverage
+      - fresh cafe commercial optics
+    tags:
+      - 新消费茶饮
+      - 精品咖啡
+      - 树影斑驳Gobo
+      - 4800K通透晨光
+      - 冰杯冷凝水珠
+      - 原木亚麻绿植
+      - 牛奶大理石云雾
+      - 松弛呼吸感
+      - 逆光清透茶汤
+      - 冰块碰撞声
+    summary_l0: 清晨4800K暖阳穿过绿植枝叶洒下摇曳树影光斑，侧逆光打透挂满冷凝水珠的冰杯与分层茶汤奶云，原木亚麻尽显自然松弛感。
+    default_ratio: "3:4"
+    bible_medium_anchor: 清新自然主义新消费胶片数码混合底色，4800K通透晨光暖白、原木亚麻鲜绿植物清雅色板与冰透液体晶莹散射质感
+    optical_and_color: 60%原木暖米与奶油白墙、25%鲜活植物翠绿与15%琥珀茶汤或鲜果亮色；核心光学签名是以4800K高显色硬质模拟阳光穿过树叶枝桠遮光板（Cucoloris/Gobo）斜洒亚麻桌面形成随风微晃的斑驳树影，并从后侧穿透杯体令冰块棱角与果肉通体晶莹发光。
+    camera_and_staging: 50mm/85mm大光圈f/2.2平视或15°微俯日常亲近视角：前景虚化一抹翠绿枝叶，焦点锁在挂满细密冰凉冷凝水珠的透明杯壁、浓缩咖啡液注入冰牛奶翻涌的大理石纹云雾流体，以及松弛自然的手部持杯微动作。
+    pacing_and_sound: 清晨微风般舒展治愈的呼吸节拍：3-4秒温柔浅景深慢镜串联，极近收录清脆冰块撞击玻璃杯壁声、气泡绵密升腾声、咖啡豆研磨声与窗外微风鸟鸣，配轻快原声木吉他小品。
+    shot_prompt_formula: "[85mm大光圈浅景深平视近景+前景虚化绿叶框景] + [挂满细密冷凝水珠的透明冰杯、分层琥珀茶汤或奶云流体与原木亚麻桌面] + [4800K晨光穿树叶投射摇曳斑驳光影+后侧逆光打透冰块] + [微风轻拂极缓横移]"
+    positive_guardrails: 冰饮液体必须逆光通透清亮（严防背光不足导致茶汤与冰美式变成沉闷浑浊黑块），杯外壁冷凝水珠细密自然；桌面陈列保持呼吸留白，不堆砌繁杂餐具抢夺核心杯饮焦点。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 侧逆光穿透下冰块棱角、茶汤或奶云分层流体与杯壁冷凝水珠是否清澈晶莹不浑浊
+      - 穿过枝叶洒落在原木亚麻桌面的斑驳树影光斑是否自然柔和且随风微晃
+      - 整体色彩是否明快通透、具备清新松弛的新消费生活方式质感
+
+  - style_id: clean_3d_c4d_pastel_podium
+    kind: style
+    category: commercial_tvc
+    title: 现代商业C4D哑光莫兰迪几何展台渲染美学
+    aliases:
+      - C4D几何展台
+      - 莫兰迪C4D展台
+      - 马卡龙3D展台
+      - Octane哑光几何场景
+      - 快消品C4D渲染风
+      - 极简拱门阶梯展台
+      - 柔和全局光3D静物
+      - C4D pastel podium
+      - Octane minimal geometric podium
+      - Morandi 3D product stage
+    tags:
+      - C4D渲染
+      - Octane全局光照
+      - 莫兰迪粉彩
+      - 马卡龙哑光
+      - 几何拱门阶梯
+      - 圆柱展台
+      - 磨砂长虹玻璃
+      - 绵柔接触软影
+      - 哑光陶瓷石膏
+      - 解压物理循环
+    summary_l0: 磨砂马卡龙/莫兰迪哑光石膏与长虹亚克力几何拱门阶梯展台，Octane路径追踪全局漫反射光照与丝绒般柔和接触软阴影。
+    default_ratio: "3:4"
+    bible_medium_anchor: Cinema 4D与Octane路径追踪全局光照渲染基底，低饱和高明度莫兰迪粉彩哑光陶瓷石膏材质、磨砂半透亚克力与绵柔AO接触软阴影
+    optical_and_color: 严格遵循同色系深浅或邻近柔和粉彩60-30-10配色（如鼠尾草绿+奶油杏白+柔雾粉，或雾霾蓝+暖沙米）：采用巨型HDRI穹顶漫射天光叠加45°温暖大半径平行阳光，拉出边缘如丝绒般绵柔渐变的斜向投影与细腻缝隙色彩反弹溢色。
+    camera_and_staging: 85mm-105mm中长焦低透视畸变镜头，严谨水平对称或黄金三分几何平衡构图：圆柱基座、半圆拱门、旋转阶梯、竖纹长虹磨砂玻璃屏风与悬浮小球按包豪斯雕塑秩序错落排布，托举中央主推单品。
+    pacing_and_sound: 丝滑治愈的解压物理动态（Satisfying Loop）：哑光圆球沿弧形凹槽匀速滑落、几何圆柱阶梯轻柔阻尼升降旋转托起主品，配温润木质马林巴琴音与软胶轻弹微拟音。
+    shot_prompt_formula: "[105mm中长焦平衡构图+C4D几何雕塑展台空间] + [圆柱基座/半圆拱门/阶梯/长虹磨砂玻璃错落托举中央核心产品] + [低饱和高明度莫兰迪粉彩哑光石膏材质+Octane全局光照绵柔斜向软阴影] + [丝滑阻尼几何升降或环绕推进]"
+    positive_guardrails: 几何拱门圆弧、圆柱侧边与阶梯直角必须极致平滑规整零锯齿歪斜；展台表面保持细腻微磨砂哑光漫反射质感，杜绝油腻廉价的高反光硬塑料感或脏黑死阴影。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 几何圆柱、拱门与阶梯的圆弧与直角是否完美规整且具备Octane绵柔接触软阴影
+      - 莫兰迪/马卡龙粉彩明度与饱和度是否干净雅致、无油腻廉价塑料反光
+      - 几何体块错落层级是否稳固衬托中央主品而非杂乱抢戏
+
+  - style_id: architectural_interior_digest
+    kind: style
+    category: commercial_tvc
+    title: 建筑与高定室内移轴垂直矫正暮色平衡摄影
+    aliases:
+      - 建筑移轴摄影
+      - 高端室内空间摄影
+      - AD安邸空间美学
+      - 酒店豪宅暮色大片
+      - 移轴室内TVC影调
+      - 极简建筑蓝调暖灯
+      - 地产高定空间风
+      - Architectural Digest style
+      - tilt-shift architectural interior
+      - twilight interior photography
+    tags:
+      - 建筑移轴摄影
+      - 高定室内
+      - 24mm移轴矫正
+      - 垂直线100%笔直
+      - 暮色蓝调平衡
+      - 2700K隐藏暖灯
+      - 6500K室外天光
+      - 洞石胡桃木微水泥
+      - 框中框纵深
+      - 静奢空间
+    summary_l0: 24mm移轴镜头（Tilt-Shift）100%矫正垂直墙柱线条笔直不倾倒，傍晚室外6500K深蓝暮色天光与室内2700K暖灯达成精密曝光平衡。
+    default_ratio: "16:9"
+    bible_medium_anchor: 中画幅数码后背建筑移轴商业摄影底色，绝对笔直垂直建筑几何线条、窗外清冽蓝调天光与室内2700K温润漫射暖灯高宽容度平衡
+    optical_and_color: 建筑摄影黄金暮色15分钟（Blue Hour Twilight）：落地窗外呈现6500K深邃静谧暮色蓝天与远山剪影（绝不惨白过曝），与室内隐藏灯槽、艺术吊灯散发的2700K温暖洞石、胡桃木与亚麻色泽在同帧达成1:1精密明度平衡，微水泥地面泛起细腻漫反射微光。
+    camera_and_staging: 24mm-28mm专业移轴镜头（保持摄影机光轴绝对水平、向上移轴取景，令所有墙角、门框与立柱垂直线与画幅左右边框100%严格平行零倾倒）！采用单点对称中轴或穿门廊望客厅透庭院水景的三层框中框纵深构图。
+    pacing_and_sound: 静奢沉稳的空间呼吸感：重型地面轨道以每秒15厘米极低恒速水平平移掠过前景石材岛台，窗外静水微澜与室内轻纱微拂，配极简钢琴单音与壁炉柴火或庭院流水轻声环境音。
+    shot_prompt_formula: "[24mm移轴镜头水平光轴+所有墙柱门框垂直线100%笔直平行] + [门廊/客厅/落地窗水院三层框中框空间纵深与洞石胡桃木家具] + [窗外6500K深蓝暮色天光与室内2700K隐藏暖灯精密明度平衡] + [极缓恒速水平轨道平移]"
+    positive_guardrails: 严禁普通广角仰俯拍导致墙柱向中心倾斜倒塌（Keystone透视畸变）及边缘家具拉伸变形；室内仅依靠真实建筑隐藏灯带与自然天光塑形，绝不开惨白机顶闪光灯破坏空间光比。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-4.5-preview
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 画面内所有墙角、立柱与门窗框垂直线是否100%笔直且与画幅侧边平行零倾倒
+      - 落地窗外暮色景观与室内2700K暖灯暗部石材木纹是否同时保留丰富层次不过曝不死黑
+      - 水平轨道平移运动是否沉稳丝滑且家具陈设几何透视自然考究
+
+  - style_id: fashion_runway_editorial_film
+    kind: style
+    category: commercial_tvc
+    title: 先锋高定直闪硬光与极简混凝土时尚影像
+    aliases:
+      - 先锋高定直闪风
+      - 直闪硬光时尚片
+      - 高奢时装Editorial
+      - 秀场后台硬闪风
+      - 欧洲先锋时装屋影调
+      - 冷峻超模硬光大片
+      - 极简混凝土高定风
+      - fashion runway editorial film
+      - on-camera hard flash fashion
+      - avant-garde luxury lookbook
+    tags:
+      - 先锋高定
+      - 机顶直闪硬光
+      - 锋利贴墙黑影
+      - 清水混凝土
+      - 纯色无褶幕布
+      - 28mm低仰角廓形
+      - 同轴跳切
+      - 重磅织物锐度
+      - 冷峻超模骨相
+      - Techno脉冲
+    summary_l0: 粗犷清水混凝土或极简纯色幕布前，近轴裸灯硬闪光正面直打切出锋利紧贴墙面黑影，强化高定建筑廓形与冷峻眼神织物跳切。
+    default_ratio: "3:4"
+    bible_medium_anchor: 欧洲先锋时装屋中画幅胶片直闪Editorial底色，高反差冷中性银盐肤色调、锋利硬边投射黑影与极致重磅羊毛皮革织物微锐度
+    optical_and_color: 反柔光甜美套路的先锋硬光美学：采用紧贴镜头光轴的裸灯硬闪光（On-Camera Bare-Bulb Hard Flash）正面直打，令超模立体颧骨、高定漆皮与金属扣具迸发冷冽高光，同时在身后1米内的清水混凝土墙或纯色幕布上切出边缘如刀锋般锐利的紧贴黑色轮廓投影。
+    camera_and_staging: 28mm-35mm略带侵略性的低机位微仰全身镜（凸显宽肩廓形大衣与先锋立体剪裁张力），瞬间同轴跳切（Axial Jump Cut）至100mm极近冷冽凝视眼神或重磅粗花呢、真丝褶皱经纬线特写；肢体姿态富几何折角雕塑感。
+    pacing_and_sound: 冷酷克制的机械节拍：摒弃抒情慢镜，采用同轴远近景突变跳切、闪光快门定格连拍序列与超模大步迎面压迫走秀跟拍；配极简工业Techno合成器低频脉冲与中画幅机械快门卷片声。
+    shot_prompt_formula: "[28mm低仰角全身高定建筑廓形或100mm眼神织物同轴特写] + [超模冷峻几何雕塑姿态+粗犷清水混凝土或极简纯色幕布背景] + [近轴裸灯硬闪光正面直打+身后墙面锋利紧贴黑色轮廓投影] + [迎面压迫步伐跟拍或同轴跳切]"
+    positive_guardrails: 硬闪光下须毫发毕现地呈现高定服饰立体省道剪裁、重磅面料垂坠质感与真实高级骨相肤质（严禁甜腻网红柔焦磨皮）；身后墙面硬边黑影形态须与人体姿势严格物理一致。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3-omni
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+    inspect_checklist:
+      - 近轴硬闪光在背景墙面切出的锐利紧贴黑影与皮革羊毛高光微锐度是否先锋鲜明
+      - 超模骨相神态与高定肩线廓形剪裁是否冷峻挺括、零甜腻网红磨皮滤镜感
+      - 同轴远近景跳切与步伐摆动中的服装结构纹理是否前后一致
+
+  - style_id: medical_biotech_clean_cgi
+    kind: style
+    category: commercial_tvc
+    title: 生物科技与医美细胞微观折射光学CGI美学
+    aliases:
+      - 生物科技微观CGI
+      - 医美成分微观光学
+      - 脂质体细胞折射3D
+      - 药企科研三维视觉
+      - 胶原蛋白微观动画
+      - 无尘冰川蓝生物CGI
+      - 护肤活性分子光学
+      - medical biotech clean CGI
+      - cellular lipid refraction 3D
+      - microscopic cosmetic science CGI
+    tags:
+      - 生物科技CGI
+      - 医美活性成分
+      - 脂质体微球
+      - 阿贝色散折射
+      - 薄膜干涉微虹彩
+      - 冰川蓝珍珠白
+      - 次表面发光核心
+      - 胶原纤维三维网
+      - 显微镜极浅景深
+      - 无尘科研净界
+    summary_l0: 冰川蓝与珍珠白无尘科研净界，半透明脂质体细胞膜微球呈现薄膜色散微虹彩与内部次表面发光核心，显微镜级极浅景深平滑穿梭。
+    default_ratio: "16:9"
+    bible_medium_anchor: 生物医学级Houdini与Redshift微观光学CGI渲染基底，纯净冰川蓝与珍珠银白无尘净界、半透明薄膜色散折射与柔润次表面自发光
+    optical_and_color: 70%高明度无尘珍珠白与冰川淡青蓝净界、20%半透明晶莹玻璃态折射膜层与10%暖香槟金或水青色活性核心自发光；精确模拟磷脂双分子膜微球的阿贝光学色散（Abbe Dispersion）、细腻薄膜干涉微虹彩边缘与内部次表面柔和透射荧光。
+    camera_and_staging: 模拟高倍光学显微镜f/1.4极浅景深微距镜头（前远景悬浮纳米微粒化作奶油圆光斑，仅焦平面纤毫毕现）：摄影机沿双螺旋分子链、三维弹性胶原蛋白纤维网或活性微囊渗透屏障间隙作无重力平滑流体穿梭。
+    pacing_and_sound: 严谨洁净又富有生命修护张力的流体韵律：松弛断裂的纤维网在发光活性微球融入瞬间平滑收紧焕亮回弹，运动阻尼柔顺；配空灵水晶合成器泛音、纯净深水微泡声与轻微科研脉冲音。
+    shot_prompt_formula: "[显微镜级f/1.4极浅景深微距穿梭镜头+冰川蓝珍珠白无尘净界] + [半透明脂质体双分子膜微球/双螺旋链/三维弹性胶原纤维网] + [晶莹玻璃态薄膜色散折射边缘+内部活性香槟金次表面发光核心] + [无重力平滑流体推进与修护回弹]"
+    positive_guardrails: 严守无尘科研洁净美学底线：所有细胞微球与胶原纤维须呈现高纯度水晶凝胶与丝绸纤维般的清透洁净感，绝对避免晦暗黏腻的暗红血管或粗糙生物脏器黏膜感。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 半透明脂质体微球的玻璃态色散折射、薄膜边缘高光与内部发光核心是否通透纯净
+      - 微观极浅景深虚化层级是否自然且整体保持冰川蓝珍珠白无尘科研洁净调性
+      - 胶原纤维回弹或微球渗透融合的变形动画是否丝滑舒展、零黏腻不适生物感
+
+  - style_id: festive_cny_oriental_brand_tvc
+    kind: style
+    category: commercial_tvc
+    title: 新中式国潮贺岁朱砂流金温情品牌TVC美学
+    aliases:
+      - 新中式贺岁TVC
+      - 春节温情品牌大片
+      - 国潮朱砂流金影调
+      - 新春团圆商业电影风
+      - 东方节庆宫灯美学
+      - 中秋新春礼盒TVC
+      - 雅致中国红广告风
+      - festive CNY oriental TVC
+      - modern Chinese New Year commercial
+      - cinnabar gold oriental brand film
+    tags:
+      - 新中式国潮
+      - 春节贺岁TVC
+      - 故宫朱砂红
+      - 琉璃流金
+      - 深胡桃木底色
+      - 2600K宣纸宫灯
+      - 三代团圆群像
+      - 烟花椭圆散景
+      - 雕花窗棂框景
+      - 东方温情叙事
+    summary_l0: 摒弃刺眼荧光红黄，采用故宫矿物朱砂红、琉璃金与深胡桃木低饱和雅致配比，结合2600K宣纸宫灯暖柔光晕染与热闹团圆群像景深调度。
+    default_ratio: "16:9"
+    bible_medium_anchor: 新中式院线级贺岁商业电影胶片冲印底色，雅致故宫朱砂红配深胡桃木与琉璃流金限色、2600K宣纸宫灯暖柔光晕与温润东方人文肤质
+    optical_and_color: 高审美东方节庆限色法则（告别廉价刺眼荧光大红大黄）：55%沉稳深胡桃木棕与夜色黛青压稳画面底盘、30%温润矿物朱砂红与柿红丝绸宣纸、15%2600K琉璃宫灯与远处烟花流金散景；宣纸灯笼漫射暖光柔润包裹团圆桌前家人面庞，窗外飘雪冷蓝夜色反衬室内暖意。
+    camera_and_staging: 35mm-50mm变形宽银幕电影镜头质感（焦外烟花与灯笼呈柔和椭圆形散景光斑）：善用中式雕花木窗棂、红绸宫灯作前景虚化框景横移揭示厅堂圆桌前中后景三代同堂互动，接85mm长辈眼角笑意与孩童捧朱砂烫金礼盒特写。
+    pacing_and_sound: 由风雪归途清冷蓄力至推门万家灯火升温的情感曲线：递茶、贴福、举杯与礼盒开启自然衔接，声景交融清脆青花瓷碰杯声、夜空闷响烟花绽放声与竹笛琵琶融合温暖大提琴的现代国风管弦乐。
+    shot_prompt_formula: "[35mm雕花窗棂宫灯前景框景中全景或85mm温情眼神礼盒特写] + [家人团圆自然互动细节或新中式朱砂烫金礼盒陈设] + [深胡桃木黛青底色+矿物朱砂红与2600K宣纸宫灯暖金柔光晕染+窗外微雪冷蓝反差] + [斯坦尼康温情缓推或前景横移揭示]"
+    positive_guardrails: 红色严格控制在温润厚重的矿物朱砂红与暗绛红阶调，防止红色通道过曝溢出糊成无纹理色块；团圆餐桌多人夹菜举杯与眼神交流自然真实，入镜福字春联笔画端正零错乱涂鸦。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 朱砂红、琉璃金与深胡桃木配比是否雅致沉稳、红色绸缎与礼盒暗部纹理清晰不过曝溢出
+      - 室内2600K宣纸宫灯暖柔光与窗外冷蓝夜色反差是否营造出真实温暖的东方团圆电影质感
+      - 多人群像视线互动、举杯递礼手部细节及中式传统纹样是否自然考据零乱码

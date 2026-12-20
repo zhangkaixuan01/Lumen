@@ -3465,11 +3465,82 @@ async def revert_run_changeset(
                     tm.metadata_json = mmeta
                     flag_modified(tm, "metadata_json")
 
+    from app.agents.character_cards import merge_production_bible
+
     sibling_cids_by_folder: dict[str, list[str]] = {}
+    sibling_settings_by_cid: dict[str, dict[str, Any]] = {}
     for fld_id in set(reverted_folder_cards.keys()) | set(reverted_folder_bibles.keys()):
-        sibling_cids_by_folder[fld_id] = list(
-            (await db.scalars(select(Canvas.id).where(Canvas.folder_id == fld_id))).all()
+        sib_rows = list(
+            (
+                await db.execute(
+                    select(Canvas.id, Canvas.settings).where(Canvas.folder_id == fld_id)
+                )
+            ).all()
         )
+        sibling_cids_by_folder[fld_id] = [str(r[0]) for r in sib_rows if r[0]]
+        for r_cid, r_set in sib_rows:
+            if r_cid:
+                sibling_settings_by_cid[str(r_cid)] = (
+                    dict(r_set) if isinstance(r_set, dict) else {}
+                )
+
+    effective_pb_events: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    if has_reverted_bible or reverted_folder_bibles:
+        cur_canvas_folder_pb: Any = None
+        if canvas is not None and canvas.folder_id:
+            if canvas.folder_id in reverted_folder_bibles:
+                cur_canvas_folder_pb = reverted_folder_bibles[canvas.folder_id]
+            else:
+                fld_for_rev = await db.get(CanvasFolder, canvas.folder_id)
+                if fld_for_rev is not None and isinstance(fld_for_rev.settings, dict):
+                    cur_canvas_folder_pb = fld_for_rev.settings.get("production_bible")
+
+        if has_reverted_bible and locked_run.canvas_id:
+            eff_main_pb = merge_production_bible(cur_canvas_folder_pb, reverted_bible_val)
+            main_fld_id = (
+                canvas.folder_id
+                if (canvas is not None and canvas.folder_id in reverted_folder_bibles)
+                else None
+            )
+            effective_pb_events[locked_run.canvas_id] = (eff_main_pb, main_fld_id)
+
+        cur_main_canvas_pb = (
+            reverted_bible_val
+            if has_reverted_bible
+            else (
+                (canvas.settings or {}).get("production_bible")
+                if canvas is not None
+                else None
+            )
+        )
+        for fld_id, f_bible in reverted_folder_bibles.items():
+            main_cid_for_fld = (
+                [locked_run.canvas_id]
+                if (locked_run.canvas_id and canvas is not None and canvas.folder_id == fld_id)
+                else []
+            )
+            targets = list(
+                dict.fromkeys([*main_cid_for_fld, *sibling_cids_by_folder.get(fld_id, [])])
+            )
+            for target_cid in targets:
+                if not target_cid:
+                    continue
+                if target_cid == locked_run.canvas_id:
+                    eff_c_pb = cur_main_canvas_pb
+                    eff_f_pb = (
+                        f_bible
+                        if (canvas is None or canvas.folder_id in (None, fld_id))
+                        else cur_canvas_folder_pb
+                    )
+                else:
+                    eff_c_pb = sibling_settings_by_cid.get(target_cid, {}).get(
+                        "production_bible"
+                    )
+                    eff_f_pb = f_bible
+                effective_pb_events[target_cid] = (
+                    merge_production_bible(eff_f_pb, eff_c_pb),
+                    fld_id,
+                )
 
     await db.commit()
 
@@ -3640,41 +3711,24 @@ async def revert_run_changeset(
             ),
         )
 
-    if has_reverted_bible:
+    for target_cid, (eff_pb_val, pb_fld_id) in effective_pb_events.items():
+        ev_pb_data: dict[str, Any] = {
+            "production_bible": eff_pb_val,
+            "settings": {"production_bible": eff_pb_val},
+        }
+        if pb_fld_id is not None:
+            ev_pb_data["scope"] = "folder"
+            ev_pb_data["folder_id"] = pb_fld_id
         await _safe_publish(
-            locked_run.canvas_id,
+            target_cid,
             CanvasEvent(
                 type="canvas.settings.updated",
-                canvas_id=locked_run.canvas_id,
+                canvas_id=target_cid,
                 run_id=locked_run.id,
-                thread_id=locked_run.thread_id,
-                data={
-                    "production_bible": reverted_bible_val,
-                    "settings": {"production_bible": reverted_bible_val},
-                },
+                thread_id=locked_run.thread_id if target_cid == locked_run.canvas_id else None,
+                data=ev_pb_data,
             ),
         )
-
-    for fld_id, f_bible in reverted_folder_bibles.items():
-        targets = list(
-            dict.fromkeys([locked_run.canvas_id, *sibling_cids_by_folder.get(fld_id, [])])
-        )
-        for target_cid in targets:
-            await _safe_publish(
-                target_cid,
-                CanvasEvent(
-                    type="canvas.settings.updated",
-                    canvas_id=target_cid,
-                    run_id=locked_run.id,
-                    thread_id=locked_run.thread_id if target_cid == locked_run.canvas_id else None,
-                    data={
-                        "scope": "folder",
-                        "folder_id": fld_id,
-                        "production_bible": f_bible,
-                        "settings": {"production_bible": f_bible},
-                    },
-                ),
-            )
 
     if reverted_canvas_cards is not None:
         await _safe_publish(
@@ -3689,10 +3743,17 @@ async def revert_run_changeset(
         )
 
     for fld_id, f_cards in reverted_folder_cards.items():
+        main_cid_for_fld = (
+            [locked_run.canvas_id]
+            if (locked_run.canvas_id and canvas is not None and canvas.folder_id == fld_id)
+            else []
+        )
         targets = list(
-            dict.fromkeys([locked_run.canvas_id, *sibling_cids_by_folder.get(fld_id, [])])
+            dict.fromkeys([*main_cid_for_fld, *sibling_cids_by_folder.get(fld_id, [])])
         )
         for target_cid in targets:
+            if not target_cid:
+                continue
             await _safe_publish(
                 target_cid,
                 CanvasEvent(

@@ -709,6 +709,27 @@ async def start_reception_run(
         for cid in list(getattr(payload, "character_ids", None) or [])
         if str(cid or "").strip()
     ][:30]
+    raw_style_card_ids = [
+        str(sid).strip()[:60]
+        for sid in list(getattr(payload, "style_card_ids", None) or [])
+        if str(sid or "").strip()
+    ][:3]
+    clean_style_card_ids: list[str] = []
+    clean_style_titles: list[str] = []
+    if raw_style_card_ids:
+        from app.services.style_library import resolve_style_card_by_id
+
+        only_tid = canvas.team_id if (canvas.space_type == "team" and canvas.team_id) else None
+        for sid_cand in raw_style_card_ids:
+            resolved_sc = await resolve_style_card_by_id(
+                db,
+                sid_cand,
+                requester_user_id=current_user.id,
+                only_team_id=only_tid,
+            )
+            if resolved_sc is not None and resolved_sc.style_id not in clean_style_card_ids:
+                clean_style_card_ids.append(resolved_sc.style_id)
+                clean_style_titles.append(resolved_sc.title)
     clean_comment_ids = list(
         dict.fromkeys(
             str(cid).strip()[:64]
@@ -804,6 +825,7 @@ async def start_reception_run(
             has_spatial_annotations=bool(clean_annotations),
             has_assigned_comments=bool(clean_comment_ids),
             selected_count=len(effective_selected_node_ids),
+            has_style_cards=bool(clean_style_card_ids),
         )
         if (need_canvas_title or need_thread_title)
         else None
@@ -855,6 +877,14 @@ async def start_reception_run(
             "selected_node_titles": selected_node_titles,
             "selected_group_ids": selected_group_ids,
             "character_ids": clean_character_ids,
+            **(
+                {
+                    "style_card_ids": clean_style_card_ids,
+                    "style_titles": clean_style_titles,
+                }
+                if clean_style_card_ids
+                else {}
+            ),
             "comment_ids": clean_comment_ids,
             "model": eff_start_agent_model if (payload.model or "").strip() else None,
             "thinking_effort": payload.thinking_effort,
@@ -986,6 +1016,9 @@ async def start_reception_run(
             rcfg["focused_node_ids"] = clean_focused_node_ids
             st.pop("focused_node_ids", None)
             rcfg["character_ids"] = clean_character_ids
+            if clean_style_card_ids:
+                rcfg["style_card_ids"] = clean_style_card_ids
+                st.pop("explicit_style_card_ids", None)
             rcfg["comment_ids"] = clean_comment_ids
             rcfg["attachments"] = clean_attachments
             rcfg["point_anchor"] = payload.point_anchor
@@ -1166,6 +1199,8 @@ async def start_reception_run(
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
+                "style_card_ids": list(clean_style_card_ids),
+                "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
                 **(
                     {"mcp_connector_ids": list(clean_mcp_ids)}
@@ -1268,6 +1303,8 @@ async def start_reception_run(
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
+                "style_card_ids": list(clean_style_card_ids),
+                "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
                 **(
                     {"mcp_connector_ids": list(clean_mcp_ids)}
@@ -1376,6 +1413,7 @@ async def start_reception_run(
                 "selected_node_ids": effective_selected_node_ids,
                 "focused_node_ids": clean_focused_node_ids,
                 "character_ids": clean_character_ids,
+                "style_card_ids": clean_style_card_ids,
                 "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,

@@ -37,7 +37,7 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _NODE_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(nod_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_])")
 _PLATFORM_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(?:cvs|usr|tm|fld|thd|run|tsk|ast|edg|msg|aud|spc|evc|evr|evt|evh|tpl|mem|mcp|cfm(?:_mcp)?)_"
+    r"(?:cvs|usr|tm|fld|thd|run|tsk|ast|edg|msg|aud|spc|evc|evr|evt|evh|tpl|mem|mcp|stl|vcl|cfm(?:_mcp)?)_"
     r"(?:(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{6,64}|[a-f0-9]{8,64})(?![A-Za-z0-9_])"
 )
 _PRIVATE_MEDIA_URL_RE = re.compile(
@@ -342,13 +342,21 @@ def _reconstruct_pre_turn_graph(
     live_nodes: list[CanvasNode],
     live_edges: list[CanvasEdge],
     canvas: Canvas | None,
+    folder: CanvasFolder | None = None,
     run: AgentRun | None,
     audit_started_at: datetime | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, dict[str, Any]]:
-    """Reverse-apply `run.state['changeset']` in memory to recover pre-turn nodes, edges & canvas metadata."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    str,
+    dict[str, Any],
+    dict[str, Any],
+]:
+    """Reverse-apply `run.state['changeset']` in memory to recover pre-turn nodes, edges & canvas/folder metadata."""
     started_utc = _as_utc(audit_started_at)
     canvas_title = str(canvas.title or "评测画布") if canvas is not None else "评测画布"
     canvas_settings = copy.deepcopy(_as_dict(canvas.settings)) if canvas is not None else {}
+    folder_settings = copy.deepcopy(_as_dict(folder.settings)) if folder is not None else {}
 
     nodes_by_id: dict[str, dict[str, Any]] = {}
     for nd in live_nodes:
@@ -618,15 +626,22 @@ def _reconstruct_pre_turn_graph(
                 canvas_title = str(entry["before_title"])
 
         elif kind == "upsert_production_bible":
-            if entry.get("scope") != "folder":
-                if entry.get("before_bible") is None:
-                    canvas_settings.pop("production_bible", None)
-                elif isinstance(entry.get("before_bible"), dict):
-                    canvas_settings["production_bible"] = copy.deepcopy(entry["before_bible"])
+            target_pb_settings = (
+                folder_settings if entry.get("scope") == "folder" else canvas_settings
+            )
+            if entry.get("before_bible") is None:
+                target_pb_settings.pop("production_bible", None)
+            elif isinstance(entry.get("before_bible"), dict):
+                target_pb_settings["production_bible"] = copy.deepcopy(
+                    entry["before_bible"]
+                )
 
         elif kind in ("upsert_character_card", "delete_character_card"):
-            if entry.get("scope") != "folder" and isinstance(entry.get("before_cards"), list):
-                canvas_settings["character_cards"] = copy.deepcopy(entry["before_cards"])
+            if isinstance(entry.get("before_cards"), list):
+                target_cc_settings = (
+                    folder_settings if entry.get("scope") == "folder" else canvas_settings
+                )
+                target_cc_settings["character_cards"] = copy.deepcopy(entry["before_cards"])
 
     # 3. Drop all created nodes/edges and dangling edge references
     for nid in created_node_ids:
@@ -649,7 +664,7 @@ def _reconstruct_pre_turn_graph(
     clean_edges.sort(
         key=lambda e: (e.get("created_at") or min_dt, str(e.get("id") or "")),
     )
-    return ordered_nodes, clean_edges, canvas_title, canvas_settings
+    return ordered_nodes, clean_edges, canvas_title, canvas_settings, folder_settings
 
 
 def _assign_symbolic_aliases(nodes: list[dict[str, Any]]) -> dict[str, str]:
@@ -1316,8 +1331,9 @@ async def preview_eval_case_from_audit(
     if canvas is None:
         warnings.append("原画布已被删除或未记录画布 ID，已基于审计快照生成空画布基础草稿。")
 
+    folder: CanvasFolder | None = None
     folder_title: str | None = None
-    eff_folder_id = (canvas.folder_id if canvas is not None else None) or row.folder_id
+    eff_folder_id = row.folder_id or (canvas.folder_id if canvas is not None else None)
     if eff_folder_id:
         folder = await db.get(CanvasFolder, eff_folder_id)
         if folder is not None and folder.name:
@@ -1349,11 +1365,20 @@ async def preview_eval_case_from_audit(
 
     # Detect canvas drift & resumed turn
     canvas_drifted_since_run = bool(
-        canvas is not None
-        and run is not None
-        and canvas.updated_at is not None
+        run is not None
         and run.updated_at is not None
-        and _as_utc(canvas.updated_at) > _as_utc(run.updated_at)  # type: ignore[operator]
+        and (
+            (
+                canvas is not None
+                and canvas.updated_at is not None
+                and _as_utc(canvas.updated_at) > _as_utc(run.updated_at)  # type: ignore[operator]
+            )
+            or (
+                folder is not None
+                and folder.updated_at is not None
+                and _as_utc(folder.updated_at) > _as_utc(run.updated_at)  # type: ignore[operator]
+            )
+        )
     )
     if canvas_drifted_since_run:
         warnings.append(
@@ -1369,10 +1394,17 @@ async def preview_eval_case_from_audit(
         )
 
     # Reconstruct pre-turn graph from live canvas + changeset (in memory only!)
-    pre_nodes, pre_edges, pre_canvas_title, pre_canvas_settings = _reconstruct_pre_turn_graph(
+    (
+        pre_nodes,
+        pre_edges,
+        pre_canvas_title,
+        pre_canvas_settings,
+        pre_folder_settings,
+    ) = _reconstruct_pre_turn_graph(
         live_nodes=live_nodes,
         live_edges=live_edges,
         canvas=canvas,
+        folder=folder,
         run=run,
         audit_started_at=row.started_at,
     )
@@ -1566,15 +1598,34 @@ async def preview_eval_case_from_audit(
     if folder_title:
         initial_canvas["folder_title"] = tracker.scrub_text(folder_title)[:200]
 
-    raw_char_cards = pre_canvas_settings.get("character_cards")
+    from app.agents.character_cards import merge_character_cards, merge_production_bible
+
+    raw_folder_cards = pre_folder_settings.get("character_cards")
+    raw_canvas_cards = pre_canvas_settings.get("character_cards")
+    if isinstance(raw_folder_cards, (list, tuple)) and raw_folder_cards:
+        raw_char_cards: Any = merge_character_cards(
+            list(raw_folder_cards),
+            list(raw_canvas_cards or []) if isinstance(raw_canvas_cards, (list, tuple)) else [],
+        )
+    else:
+        raw_char_cards = raw_canvas_cards
     if isinstance(raw_char_cards, (list, tuple)) and raw_char_cards:
         initial_canvas["character_cards"] = _scrub_character_cards(raw_char_cards, tracker)
 
-    raw_bible = pre_canvas_settings.get("production_bible")
+    raw_bible = merge_production_bible(
+        pre_folder_settings.get("production_bible"),
+        pre_canvas_settings.get("production_bible"),
+    )
+    if raw_bible is None and not pre_folder_settings.get("production_bible"):
+        raw_bible = pre_canvas_settings.get("production_bible")
     if isinstance(raw_bible, dict) and raw_bible:
         cleaned_bible = tracker.scrub_value(raw_bible)
-        if isinstance(cleaned_bible, dict) and cleaned_bible:
-            initial_canvas["production_bible"] = cleaned_bible
+        if isinstance(cleaned_bible, dict):
+            for pid_key in ("preset_style_id", "preset_format_id"):
+                if "[REDACTED_ID]" in str(cleaned_bible.get(pid_key) or ""):
+                    cleaned_bible.pop(pid_key, None)
+            if cleaned_bible:
+                initial_canvas["production_bible"] = cleaned_bible
 
     raw_mems = pre_canvas_settings.get("memories")
     if isinstance(raw_mems, (list, tuple)) and raw_mems:

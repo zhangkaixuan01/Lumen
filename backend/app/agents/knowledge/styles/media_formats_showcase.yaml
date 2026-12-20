@@ -1,0 +1,1211 @@
+cards:
+  - style_id: narrative_cinema_short_film
+    kind: format
+    category: media_format
+    title: 叙事电影正片与剧情微电影分镜体裁
+    aliases:
+      - 叙事电影
+      - 剧情微电影
+      - 微电影
+      - 院线电影分镜
+      - 电影正片体裁
+      - 剧情短片
+      - 电影叙事分镜
+      - narrative short film
+      - cinema narrative format
+      - theatrical short film
+    tags:
+      - 微电影
+      - 院线叙事
+      - 宽银幕
+      - 过肩正反打
+      - 180度轴线
+      - 枕头镜头
+      - 声画错位
+      - J-Cut
+      - L-Cut
+      - 潜台词特写
+      - 剧情分镜
+    summary_l0: 21:9/16:9院线叙事分镜体裁：空间建置远景至180°轴线过肩正反打与潜台词反应特写，重动作细节与J/L-Cut声画错位转场。
+    default_ratio: "21:9"
+    bible_medium_anchor: 院线宽银幕数字电影母版冲印底色，自然高动态明暗色阶过渡、克制高光滚降与细腻有机感光微颗粒基底
+    optical_and_color: 遵循场景戏剧动机驱动的实景光源逻辑，主辅光比控制在1:3至1:8保留暗部细节层次；全片严守60-30-10色彩配比，跨镜头黑位电平与人物肤色色温基准恒定，高光柔和滚降不死白。
+    camera_and_staging: 24mm/35mm空间建置远景交代人物地理关系，50mm双人中景建立戏剧张力，85mm浅景深捕捉潜台词眼神反应特写；严格遵循180°轴线法则与视线方向匹配，善用门框或器物前景构建三层纵深遮挡。
+    pacing_and_sound: 克制直白台词密度，以呼吸停顿与肢体微动作承载潜台词；场间穿插2-3秒环境空镜（枕头镜头）调节叙事呼吸，采用J-Cut声音先行与L-Cut余音延留串联时空，场景环境底噪连续不断裂。
+    safe_zones_and_specs: 推荐21:9宽银幕或16:9画幅；人物眼神锚定上三分线水平带，双人对白留足视线朝向前导负空间（Lead Room），底部15%保持低干扰柔焦环境以兼容院线对白落位；柔性拍点：空间建置→关系试探→轴线内动作交锋→静默反应特写→空镜余韵。
+    shot_prompt_formula: "[景别+等效焦段透视] + [前景物理遮挡层与人物空间站位] + [可观察肢体微动作与眼神落点] + [实景动机主光方向与色温光比] + [单镜克制推轨或固定凝视运镜]"
+    positive_guardrails: 单镜仅保留单一主导运镜方向与单一戏剧动作落点；双人正反打严守左右视线轴向一致，人物面部保留真实毛孔微肌理与自然眼神光，聆听反应镜保持唇部自然闭合。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:speech-2.8-hd
+        - dashscope:cosyvoice-v3-plus
+    inspect_checklist:
+      - 正反打镜头人物视线朝向与180°轴线空间方位是否前后连贯
+      - 跨镜头肤色色温、黑位密度与服装道具状态是否严格连戏
+      - 潜台词反应特写微表情是否自然克制且无多余夸张肢体扭曲
+
+  - style_id: episodic_vertical_micro_drama
+    kind: format
+    category: media_format
+    title: 竖屏连载微短剧单集叙事体裁
+    aliases:
+      - 竖屏微短剧
+      - 微短剧
+      - 连载短剧
+      - 小程序短剧
+      - 竖屏短剧单集
+      - 9:16短剧
+      - 精品短剧体裁
+      - vertical micro drama
+      - episodic short drama
+      - micro drama format
+    tags:
+      - 竖屏微短剧
+      - 短剧单集
+      - "9:16"
+      - 前3秒钩子
+      - 情绪反转
+      - 集尾悬念
+      - 高占屏比
+      - 纵向纵深构图
+      - 跨集连戏
+      - 快节奏叙事
+    summary_l0: 9:16单集60-120s竖屏连载规范：前3秒强冲突钩子、高占屏比中近景、每3-4镜情绪反转与集尾未解悬念定格。
+    default_ratio: "9:16"
+    bible_medium_anchor: 高锐度商业竖屏剧集数字调色基底，人物肤质干净通透、主次明暗反差鲜明且跨集色彩与妆造材质还原高度统一
+    optical_and_color: 主光配合后侧轮廓逆光将核心角色从背景中锐利剥离，瞳孔眼神光清晰明亮；双人对峙利用冷暖色温分区强化立场冲突，暗部保持干净统一的冷青或暖琥珀底色，避免灰雾平光削弱戏剧张力。
+    camera_and_staging: 9:16纵向深度构图，削减横向冗余空镜，以中近景、胸景与越肩纵深双人同框为主（前实后虚或高低错位站位）；冲突爆发点穿插35mm微仰角气场急推或85mm瞳孔微颤极近特写。
+    pacing_and_sound: 单镜均长1.8-3.5秒高密度推进：前3秒直入动作冲突或悬念台词钩子，每3-4镜完成一次信息揭露或情绪反转，集尾必落未解危机定格配重低音悬念尾音；依托角色音色卡保障跨集声线连戏。
+    safe_zones_and_specs: 9:16竖画幅；人物头部与核心动作重心锚定中上部三分线黄金区（距顶15%-48%区间），底部约五分之一及右侧边缘14%保持干净暗调或柔焦虚化景深负空间；柔性拍点：3秒强钩子→矛盾升级→情绪反转→集尾悬念定格。
+    shot_prompt_formula: "[竖构图中近景/前后纵深双人同框] + [人物重心稳居中上部黄金区+底部五分之一柔焦暗调负空间] + [强戏剧张力动作与眼神交锋] + [立体轮廓分离光] + [短促推镜或前后焦点切换]"
+    positive_guardrails: 严守底部五分之一与右侧边缘为纯净自然景深散景或暗部环境肌理，画面零额外悬浮贴纸或伪造文字；依托角色资产卡锁定跨集五官骨相、发型及服饰配饰连续一致。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-0-flash
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-H3
+        - dashscope:wan3.0-video
+        - volcengine:doubao-seedance-2-5-flash
+      audio:
+        - dashscope:cosyvoice-v3-flash
+        - minimax:speech-2.8-hd
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 人物面部与核心动作是否稳居中上部黄金区且底部五分之一负空间干净无遮挡
+      - 前3秒开局钩子与集尾悬念定格镜的眼神情绪张力是否清晰到位
+      - 跨镜头及跨集主角五官特征、妆造细节与配音音色是否严格一致
+
+  - style_id: anime_episode_sakuga_staging
+    kind: format
+    category: media_format
+    title: 2D/3D番剧动画正片张弛演出体裁
+    aliases:
+      - 番剧正片
+      - 动画正片演出
+      - TV番剧分镜
+      - 作画演出体裁
+      - Sakuga演出
+      - 季番正片体裁
+      - 国漫番剧演出
+      - anime episode staging
+      - sakuga staging format
+      - TV anime episode
+    tags:
+      - 番剧演出
+      - TV动画
+      - 作画爆发
+      - Sakuga
+      - 动静张弛
+      - 口型文戏
+      - 背景横移
+      - 广角大透视
+      - 摄影合成
+      - 重拍拟音
+    summary_l0: 16:9番剧正片张弛演出规范：横移建置空镜+微风眼神光细腻文戏省耗，高潮集中1-2卡大透视爆发作画镜配重拍拟音。
+    default_ratio: "16:9"
+    bible_medium_anchor: 标准TV与流媒体番剧后期摄影合成基底，赛璐珞或三渲二边缘微柔光晕染、空气透视雾层与统一明暗阴影色阶基准
+    optical_and_color: 明确区分亮面固有色与冷暖倾向分明的1号/2号阴影色阶，高光精准锚定瞳孔、发丝天使环与金属刃口；后期摄影台叠加轻微边缘泛光、逆光空气微尘与焦点景深分层。
+    camera_and_staging: 严格执行番剧动静张弛配比：文戏采用固定机位或匀速背景横移（Pan）配合发丝微风、衣角轻摆与瞳孔微颤营造生动感；情绪或战斗高潮集中火力安排1-2卡14-18mm夸张大透视纵深追随作画镜（Sakuga Cut）。
+    pacing_and_sound: 日常文戏留足蝉鸣风声环境感与声优呼吸气口，按台词节拍切入局部手部或器物空镜；高潮作画段采用抽帧蓄力顿挫接高速流线残影，配凌厉破空重拍拟音与主题曲副歌切入。
+    safe_zones_and_specs: 16:9标准番剧画幅；文戏对白镜底部15%保持简洁桌沿或低纹理暗调地面负空间不抢面部神态，高潮动作镜留足运动前导空间；柔性拍点：横移背景建置→细腻微动文戏蓄力→眼神特写蓄势→大透视爆发作画镜→余韵定格。
+    shot_prompt_formula: "[番剧景别+镜头透视张力] + [角色关键姿态剪影与发丝衣摆风动物理] + [明暗二分阴影色阶与后期摄影逆光微尘] + [文戏匀速横移或高潮大透视爆发运镜]"
+    positive_guardrails: 文戏对白镜头保持躯干稳定仅驱动口型、眨眼与发丝微风，杜绝无故全身漂浮晃动；高潮爆发作画镜保持武器弧线轨迹与肢体透视结构清晰连贯，单卡聚焦单一核心爆发动作。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3-omni
+        - dashscope:wan3.0-video
+        - kling:kling-v3
+      audio:
+        - minimax:speech-2.8-hd
+        - dashscope:cosyvoice-v3-flash
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 文戏克制微动镜与高潮大透视爆发作画镜的张弛对比是否鲜明且无无效乱晃
+      - 角色瞳孔高光、阴影二分色阶及服装色指定在跨镜头间是否稳定统一
+      - 高动态作画镜的肢体夸张透视结构与特效运动轨迹是否清晰有力
+
+  - style_id: ai_motion_comic_series_format
+    kind: format
+    category: media_format
+    title: AI动态漫剧与有声漫剧连载体裁
+    aliases:
+      - AI动态漫
+      - 动态漫剧
+      - 有声漫剧
+      - 漫剧连载
+      - 小说动态漫
+      - 网文漫剧
+      - 动态漫画体裁
+      - AI motion comic
+      - motion comic series
+      - voiced motion manga
+    tags:
+      - 动态漫剧
+      - AI漫剧
+      - 有声漫剧
+      - 关键帧微动
+      - 2.5D推拉
+      - 前景粒子
+      - 多角色配音
+      - 卡点音效
+      - 长篇连载
+      - 高连戏度
+    summary_l0: 9:16/16:9高连戏漫剧体裁：以高精角色关键帧为锚点，结合推拉摇移、前景粒子/发丝衣摆微动与多角色高表现力配音卡点音效。
+    default_ratio: "9:16"
+    bible_medium_anchor: 高精度厚涂或清透赛璐珞漫剧数字精绘底色，线稿干净锐利、戏剧光影层次分明且多集角色骨相色指定恒定统一
+    optical_and_color: 角色主体施以高辨识度边缘轮廓光与前景散景光斑分层，背景适度压暗或柔化纯度以突出人物眼神神态；戏剧转折处利用特征色光（冷蓝悬疑、绯红危机、暖金高光）快速切换心理场域。
+    camera_and_staging: 以高精定妆关键帧为视觉锚点，通过2.5D多层视差纵深推拉（Z-Axis Push/Pull）、斜向横摇与焦点前移营造空间立体感；动态聚焦发丝衣袂飘拂、瞳孔微变与前景火星/花瓣/雨丝粒子流动。
+    pacing_and_sound: 旁白推进与多角色高情绪对白紧凑咬合，每2-4秒随台词重音切镜或急推放大；关键反转点配冲击重音、衣料刀剑拟音及情绪配乐骤停转折，支撑高连戏度高频长篇连载。
+    safe_zones_and_specs: 支持9:16竖屏（主流连载漫剧）或16:9横屏；角色上半身与面部稳居中上部视觉核心，底部22%保持暗调衣摆或纯净环境渐变负空间；柔性拍点：旁白世界钩子→角色登场交锋→微动眼神博弈→高光定格悬念。
+    shot_prompt_formula: "[漫剧高精关键帧景别] + [角色标志性神态与视线焦点] + [发丝衣摆微动+前景景深粒子流动] + [立体轮廓色光分离] + [匀速纵深缓推或戏剧急推运镜]"
+    positive_guardrails: 以局部物理微动（发丝、披风、呼吸、眨眼、环境粒子）配合确定性镜头推拉为主，严防角色五官在大幅扭头中走样；画面保持纯净无漫画空白对话框或乱码拟声字。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-flash
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-5-flash
+        - minimax:MiniMax-Hailuo-2.3-Fast
+        - dashscope:wan3.0-video
+        - volcengine:doubao-seedance-2-6-261215
+      audio:
+        - dashscope:cosyvoice-v3-flash
+        - minimax:speech-2.8-turbo
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 角色五官骨相与发型服饰在推拉微动过程中是否全程稳定零崩坏
+      - 前景粒子、发丝微动与镜头纵深推拉是否形成自然立体视差
+      - 底部五分之一区域是否保持干净负空间且画面无乱码文字气泡
+
+  - style_id: animated_storybook_ip_vignette
+    kind: format
+    category: media_format
+    title: 有声动态绘本与儿童故事IP日常短片体裁
+    aliases:
+      - 有声动态绘本
+      - 有声绘本
+      - 儿童故事短片
+      - 动态绘本
+      - IP日常短片
+      - 睡前故事动画
+      - 治愈IP小短片
+      - animated storybook
+      - IP vignette format
+      - children storybook video
+    tags:
+      - 有声绘本
+      - 动态绘本
+      - 儿童故事
+      - IP日常
+      - 翻页节奏
+      - 30%文字留白
+      - 温和旁白
+      - 俏皮对白
+      - 自然拟音
+      - 治愈系
+    summary_l0: 温暖翻页式章节呼吸体裁：每镜预留30%纯净柔和景物负空间承接故事文字，温和讲述旁白与角色俏皮对白自然交替。
+    default_ratio: "16:9"
+    bible_medium_anchor: 温润手工纸纹绘本画材或柔光毛绒微缩质感基底，柔和暖调漫反射光色、低刺眼对比度与亲和圆润边缘色阶过渡
+    optical_and_color: 采用高明度柔和暖阳或清透晨昏漫射天光，阴影呈温暖浅褐或淡紫蓝色调而绝不死黑；高饱和点缀色仅集中于小主角服饰特征，大面积天空草木保持舒缓柔和低频色阶。
+    camera_and_staging: 35mm-50mm孩童或小动物平视亲切机位，以三分偏置童话全景与中景为主；运镜限定为极缓慢平稳横移或固定画框内草木摇曳、小主角蹦跳歪头等圆润弹性微表演。
+    pacing_and_sound: 单镜4-7秒舒缓翻页式章节呼吸节奏，镜间采用柔和叠化过渡；温暖松弛讲述者旁白（约3字/秒）与角色清脆俏皮短句交替，配木琴、尤克里里与踩叶轻巧自然拟音。
+    safe_zones_and_specs: 推荐16:9或4:3绘本画幅；采用三分偏置构图，小主角居左或居右三分线，对侧或上方预留至少30%色彩均匀、纹理柔和的天空草地纯景物负空间承接后期故事正文；柔性结构：温馨开篇→小小奇遇→温暖互助→安心收尾。
+    shot_prompt_formula: "[平视绘本全景/中景+三分偏置构图] + [小主角圆润亲和动作与神态] + [侧方或顶部30%柔和纯净天空草木留白区] + [温暖漫反射柔光] + [固定机位或极缓平稳横移]"
+    positive_guardrails: 30%留白负空间须为自然延伸的柔和天空、云朵或浅焦草地肌理，画面内不生成伪造立体书页中缝折痕或乱码印刷字；角色动作温和圆润，避免急促闪烁或尖锐阴暗阴影。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - minimax:MiniMax-Hailuo-2.3
+        - dashscope:wan3.0-video
+      audio:
+        - dashscope:cosyvoice-v3-flash
+        - minimax:speech-2.8-hd
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 画面一侧或上方是否留出至少30%纯净柔和的自然景物负空间
+      - 色调明暗是否温暖柔和且小主角神态圆润灵动、无生硬阴冷阴影
+      - 讲述旁白与角色对白节奏是否契合翻页式舒缓呼吸无仓促跳切
+
+  - style_id: worldbuilding_concept_pitch_film
+    kind: format
+    category: media_format
+    title: 科幻与奇幻世界观概念先导片体裁
+    aliases:
+      - 世界观概念片
+      - 概念先导片
+      - 世界观先导片
+      - IP概念片
+      - 科幻先导片
+      - 奇幻世界观PV
+      - 影视游戏立项先导片
+      - worldbuilding pitch film
+      - concept pitch teaser
+      - IP worldbuilding film
+    tags:
+      - 世界观概念片
+      - 先导片
+      - 巨构建筑
+      - 比例悬殊
+      - 大气透视
+      - 文明器物
+      - 宿命背影
+      - IP立项
+      - 交响音景
+      - "21:9"
+    summary_l0: 21:9宏观世界观奇观建置体裁：巨构地理大远景→阵营文明器物细节→核心主角宿命背影回眸定格，配低沉旁白与交响音景。
+    default_ratio: "21:9"
+    bible_medium_anchor: 电影级概念设计超宽银幕冲印基底，深邃多重瑞利大气散射空间纵深、厚重历史风化材质肌理与戏剧化高反差体积光色
+    optical_and_color: 强化多层大气雾霭透视（Aerial Perspective）拉开数公里空间尺度，以穿云丁达尔光束、地热微光或巨构能量核心作宏观主光源；每个文明阵营绑定克制专属主色与风化石材金属反光特性。
+    camera_and_staging: 以1:50至1:200悬殊尺度对比为核心：16-24mm高空俯冲越过前景渺小旅人剪影揭示远景巨构地貌，穿插85mm阵营图腾与古籍机械微距，终镜落于核心主角宿命背影缓推回眸定格。
+    pacing_and_sound: 前段以5-8秒沉稳航拍长镜建立纪元敬畏感，中段随深沉世界观旁白切入文明冲突器物意象，尾段蓄力留白后落定IP主标；声景融合超低频空间共鸣、古老民族器乐与恢弘铜管渐强。
+    safe_zones_and_specs: 21:9超宽银幕画幅；巨构天际线遵循下三分线布局，终镜在浩瀚天穹或深暗迷雾区预留居中40%高纯净负空间供IP主标题浮现；柔性拍点：纪元地理奇观→阵营文明器物→主角宿命背影回眸→主标悬念定版。
+    shot_prompt_formula: "[超宽银幕超广角巨物尺度对比远景或85mm文明器物微距] + [前景渺小参照人物/飞鸟+远景宏伟巨构奇观] + [多层大气雾霭与体积逆光束] + [沉稳重型航拍推进或微距横掠运镜]"
+    positive_guardrails: 所有宏观奇观镜必须包含明确比例参照物（旅人、车队、飞鸟或林冠）确立真实巨物尺度感；高空运镜保持重型航拍云台般沉稳匀速，杜绝轻浮急转抖动。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+        - kling:kling-v3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 前景参照物与远景巨构奇观的空间尺度比例及大气雾霭层次是否真实震撼
+      - 文明器物风化肌理与世界观专属色温体系是否跨镜头前后统一
+      - 收尾定版镜是否预留出足够的纯净天际或暗场负空间承接IP主标
+
+  - style_id: brand_manifesto_corporate_film
+    kind: format
+    category: media_format
+    title: 企业与品牌宣言形象宣传片体裁
+    aliases:
+      - 企业宣传片
+      - 品牌形象片
+      - 品牌宣传片
+      - 品牌宣言片
+      - 集团形象宣传片
+      - 科技企业宣传片
+      - 雇主品牌宣传片
+      - brand manifesto film
+      - corporate image film
+      - brand anthem film
+    tags:
+      - 企业宣传片
+      - 品牌宣言
+      - 研发产线
+      - 空间实景
+      - 人文特写
+      - B-Roll
+      - Slogan落版
+      - 画外音叙事
+      - 品牌调性
+      - 管弦电子配乐
+    summary_l0: 16:9/21:9品牌形象叙事体裁：时代使命命题开篇→研发产线与空间实景B-Roll递进→人物专注眼神共鸣→纯净品牌Slogan落版净空。
+    default_ratio: "16:9"
+    bible_medium_anchor: 高端商业电影摄影机宽容度调色底色，纯净中性灰白平衡、温润自然肤色还原与通透建筑玻璃金属精密反光质感
+    optical_and_color: 以5200K清透自然天光与建筑漫反射柔光为基调，恰当融入品牌VI主色作克制环境点缀光（占比不超过10%）；人物面部采用大面积柔光布罩营造沉稳可信赖的立体眼神光，高光干净不溢色。
+    camera_and_staging: 24mm对称建筑空间纵深推进展现企业格局，50mm斯坦尼康匀速滑轨跟随研发与产线专注实操B-Roll，85mm平视或微仰角定格工程师与用户真诚眼神共鸣；动线朝向画面光明前导侧。
+    pacing_and_sound: 由静入动渐进式情绪曲线：开篇深沉环境留白引出沉稳磁性画外音，中段随精密设备运转声与现代电子管弦乐脉冲稳步提速，尾段配乐舒展收束于纯净品牌主张落版。
+    safe_zones_and_specs: 16:9或21:9宽画幅；人物与核心产线遵循三分线或严谨中轴构图，片尾落版镜提供至少50%均匀极简浅灰、深邃暗蓝或自然天际柔焦负空间供品牌标识与Slogan居中落位；柔性拍点：使命命题→硬核实景B-Roll→人文眼神共鸣→纯净落版。
+    shot_prompt_formula: "[建筑空间全景/实验室产线B-Roll/85mm人文眼神特写] + [专业专注实操动作或现代空间几何秩序] + [5200K清透漫射天光+10%品牌点缀色温] + [斯坦尼康匀速推进或水平滑轨]"
+    positive_guardrails: 科研与产线场景保持真实精密工业设备逻辑与无尘整洁空间，避免悬浮杂乱伪全息乱码光效；人物神态专注自然自信，杜绝僵硬摆拍假笑或机械挥手。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan3.0-video-prime
+        - minimax:MiniMax-H3
+      audio:
+        - dashscope:cosyvoice-v3-plus
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:speech-2.8-hd
+    inspect_checklist:
+      - 研发产线与建筑空间的几何透视线条是否笔直整洁且无虚假全息乱码光斑
+      - 人物专注神态与肤色光比是否真实可信、契合现代专业品牌气质
+      - 片尾Slogan落版镜是否留有充足纯净均匀的中心负空间承接品牌标识
+
+  - style_id: city_cultural_tourism_promo
+    kind: format
+    category: media_format
+    title: 城市文旅与非遗人文风物宣传片体裁
+    aliases:
+      - 城市宣传片
+      - 文旅宣传片
+      - 城市文旅宣传片
+      - 非遗人文宣传片
+      - 旅游形象宣传片
+      - 地域风物短片
+      - 景区形象片
+      - city cultural tourism promo
+      - heritage tourism film
+      - city promo video
+    tags:
+      - 城市文旅
+      - 非遗手作
+      - 晨昏地标
+      - 市井烟火
+      - 风物美食
+      - J-Cut先行
+      - 地域同期声
+      - 快慢镜交替
+      - 航拍远景
+      - 印章落版
+    summary_l0: 晨昏地标气象大远景与市井烟火美食、非遗手作微距交织体裁，以地域标志同期声（钟鼓/流水/戏腔）J-Cut先行切镜，快慢镜交替。
+    default_ratio: "16:9"
+    bible_medium_anchor: 高宽容度人文风光实拍电影冲印底色，晨昏黄金色温与蓝调时刻层次饱满、温润水汽空气感与厚重古建器物岁月肌理
+    optical_and_color: 严选日出破晓3200K低角度暖金侧逆光与日落蓝调时刻古建暖灯冷暖对撞，避开正午惨白顶光；老街工坊利用窗棂斜射丁达尔体积光束勾勒茶烟、木屑、蒸汽与丝绸釉面光泽。
+    camera_and_staging: 高空大跨度航拍飞越山水地标天际线，与100mm微距探入非遗指尖匠艺、沸腾市井美食热气形成极远与极近的尺度碰撞；善用古建飞檐、拱桥、竹影作前景框景缓推揭示人间烟火。
+    pacing_and_sound: 快慢镜呼吸交替：航拍流云车流延时快镜与戏曲水袖、铁花飞溅升格慢镜相间；极具地域辨识度的同期声（晨钟、摇橹、瓷碗碰撞、戏腔）提前0.5秒J-Cut切入牵引画面转场。
+    safe_zones_and_specs: 16:9或21:9画幅；山水地标收尾镜预留35%-45%平缓云海、江面镜像或夜空纯净负空间承接书法城市名印章落版；柔性拍点：破晓地标气象→非遗匠心微距→市井风味烟火→古今华灯同框→城市落印。
+    shot_prompt_formula: "[航拍地标大远景或100mm非遗美食微距] + [古建飞檐前景框景或手作工序/烟火热气物理细节] + [破晓暖金侧逆光或蓝调时刻冷暖灯火对撞] + [航拍飞越推进或升格慢镜微距跟焦]"
+    positive_guardrails: 传统古建斗拱瓦当、非遗器物与服饰纹样保持严谨地域形制；匠人手作与市井烹饪手部动作遵循真实物理工序，茶烟水汽呈自然流体飘散。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - dashscope:cosyvoice-v3-plus
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 晨昏地标大远景与市井手作极微距的景别反差及光影冷暖层次是否通透饱满
+      - 古建形制、非遗手作指尖细节与热气流体运动是否自然考据
+      - 收尾山水或夜色天际镜是否预留干净均衡的城市主标落印负空间
+
+  - style_id: product_launch_usp_tvc
+    kind: format
+    category: media_format
+    title: 产品发布与核心卖点TVC商业广告体裁
+    aliases:
+      - 产品TVC
+      - 新品发布TVC
+      - 核心卖点TVC
+      - 产品广告片
+      - 单品商业广告
+      - 新品上市广告
+      - Packshot广告体裁
+      - product launch TVC
+      - USP commercial format
+      - hero product TVC
+    tags:
+      - 产品TVC
+      - 新品发布
+      - 核心卖点
+      - USP演示
+      - 材质微距
+      - Packshot
+      - 30度英雄角
+      - 感官钩子
+      - 定版镜头
+      - 商业广告
+    summary_l0: 15s/30s商业单品TVC体裁：感官悬念钩子→核心材质/成分/结构微距光学演示→真实场景高潮体验→30°英雄角Packshot纯净定版。
+    default_ratio: "16:9"
+    bible_medium_anchor: 高端商业单品TVC棚拍光学母版底色，产品CMF表面高光边缘锐利纯净、品牌固有色还原零偏差且暗部细腻无杂噪
+    optical_and_color: 产品本体永远享有最高光比优先级：采用渐变柔光屏在曲面瓶身或机身拉出连续丝滑的线性高光走线（Specular Highlight），背景环境压低1-1.5档曝光确保产品边缘毫发毕现。
+    camera_and_staging: 开篇100mm探针微距贴近材质棱角制造感官悬念，中段围绕单一核心卖点（液滴疏水弹开、精密结构咬合、活性微粒渗透）作升格光学演示，接场景痛点消解中景，终镜落30°微仰英雄角Packshot定版。
+    pacing_and_sound: 15s/30s精密商业节拍：前2秒清脆机械咬合或水滴瞬态音效抓耳，卖点物理爆发瞬间采用快慢变速（Speed Ramp）升格定格，尾段干净轻巧品牌声标（Audio Logo）配合定版收束。
+    safe_zones_and_specs: 16:9横屏或9:16竖屏适配；结尾Packshot商品稳立三分线偏左或偏右英雄位（占画幅高55%-65%），对侧预留40%纯净渐变无杂物负空间供核心卖点与品牌标落字；柔性拍点：感官悬念钩子→卖点微距光学演示→场景体验→英雄角定版。
+    shot_prompt_formula: "[100mm商业微距或30°英雄角Packshot] + [产品CMF表面材质细节与核心卖点物理瞬间] + [大型渐变柔光条线性轮廓高光+压暗纯净背景] + [Moco精密环绕或变速升格凝结]"
+    positive_guardrails: 严守产品几何长宽比、倒角结构与固有色在微距与全景间高度一致；Packshot定版台面与背景极致洁净，产品表面不自造模糊变形的细碎假印刷小字。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:speech-2.8-hd
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 产品工业造型、材质反光走线与固有色在微距演示与定版镜间是否严格一致
+      - 核心卖点物理光学演示（流体、回弹、结构咬合）是否直观清晰无穿模
+      - 结尾Packshot是否稳立30°英雄角且对侧留足40%纯净无干扰落字负空间
+
+  - style_id: vertical_feed_performance_ad
+    kind: format
+    category: media_format
+    title: 9:16竖屏信息流种草与买量转化广告体裁
+    aliases:
+      - 竖屏信息流广告
+      - 信息流广告
+      - 种草视频广告
+      - 买量广告
+      - 9:16买量素材
+      - 短视频种草体裁
+      - 效果转化广告
+      - vertical feed ad
+      - performance video ad
+      - UGC feed commercial
+    tags:
+      - 竖屏信息流
+      - 买量广告
+      - 种草视频
+      - "9:16"
+      - 前2秒钩子
+      - 口播实测
+      - POV试用
+      - 痛点反差
+      - 柔焦负空间
+      - 高完播率
+    summary_l0: 9:16高完播转化信息流体裁：前2秒防划走视觉反差钩子，人脸与核心商品锚定中上部黄金区，底部四分之一与右侧留纯净柔焦负空间。
+    default_ratio: "9:16"
+    bible_medium_anchor: 原生移动端高明快真实生活实拍基底，光线充足通透、人物肤色健康自然且核心商品色彩质地鲜亮清晰零灰雾
+    optical_and_color: 整体曝光较传统影视提亮0.5档确保手机小屏户外强光下一眼看清；主光采用窗边明快漫射光配柔和环形眼神补光，商品上手试用特写追加干净侧高光强化质地水润度或细腻光泽。
+    camera_and_staging: 35mm亲近社交距离平视主观视角（POV），融合面对面真诚安利近景与第一人称双手实测微距特写；人物面部与手持商品严格聚拢于中上部视觉核心带，生活化家居或街景背景自然浅景深虚化。
+    pacing_and_sound: 前2秒零寒暄直给痛点反差或解压感官奇观防划走，每1.5-2.5秒高频切换近景实测角度；明快自然的生活化口播语速紧凑（约4.5字/秒），核心利益点配合轻巧清脆提示拟音。
+    safe_zones_and_specs: 9:16竖画幅；纯几何负空间避让规范：人脸与核心商品严格置于画面中上部三分线黄金区（纵坐标15%-68%），底部约四分之一与右侧边缘15%保持干净柔和的虚化景深负空间；柔性拍点：2秒反差钩子→痛点实测演示→前后效果对比→清晰亮品收束。
+    shot_prompt_formula: "[竖构图平视近景或POV双手实测特写] + [人脸与商品稳居中上部三分线黄金区+底部四分之一与右侧边缘纯净柔焦景深负空间] + [直观产品试用物理变化与真实神态] + [明快通透高调自然柔光]"
+    positive_guardrails: 底部四分之一与右侧边缘仅以自然桌面、地面或浅景深散景构建纯净负空间，画面中绝不生成任何悬浮几何贴纸或伪造文字横条；双手持握与涂抹商品的指节动作自然准确。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-0-flash
+      video:
+        - volcengine:doubao-seedance-2-5-flash
+        - dashscope:wan2.2-s2v
+        - dashscope:happywan
+        - volcengine:doubao-seedance-2-6-261215
+      audio:
+        - dashscope:cosyvoice-v3-flash
+        - minimax:speech-2.8-turbo
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 人脸与核心商品是否稳居中上部黄金区且底部四分之一及右侧边缘保持干净柔焦负空间
+      - 前2秒视觉钩子冲击力与上手试用微距质地反馈是否清晰通透
+      - 双手持握商品姿态是否符合自然人体工学且画面零伪造贴纸或乱码文字
+
+  - style_id: dooh_anamorphic_3d_billboard
+    kind: format
+    category: media_format
+    title: 户外裸眼3D与商业巨幕LED破屏视觉体裁
+    aliases:
+      - 户外裸眼3D
+      - 裸眼3D大屏
+      - 商业巨幕LED
+      - 商圈转角裸眼3D
+      - 破屏3D视觉
+      - 户外立体大屏
+      - 地标裸眼3D广告
+      - DOOH anamorphic 3D
+      - 3D LED billboard
+      - naked eye 3D screen
+    tags:
+      - 裸眼3D
+      - 户外大屏
+      - 破屏视错觉
+      - 深腔内框
+      - 视差遮挡
+      - 固定仰视基准
+      - 高反差单焦点
+      - 无缝循环
+      - DOOH
+      - 商业巨幕
+    summary_l0: 商圈50米远距巨幕裸眼3D体裁：四周构建深腔暗调建筑内框作视差基准，主体局部外探遮挡边框形成破屏立体错觉，支持无缝循环。
+    default_ratio: "16:9"
+    bible_medium_anchor: 超高反差PBR光线追踪巨幕CG渲染基底，深邃纯黑吸光建筑内腔衬托高立体反射主体材质与锐利越界投射阴影
+    optical_and_color: 内腔深处采用高吸光暗调金属或混凝土舱体压低明度，向外探出破屏的主体部位施以明亮户外顶侧天光与边缘轮廓高光，并在内框横梁上投下真实锐利的越界实体阴影强化立体深度欺骗。
+    camera_and_staging: 严格100%锁死街角行人仰视固定观察机位（零机位移动，全靠主体Z轴纵深运动制造破屏视差）！在画幅四周内缩12%-15%构建深腔建筑边框作空间基准，主体从深腔内向前上方探出并局部跨过遮挡内框边缘。
+    pacing_and_sound: 10-15秒首尾闭环无缝循环：舱门开启亮相→主体向镜头方向越框破屏互动悬停2秒→退回深腔舱门闭合归零；户外远距以纯视觉奇观为核心，线上宣发版配重低音机械开合与破风声效。
+    safe_zones_and_specs: 适配16:9、3:2或9:16巨幕；远距50米识别铁律：全画面仅设单一高反差巨型焦点、零细碎小字；四周内缩12%-15%设为建筑内框基准边，破屏探出部分仅局部遮挡内框而绝不触碰截断总画幅最外缘。
+    shot_prompt_formula: "[100%固定街角仰视机位+四周内缩14%深腔暗调建筑内框] + [单一高质感巨型主体从深腔内向前探出局部遮挡内框横梁] + [锐利越界接触阴影与户外顶侧强天光] + [固定画框内Z轴纵深破屏往返循环]"
+    positive_guardrails: 摄影机视角必须全程锁死静止不动（任何镜头摇移都会瞬间摧毁裸眼3D边框透视基准）；越框探出主体的最外端边缘须完整保留在画幅物理边界内，严防被画布边缘硬切截断。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 摄影机机位是否完全静止锁死且四周深腔建筑内框视差基准稳固
+      - 主体向前探出遮挡内框边缘及投射越界阴影的立体破屏错觉是否强烈可信
+      - 破屏主体最外缘是否完整留在总画幅边界之内未被硬裁截断
+
+  - style_id: cinema_game_teaser_trailer
+    kind: format
+    category: media_format
+    title: 电影与游戏先导悬念高燃预告片体裁
+    aliases:
+      - 先导预告片
+      - 高燃预告片
+      - 电影预告片
+      - 游戏预告片
+      - 悬念预告片
+      - 先导Teaser
+      - 定档预告体裁
+      - cinema teaser trailer
+      - game teaser trailer
+      - theatrical trailer format
+    tags:
+      - 预告片
+      - Teaser
+      - 冷开场悬念
+      - 打击乐快切
+      - 静音骤停
+      - 重低音落版
+      - 片尾彩蛋
+      - 动势匹配剪辑
+      - 高反差暗调
+      - 蒙太奇加速
+    summary_l0: 院线/游戏预告体裁：冷开场单音悬念→冲突快切随打击乐加速→高潮顶点骤停抽空配乐留1秒静音呼吸→重低音主标落版与片尾彩蛋。
+    default_ratio: "21:9"
+    bible_medium_anchor: 高戏剧反差院线预告片DI母版调色基底，深沉扎实暗部黑位、凌厉硬光轮廓切割与跨场高度统一的紧张色温对比
+    optical_and_color: 强化全片明暗戏剧张力（低照度暗场剪影配冷青与火光琥珀双色碰撞），前段悬念期压低环境照度仅露局部眼神与线索微光，高潮蒙太奇段释放高动态光影闪烁，杜绝平淡均匀布光。
+    camera_and_staging: 省去过渡交代，每镜直取戏剧或动作峰值切片：极近瞳孔震颤特写、低仰角逆光逼近、高速横向掠过前景遮挡，以动势方向一致的匹配剪辑（Action Match Cut）串联多场景危机。
+    pacing_and_sound: 经典预告变速脉冲：冷开场单颗钢琴音或心跳声配3秒慢镜→低音铜管脉冲切入驱动2秒至0.6秒加速跳切→危机最高点骤然抽空全部配乐留1秒屏息静音→巨响重击落主标题，尾挂2秒反转彩蛋钩子。
+    safe_zones_and_specs: 21:9超宽银幕或16:9画幅；间奏呼吸帧与片尾主标定版镜预留居中60%深暗烟雾、余烬或纯净暗场负空间承接片名主视觉；柔性拍点：冷开场单音悬念→加速冲突快切→1秒静音骤停→主标重击落版→片尾彩蛋。
+    shot_prompt_formula: "[极端瞳孔特写/低仰角逆光剪影/大动态冲突景别] + [峰值戏剧危机动作瞬间] + [低照度高反差冷暖硬光轮廓切割] + [急推逼近或高速动势横掠运镜]"
+    positive_guardrails: 严守“抛悬念钩子不泄底牌”的预告叙事原则，单镜聚焦单一极致动势峰值；高速快切镜头保持主体剪影轮廓清晰锐利，避免杂乱碎光淹没核心焦点。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:speech-2.8-hd
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 冷开场悬念、加速冲突蒙太奇与顶点1秒静音呼吸的剪辑张力曲线是否鲜明
+      - 低照度高反差暗场中主体剪影轮廓与核心动作焦点是否依然锐利可辨
+      - 主标题落版镜是否留有深邃干净的中心负空间承接片名大字
+
+  - style_id: music_video_lyric_visualizer
+    kind: format
+    category: media_format
+    title: MV音乐录影带与动态循环专辑视觉体裁
+    aliases:
+      - 音乐MV
+      - MV录影带
+      - 歌词视觉片
+      - 动态循环专辑视觉
+      - Spotify Canvas视觉
+      - 单曲MV体裁
+      - 概念音乐短片
+      - music video format
+      - lyric visualizer
+      - looping album canvas
+    tags:
+      - 音乐MV
+      - 歌词视觉
+      - 主副歌反差
+      - 鼓点瞬态卡点
+      - 无缝循环Canvas
+      - 意象空镜
+      - 情绪影调
+      - 曲式段落
+      - 专辑动态封面
+      - 节奏蒙太奇
+    summary_l0: 主歌克制叙事意象空镜与副歌高动态光影快剪反差体裁，鼓点瞬态对齐切镜，兼容8-15秒首尾状态一致的无缝循环Canvas视觉。
+    default_ratio: "16:9"
+    bible_medium_anchor: 高风格化音乐影像色彩胶片冲印基底，主副歌具备鲜明色温明度层级反差、柔润散景光晕与诗意有机胶片颗粒质感
+    optical_and_color: 按曲式段落设计双层光色戏剧反差：主歌（Verse）采用克制单色温自然微光或静谧低饱和影调，副歌（Chorus）切换高能量动态追光、霓虹散景或逆光丁达尔光束，桥段以高反差剪影留白过渡。
+    camera_and_staging: 情绪意象优先于线性叙事：交织歌手/主角近景情绪演绎、隐喻器物微距（雨滴落弦、磁带缓转、花瓣飞散）与开阔空间慢镜奔跑；动态循环Canvas模式锁定机位并让首尾帧主体与光影相位平滑归零。
+    pacing_and_sound: 剪辑切点严格对齐底鼓（Kick）与军鼓（Snare）瞬态节拍；主歌采用4-6秒慢快门流淌长镜，副歌切换1-2秒动势或光影跳切，前间奏保留纯粹器乐环境空镜呼吸。
+    safe_zones_and_specs: 支持16:9标准MV、9:16流媒体动态Canvas或1:1方幅；歌词视觉版在画面底部20%或侧方三分之一保留干净低纹理暗部/天际负空间承接动态歌词落字；柔性结构：前奏意象引入→主歌克制铺垫→副歌高能释放→尾奏首尾循环收束。
+    shot_prompt_formula: "[意象微距空镜/情绪演唱近景/开阔慢镜远景] + [人物微表情演绎或隐喻器物物理动态] + [匹配主副歌情绪的特征色温与逆光散景] + [贴合BPM节奏的环绕滑轨或慢镜无缝循环]"
+    positive_guardrails: 意象空镜与人物演绎镜须共享同一色彩冲印世界观，避免散乱拼凑；无缝循环Canvas模式严守首尾帧人物姿态、光源方向与环境粒子流向自然闭环衔接。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan2.2-s2v
+        - kling:kling-v3
+        - minimax:MiniMax-H3
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - minimax:music-3.0
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 主歌静谧克制与副歌高动态释放的影调及运动密度反差是否贴合曲式情绪
+      - 歌词落位预留负空间是否干净柔和且无高频杂乱细节干扰文字阅读
+      - 循环Canvas模式下首尾帧构图重心与光影状态是否平滑闭合无跳帧
+
+  - style_id: documentary_interview_broll
+    kind: format
+    category: media_format
+    title: 纪实人物专访与品牌人物故事片体裁
+    aliases:
+      - 人物专访
+      - 纪实人物专访
+      - 品牌人物故事片
+      - 创始人访谈片
+      - 匠人纪实短片
+      - 主创访谈体裁
+      - 纪录访谈片
+      - documentary interview
+      - A-Roll B-Roll format
+      - brand founder story
+    tags:
+      - 人物专访
+      - 纪实故事
+      - A-Roll
+      - B-Roll
+      - 三分偏置构图
+      - 柔和眼神侧光
+      - 声画覆盖
+      - 署名净空
+      - L-Cut讲述
+      - 匠心实录
+    summary_l0: 纪实访谈双轨体裁：访谈主镜A-Roll三分偏置构图+柔和眼神侧光（下三分之一留净空），以连续手部动作与实景B-Roll自然覆盖剪辑点。
+    default_ratio: "16:9"
+    bible_medium_anchor: 自然写实人文纪录片宽动态色彩底色，真实沉稳肤质岁月肌理还原、温润室内实景纵深层次与低干预胶片暗部过渡
+    optical_and_color: 访谈主镜（A-Roll）采用45°大面积书页柔光（Book Light）配负补光吸光黑布塑造温和立体伦勃朗面颊光比，后侧方点亮一盏2700K实用暖台灯或自然窗光作发丝分离与空间纵深点缀。
+    camera_and_staging: 双机位纪实逻辑：A机50mm固定平视三分偏置坐姿中近景（受访者视线微偏镜头外15°朝向留白侧访谈人），B机85mm侧方45°浅景深特写捕捉动情停顿；B-Roll以35mm跟拍受访者真实专注手部工序与空间日常。
+    pacing_and_sound: 以受访者真诚松弛的原生讲述声轨为叙事主线（L-Cut延续人声）；在语句衔接或回忆转折处切入2-4秒手部实操与环境空镜B-Roll无痕覆盖口播剪辑点，配极克制大提琴或木吉他环境底乐。
+    safe_zones_and_specs: 16:9画幅；A-Roll受访者坐于左或右三分线，面朝对侧留出宽裕对话前导空间（Look Room），胸腹以下下三分之一区域保持简洁深色衣着或柔焦桌面净空供后期人物署名落位；柔性结构：金句冷开场→A-Roll坐谈亮相→B-Roll现场印证→初心回眸收束。
+    shot_prompt_formula: "[50mm三分偏置坐姿访谈A-Roll或85mm工作手部B-Roll] + [受访者视线微偏留白前导侧真诚讲述或专注实操] + [45°大面积柔光立体侧光+后景2700K实用暖灯散景] + [沉稳固定机位或微距自然跟焦]"
+    positive_guardrails: 受访者视线自然朝向摄影机侧旁访谈人位置（非生硬死盯镜头念稿），保留眼角真实细纹与自然肤质；下三分之一区域保持整洁低反差负空间，画面零自造文字横条。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - volcengine:doubao-seedream-5-5-261028
+      video:
+        - minimax:MiniMax-H3
+        - volcengine:doubao-seedance-2-6-261215
+        - dashscope:wan2.2-s2v
+        - dashscope:happywan
+      audio:
+        - dashscope:cosyvoice-v3-plus
+        - minimax:speech-2.8-hd
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - A-Roll受访者是否符合三分偏置构图且视线朝向留白前导侧、眼神侧光柔和立体
+      - 画面下三分之一是否保持简洁低干扰净空供后期人物署名排版
+      - B-Roll手部实操与环境细节是否与受访者职业身份自然呼应连戏
+
+  - style_id: game_character_pv_showcase
+    kind: format
+    category: media_format
+    title: 游戏角色PV与高辨识度动态立绘展示片体裁
+    aliases:
+      - 游戏角色PV
+      - 角色PV
+      - 动态立绘展示片
+      - 新角色宣传PV
+      - 抽卡登场动画
+      - 二次元角色PV
+      - 英雄亮相展示片
+      - game character PV
+      - character showcase PV
+      - animated character splash
+    tags:
+      - 角色PV
+      - 动态立绘
+      - 信物微距
+      - 逆光剪影登场
+      - 大透视技能爆发
+      - 定妆立绘
+      - CV招牌台词
+      - 侧边排版负空间
+      - 游戏宣发
+      - 角色塑形
+    summary_l0: 高辨识度角色宣发体裁：标志信物/武器微距切入→逆光剪影步入亮相→大透视招牌技能特效爆发→侧边留白定妆立绘收尾。
+    default_ratio: "16:9"
+    bible_medium_anchor: 旗舰游戏引擎高精度角色渲染或番剧摄影合成基底，服饰金属丝绸高光分明、元素特效流光通透且角色五官发色锚定如一
+    optical_and_color: 全片围绕角色属性主色（冰蓝、绯焰、雷紫或鎏金）构建专属双色光效：登场期用强逆光勾勒标志性发型与披风廓形剪影，爆发段以技能自发光照亮瞳孔面庞，定妆镜补足清透眼神面光。
+    camera_and_staging: 欲扬先抑亮相动线：85mm微距扫过靴跟踏地与指尖轻抚专属信物/刀柄→低机位逆光缓推揭示全身剪影与冷艳回眸→16mm夸张透视环绕跟拍招牌技能爆发→收束于三分偏置定妆立绘微动镜（发丝呼吸与粒子环绕）。
+    pacing_and_sound: 前段随角色高辨识度招牌CV台词与清脆金属信物拟音蓄力，奥义技能释放瞬间卡鼓点变速爆发接华丽元素声效，尾镜随角色专属音乐动机定格回响。
+    safe_zones_and_specs: 16:9横屏角色PV或9:16移动端动态立绘；收尾定妆立绘镜将角色主体锚定于偏右或偏左三分线（完整展现头饰至武器尖端剪影），对侧预留35%-40%风格化暗调氛围或元素微粒负空间供角色名与CV署名排版。
+    shot_prompt_formula: "[信物微距/逆光剪影亮相/16mm大透视奥义爆发/偏置定妆立绘] + [角色标志性服饰廓形与专属元素特效交互] + [属性主色自发光+锐利边缘逆光] + [环绕急推或定妆呼吸粒子微动]"
+    positive_guardrails: 角色瞳色、特征发缕、专属武器与服饰纹样在微距、战斗与定妆立绘镜间严守100%设定一致；收尾立绘侧方负空间保持干净光影肌理，不自造乱码星级或属性数字。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3-omni
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - minimax:speech-2.8-hd
+        - dashscope:cosyvoice-v3-flash
+        - volcengine:doubao-seed-audio-1-5-261128
+    inspect_checklist:
+      - 信物微距→逆光剪影亮相→技能爆发→定妆立绘的角色人设递进张力是否饱满
+      - 角色五官发型、服饰配饰与专属武器在高速动作与定妆镜间是否前后一致
+      - 收尾定妆立绘一侧是否预留出35%以上干净均衡的角色名与CV排版负空间
+
+  - style_id: theatrical_movie_key_art_poster
+    kind: format
+    category: media_format
+    title: 院线电影与剧集短剧主视觉概念角色海报体裁
+    aliases:
+      - 电影海报
+      - 院线主视觉海报
+      - 剧集海报
+      - 短剧海报
+      - 影视概念海报
+      - 角色海报
+      - 定档海报
+      - movie key art poster
+      - theatrical film poster
+      - drama series poster
+    tags:
+      - 电影海报
+      - Key Art
+      - 影视主视觉
+      - "2:3"
+      - 戏剧隐喻中心
+      - 金字塔群像
+      - 片名落字净空
+      - 概念海报
+      - 角色海报
+      - 暗调渐变负空间
+    summary_l0: 2:3/9:16影视海报体裁：单一强戏剧隐喻符号或金字塔主次群像统一光影融合，顶部留宣传语净空，底部28%留暗调渐变供片名落字。
+    default_ratio: "2:3"
+    bible_medium_anchor: 院线电影官方Key Art精修印刷级画质底色，戏剧性高反差塑形光影、考究银盐颗粒肌理与深邃统一的阴影融合色阶
+    optical_and_color: 全场严守单一戏剧主光源方向（彻底消除多人各自受光的生硬拼贴感），利用强烈冷暖补色对撞或大面积深邃暗部烘托悬念；底部通过自然烟雾、水面暗影或衣摆完成平滑明度压暗。
+    camera_and_staging: 两条经典视觉路线：①概念隐喻式——极简巨物空间或单一核心意象剪影直击母题；②金字塔群像式——核心主角占中上部视觉黄金位，配角按尺度递减自然融入中景统一光影，眼神交错构建戏剧张力。
+    pacing_and_sound: 平面三级视线引导：第一眼锁定中上部高反差戏剧中心或主角眼神→第二眼顺光影引导线沉入底部28%片名主标区→第三眼品读顶部导语净空与中景叙事暗线。
+    safe_zones_and_specs: 标准院线2:3（兼容9:16流媒体剧集/短剧封面）；顶部12%-15%预留柔和天际或暗调净空承接宣传导语，底部25%-30%收束为均匀深暗阴影或纯净低纹理渐变负空间供大型片名主标清晰落字，四周内缩6%出血安全边。
+    shot_prompt_formula: "[竖幅院线海报构图+单一戏剧隐喻中心或金字塔人物层级] + [视觉焦点置于中上部三分线+顶部14%净空+底部28%深邃渐变负空间] + [全场统一戏剧主光与气氛烟雾] + [如需直出中文片名则双引号显式锁定大字字形与底部位置]"
+    positive_guardrails: 多人同框时所有角色受光角度、色温与透视地平线严格统一如同一实景拍摄；底部演职员署名带若未指定具体文字则保持纯粹深色光影渐变负空间，严防生成密麻乱码假小字。
+    recommended_models:
+      image:
+        - dashscope:qwen-image-3.0-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+    inspect_checklist:
+      - 海报戏剧视觉核心是否一眼抓人且群像或场景受光方向统一无生硬拼贴感
+      - 顶部12%-15%与底部25%-30%是否形成干净平滑的导语与片名落版负空间
+      - 若直出片名主标题则笔画字形是否准确端正、底部无细碎乱码假演职员字
+
+  - style_id: event_exhibition_master_kv
+    kind: format
+    category: media_format
+    title: 发布会、漫展与艺术展主视觉Master KV体裁
+    aliases:
+      - 主视觉KV
+      - Master KV
+      - 发布会主视觉
+      - 艺术展主视觉
+      - 漫展主视觉KV
+      - 品牌峰会KV
+      - 展览海报KV
+      - event master KV
+      - exhibition key visual
+      - conference master visual
+    tags:
+      - Master KV
+      - 活动主视觉
+      - 发布会KV
+      - 漫展KV
+      - 艺术展视觉
+      - 中轴60%安全框
+      - 一稿多裁
+      - 多尺寸延展
+      - 竖版道旗适配
+      - 舞台主屏KV
+    summary_l0: 全渠道延展Master KV体裁：核心视觉符号聚拢于中轴60%安全框内，四周留充足延展背景，一套主视觉无损裁切16:9大屏、9:16道旗与1:1方图。
+    default_ratio: "16:9"
+    bible_medium_anchor: 大型展览与品牌峰会官方Master KV高精度视觉基底，中心图腾雕塑感锐利、空间层次开阔且四周延展背景光色平滑连续
+    optical_and_color: 中央60%主视觉焦点区赋予最高明度反差、精细立体材质高光与主题主色碰撞；向外围40%延展区自然过渡为连续流淌的光轨、星云流体、建筑网格或柔和渐变，确保任意比例裁切后光影依然完整。
+    camera_and_staging: 严谨中轴对称或向心放射式空间构图：将核心装置雕塑、主题IP群像或先锋抽象符号稳固收敛于画幅中央安全框内（避免头手或核心结构紧贴外框），前远景以连续几何流线向四周自然延展。
+    pacing_and_sound: 展览级平面信息秩序：中央核心视觉图腾确立先锋场馆气场，主标题与展期场馆信息落于中心偏下或一侧高纯净净空带，远看具强烈地标识别度，近看富精密肌理细节。
+    safe_zones_and_specs: 母版推荐16:9（4K规格），核心主体严格锁定在中央55%-60%黄金安全框内，左右各留20%及上下各留18%可裁切连续延展背景净空——确保同一母版无损裁切为16:9舞台屏、9:16竖版道旗与1:1社媒预告而主体零残缺。
+    shot_prompt_formula: "[横幅高分辨率Master KV中轴向心构图] + [核心主题雕塑或IP群像聚拢于中央60%安全框内] + [左右各20%上下各18%连续延展流体/建筑背景与纯净标题落版净空] + [高辨识度主题色光与立体材质高光]"
+    positive_guardrails: 核心人物肢体与主题装置边缘绝不触碰母版四周外框，保障竖裁9:16时主体完整不截断；外围延展区保持连续平滑低频肌理，不散落孤立杂物或无意义伪造小字。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+    inspect_checklist:
+      - 核心视觉主体是否完整聚拢在中央60%安全框内、模拟9:16与1:1裁切均不截断主体
+      - 四周延展背景色彩与纹理过渡是否平滑连续且预留出清晰的主标题落字净空
+      - 中心符号雕塑立体感与色彩辨识度是否具备大型展馆与峰会主视觉气场
+
+  - style_id: ecommerce_hero_pdp_banner
+    kind: format
+    category: media_format
+    title: 电商高点击主图与详情页首屏KV海报体裁
+    aliases:
+      - 电商主图
+      - 详情页首屏
+      - 商品主图海报
+      - 详情页首屏海报
+      - 天猫京东主图
+      - 大促商品KV
+      - 高点击电商图
+      - ecommerce hero banner
+      - PDP hero image
+      - product listing key visual
+    tags:
+      - 电商主图
+      - 详情页首屏
+      - PDP海报
+      - 高点击率
+      - 商品占65%
+      - 轮廓分离光
+      - 场景化展台
+      - 30%利益点留白
+      - "3:4"
+      - "1:1"
+    summary_l0: 3:4/1:1高点击电商主图体裁：商品本体占画幅60%-70%且轮廓光锐利分离，场景化展台衬托品类属性，顶部或单侧预留>=30%纯净背景排利益点大字。
+    default_ratio: "3:4"
+    bible_medium_anchor: 商业电商精修棚拍与三维实景融合画质基底，商品本体固有色零偏差、材质高光干净锐利且环境色彩明快衬托不抢戏
+    optical_and_color: 主推商品采用三点式商业精修布光：大柔光箱正面均匀照亮包装主立面，双侧硬质轮廓夹光（Rim Light）将瓶身或机身边缘从背景锐利剥离，展台接触面保留柔和真实闭塞阴影杜绝悬浮贴图感。
+    camera_and_staging: 85mm无透视畸变标准商业中长焦（严禁广角拉伸导致商品变形），微仰10°-15°英雄平视角；商品稳立于契合成分或使用场景的精巧展台（冰块水花、原木绿植、丝绸石材基座），占画幅核心60%-70%面积。
+    pacing_and_sound: 0.3秒货架滑屏瞬时抓眼法则：第一视觉焦点直击高锐度商品本体与品类属性质感，第二视觉顺势落入顶部或侧方高对比纯净留白区的核心利益点主标题。
+    safe_zones_and_specs: 主流移动电商3:4竖幅或1:1方幅；商品居中偏下或三分偏置稳立展台，顶部或单侧必须预留至少30%-35%明度均匀、无复杂杂物穿插的纯净柔和背景负空间承接核心卖点大字，底部预留10%呼吸边距。
+    shot_prompt_formula: "[竖构图或方构图无畸变85mm商业镜头+12°微仰英雄角] + [商品本体占65%稳立品类主题展台+真实接触软阴影] + [顶部或单侧32%纯净均匀柔和背景负空间] + [双侧锐利轮廓分离光+正面柔光精修质感]"
+    positive_guardrails: 严禁广角桶形畸变扭曲商品包装几何长宽比；场景烘托道具（花果、水珠、石块）体量严格小于商品且退居虚化中后景，绝不遮挡商品正面核心立面。
+    recommended_models:
+      image:
+        - dashscope:qwen-image-3.0-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+    inspect_checklist:
+      - 商品本体是否占据60%-70%核心视觉面积、无透视畸变且轮廓与背景锐利分离
+      - 展台接触阴影是否扎实自然、场景烘托道具不喧宾夺主不遮挡商品主立面
+      - 顶部或单侧是否预留出至少30%干净均匀的负空间承接核心利益点大字
+
+  - style_id: social_3_4_carousel_lookbook
+    kind: format
+    category: media_format
+    title: 小红书与社媒3:4多图图文套图及Lookbook画册体裁
+    aliases:
+      - 小红书套图
+      - 3:4图文套图
+      - 社媒多图套图
+      - 品牌Lookbook画册
+      - 种草图文套图
+      - 3:4多图画册
+      - 穿搭静物组图
+      - social 3:4 carousel
+      - editorial lookbook carousel
+      - lifestyle photo set
+    tags:
+      - 小红书套图
+      - "3:4"
+      - 多图图文
+      - Lookbook画册
+      - 吸睛首图封面
+      - 微距肌理页
+      - 全套统一色温
+      - 留白网格
+      - 连翻组图
+      - 生活方式编辑
+    summary_l0: 3:4竖版黄金比组图体裁：首图吸睛封面构图+标题留白，内页按全景氛围→微距肌理→多角度细节组套编排，全套统一色温与留白网格。
+    default_ratio: "3:4"
+    bible_medium_anchor: 生活方式与时尚杂志编辑组图统一冲印底色，全套图恒定色温白平衡、柔和自然胶片数码肤色阶调与洁净留白呼吸秩序
+    optical_and_color: 整组4-9张套图严格锁死同一时间段色温与60-30-10主辅色板（如全套午后5000K暖阳亚麻米白系，或全套清冷静物灰蓝系），单张曝光波动控制在0.3档以内，保障左右连翻与九宫格陈列高度和谐。
+    camera_and_staging: 多景别组套编排逻辑：P1首图采用高吸睛主体中景配杂志风留白作点击封面；P2全景交代空间生活方式氛围；P3-P4切入85mm/100mm极近微距展现面料织物、质地光泽或手部交互肌理；尾页采用俯拍平铺（Flat Lay）收束。
+    pacing_and_sound: 左右滑屏翻页视觉韵律：满幅氛围大图与留白静物特写疏密隔页排布，视线重心在相邻页间平稳衔接，兼顾首图瞬时点击率与内页深度细节说服力。
+    safe_zones_and_specs: 严格锁定3:4竖版黄金比；P1首图在顶部25%或侧下方预留纯净墙面、天空或纯色织物负空间承接封面主题大字，内页单侧或角落保留20%-25%洁净负空间承接分点批注，全套严守外围8%呼吸边距。
+    shot_prompt_formula: "[竖向组图单页定位：P1封面中景/P2空间全景/P3材质100mm微距/尾页俯拍Flat Lay] + [核心单品材质肌理与自然生活陈列] + [顶部或单侧25%纯净低纹理留白负空间] + [全套恒定统一色温漫射光]"
+    positive_guardrails: 整套多图保持核心单品与人物造型款式、环境色温及色彩饱和度前后高度统一；全画幅满版纯粹呈现洁净通透的实景摄影与陈列美学肌理。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+        - dashscope:wan2.7-image-pro
+    inspect_checklist:
+      - 整套3:4图片色温白平衡、明度对比与主辅色板在并排陈列时是否高度统一
+      - 首图封面抓眼度与内页全景、微距、平铺的景别疏密节奏是否丰富不雷同
+      - 封面与各内页是否均预留了20%-25%干净自然的标题与分点批注负空间
+
+  - style_id: book_album_cover_editorial
+    kind: format
+    category: media_format
+    title: 小说漫画单行本封面与数字音乐专辑封面体裁
+    aliases:
+      - 书籍封面
+      - 小说封面
+      - 漫画单行本封面
+      - 数字音乐专辑封面
+      - 唱片封面
+      - 网文封面
+      - 播客封面
+      - book cover editorial
+      - album cover art
+      - manga volume cover
+    tags:
+      - 书籍封面
+      - 小说封面
+      - 漫画单行本
+      - 音乐专辑封面
+      - 120px缩略图可辨
+      - 强剪影色块
+      - 刊头落字空间
+      - 出血安全边
+      - "2:3"
+      - "1:1"
+    summary_l0: 2:3书封与1:1专辑封面装帧体裁：确保缩小至手机列表120px缩略图仍一眼可辨的强剪影与色块对比，预留刊头书名融入空间与四周出血安全边。
+    default_ratio: "2:3"
+    bible_medium_anchor: 独立出版装帧与唱片艺术精印画质底色，大胆纯粹的主次色块明度对比、考究纸本或艺术画材肌理与凝练隽永的视觉符号感
+    optical_and_color: 摒弃琐碎平庸的全面均光，以大胆的60:30:10大色块明度反差或强烈单向戏剧剪影光建立小缩略图远距识别度；刊头书名或专辑名落位区的底色明度须与前景主体拉开至少40%对比差值。
+    camera_and_staging: 凝练单一核心叙事隐喻或极具张力的主角戏剧姿态，构图严格服务于出版装帧网格（如上四分之一刊头网格+中下部核心视觉，或满幅对称图腾+中心负空间），剔除边缘散碎干扰元素。
+    pacing_and_sound: 双尺度装帧阅读校验：在流媒体书架/歌单120px极小缩略图尺度下靠强几何廓形与主色块瞬时抓眼；点开高清原图后靠笔触肌理与暗喻细节耐人细品。
+    safe_zones_and_specs: 图书/网文/漫画单行本选2:3竖幅（顶部22%-28%或侧向竖排带预留高纯净刊头书名与作者名融入空间，左侧书脊折痕侧内缩8%安全边）；数字音乐专辑与播客选1:1方幅（保持极简艺术留白，四周内缩7%裁切出血边）。
+    shot_prompt_formula: "[竖向书封或专辑方构图纯平面满幅构图] + [120px缩略图高可辨强剪影单一核心符号或主角姿态] + [刊头25%纯净高对比色块留白区+四周7%出血安全边] + [大胆三色限色光影与出版艺术肌理]"
+    positive_guardrails: 必须输出100%纯正平面的满幅封面原稿，严禁画蛇添足生成立体书本斜躺桌面或塑料CD盒外壳样机；未指定文字时刊头区保持纯净艺术留白零乱码假字。
+    recommended_models:
+      image:
+        - dashscope:qwen-image-3.0-pro
+        - volcengine:doubao-seedream-5-5-261028
+        - volcengine:doubao-seedream-5-0-pro
+    inspect_checklist:
+      - 缩小至120px手机列表缩略图尺度时主体剪影轮廓与大色块对比是否依然一眼可辨
+      - 输出是否为纯平面满幅封面原稿（无多余的立体书脊书桌或塑料唱片盒外壳）
+      - 刊头书名落位区与四周出血安全边是否干净规整且无伪造乱码小字
+
+  - style_id: packaging_industrial_cmf_mockup
+    kind: format
+    category: media_format
+    title: 消费品包装视觉与工业设计CMF立体样机展示体裁
+    aliases:
+      - 包装样机
+      - 包装视觉展示
+      - 工业CMF样机
+      - 礼盒包装效果图
+      - 产品包装设计图
+      - 瓶型结构样机
+      - 特种纸烫金样机
+      - packaging CMF mockup
+      - industrial packaging showcase
+      - product box mockup
+    tags:
+      - 包装设计
+      - 工业CMF
+      - 立体样机
+      - 特种纸压凹
+      - 电化铝烫金
+      - 磨砂玻璃折射
+      - 阳极氧化铝拉丝
+      - 30度英雄角
+      - 侧面结构厚度
+      - 礼盒陈列
+    summary_l0: 真实物理工艺CMF样机体裁：精准呈现特种纸压凹烫金、磨砂玻璃折射与阳极氧化铝拉丝工艺，30°-45°立体英雄角兼顾正面主视觉与侧面厚度。
+    default_ratio: "4:5"
+    bible_medium_anchor: 工业设计PBR物理材质暗房棚拍微距底色，真实表面粗糙度凹凸法线响应、精确菲涅尔边缘反射与零偏色高显色中性照明
+    optical_and_color: 利用5500K高显色标准影棚漫射顶光结合侧向掠射窄条柔光（Grazing Light），精准激发出棉浆特种纸凹凸纤维微影、烫金箔镜面高光、磨砂玻璃半透明次表面折射或阳极氧化铝拉丝倒角光泽。
+    camera_and_staging: 85mm-105mm中长焦低畸变商业镜头，采用30°-45°斜侧微俯立体英雄角：同时清晰呈现包装正面70%主视觉立面、侧面30%盒型折角/瓶肩厚度结构及开启层次（外盒+内托+产品本体三角错落陈列）。
+    pacing_and_sound: 工业提案级材质触感层次：远观盒型与器型几何比例挺括考究，近看可见真实压凹槽边高光、刀模折痕与展台微弱环境漫反射接触软影。
+    safe_zones_and_specs: 推荐4:5、3:4或16:9提案画幅；包装组合稳居画面中心偏下台面（占画幅55%-65%），四周及上方保留35%极简哑光洞石、水泥或纯色无影纸净空，确保盒体结构棱线完整呼吸。
+    shot_prompt_formula: "[85mm零畸变30°-45°立体英雄角] + [包装盒型或瓶器结构组合（外盒+本体错落陈列）] + [精确CMF工艺：特种纸压凹/烫金镜面高光/磨砂玻璃折射/阳极氧化铝拉丝] + [侧向掠射柔光条+极简无影净空台面]"
+    positive_guardrails: 盒体折角垂直平行线挺括笔直零软塌歪斜，瓶身与瓶盖同轴对称精准；包装主视觉面聚焦核心图形纹样与清晰品牌大字，严防生成大段模糊扭曲的伪造成分表小字。
+    recommended_models:
+      image:
+        - dashscope:wan2.7-image-pro
+        - dashscope:qwen-image-3.0-pro
+        - volcengine:doubao-seedream-5-5-261028
+    inspect_checklist:
+      - 特种纸压凹、烫金反光、磨砂玻璃折射或金属拉丝等CMF物理工艺触感是否真实可信
+      - 30°-45°立体英雄角下盒型垂直棱线与器型中轴线是否挺括严谨零透视变形
+      - 主立面版式是否洁净大方且无密麻乱码假条形码或伪造成分表小字
+
+  - style_id: scrolling_webtoon_picture_book
+    kind: format
+    category: media_format
+    title: 竖屏条漫S型分格与横版绘本跨页版式体裁
+    aliases:
+      - 竖屏条漫
+      - 条漫分格版式
+      - 横版绘本跨页
+      - 绘本跨页版式
+      - 下拉式条漫
+      - 儿童绘本跨页图
+      - 漫画分格版式
+      - scrolling webtoon layout
+      - picture book spread
+      - vertical webtoon panels
+    tags:
+      - 竖屏条漫
+      - 下拉式分格
+      - 绘本跨页
+      - S型视线引导
+      - 气泡净空留白
+      - 35%正文留白
+      - 装订中缝避让
+      - 格间距节奏
+      - 图文叙事版式
+      - "9:16"
+    summary_l0: 双模式叙事版式：竖屏条漫采用自上而下S型视线引导并留人物头顶对白气泡净空；绘本跨页保留30%-40%柔和淡色景物区排故事正文。
+    default_ratio: "9:16"
+    bible_medium_anchor: 叙事条漫与精装绘本跨页出版完稿基底，全篇角色骨相色指定严密统一、线稿或画笔肌理干净清爽且版面留白呼吸流畅
+    optical_and_color: 按分格或跨页戏剧节拍控制明度疏密：关键转折格提升光影反差聚焦人物眼神，过渡区与文字承载区采用高明度低反差柔和淡色环境色阶，确保后期排入正文或气泡后清晰易读。
+    camera_and_staging: ①9:16竖屏条漫：遵循自上而下S型纵向视线引导流，利用斜切动势分格与宽裕白底格间距（Gutter）控制下拉阅读节拍；②16:9/3:2横版绘本跨页：核心角色面部严格避开正中央50%装订中缝线（落于左页或右页三分线）。
+    pacing_and_sound: 空间留白即时间呼吸：条漫拉长纵向渐变格间距制造悬念停顿，紧凑三连小格表现急促交锋；绘本跨页以左页动势牵引视线自然跨过中缝抵达右页故事高潮。
+    safe_zones_and_specs: 竖屏条漫选9:16（每格人物头顶侧上方预留20%-25%纯净天空或墙面负空间供后期放置对白气泡）；横版绘本跨页选16:9或3:2（中央左右各4%装订中缝禁放关键五官，单侧保留30%-40%柔和淡色景物区排故事正文）。
+    shot_prompt_formula: "[竖向自上而下S型条漫分格流或横向避开中缝的绘本跨页构图] + [角色连续叙事动作与视线牵引] + [人物头顶22%气泡净空或单侧35%柔和淡色景物正文留白区] + [统一角色色指定与清透光影]"
+    positive_guardrails: 画面仅输出干净纯粹的分格插画或跨页场景，绝不预画空白歪斜的假漫画气泡或伪造乱码拟声词（交由后期精准植字）；横版跨页严防将人物面部正劈在画面中央竖线上。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:qwen-image-3.0-pro
+    inspect_checklist:
+      - 竖屏条漫S型纵向视线流是否顺畅、或横版跨页关键人脸是否安全避开正中央装订中缝
+      - 人物头顶气泡区或跨页正文区是否留出30%左右纯净柔和的低纹理负空间
+      - 画面内是否干净无伪造空白对话框与乱码漫画拟声字
+
+  - style_id: product_exploded_3d_keynote
+    kind: format
+    category: media_format
+    title: 科技发布会爆炸拆解图与核心架构透视体裁
+    aliases:
+      - 爆炸拆解图
+      - 科技发布会爆炸图
+      - 产品爆炸图
+      - 3D结构拆解图
+      - 核心架构透视图
+      - 硬件内部拆解Keynote
+      - 等轴测爆炸图
+      - product exploded view
+      - 3D keynote exploded diagram
+      - hardware architecture cutaway
+    tags:
+      - 爆炸拆解图
+      - 科技发布会
+      - Keynote视觉
+      - 等轴测拆解
+      - 正交侧视
+      - 同轴等距悬浮
+      - 内部芯片模组
+      - 棱边高光
+      - 标注引线净空
+      - 硬表面工业
+    summary_l0: 16:9科技Keynote拆解体裁：等轴测或正交侧视精密模组沿同一空间轴线等距悬浮展开，纯净暗场或灰白背板配清晰边缘高光便于拉参数引线。
+    default_ratio: "16:9"
+    bible_medium_anchor: 科技硬件Keynote级硬表面PBR工业渲染基底，深邃纯黑暗场或极简冷灰无影背板、精密金属硅晶玻璃折射与零噪点锐利棱线
+    optical_and_color: 采用纯黑吸光暗场或极简中性灰白无影背板，双侧冷白条形轮廓高光精准勾勒每一层悬浮零件的CNC金属倒角、光学镀膜镜组、散热铜管与PCB金手指电路，层间保留微弱环境光反射呼应。
+    camera_and_staging: 严格采用30°等轴测（Isometric）或长焦正交侧斜视（零广角透视发散畸变）：外壳、屏幕/光学镜片、主板芯片、声学腔体与底座共4-7层精密模组严格沿同一法线空间轴等距平行悬浮展开。
+    pacing_and_sound: 静态Keynote图确保从外到内每一层核心模组互不遮挡特征面；动态演示视频（6-10秒）采用高阻尼先快后慢曲线沿法线轴平滑展开悬停微转，配精密磁吸微机械滑轨声效。
+    safe_zones_and_specs: 16:9发布会宽画幅；爆炸拆解模组束居中或沿对角线占画幅中央55%安全区，左右或上下两侧各保留至少22%-25%绝对纯净无杂物的暗场/灰白负空间供后期拉出水平参数标注引线与性能指标。
+    shot_prompt_formula: "[横向宽幅正交等轴测或长焦零畸变斜侧视] + [产品4-6层精密内部芯片光学模组沿单一空间法线轴等距平行悬浮展开] + [两侧各24%纯净暗场或极简灰白背板标注负空间] + [锐利CNC金属玻璃棱边条形高光]"
+    positive_guardrails: 所有拆解层级必须沿单一严格几何法线轴平行对齐，杜绝零散零件无序乱飞；不在渲染图内直接生成细小参数引线与数字（彻底规避扩散小字乱码），仅保留两侧纯净负空间。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+        - dashscope:qwen-image-3.0-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-v3
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 各层拆解内部模组是否严格沿同一空间法线轴平行等距对齐、无歪斜错乱
+      - 芯片电路、光学镜组与金属中框等内部工业结构细节是否合理精密零穿模
+      - 拆解主体两侧是否预留出充足纯净背景负空间且画面无乱码伪造标注线
+
+  - style_id: immersive_stage_projection_loop
+    kind: format
+    category: media_format
+    title: 舞台巨幕背景LED与展厅沉浸式环幕视觉体裁
+    aliases:
+      - 舞台背景LED
+      - 舞台巨幕视觉
+      - 展厅沉浸式环幕
+      - 演唱会背景大屏
+      - 晚会LED背景视频
+      - 数字艺术展环幕
+      - 发布会背景环幕
+      - stage LED projection loop
+      - immersive panoramic backdrop
+      - VJ stage background
+    tags:
+      - 舞台巨幕LED
+      - 沉浸式环幕
+      - "21:9"
+      - 宏观流淌光影
+      - 中下压暗衬人
+      - 零高频闪烁
+      - 无缝循环
+      - 展厅投影
+      - 晚会VJ背景
+      - 慢速纵深演进
+    summary_l0: 21:9超宽舞台/展厅环幕体裁：宏观流淌光影或空间纵深慢速演进，中下区适度压暗不抢舞台真人主体，无刺眼高频闪烁并支持平滑无缝循环。
+    default_ratio: "21:9"
+    bible_medium_anchor: 超宽幅场馆巨幕数字光影艺术母版基底，高色深丝滑渐变无色彩断层、深邃空间环抱纵深感与克制柔和的受光层次
+    optical_and_color: 严控全画面平均明度与高色深平滑过渡，杜绝大面积刺眼纯白过曝色块与高频频闪（防止现场转播摄像机拍舞台真人时背景过曝或产生摩尔纹）；光影能量舒展于上中部与两翼，舞台地面衔接区柔和压暗。
+    camera_and_staging: 21:9超宽对称或环抱式宏观空间透视：采用极缓慢匀速的星云粒子流淌、山水云海绵延、数字丝绸光波或恢弘几何纵深缓推，不放置抢戏的具象近景小主体，让巨幕化作托举舞台演讲者或演员的呼吸场域。
+    pacing_and_sound: 12-20秒冥想级恒定低速流淌韵律，首尾帧粒子相位、波浪起伏与空间坐标平滑闭合实现无缝无限循环（Seamless Loop）；独立展厅沉浸版配宽广立体声环境音垫（Ambient Pad）。
+    safe_zones_and_specs: 21:9超宽画幅；舞台真人站位核心区（正中央偏下宽40%、底部高35%拱形带）保持低反差深暗色调或柔和低频纹理，绝不在此放置刺眼强光核或锐利高频几何交点以免干扰真人面部轮廓。
+    shot_prompt_formula: "[超宽银幕对称环抱纵深构图] + [宏观流体光波/云海山水/粒子空间极缓慢速流淌演进] + [正中偏下35%舞台真人站位区柔和压暗低反差+上中部与两翼舒展光晕] + [恒定极低速无缝循环]"
+    positive_guardrails: 严禁高频爆闪、急促旋转镜头与大面积纯白刺眼高光；舞台中下方真人遮挡区保持低纹理深邃平滑过渡，确保叠加现场真人面光后主次分明互不干扰。
+    recommended_models:
+      image:
+        - volcengine:doubao-seedream-5-5-261028
+        - dashscope:wan2.7-image-pro
+      video:
+        - volcengine:doubao-seedance-2-6-261215
+        - kling:kling-4.5-preview
+        - dashscope:wan3.0-video-prime
+      audio:
+        - volcengine:doubao-seed-audio-1-5-261128
+        - volcengine:seed-audio-1.0
+    inspect_checklist:
+      - 画面正中偏下35%舞台真人站位区是否柔和压暗低反差、不抢舞台真人视觉焦点
+      - 宏观光影与流体粒子运动是否平缓丝滑、无刺眼纯白过曝色块与高频闪烁
+      - 首尾帧光色相位与空间纵深状态是否平滑呼应适配场馆长时间无缝循环

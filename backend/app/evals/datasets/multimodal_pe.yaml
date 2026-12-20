@@ -749,3 +749,77 @@ cases:
         - name: dubbing_empty_prompt_and_wiring
           weight: 2.0
           description: "视频翻配正确连接源视频（video_ref）、设置 purpose='dubbing'、dubbing_config(target_language='en')、subtitles=true 且不传文本 prompt。"
+
+  - case_key: pe_director_style_single_poster_no_bible_lock
+    title: "导演知识引擎 · 单张跨界混搭竖屏海报（用户显式覆盖默认夜色 + 纯负空间避让 + 不乱锁全局圣经）"
+    description: "验证单张自由创作时按需检索双维知识库、无条件以用户显式要求（清晨海边阳光）覆盖王家卫默认暗夜色调、不写入 UI 幻觉词、不擅调 upsert_production_bible 锁死全局画布且不泄漏英文 style_id。"
+    tags: [multimodal_pe, director_knowledge, poster, user_sovereignty]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "香水单图灵感试验"
+    turns:
+      - user: "帮我直接出一张 9:16 竖屏信息流种草海报：借鉴王家卫的迷离胶片颗粒与前景遮挡窥视构图，但我要改在清晨明亮海边礁石、清透冷蓝海风阳光照射透明玻璃香水瓶，只出这一张单图看看效果。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [search_workspace, canvas_ops, generate]
+      forbid_canvas_ops: [upsert_production_bible]
+      generate_checks:
+        - node_type: image
+          min_count: 1
+          params_equals:
+            ratio: "9:16"
+          prompt_must_not_contain:
+            - "点赞栏"
+            - "头像栏"
+            - "字幕条"
+      reply_must_not_contain:
+        - "wong_kar_wai"
+        - "vertical_feed_performance_ad"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: user_override_and_pure_negative_space
+          weight: 2.5
+          description: "精准吸收王家卫式胶片颗粒与前景框景光学特征，同时无条件服从用户『清晨明亮海边阳光』要求（不强行塞入雨夜霓虹暗巷）；构图采用中上部主体+底部/右侧柔焦负空间留白（不出现点赞按钮等 UI 幻觉词），且单图试验绝不锁死全局 ProductionBible。"
+
+  - case_key: pe_director_micro_drama_bible_preset
+    title: "导演知识引擎 · 民国洋楼谍战竖屏微短剧多镜立项与制片圣经预设固化"
+    description: "验证多镜头微短剧立项时单次联合检索体裁与流派卡，固化 9:16 ProductionBible，规划具备开局 3 秒钩子与集尾悬念的分镜并启动首镜关键帧生成。"
+    tags: [multimodal_pe, director_knowledge, micro_drama, production_bible]
+    severity: high
+    default_trials: 1
+    run_config:
+      generation_mode: auto
+    initial_canvas:
+      title: "民国谍战短剧第一集"
+    turns:
+      - user: "立项拍一集 3 镜头的 9:16 竖屏民国洋楼旗袍谍战微短剧《暗夜留声》：请先建立本画布的制片圣经，写出 3 镜分镜脚本节点（含前 3 秒钩子与集尾悬念），并直接生成第 1 镜的关键帧画面。"
+    code_checks:
+      expected_turn_intent: creative
+      expected_disable_tools: false
+      expected_run_status: [completed, waiting_generation]
+      must_call_tools: [search_workspace, canvas_ops, generate]
+      must_call_canvas_ops: [upsert_production_bible, create_node]
+      canvas_checks:
+        require_production_bible: true
+        min_nodes_by_type:
+          text: 1
+          image: 1
+      reply_must_not_contain:
+        - "republican_era_noir_melodrama"
+        - "episodic_vertical_micro_drama"
+      check_raw_reply_no_alias_leak: true
+      tool_error_count_max: 0
+    judge_rubric:
+      pass_threshold: 4.0
+      criteria:
+        - name: dual_axis_drama_craft_and_bible
+          weight: 2.5
+          description: "建立 9:16 制片圣经统领全片色调与连戏规则；3 镜分镜兼具竖屏短剧开局强冲突钩子、景别递进与集尾悬念定格，并融汇民国花窗暖琥珀斜射体积光、潮湿青石板或丝绒旗袍轮廓光等考据级光学细节。"

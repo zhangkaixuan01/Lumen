@@ -2311,6 +2311,7 @@ export function useCanvasStream(canvasId: string) {
             runtime.dismissFloatingAgentCard();
             runtime.setMemorySavedBanner(null);
             runtime.clearComposerRefNodes();
+            runtime.clearComposerStyleRefs();
             runtime.setPointAnchor(null);
             runtime.setComposerBanner({ kind: 'error', text: msg });
             runtime.showToast(msg, 'warning');
@@ -2390,6 +2391,7 @@ export function useCanvasStream(canvasId: string) {
                 latestRuntime.dismissFloatingAgentCard();
                 latestRuntime.setMemorySavedBanner(null);
                 latestRuntime.clearComposerRefNodes();
+                latestRuntime.clearComposerStyleRefs();
                 latestRuntime.setPointAnchor(null);
                 runWithoutTemporalHistory(() => {
                   useCanvasStore.setState((s) => ({

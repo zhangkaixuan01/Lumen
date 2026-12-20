@@ -34,7 +34,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     mode: 'insert',
     keywords: ['分镜', '短片', '立项', '故事板', '脚本'],
     template:
-      '请按短片立项流程推进：若当前画布尚未确认画幅比例与视觉风格规格，请先弹出创作规格确认卡（ask_specs）与我对齐；规格明确后设计主角定妆图存为角色资产卡锁脸，再规划连续分镜视频与旁白配音并合成粗剪成片。短片主题：',
+      '请按短片立项流程推进：若当前画布尚未确认画幅比例与视觉风格规格，请先弹出创作规格确认卡与我对齐；规格明确后设计主角定妆图存为角色资产卡锁脸，再规划连续分镜视频与旁白配音并合成粗剪成片。短片主题：',
   },
   {
     id: 'ab',
@@ -56,7 +56,7 @@ export const SLASH_DIRECTOR_COMMANDS: readonly SlashCommandItem[] = [
     mode: 'insert',
     keywords: ['审片', '诊断', '批注', '质检'],
     template:
-      '请作为导演审阅当前画布上的全部镜头与文案，检查角色一致性、光影衔接与叙事节奏，对需要优化的节点挂上审片批注（add_comment）并给出改进建议。',
+      '请作为导演审阅当前画布上的全部镜头与文案，检查角色一致性、光影衔接与叙事节奏，对需要优化的节点挂上审片批注并给出改进建议。',
   },
   {
     id: 'roughcut',

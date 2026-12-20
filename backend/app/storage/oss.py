@@ -153,6 +153,20 @@ class AliyunOSSProvider(StorageProvider):
 
         return await asyncio.to_thread(_sign_sync)
 
+    async def create_presigned_get(
+        self, object_key: str, *, expires_seconds: int = 900
+    ) -> str | None:
+        clean_key = normalize_storage_object_key(object_key)
+        if clean_key is None:
+            return None
+        eff_expires = max(60, int(expires_seconds))
+        bucket = self._get_bucket()
+
+        def _sign_sync() -> str:
+            return str(bucket.sign_url("GET", clean_key, eff_expires, slash_safe=True))
+
+        return await asyncio.to_thread(_sign_sync)
+
     async def aclose(self) -> None:
         bucket = self._bucket
         self._bucket = None

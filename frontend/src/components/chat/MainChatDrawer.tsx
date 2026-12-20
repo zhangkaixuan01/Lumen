@@ -24,6 +24,7 @@ import {
   Lock,
   MessageSquare,
   Mic,
+  Palette,
   PanelRightClose,
   Pencil,
   Plus,
@@ -170,12 +171,14 @@ import {
   type MessageAttachmentItem,
   type NodeModality,
   type ReceptionMessage,
+  type SelectedStyleRef,
   type TaskBoardItem,
 } from '@/types/canvas';
 
 const EMPTY_REACTIONS: string[] = [];
 const EMPTY_MESSAGES: ReceptionMessage[] = [];
 const EMPTY_STR_ARR: string[] = [];
+const EMPTY_STYLE_REFS: SelectedStyleRef[] = [];
 const EMPTY_STR_SET = new Set<string>();
 const VIRTUALIZE_THRESHOLD = 45;
 
@@ -599,6 +602,7 @@ interface DrawerComposerProps {
   currentThreadId: string;
   currentThreadTitle: string;
   isRunBusy: boolean;
+  isSubmittingSend: boolean;
   nodesById: Map<string, LumenNode>;
   allMentionableNodes: LumenNode[];
   onFocusNode: (nodeId: string) => void;
@@ -627,6 +631,7 @@ const DrawerComposer = memo(function DrawerComposer({
   currentThreadId,
   currentThreadTitle,
   isRunBusy,
+  isSubmittingSend,
   nodesById,
   allMentionableNodes,
   onFocusNode,
@@ -726,12 +731,17 @@ const DrawerComposer = memo(function DrawerComposer({
   const composerMentionLinkedNodeIds = useRuntimeStore((s) =>
     receptionOpen ? s.composerMentionLinkedNodeIds : EMPTY_STR_ARR,
   );
+  const composerStyleRefs = useRuntimeStore((s) =>
+    receptionOpen ? s.composerStyleRefs : EMPTY_STYLE_REFS,
+  );
   const excludedSelectedIds = useRuntimeStore((s) =>
     receptionOpen ? s.excludedSelectedIds : EMPTY_STR_ARR,
   );
   const setComposerRefNodes = useRuntimeStore((s) => s.setComposerRefNodes);
   const removeComposerRefNode = useRuntimeStore((s) => s.removeComposerRefNode);
   const clearComposerRefNodes = useRuntimeStore((s) => s.clearComposerRefNodes);
+  const removeComposerStyleRef = useRuntimeStore((s) => s.removeComposerStyleRef);
+  const clearComposerStyleRefs = useRuntimeStore((s) => s.clearComposerStyleRefs);
   const addComposerMentionLinkedNode = useRuntimeStore((s) => s.addComposerMentionLinkedNode);
   const removeComposerMentionLinkedNode = useRuntimeStore((s) => s.removeComposerMentionLinkedNode);
   const excludeSelectedNodeId = useRuntimeStore((s) => s.excludeSelectedNodeId);
@@ -742,6 +752,7 @@ const DrawerComposer = memo(function DrawerComposer({
   const setPointAnchor = useRuntimeStore((s) => s.setPointAnchor);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
   const openCharacterModal = useRuntimeStore((s) => s.openCharacterModal);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
   const showToast = useRuntimeStore((s) => s.showToast);
   const memorySavedBanner = useRuntimeStore((s) => (receptionOpen ? s.memorySavedBanner : null));
   const setMemorySavedBanner = useRuntimeStore((s) => s.setMemorySavedBanner);
@@ -1294,6 +1305,7 @@ const DrawerComposer = memo(function DrawerComposer({
     input.length > 0 ||
     attachedFiles.length > 0 ||
     effectiveComposerRefIds.length > 0 ||
+    composerStyleRefs.length > 0 ||
     composerCharacterIds.length > 0 ||
     Boolean(pointAnchor);
 
@@ -1312,6 +1324,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setAttachedFiles([]);
     }
     clearComposerRefNodes();
+    clearComposerStyleRefs();
     selectedCanvasIds.forEach(excludeSelectedNodeId);
     setComposerCharacterIds([]);
     mentionedNodeIdsRef.current.clear();
@@ -1323,6 +1336,7 @@ const DrawerComposer = memo(function DrawerComposer({
     });
   }, [
     clearComposerRefNodes,
+    clearComposerStyleRefs,
     excludeSelectedNodeId,
     resetPromptHistory,
     selectedCanvasIds,
@@ -1422,6 +1436,7 @@ const DrawerComposer = memo(function DrawerComposer({
   useEffect(() => {
     if (!canEditActiveCanvas) {
       stopDictation({ discardPending: true });
+      clearComposerStyleRefs();
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
@@ -1440,7 +1455,7 @@ const DrawerComposer = memo(function DrawerComposer({
         setAttachedFiles([]);
       }
     }
-  }, [canEditActiveCanvas, stopDictation]);
+  }, [canEditActiveCanvas, clearComposerStyleRefs, stopDictation]);
 
   useEffect(() => {
     if (!canEditActiveCanvas) return;
@@ -1554,6 +1569,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setComposerCharacterIds([]);
       mentionedNodeIdsRef.current.clear();
       clearComposerRefNodes();
+      clearComposerStyleRefs();
       setCompactSettingsOpen(false);
     },
     stopDictation,
@@ -1601,6 +1617,7 @@ const DrawerComposer = memo(function DrawerComposer({
 
   const canSendComposer =
     !awaitingSendUploads &&
+    !isSubmittingSend &&
     (Boolean(input.trim()) || attachedFiles.some((f) => f.status !== 'error'));
 
   return (
@@ -1772,7 +1789,7 @@ const DrawerComposer = memo(function DrawerComposer({
               <Tooltip label="清空输入">
                 <button
                   type="button"
-                  disabled={awaitingSendUploads}
+                  disabled={awaitingSendUploads || isSubmittingSend}
                   onClick={handleClearComposer}
                   aria-label="清空输入"
                   className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
@@ -1789,9 +1806,12 @@ const DrawerComposer = memo(function DrawerComposer({
             composerRefNodeIds={composerRefNodeIds}
             nodesById={nodesById}
             attachedFiles={attachedFiles}
+            styleRefs={composerStyleRefs}
             pointAnchor={pointAnchor}
+            disabled={awaitingSendUploads || isSubmittingSend}
             onFocusNode={onFocusNode}
             onRemoveRefChip={handleRemoveDrawerRefChip}
+            onRemoveStyleRef={removeComposerStyleRef}
             onRetryFile={handleRetryAttachedFile}
             onRemoveFile={handleRemoveAttachedFile}
             onClearPointAnchor={handleClearPointAnchor}
@@ -2153,6 +2173,27 @@ const DrawerComposer = memo(function DrawerComposer({
                       {mergedCharacterCards.length > 0 && (
                         <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none text-fg-muted tabular-nums">
                           {mergedCharacterCards.length}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        openLibraryDrawer(true, 'styles');
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <Palette
+                          className="h-4 w-4 shrink-0 text-fg-muted"
+                          strokeWidth={1.75}
+                        />
+                        <span>导演与美术风格库</span>
+                      </span>
+                      {composerStyleRefs.length > 0 && (
+                        <span className="rounded-[5px] border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] leading-none text-accent tabular-nums">
+                          {composerStyleRefs.length}
                         </span>
                       )}
                     </button>
@@ -2730,6 +2771,7 @@ export function MainChatDrawer({
   const [deletingThread, setDeletingThread] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [inFlightSendCount, setInFlightSendCount] = useState(0);
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
   const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, string[]>>({});
@@ -4384,6 +4426,24 @@ export function MainChatDrawer({
       fromComposer && bridge ? bridge.getComposerCharacterIds() : [],
       retryOpts?.characterIds,
     );
+    const submittedStyleRefs: SelectedStyleRef[] =
+      retryOpts?.styleRefs && retryOpts.styleRefs.length > 0
+        ? retryOpts.styleRefs
+        : !retryOpts?.styleCardIds && fromComposer
+          ? [...useRuntimeStore.getState().composerStyleRefs]
+          : [];
+    const submittedStyleCardIds: string[] =
+      submittedStyleRefs.length > 0
+        ? submittedStyleRefs.map((r) => r.style_id)
+        : retryOpts?.styleCardIds && retryOpts.styleCardIds.length > 0
+          ? retryOpts.styleCardIds.slice(0, 3)
+          : [];
+    const submittedStyleTitles: string[] =
+      submittedStyleRefs.length > 0
+        ? submittedStyleRefs.map((r) => r.title)
+        : retryOpts?.styleTitles && retryOpts.styleTitles.length > 0
+          ? retryOpts.styleTitles.slice(0, 3)
+          : [];
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     const curAgentModel = usePreferencesStore.getState().agentModel;
@@ -4395,9 +4455,16 @@ export function MainChatDrawer({
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
-          sendPromptRef.current(rawText, explicitNodeIds, true, fromComposer, retryOpts).then(
-            () => undefined,
-          ),
+          sendPromptRef.current(rawText, explicitNodeIds, true, fromComposer, {
+            ...retryOpts,
+            ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
+            ...(submittedStyleCardIds.length > 0
+              ? { styleCardIds: submittedStyleCardIds }
+              : {}),
+            ...(submittedStyleTitles.length > 0
+              ? { styleTitles: submittedStyleTitles }
+              : {}),
+          }).then(() => undefined),
         );
       showToast(
         isVolcengineAgentModel(curAgentModel)
@@ -4531,6 +4598,9 @@ export function MainChatDrawer({
 
     if (fromComposer) {
       bridge?.resetAfterComposerSend();
+      if (submittedStyleRefs.length > 0) {
+        useRuntimeStore.getState().clearComposerStyleRefs();
+      }
     }
     scrollFeedToBottom('auto');
 
@@ -4546,6 +4616,9 @@ export function MainChatDrawer({
       ...(ambientFocusedIds.length > 0 ? { focusedNodeIds: ambientFocusedIds } : {}),
       pointAnchor: submittedAnchor ?? undefined,
       characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
+      ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
+      ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
+      ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
       ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
       ...(submittedAnnotations ? { rawAnnotations: submittedAnnotations } : {}),
       ...(wireAttachments.length > 0
@@ -4663,6 +4736,8 @@ export function MainChatDrawer({
           : {}),
         ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
+        ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
         createdAt: new Date().toISOString(),
       });
       if (wasWaitingApproval && approvalReplaceRunId) {
@@ -4688,6 +4763,7 @@ export function MainChatDrawer({
       fallbackPos: resolveViewportFlowCenter(),
     });
 
+    setInFlightSendCount((c) => c + 1);
     try {
       await flushPendingNodeMutations();
       const rtPreFlight = useRuntimeStore.getState();
@@ -4723,6 +4799,7 @@ export function MainChatDrawer({
         ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(viewportRect ? { viewportRect } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
       const resolvedTid = res.thread_id || targetThreadId;
       const rtNow = useRuntimeStore.getState();
@@ -4804,6 +4881,7 @@ export function MainChatDrawer({
       }
       return false;
     } finally {
+      setInFlightSendCount((c) => Math.max(0, c - 1));
       cancelledLaunchIdsRef.current.delete(launchId);
       if (pendingLaunchByThreadRef.current.get(launchKey) === launchId) {
         pendingLaunchByThreadRef.current.delete(launchKey);
@@ -5616,6 +5694,7 @@ export function MainChatDrawer({
           currentThreadId={currentThreadId}
           currentThreadTitle={currentThread?.title || '当前会话'}
           isRunBusy={isRunBusy}
+          isSubmittingSend={inFlightSendCount > 0}
           nodesById={nodesById}
           allMentionableNodes={allMentionableNodes}
           onFocusNode={handleFocusCanvasNode}

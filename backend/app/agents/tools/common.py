@@ -321,6 +321,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             pass
 
     referenced_node_ids: set[str] = set()
+    steered_style_ids: list[str] = []
     lines: list[str] = []
     for s in steers:
         vp_raw = s.get("viewport_rect") or s.get("viewport")
@@ -543,6 +544,39 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             )
         if txt:
             seg_bits.append(txt)
+        s_style_ids = [
+            str(sid).strip()
+            for sid in list(s.get("style_card_ids") or [])[:3]
+            if str(sid or "").strip()
+        ]
+        if s_style_ids:
+            for st_id in s_style_ids:
+                if st_id in steered_style_ids:
+                    steered_style_ids.remove(st_id)
+                steered_style_ids.append(st_id)
+            if hasattr(deps, "explicit_style_card_ids"):
+                for st_id in s_style_ids:
+                    if st_id in deps.explicit_style_card_ids:
+                        deps.explicit_style_card_ids.remove(st_id)
+                    deps.explicit_style_card_ids.append(st_id)
+                deps.explicit_style_card_ids = deps.explicit_style_card_ids[-3:]
+        s_style_titles = [
+            str(t).strip()
+            for t in list(s.get("style_titles") or [])[:3]
+            if str(t or "").strip()
+        ]
+        if s_style_titles:
+            from app.agents.context import _sanitize_style_pill_title
+
+            safe_st_titles = [
+                clean_t
+                for t in s_style_titles
+                if (clean_t := _sanitize_style_pill_title(t))
+            ]
+            if safe_st_titles:
+                seg_bits.append(
+                    "本轮指定参考风格: " + "、".join(f"「{t}」" for t in safe_st_titles)
+                )
         if sel_labels:
             seg_bits.append("新选中节点: " + "、".join(sel_labels))
         if foc_labels:
@@ -552,6 +586,66 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         if seg_bits:
             lines.append("- " + " | ".join(seg_bits))
 
+    drained_style_blk = ""
+    resolved_steered_titles: list[str] = []
+    if steered_style_ids:
+        from app.agents.context import _sanitize_style_pill_title
+        from app.agents.knowledge.catalog import (
+            format_style_card_for_agent,
+            get_builtin_style_card,
+        )
+        from app.services.style_library import resolve_style_card_by_id
+
+        dep_models = getattr(deps, "models", None)
+        eff_settings = (
+            getattr(dep_models, "settings", None) if dep_models is not None else None
+        )
+        only_tid: str | None = None
+        if deps.db is not None and deps.canvas_id:
+            try:
+                steer_cvs = await deps.db.get(Canvas, deps.canvas_id)
+                if (
+                    steer_cvs is not None
+                    and steer_cvs.space_type == "team"
+                    and steer_cvs.team_id
+                ):
+                    only_tid = steer_cvs.team_id
+            except Exception:
+                only_tid = None
+
+        rendered_steered_styles: list[str] = []
+        for st_id in steered_style_ids[-3:]:
+            resolved_sc = None
+            if deps.db is not None:
+                try:
+                    resolved_sc = await resolve_style_card_by_id(
+                        deps.db,
+                        st_id,
+                        requester_user_id=getattr(deps, "requester_user_id", None),
+                        only_team_id=only_tid,
+                    )
+                except Exception:
+                    resolved_sc = None
+            else:
+                resolved_sc = get_builtin_style_card(st_id)
+            if resolved_sc is not None:
+                clean_sc_title = _sanitize_style_pill_title(resolved_sc.title)
+                if clean_sc_title and clean_sc_title not in resolved_steered_titles:
+                    resolved_steered_titles.append(clean_sc_title)
+                rendered_steered_styles.append(
+                    format_style_card_for_agent(resolved_sc, settings=eff_settings)
+                )
+        if rendered_steered_styles:
+            drained_style_blk = (
+                "【本轮中途追补选定的参考风格/体裁（完整光学与构图配方已注入下方，"
+                "无需再调 search_workspace 检索该卡；请立即在下一步创作中遵循）】\n"
+                + "\n\n".join(rendered_steered_styles)
+            )
+    if not lines and resolved_steered_titles:
+        lines.append(
+            "- 本轮指定参考风格: "
+            + "、".join(f"「{t}」" for t in resolved_steered_titles)
+        )
     if not lines:
         return ""
     drained_cmt_blk = ""
@@ -595,6 +689,8 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
     suffix = "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
     if drained_cmt_blk:
         suffix += "\n\n" + drained_cmt_blk
+    if drained_style_blk:
+        suffix += "\n\n" + drained_style_blk
     return suffix
 
 
