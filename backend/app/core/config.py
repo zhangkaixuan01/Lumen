@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     storage_provider: Literal["local", "tos", "s3", "oss"] = "local"
     storage_local_root: str = "./data/storage"
     storage_public_base_url: str = "http://localhost:8000/static/storage"
-    # Set True only when TOS/S3/OSS objects are private-read and require presigned GET / server-side relay for external AI providers
+    # Set True only when TOS/S3/OSS objects are private-read and require presigned GET /
+    # server-side relay for external AI providers
     storage_private_bucket: bool = False
 
     # Volcengine TOS
@@ -110,6 +111,16 @@ class Settings(BaseSettings):
     dashscope_api_key: str = ""
     dashscope_base_url: str = ""
 
+    # MiniMax Open Platform (domestic direct endpoint)
+    minimax_api_key: str = ""
+    minimax_base_url: str = "https://api.minimaxi.com"
+
+    # Kuaishou Kling Open Platform (domestic direct endpoint: single API Key or AK+SK HS256 JWT)
+    kling_api_key: str = ""
+    kling_access_key: str = ""
+    kling_secret_key: str = ""
+    kling_base_url: str = "https://api-beijing.klingai.com"
+
     # OpenAI / OpenAI-compatible external vendor
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
@@ -122,6 +133,10 @@ class Settings(BaseSettings):
     eval_volcengine_ark_api_key: str = ""
     eval_volcengine_speech_api_key: str = ""
     eval_dashscope_api_key: str = ""
+    eval_minimax_api_key: str = ""
+    eval_kling_api_key: str = ""
+    eval_kling_access_key: str = ""
+    eval_kling_secret_key: str = ""
     eval_openai_api_key: str = ""
     eval_openai_base_url: str = ""
     eval_dashscope_endpoint: str = ""

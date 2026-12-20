@@ -107,54 +107,98 @@ def clean_generated_title(raw_text: str) -> str:
     return line[:40]
 
 
+def _resolve_title_model_candidates(models: ModelRegistry) -> list[str]:
+    m_set = getattr(models, "settings", None)
+    if m_set is None:
+        return []
+    candidates: list[str] = []
+    if bool((getattr(m_set, "deepseek_api_key", "") or "").strip()):
+        candidates.append("deepseek:deepseek-flash")
+    if bool((getattr(m_set, "volcengine_ark_api_key", "") or "").strip()):
+        candidates.append("volcengine:doubao-seed-2-1-lite-260915")
+        candidates.append("volcengine:doubao-seed-2-1-pro-260915")
+    if bool((getattr(m_set, "dashscope_api_key", "") or "").strip()):
+        candidates.append("dashscope:qwen3.8-omni-flash")
+    if bool((getattr(m_set, "minimax_api_key", "") or "").strip()):
+        candidates.append("minimax:MiniMax-M4")
+    return candidates
+
+
+def _resolve_title_model_spec(models: ModelRegistry) -> str | None:
+    candidates = _resolve_title_model_candidates(models)
+    return candidates[0] if candidates else None
+
+
 async def generate_short_session_title(
     first_message: str,
     models: ModelRegistry,
 ) -> str:
-    """Call `deepseek-flash` (`reasoning_effort="none"`) to synthesize a ~10-char CJK / ~5-word title."""
+    """Synthesize a ~10-char title using an ordered multi-vendor `resolve_llm` fallback chain."""
     snippet = (first_message or "").strip()[:1500]
-    if not snippet or not bool(models.settings.deepseek_api_key):
+    candidate_specs = _resolve_title_model_candidates(models)
+    if not snippet or not candidate_specs:
         return ""
 
     framed_prompt = (
         "Generate the session title from this JSON array of human messages:\n"
         + json.dumps([snippet], ensure_ascii=False)
     )
-    llm_provider, model_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-    title_audit = await begin_audit(
-        category="text_gen",
-        provider=getattr(llm_provider, "provider_name", None),
-        model_id=model_id,
-        action="title_gen",
-        input_summary=snippet,
-        input_payload={"first_message": snippet},
-        params={"reasoning_effort": "none", "max_tokens": 256},
-    )
-    try:
-        with title_audit.bind():
-            res = await llm_provider.generate_text(
-                TextGenerationRequest(
-                    model_id=model_id,
-                    prompt=framed_prompt,
-                    system_prompt=_TITLE_SYSTEM_PROMPT,
-                    thinking_enabled=False,
-                    params={"reasoning_effort": "none", "max_tokens": 256},
+    last_exc: Exception | None = None
+    for spec in candidate_specs:
+        try:
+            llm_provider, model_id = models.resolve_llm(spec)
+        except Exception as exc:
+            last_exc = exc
+            logger.debug("Title model candidate %s failed to resolve: %s", spec, exc)
+            continue
+
+        title_audit = await begin_audit(
+            category="text_gen",
+            provider=getattr(llm_provider, "provider_name", None),
+            model_id=model_id,
+            action="title_gen",
+            input_summary=snippet,
+            input_payload={"first_message": snippet},
+            params={"reasoning_effort": "none", "max_tokens": 256},
+        )
+        try:
+            with title_audit.bind():
+                res = await llm_provider.generate_text(
+                    TextGenerationRequest(
+                        model_id=model_id,
+                        prompt=framed_prompt,
+                        system_prompt=_TITLE_SYSTEM_PROMPT,
+                        thinking_enabled=False,
+                        params={"reasoning_effort": "none", "max_tokens": 256},
+                    )
                 )
+        except BaseException as exc:
+            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await title_audit.finish(status=st, error=exc)
+            if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+                raise
+            last_exc = exc
+            logger.debug(
+                "Title generation failed on candidate %s (%s), trying next fallback",
+                spec,
+                exc,
             )
-    except BaseException as exc:
-        st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            await title_audit.finish(status=st, error=exc)
-        raise
-    cleaned_title = clean_generated_title(res.text)
-    await title_audit.finish(
-        status="success",
-        usage=getattr(res, "usage", None),
-        vendor_request_id=getattr(res, "vendor_request_id", None),
-        output_summary=cleaned_title or res.text,
-        output_payload={"title": cleaned_title},
-    )
-    return cleaned_title
+            continue
+
+        cleaned_title = clean_generated_title(res.text)
+        await title_audit.finish(
+            status="success",
+            usage=getattr(res, "usage", None),
+            vendor_request_id=getattr(res, "vendor_request_id", None),
+            output_summary=cleaned_title or res.text,
+            output_payload={"title": cleaned_title},
+        )
+        return cleaned_title
+
+    if last_exc is not None:
+        raise last_exc
+    return ""
 
 
 async def run_auto_title_task(
@@ -171,7 +215,7 @@ async def run_auto_title_task(
     """Background task generating title and safely applying it only if canvas/thread wasn't renamed."""
     if not (update_canvas or update_thread):
         return
-    if not bool(models.settings.deepseek_api_key):
+    if _resolve_title_model_spec(models) is None:
         return
     try:
         with audit_scope(canvas_id=canvas_id, thread_id=thread_id):
@@ -263,7 +307,7 @@ def schedule_auto_title_generation(
     update_thread: bool,
     fallback_thread_title: str = "",
 ) -> asyncio.Task[None] | None:
-    if not (update_canvas or update_thread) or not bool(models.settings.deepseek_api_key):
+    if not (update_canvas or update_thread) or _resolve_title_model_spec(models) is None:
         return None
     try:
         task = asyncio.create_task(

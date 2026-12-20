@@ -8,7 +8,11 @@ export type ProviderSettingKey =
   | 'volcengine_speech_access_token'
   | 'volcengine_icl_speaker_id'
   | 'dashscope_api_key'
-  | 'dashscope_endpoint';
+  | 'dashscope_endpoint'
+  | 'minimax_api_key'
+  | 'kling_api_key'
+  | 'kling_access_key'
+  | 'kling_secret_key';
 
 export interface ProviderFieldState {
   value: string;
@@ -22,8 +26,12 @@ export interface ProviderSettingsData {
   speech_enabled: boolean;
   dashscope_enabled: boolean;
   dashscope_audio_enabled?: boolean;
+  dashscope_key_enabled?: boolean;
+  dashscope_workspace_enabled?: boolean;
   volcengine_icl_enabled?: boolean;
   volcengine_icl_train_enabled?: boolean;
+  minimax_enabled?: boolean;
+  kling_enabled?: boolean;
 }
 
 export interface MappedProviderRuntimeStatus {
@@ -33,9 +41,13 @@ export interface MappedProviderRuntimeStatus {
   speechEnabled: boolean;
   dashscopeEnabled: boolean;
   dashscopeAudioEnabled: boolean;
+  dashscopeKeyEnabled: boolean;
+  dashscopeWorkspaceEnabled: boolean;
   volcengineIclEnabled: boolean;
   volcengineIclTrainEnabled: boolean;
   volcengineIclSpeakerId?: string;
+  minimaxEnabled: boolean;
+  klingEnabled: boolean;
 }
 
 export function mapProviderSettingsToRuntimeStatus(
@@ -51,11 +63,17 @@ export function mapProviderSettingsToRuntimeStatus(
     speechEnabled: Boolean(res.speech_enabled),
     dashscopeEnabled: Boolean(res.dashscope_enabled),
     dashscopeAudioEnabled: Boolean(res.dashscope_audio_enabled ?? res.dashscope_enabled),
+    dashscopeKeyEnabled: Boolean(
+      res.dashscope_key_enabled ?? res.dashscope_audio_enabled ?? res.dashscope_enabled,
+    ),
+    dashscopeWorkspaceEnabled: Boolean(res.dashscope_workspace_enabled ?? res.dashscope_enabled),
     volcengineIclEnabled: res.volcengine_icl_enabled ?? Boolean(res.speech_enabled),
     volcengineIclTrainEnabled:
       res.volcengine_icl_train_enabled ??
       Boolean(speechAppConfigured && speechTokenConfigured),
     volcengineIclSpeakerId: iclSpeaker,
+    minimaxEnabled: Boolean(res.minimax_enabled),
+    klingEnabled: Boolean(res.kling_enabled),
   };
 }
 
@@ -155,5 +173,61 @@ export async function checkDashScopeConnectionApi(opts?: {
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '检测阿里云百炼连通状态失败'));
+  return res.json();
+}
+
+export interface MinimaxCheckResult {
+  ok: boolean;
+  status: 'available' | 'auth_error' | 'quota_error' | 'unreachable' | 'error' | (string & {});
+  detail: string;
+  checked_at: string;
+  console_url?: string;
+  resolved_base_url?: string;
+}
+
+export async function checkMinimaxConnectionApi(opts?: {
+  apiKey?: string;
+}): Promise<MinimaxCheckResult> {
+  const body: Record<string, string> = {};
+  const k = opts?.apiKey?.trim();
+  if (k) body.api_key = k;
+  const res = await fetch(`${API_BASE}/settings/providers/minimax/check`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '检测 MiniMax 连通状态失败'));
+  return res.json();
+}
+
+export interface KlingCheckResult {
+  ok: boolean;
+  status: 'available' | 'auth_error' | 'quota_error' | 'unreachable' | 'error' | (string & {});
+  detail: string;
+  checked_at: string;
+  console_url?: string;
+  auth_mode?: string;
+  resolved_base_url?: string;
+}
+
+export async function checkKlingConnectionApi(opts?: {
+  apiKey?: string;
+  accessKey?: string;
+  secretKey?: string;
+}): Promise<KlingCheckResult> {
+  const body: Record<string, string> = {};
+  if (opts?.apiKey !== undefined) {
+    body.api_key = opts.apiKey.trim();
+  }
+  const ak = opts?.accessKey?.trim();
+  const sk = opts?.secretKey?.trim();
+  if (ak) body.access_key = ak;
+  if (sk) body.secret_key = sk;
+  const res = await fetch(`${API_BASE}/settings/providers/kling/check`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '检测可灵 Kling 连通状态失败'));
   return res.json();
 }

@@ -32,7 +32,11 @@ import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCa
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { DeliverablesShowcaseCard } from '@/components/chat/DeliverablesShowcaseCard';
 import { AssistantReplyBody } from '@/components/common/AssistantReplyBody';
-import { isHappyWanVideoModel } from '@/config/models';
+import {
+  getShortNodeModelLabel,
+  isHappyWanVideoModel,
+  isWan30VideoModel,
+} from '@/config/models';
 import { isDerivedEdge } from '@/lib/connectionValidator';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import type { StreamingThreadState } from '@/store/useChatStreamStore';
@@ -126,15 +130,36 @@ function countMediaParamList(raw: unknown): number {
   return 0;
 }
 
-function isHappyWanHeavyVideoTask(task: TaskBoardItem): boolean {
-  if (!isVideoTaskItem(task)) return false;
+function resolveTaskShortModelLabel(task: TaskBoardItem): string {
+  const cvs = useCanvasStore.getState();
+  const targetNode = task.targetNodeId
+    ? cvs.nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode')
+    : undefined;
+  const rawMod =
+    task.modality ??
+    (targetNode && targetNode.type === 'mediaNode' ? targetNode.data.modality : undefined);
+  const rawModel =
+    task.modelSpec ||
+    (targetNode && targetNode.type === 'mediaNode' ? targetNode.data.model : '') ||
+    '';
+  if (
+    !rawModel ||
+    (rawMod !== 'image' && rawMod !== 'video' && rawMod !== 'audio' && rawMod !== 'text')
+  ) {
+    return '';
+  }
+  return getShortNodeModelLabel(rawMod, rawModel);
+}
+
+function resolveHeavyVideoDurationHint(task: TaskBoardItem): string | null {
+  if (!isVideoTaskItem(task)) return null;
   const cvs = useCanvasStore.getState();
   const targetNode = task.targetNodeId
     ? cvs.nodes.find((n) => n.id === task.targetNodeId && n.type === 'mediaNode')
     : undefined;
   const modelSpec =
     task.modelSpec || (targetNode && targetNode.type === 'mediaNode' ? targetNode.data.model : '');
-  if (!isHappyWanVideoModel(modelSpec)) return false;
+  if (!isHappyWanVideoModel(modelSpec) && !isWan30VideoModel(modelSpec)) return null;
 
   const mergedParams: Record<string, unknown> = {
     ...(targetNode && targetNode.type === 'mediaNode' ? (targetNode.data.params ?? {}) : {}),
@@ -178,7 +203,11 @@ function isHappyWanHeavyVideoTask(task: TaskBoardItem): boolean {
     imageRefs = Math.max(imageRefs, edgeImage);
   }
 
-  return audioRefs > 0 || videoRefs > 0 || imageRefs + videoRefs + audioRefs > 1;
+  if (!(audioRefs > 0 || videoRefs > 0 || imageRefs + videoRefs + audioRefs > 1)) {
+    return null;
+  }
+  const modelLabel = getShortNodeModelLabel('video', modelSpec) || '百炼视频';
+  return `${modelLabel} 音频驱动/多参考视频合成通常需 3~5 分钟，请耐心等待`;
 }
 
 export const ClientActionButtons = memo(function ClientActionButtons({
@@ -1050,7 +1079,8 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     const isCancelling = Boolean(cancellingIds[task.id]);
     const showSwitchEngine =
       !readOnly && isLive && elapsedSec >= 180 && isVideoTaskItem(task);
-    const showHappyWanDurationHint = isLive && isHappyWanHeavyVideoTask(task);
+    const heavyVideoDurationHint = isLive ? resolveHeavyVideoDurationHint(task) : null;
+    const taskModelShortLabel = resolveTaskShortModelLabel(task);
 
     return (
       <div
@@ -1084,7 +1114,11 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
               </span>
             )}
             <span
-              title={task.title}
+              title={
+                taskModelShortLabel
+                  ? `${task.title} · ${taskModelShortLabel}`
+                  : task.title
+              }
               className={`truncate ${
                 isLive
                   ? 'font-medium text-fg'
@@ -1095,12 +1129,17 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             >
               {task.title}
             </span>
+            {taskModelShortLabel && (
+              <span className="hidden shrink-0 rounded-[4px] border border-line/80 bg-control/60 px-1 py-0.2 text-[9.5px] font-normal text-fg-faint sm:inline-block">
+                {taskModelShortLabel}
+              </span>
+            )}
           </div>
 
           <div className="ml-1 flex shrink-0 items-center gap-1.5">
-            {showHappyWanDurationHint && (
+            {heavyVideoDurationHint && (
               <span
-                title="HappyWan 音频驱动/多参考视频合成通常需 3~5 分钟，请耐心等待"
+                title={heavyVideoDurationHint}
                 className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-control/80 px-1.5 py-0.5 text-[10px] text-fg-faint"
               >
                 <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />

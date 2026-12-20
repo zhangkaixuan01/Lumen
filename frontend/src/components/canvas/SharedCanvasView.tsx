@@ -29,11 +29,13 @@ import {
   Sparkles,
 } from 'lucide-react';
 import '@/styles/canvas-flow.css';
+import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/api';
 import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
 import { GroupNode } from '@/components/canvas/nodes/GroupNode';
 import { MediaNode } from '@/components/canvas/nodes/MediaNode';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { Badge, Button, IconButton, Tooltip } from '@/components/ui';
+import { isAgentProviderConfigured } from '@/config/agentPreferences';
 import { cloneCanvasApi, fetchSharedCanvasApi, triggerReceptionRun } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
@@ -338,18 +340,51 @@ export function SharedCanvasView() {
       const cloned = await cloneCanvasApi(sharedCanvasId);
       await openCanvasInWorkspace(cloned.id);
       if (explainWorkflow) {
-        setReceptionOpen(true, { persist: false });
-        const res = await triggerReceptionRun(
-          cloned.id,
-          '请帮我解读这张共享画布的创作思路、节点分工与上下游连线逻辑，并告诉我接下来可以怎样继续拓展修改。',
-        ).catch(() => null);
-        if (res && res.status !== 'queued') {
-          setActiveRun(res.run_id, res.status, res.thread_id);
+        let pStatus = useRuntimeStore.getState().providerStatus;
+        if (!pStatus.loaded) {
+          const fetched = await fetchProviderSettingsApi().catch(() => null);
+          if (fetched) {
+            pStatus = mapProviderSettingsToRuntimeStatus(fetched);
+            useRuntimeStore.getState().setProviderStatus(pStatus);
+            usePreferencesStore.getState().syncAgentModelForProviderStatus(pStatus);
+          }
         }
-        setComposerBanner({
-          kind: 'delivered',
-          agentText: '已克隆到你的个人空间，Agent 正在为你解读画布创作思路...',
-        });
+        const prefAgentModel = usePreferencesStore.getState().agentModel;
+        if (pStatus.loaded && !pStatus.deepseekEnabled && !pStatus.arkEnabled) {
+          setComposerBanner({
+            kind: 'delivered',
+            agentText: '已成功克隆画布到你的个人空间，可以自由编辑和继续生成',
+          });
+        } else {
+          let resolvedBrain: string = prefAgentModel;
+          if (pStatus.loaded && !isAgentProviderConfigured(prefAgentModel, pStatus)) {
+            if (pStatus.arkEnabled && !pStatus.deepseekEnabled) {
+              resolvedBrain = 'volcengine:doubao-seed-evolving';
+            } else if (pStatus.deepseekEnabled) {
+              resolvedBrain = 'deepseek:deepseek-flash';
+            }
+          }
+          const res = await triggerReceptionRun(
+            cloned.id,
+            '请帮我解读这张共享画布的创作思路、节点分工与上下游连线逻辑，并告诉我接下来可以怎样继续拓展修改。',
+            { model: resolvedBrain },
+          ).catch(() => null);
+          if (res) {
+            setReceptionOpen(true, { persist: false });
+            if (res.status !== 'queued') {
+              setActiveRun(res.run_id, res.status, res.thread_id);
+            }
+            setComposerBanner({
+              kind: 'delivered',
+              agentText: '已克隆到你的个人空间，Agent 正在为你解读画布创作思路...',
+            });
+          } else {
+            setComposerBanner({
+              kind: 'delivered',
+              agentText: '已成功克隆画布到你的个人空间，可以自由编辑和继续生成',
+            });
+          }
+        }
       } else {
         setComposerBanner({
           kind: 'delivered',

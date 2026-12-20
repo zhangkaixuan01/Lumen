@@ -113,7 +113,12 @@ import {
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
 import { Button, IconButton, Tooltip } from '@/components/ui';
-import { DEFAULT_GENERATION_MODE, GENERATION_MODE_OPTIONS } from '@/config/agentPreferences';
+import {
+  DEFAULT_GENERATION_MODE,
+  GENERATION_MODE_OPTIONS,
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
@@ -633,6 +638,7 @@ const DrawerComposer = memo(function DrawerComposer({
 
   const agentModel = usePreferencesStore((s) => s.agentModel);
   const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
   const agentThinkingEffort = usePreferencesStore((s) => s.agentThinkingEffort);
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
@@ -2184,15 +2190,22 @@ const DrawerComposer = memo(function DrawerComposer({
                 {agentModelMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-48 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                   >
                     {AGENT_MODEL_OPTIONS.map((opt) => {
                       const isSelected = opt.id === agentModel;
+                      const optConfigured =
+                        !providerStatus.loaded ||
+                        isAgentProviderConfigured(opt.id, providerStatus);
                       return (
                         <button
                           key={opt.id}
                           type="button"
-                          title={opt.desc}
+                          title={
+                            optConfigured
+                              ? opt.desc
+                              : `${opt.desc}（${isVolcengineAgentModel(opt.id) ? '需先配置火山方舟 API Key' : '需先配置 DeepSeek API Key'}）`
+                          }
                           onClick={() => {
                             setAgentModel(opt.id);
                             setAgentModelMenuOpen(false);
@@ -2203,10 +2216,17 @@ const DrawerComposer = memo(function DrawerComposer({
                               : 'font-medium text-fg-muted hover:bg-hover hover:text-fg'
                           }`}
                         >
-                          <span className="truncate">{opt.label}</span>
-                          {isSelected && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
+                          <span className="min-w-0 truncate">{opt.label}</span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            {!optConfigured && (
+                              <span className="rounded-[4px] border border-warn/30 bg-warn/10 px-1 py-0.2 text-[10px] font-normal text-warn">
+                                需配 Key
+                              </span>
+                            )}
+                            {isSelected && (
+                              <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                            )}
+                          </span>
                         </button>
                       );
                     })}
@@ -4108,7 +4128,17 @@ export function MainChatDrawer({
     const tid = currentThread.id;
     setCompactingThread(true);
     try {
-      const res = await compactThreadMemoryApi(originCanvasId, tid);
+      const prefAgentModel = usePreferencesStore.getState().agentModel;
+      const curProvider = useRuntimeStore.getState().providerStatus;
+      let effectiveAgentModel: string | undefined = prefAgentModel;
+      if (curProvider.loaded && !isAgentProviderConfigured(prefAgentModel, curProvider)) {
+        if (curProvider.arkEnabled && !curProvider.deepseekEnabled) {
+          effectiveAgentModel = 'volcengine:doubao-seed-evolving';
+        } else if (curProvider.deepseekEnabled) {
+          effectiveAgentModel = 'deepseek:deepseek-flash';
+        }
+      }
+      const res = await compactThreadMemoryApi(originCanvasId, tid, effectiveAgentModel);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const freshPrev = useRuntimeStore.getState().threadContextUsage[tid];
       const nextCompactedCount =
@@ -4356,7 +4386,12 @@ export function MainChatDrawer({
     );
 
     const curProvider = useRuntimeStore.getState().providerStatus;
-    if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+    const curAgentModel = usePreferencesStore.getState().agentModel;
+    if (
+      !bypassByok &&
+      curProvider.loaded &&
+      !isAgentProviderConfigured(curAgentModel, curProvider)
+    ) {
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
@@ -4364,7 +4399,12 @@ export function MainChatDrawer({
             () => undefined,
           ),
         );
-      showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+      showToast(
+        isVolcengineAgentModel(curAgentModel)
+          ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
+          : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
+        'info',
+      );
       openSettingsModal(true, 'providers');
       return false;
     }
@@ -4932,9 +4972,30 @@ export function MainChatDrawer({
         useRuntimeStore.getState().addComposerRefNodes([task.targetNodeId]);
       }
       const curModel = (task.modelSpec || '').toLowerCase();
-      const suggestedAlt = curModel.includes('wan') || curModel.includes('dashscope')
-        ? 'Seedance 2.0 / 2.5'
-        : '百炼 HappyWan 或 Seedance 2.0';
+      const rtStatus = useRuntimeStore.getState().providerStatus;
+      const altCandidates: string[] = [];
+      if (!curModel.startsWith('volcengine:') && (!rtStatus.loaded || rtStatus.arkEnabled)) {
+        altCandidates.push('Seedance 2.6 / 2.5');
+      }
+      if (!curModel.startsWith('kling:') && rtStatus.klingEnabled) {
+        altCandidates.push('可灵 Kling 3.0');
+      }
+      if (!curModel.startsWith('minimax:') && rtStatus.minimaxEnabled) {
+        altCandidates.push('海螺 MiniMax H3');
+      }
+      if (!curModel.startsWith('dashscope:')) {
+        if (Boolean(rtStatus.dashscopeWorkspaceEnabled ?? rtStatus.dashscopeEnabled)) {
+          altCandidates.push('万相 Wan 3.0 / HappyWan');
+        } else if (Boolean(rtStatus.dashscopeKeyEnabled ?? rtStatus.dashscopeAudioEnabled)) {
+          altCandidates.push('万相 Wan 3.0');
+        }
+      }
+      const suggestedAlt =
+        altCandidates.length > 0
+          ? altCandidates.slice(0, 2).join(' 或 ')
+          : curModel.includes('wan') || curModel.includes('dashscope')
+            ? 'Seedance 2.6 / 2.5'
+            : 'Seedance 2.5 / 可灵 Kling / 海螺 MiniMax';
       const draft = `「${task.title}」排队/渲染超时，请放弃当前卡住的任务并切换备用视频模型（${suggestedAlt}）重新生成`;
       composerBridgeRef.current?.setInputDraft(draft);
       composerBridgeRef.current?.focusTextarea();

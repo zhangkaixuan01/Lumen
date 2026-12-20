@@ -1,4 +1,8 @@
 import { buildUploadedNodeOutput } from '@/api/library';
+import {
+  AGENT_MODEL_OPTIONS,
+  isAgentProviderConfigured,
+} from '@/config/agentPreferences';
 import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
 import {
   resolveEffectiveGenerationMode,
@@ -174,11 +178,33 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
   // Preserve the user's explicit Home composer choice for this newly started conversation
   const prefs = usePreferencesStore.getState();
-  if (
+  const pStatus = useRuntimeStore.getState().providerStatus;
+  const isAllowedPayloadModel =
     payload.modelId === 'deepseek:deepseek-flash' ||
-    payload.modelId === 'deepseek:deepseek-v4-pro'
+    payload.modelId === 'deepseek:deepseek-v4-pro' ||
+    payload.modelId === 'volcengine:doubao-seed-evolving';
+  let effectiveModelId: string | undefined = payload.modelId;
+  let effectiveModelLabel: string | undefined = payload.modelLabel;
+  if (
+    isAllowedPayloadModel &&
+    (!pStatus.loaded || isAgentProviderConfigured(payload.modelId, pStatus))
   ) {
-    prefs.setAgentModel(payload.modelId as AgentModelSpec);
+    effectiveModelId = payload.modelId;
+  } else if (
+    pStatus.loaded &&
+    payload.modelId &&
+    !isAgentProviderConfigured(payload.modelId, pStatus)
+  ) {
+    effectiveModelId = prefs.agentModel;
+    effectiveModelLabel =
+      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.label ?? payload.modelLabel;
+  }
+  if (
+    effectiveModelId === 'deepseek:deepseek-flash' ||
+    effectiveModelId === 'deepseek:deepseek-v4-pro' ||
+    effectiveModelId === 'volcengine:doubao-seed-evolving'
+  ) {
+    prefs.setAgentModel(effectiveModelId as AgentModelSpec);
   }
   if (
     payload.thinkingEffort === 'auto' ||
@@ -265,8 +291,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
     setComposerBanner({
       kind: 'delivered',
-      agentText: payload.modelLabel
-        ? `Agent (${payload.modelLabel}) 已接收需求，正在规划画布任务...`
+      agentText: effectiveModelLabel
+        ? `Agent (${effectiveModelLabel}) 已接收需求，正在规划画布任务...`
         : 'Agent 已接收需求，正在规划画布任务...',
     });
 
@@ -291,7 +317,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           usePreferencesStore.getState().generationMode,
         );
       const res = await triggerReceptionRun(created.id, finalPrompt, {
-        model: payload.modelId,
+        model: effectiveModelId,
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
         generationMode: resolvedGenMode,

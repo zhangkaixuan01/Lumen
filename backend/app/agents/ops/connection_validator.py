@@ -18,6 +18,9 @@ from typing import Any
 from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import (
     DEFAULT_NODE_MODELS,
+    _coerce_param_bool,
+    _extract_duration_int,
+    format_node_model_label,
     is_voice_clone_audio_model,
     normalize_edge_slot,
     normalize_node_model_spec,
@@ -50,6 +53,7 @@ MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6
 MAX_AUDIO_REFS_FOR_VOICE_CLONE = 1
 
 MULTIMODAL_TEXT_UPGRADE_MODEL = "volcengine:doubao-seed-2-1-pro-260915"
+DASHSCOPE_MULTIMODAL_TEXT_UPGRADE_MODEL = "dashscope:qwen3.8-omni-flash"
 SEED_AUDIO_1_5_UPGRADE_MODEL = "volcengine:doubao-seed-audio-1-5-261128"
 
 
@@ -110,18 +114,45 @@ def _resolve_canonical_text_model(raw_model: Any) -> str:
 def _needs_text_multimodal_upgrade(raw_model: Any, src_mod: str) -> bool:
     """Return True when a `text` node's current model cannot consume `src_mod` multimodal inputs."""
     spec = _resolve_canonical_text_model(raw_model)
+    is_minimax_m4 = "minimax-m4" in spec or spec.startswith("minimax:")
     if src_mod == "image":
-        # DeepSeek V4 Flash supports vision; V4 Pro & V3.1 are text-only.
-        return "deepseek-v4-pro" in spec or "deepseek-v3" in spec
+        # DeepSeek V4 Flash supports vision; V4 Pro, V3.1 & MiniMax-M4 are text-only.
+        return "deepseek-v4-pro" in spec or "deepseek-v3" in spec or is_minimax_m4
     if src_mod in ("video", "audio"):
-        return spec.startswith("deepseek:") or "deepseek-v3" in spec or "deepseek-v4" in spec
+        return (
+            spec.startswith("deepseek:")
+            or "deepseek-v3" in spec
+            or "deepseek-v4" in spec
+            or is_minimax_m4
+        )
     return False
+
+
+def _resolve_multimodal_text_upgrade_target(
+    *,
+    src_mod: str = "image",
+    ark_enabled: bool | None = None,
+    dashscope_key_enabled: bool | None = None,
+    deepseek_enabled: bool | None = None,
+) -> tuple[str | None, str | None]:
+    if ark_enabled is False and dashscope_key_enabled is True:
+        return DASHSCOPE_MULTIMODAL_TEXT_UPGRADE_MODEL, "Qwen 3.8 Omni Flash"
+    if ark_enabled is False and not dashscope_key_enabled:
+        if bool(deepseek_enabled) and src_mod in ("image", "video"):
+            return "deepseek:deepseek-flash", "DeepSeek V4 Flash"
+        return None, None
+    return MULTIMODAL_TEXT_UPGRADE_MODEL, "Doubao Seed 2.1 Pro"
 
 
 def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
     cfg = dict(target.config or {})
     raw_model = cfg.get("model")
     norm_model, _ = normalize_node_model_spec("audio", raw_model)
+    eff_m_low = (norm_model or str(raw_model or "")).strip().lower()
+    if eff_m_low.startswith("minimax:speech-") or eff_m_low.startswith("speech-2.8"):
+        return "voice"
+    if eff_m_low.startswith("minimax:music-") or eff_m_low.startswith("music-3.0"):
+        return "music"
     if is_voice_clone_audio_model(raw_model) or is_voice_clone_audio_model(norm_model):
         return "voice"
     params = dict(cfg.get("params") or {})
@@ -144,18 +175,62 @@ def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
     return "music"
 
 
+def _classify_image_model_limits(raw_model: Any) -> tuple[str, int]:
+    norm_img_m, _ = normalize_node_model_spec("image", raw_model)
+    spec = (norm_img_m or str(raw_model or "")).strip().lower().replace("_", "-")
+    if "qwen-image" in spec or "qwenimage" in spec:
+        return "Qwen-Image 3.0 Pro", 3
+    if "wan2.7-image" in spec or "wan-2.7-image" in spec or "wan2-7-image" in spec:
+        return "Wan 2.7 Image Pro", 4
+    lbl = format_node_model_label(norm_img_m or str(raw_model or "")) or "图片节点"
+    return lbl, MAX_IMAGE_REFS_FOR_IMAGE
+
+
 def _classify_video_model_limits(raw_model: Any) -> tuple[str, str, int, int, int, int]:
     """Return `(family, display_label, max_img, max_vid, max_aud, max_total)` for a video model spec."""
     norm_vid_m, _ = normalize_node_model_spec("video", raw_model)
     spec = (norm_vid_m or str(raw_model or "")).strip().lower().replace("_", "-")
-    if spec.startswith("dashscope:") or "happywan" in spec:
+    if (
+        "wan2.2-s2v" in spec
+        or "wan-2.2-s2v" in spec
+        or "wan2-2-s2v" in spec
+        or "wan22-s2v" in spec
+        or "wan-s2v" in spec
+        or spec in ("s2v", "dashscope:s2v")
+    ):
+        return ("wan2_2_s2v", "万相 Wan 2.2 数字人口型", 1, 0, 1, 2)
+    if "wan3.0" in spec or "wan-3.0" in spec or "wan3-0" in spec or "wan30" in spec:
+        lbl_w3 = "万相 Wan 3.0 Prime" if "prime" in spec else "万相 Wan 3.0"
+        return ("wan3_0", lbl_w3, 10, 5, 5, 20)
+    if "happywan" in spec or "happy-wan" in spec:
+        lbl_hw = "HappyWan Prime" if "prime" in spec else "HappyWan"
         return (
             "happywan",
-            "HappyWan",
+            lbl_hw,
             MAX_IMAGE_REFS_FOR_HAPPYWAN,
             MAX_VIDEO_REFS_FOR_HAPPYWAN,
             MAX_AUDIO_REFS_FOR_HAPPYWAN,
             MAX_TOTAL_REFS_FOR_HAPPYWAN,
+        )
+    if "minimax-h3" in spec or "hailuo-h3" in spec or spec in ("h3", "minimax:h3"):
+        return ("minimax_h3", "海螺 MiniMax H3", 4, 1, 1, 6)
+    if "hailuo-2.3" in spec or "hailuo-2-3" in spec or "hailuo2.3" in spec or "hailuo23" in spec:
+        lbl_hl = "海螺 Hailuo 2.3 Fast" if "fast" in spec else "海螺 Hailuo 2.3"
+        return ("hailuo_2_3", lbl_hl, 1, 0, 0, 1)
+    if spec.startswith("kling:") or "kling" in spec:
+        if "4.5" in spec or "4-5" in spec or "kling45" in spec:
+            return ("kling_4_5", "可灵 Kling 4.5 Preview", 2, 0, 0, 2)
+        if "omni" in spec:
+            return ("kling_v3_omni", "可灵 Kling 3.0 Omni", 7, 1, 0, 8)
+        return ("kling_v3", "可灵 Kling 3.0", 2, 0, 0, 2)
+    if "seedance-2-6" in spec or "seedance-2.6" in spec or "seedance2.6" in spec or "seedance26" in spec:
+        return (
+            "seedance_2_6",
+            "Seedance 2.6",
+            MAX_IMAGE_REFS_FOR_VIDEO_OMNI,
+            MAX_VIDEO_REFS_FOR_VIDEO_OMNI,
+            MAX_AUDIO_REFS_FOR_VIDEO_OMNI,
+            MAX_TOTAL_REFS_FOR_VIDEO_OMNI,
         )
     if (
         "seedance-2-0" in spec
@@ -206,6 +281,11 @@ def validate_agent_connection(
     exclude_edge_id: str | None = None,
     removed_node_ids: set[str] | None = None,
     removed_edge_ids: set[str] | None = None,
+    ark_enabled: bool | None = None,
+    dashscope_key_enabled: bool | None = None,
+    kling_enabled: bool | None = None,
+    minimax_enabled: bool | None = None,
+    deepseek_enabled: bool | None = None,
 ) -> AgentConnectionValidationResult:
     """Validate an Agent-initiated canvas edge (`source -> target`, optional `requested_slot`).
 
@@ -273,6 +353,13 @@ def validate_agent_connection(
             )
         if src_mod == "text":
             return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
+        up_model, up_label = _resolve_multimodal_text_upgrade_target(
+            src_mod=src_mod,
+            ark_enabled=ark_enabled,
+            dashscope_key_enabled=dashscope_key_enabled,
+            deepseek_enabled=deepseek_enabled,
+        )
+        cur_norm, _ = normalize_node_model_spec("text", (target.config or {}).get("model"))
         if src_mod == "image":
             img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
             if img_cnt >= MAX_IMAGE_REFS_FOR_TEXT:
@@ -281,13 +368,18 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_IMAGE_REFS_FOR_TEXT} 张参考图片",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "image")
+            eff_up = (
+                up_model
+                if (need_up and up_model is not None and cur_norm != up_model)
+                else None
+            )
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
-                upgrade_target_model=MULTIMODAL_TEXT_UPGRADE_MODEL if need_up else None,
+                upgrade_target_model=eff_up,
                 notice=(
-                    "已自动将目标文本节点切换为 Doubao Seed 2.1 Pro 以支持图像多模态理解"
-                    if need_up
+                    f"已自动将目标文本节点切换为 {up_label} 以支持图像多模态理解"
+                    if eff_up and up_label
                     else None
                 ),
             )
@@ -299,13 +391,18 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_VIDEO_REFS_FOR_TEXT} 段参考视频",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "video")
+            eff_up = (
+                up_model
+                if (need_up and up_model is not None and cur_norm != up_model)
+                else None
+            )
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
-                upgrade_target_model=MULTIMODAL_TEXT_UPGRADE_MODEL if need_up else None,
+                upgrade_target_model=eff_up,
                 notice=(
-                    "已自动将目标文本节点切换为 Doubao Seed 2.1 Pro 以支持视频多模态理解"
-                    if need_up
+                    f"已自动将目标文本节点切换为 {up_label} 以支持视频多模态理解"
+                    if eff_up and up_label
                     else None
                 ),
             )
@@ -317,13 +414,18 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_AUDIO_REFS_FOR_TEXT} 段参考音频",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "audio")
+            eff_up = (
+                up_model
+                if (need_up and up_model is not None and cur_norm != up_model)
+                else None
+            )
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
-                upgrade_target_model=MULTIMODAL_TEXT_UPGRADE_MODEL if need_up else None,
+                upgrade_target_model=eff_up,
                 notice=(
-                    "已自动将目标文本节点切换为 Doubao Seed 2.1 Pro 以支持音频多模态理解"
-                    if need_up
+                    f"已自动将目标文本节点切换为 {up_label} 以支持音频多模态理解"
+                    if eff_up and up_label
                     else None
                 ),
             )
@@ -349,11 +451,14 @@ def validate_agent_connection(
         if src_mod == "text":
             return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
         if src_mod == "image":
+            img_lbl, max_img_for_target = _classify_image_model_limits(
+                (target.config or {}).get("model")
+            )
             img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
-            if img_cnt >= MAX_IMAGE_REFS_FOR_IMAGE:
+            if img_cnt >= max_img_for_target:
                 return AgentConnectionValidationResult(
                     ok=False,
-                    reason=f"图片节点最多支持接入 {MAX_IMAGE_REFS_FOR_IMAGE} 张参考图",
+                    reason=f"{img_lbl} 最多支持接入 {max_img_for_target} 张参考图",
                 )
             return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
         return AgentConnectionValidationResult(ok=False, reason=f"不支持连接 {src_mod} 到图片节点")
@@ -379,6 +484,128 @@ def validate_agent_connection(
             max_total_refs,
         ) = _classify_video_model_limits(t_cfg.get("model"))
         is_seedance_20 = vid_family == "seedance_2_0"
+        is_keyframe_only_video = vid_family in ("hailuo_2_3", "kling_v3", "kling_4_5")
+        can_auto_upgrade_video = (
+            str(getattr(target, "status", None) or "idle").strip().lower() == "idle"
+            and str(t_cfg.get("model_source") or "").strip().lower() == "auto"
+        )
+        can_auto_upgrade_hailuo_h3 = (
+            can_auto_upgrade_video and vid_family == "hailuo_2_3" and bool(minimax_enabled)
+        )
+        can_auto_upgrade_kling_omni = (
+            can_auto_upgrade_video
+            and vid_family in ("kling_v3", "kling_4_5")
+            and bool(kling_enabled)
+        )
+
+        # Dedicated strict slot rules for `dashscope:wan2.2-s2v`
+        # (1 portrait image + 1 human voice, 0 last_frame, 0 video; auto-switches to Wan 3.0 if idle+auto)
+        if vid_family == "wan2_2_s2v":
+            existing_s2v_imgs = [e for e, sn in incoming if sn.node_type == "image"]
+            existing_s2v_auds = [e for e, sn in incoming if sn.node_type == "audio"]
+            can_auto_upgrade_wan30 = can_auto_upgrade_video and bool(dashscope_key_enabled)
+            if src_mod == "video":
+                if can_auto_upgrade_wan30 and slot_val != "audio_drive":
+                    res_sl = (
+                        slot_val
+                        if slot_val in ("first_frame", "last_frame")
+                        else (slot_val or "video_ref")
+                    )
+                    patch_w3: dict[str, Any] = (
+                        {}
+                        if res_sl in ("first_frame", "last_frame") and not existing_s2v_auds
+                        else {"video_mode": "reference"}
+                    )
+                    replace_w3 = (
+                        [e.id for e in existing_s2v_imgs if _edge_slot(e) in ("first_frame", None)]
+                        if (res_sl == "first_frame" and not patch_w3)
+                        else []
+                    )
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot=res_sl,
+                        replace_edge_ids=replace_w3,
+                        upgrade_target_model="dashscope:wan3.0-video",
+                        target_params_patch=patch_w3,
+                        notice="已自动将目标视频节点切换为 万相 Wan 3.0 以支持视频输入",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 仅支持 1 张人像图 + 1 段人声音频，不支持接入视频输入",
+                )
+            if slot_val == "last_frame":
+                if can_auto_upgrade_wan30 and not existing_s2v_auds:
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot="last_frame",
+                        upgrade_target_model="dashscope:wan3.0-video",
+                        target_params_patch={"video_mode": "first_last"},
+                        notice="已自动将目标视频节点切换为 万相 Wan 3.0 以支持尾帧控制",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 不支持尾帧 (last_frame) 槽位，仅支持 1 张人像首帧 / 参考图",
+                )
+            if src_mod == "image":
+                if slot_val in ("audio_drive", "video_ref"):
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=f"图片连线不能绑定为 {slot_val} 槽位",
+                    )
+                if slot_val == "first_frame" and existing_s2v_imgs:
+                    replace_ids = [e.id for e in existing_s2v_imgs]
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot="first_frame",
+                        replace_edge_ids=replace_ids,
+                        target_params_patch={"last_frame_url": None},
+                        notice="已替换原人像首帧连线",
+                    )
+                if len(existing_s2v_imgs) >= 1:
+                    if can_auto_upgrade_wan30:
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="reference",
+                            upgrade_target_model="dashscope:wan3.0-video",
+                            target_params_patch={"video_mode": "reference"},
+                            notice="已自动将目标视频节点切换为 万相 Wan 3.0 以支持多图参考",
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=f"{vid_model_label} 最多支持接入 1 张人像图",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot=slot_val or "first_frame",
+                    target_params_patch={"last_frame_url": None},
+                )
+            if src_mod == "audio":
+                if slot_val in ("first_frame", "video_ref"):
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=f"音频连线不能绑定为 {slot_val} 槽位（请使用 slot='audio_drive'）",
+                    )
+                if len(existing_s2v_auds) >= 1:
+                    if can_auto_upgrade_wan30:
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="audio_drive",
+                            upgrade_target_model="dashscope:wan3.0-video",
+                            target_params_patch={"video_mode": "reference"},
+                            notice="已自动将目标视频节点切换为 万相 Wan 3.0 以支持多段参考音频",
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=f"{vid_model_label} 最多支持接入 1 段驱动人声",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot="audio_drive",
+                )
+            return AgentConnectionValidationResult(
+                ok=False,
+                reason=f"不支持连接 {src_mod} 到 {vid_model_label}",
+            )
 
         raw_vmode = str(
             t_params.get("omni_reference_task_type") or t_params.get("video_mode") or ""
@@ -391,7 +618,8 @@ def validate_agent_connection(
             or str(t_params.get("last_frame_url") or "").strip()
         )
         is_first_last = (
-            raw_vmode == "first_last"
+            is_keyframe_only_video
+            or raw_vmode == "first_last"
             or has_keyframe_edges
             or (not raw_vmode and has_param_frames)
         )
@@ -413,6 +641,13 @@ def validate_agent_connection(
         )
         aud_ref_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
         total_ref_cnt = img_ref_cnt + vid_ref_cnt + aud_ref_cnt
+        _dur_s2v = _extract_duration_int(t_params.get("duration"))
+        _is_draft_s2v = bool(
+            _coerce_param_bool(t_params.get("is_draft"))
+            or _coerce_param_bool(t_params.get("draft"))
+        )
+        _fmt_s2v = str(t_params.get("output_format") or "mp4").strip().lower()
+        _can_fit_s2v_params = (_dur_s2v <= 20) and not _is_draft_s2v and _fmt_s2v != "mov"
 
         if src_mod == "image":
             if slot_val in ("audio_drive", "video_ref"):
@@ -421,7 +656,31 @@ def validate_agent_connection(
                     reason=f"图片连线不能绑定为 {slot_val} 槽位（可选 first_frame / last_frame / reference）",
                 )
             if slot_val in ("first_frame", "last_frame"):
-                if has_omni_edges or raw_vmode in ("reference", "edit", "extend"):
+                if (
+                    slot_val == "first_frame"
+                    and can_auto_upgrade_video
+                    and ark_enabled is False
+                    and bool(dashscope_key_enabled)
+                    and vid_family in ("wan3_0", "happywan")
+                    and aud_ref_cnt == 1
+                    and img_ref_cnt == 0
+                    and vid_ref_cnt == 0
+                    and not lf_edges
+                    and raw_vmode not in ("edit", "extend")
+                    and _can_fit_s2v_params
+                ):
+                    replace_ids = [e.id for e in ff_edges]
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot="first_frame",
+                        replace_edge_ids=replace_ids,
+                        upgrade_target_model="dashscope:wan2.2-s2v",
+                        target_params_patch={"last_frame_url": None},
+                        notice="已自动将目标视频节点切换为 万相 Wan 2.2 数字人口型 以支持 1 图 + 1 音口型直驱",
+                    )
+                if has_omni_edges or (
+                    not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")
+                ):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
@@ -431,6 +690,28 @@ def validate_agent_connection(
                             " reference/audio_drive/video_ref 连线，或改用 slot='reference' 接入。"
                         ),
                     )
+                if vid_family == "hailuo_2_3" and slot_val == "last_frame":
+                    if can_auto_upgrade_hailuo_h3:
+                        replace_ids = [e.id for e in lf_edges]
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="last_frame",
+                            replace_edge_ids=replace_ids,
+                            upgrade_target_model="minimax:MiniMax-H3",
+                            notice="已自动将目标视频节点升级为 海螺 MiniMax H3 以支持尾帧控制",
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            f"{vid_model_label} 仅支持单张首帧图生视频（slot='first_frame'），"
+                            "不支持尾帧（last_frame）；如需首尾帧控制请切换至 海螺 MiniMax H3"
+                        ),
+                    )
+                kf_img_patch = (
+                    {"video_mode": "first_last"}
+                    if (is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend"))
+                    else {}
+                )
                 existing_slot_edges = ff_edges if slot_val == "first_frame" else lf_edges
                 replace_ids = [e.id for e in existing_slot_edges]
                 slot_cn = "首帧" if slot_val == "first_frame" else "尾帧"
@@ -438,10 +719,44 @@ def validate_agent_connection(
                     ok=True,
                     resolved_slot=slot_val,
                     replace_edge_ids=replace_ids,
+                    target_params_patch=kf_img_patch,
                     notice=f"已替换原{slot_cn}连线" if replace_ids else None,
                 )
 
             if slot_val == "reference":
+                if is_keyframe_only_video:
+                    if can_auto_upgrade_hailuo_h3 and not has_keyframe_edges and raw_vmode != "first_last":
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="reference",
+                            upgrade_target_model="minimax:MiniMax-H3",
+                            target_params_patch={"video_mode": "reference"},
+                            notice="已自动将目标视频节点升级为 海螺 MiniMax H3 以支持多图全能参考",
+                        )
+                    if can_auto_upgrade_kling_omni and not has_keyframe_edges and raw_vmode != "first_last":
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="reference",
+                            upgrade_target_model="kling:kling-v3-omni",
+                            target_params_patch={"video_mode": "reference"},
+                            notice="已自动将目标视频节点升级为 可灵 Kling 3.0 Omni 以支持多图全能参考",
+                        )
+                    if vid_family == "hailuo_2_3":
+                        return AgentConnectionValidationResult(
+                            ok=False,
+                            reason=(
+                                f"{vid_model_label} 仅支持单张首帧（slot='first_frame'，最多 1 张图），"
+                                "不支持多图全能参考；请改用 slot='first_frame'，或切换至 海螺 MiniMax H3"
+                            ),
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            f"{vid_model_label} 仅支持首帧 / 尾帧（最多 2 张图），不支持多图全能参考；"
+                            "请改用 slot='first_frame' 或 'last_frame'"
+                            "（多图参考可选用 Kling 3.0 Omni / MiniMax H3 / 万相 Wan 3.0 / Seedance）"
+                        ),
+                    )
                 if raw_vmode == "first_last" or has_keyframe_edges:
                     return AgentConnectionValidationResult(
                         ok=False,
@@ -472,6 +787,21 @@ def validate_agent_connection(
                 has_ff = bool(ff_edges) or bool(str(t_params.get("first_frame_url") or "").strip())
                 has_lf = bool(lf_edges) or bool(str(t_params.get("last_frame_url") or "").strip())
                 occupied_slots = (1 if has_ff else 0) + (1 if has_lf else 0) + len(unslotted_img_edges)
+                if vid_family == "hailuo_2_3" and occupied_slots >= 1:
+                    if can_auto_upgrade_hailuo_h3 and occupied_slots < 2 and not has_lf:
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="last_frame",
+                            upgrade_target_model="minimax:MiniMax-H3",
+                            notice="已自动将目标视频节点升级为 海螺 MiniMax H3 以支持首尾帧双图输入",
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            f"{vid_model_label} 仅支持单张首帧图生视频（最多 1 张图）；"
+                            "如需替换首帧请显式指定 slot='first_frame'，如需首尾帧或多图参考请切换至 海螺 MiniMax H3"
+                        ),
+                    )
                 if occupied_slots >= 2:
                     return AgentConnectionValidationResult(
                         ok=False,
@@ -503,6 +833,43 @@ def validate_agent_connection(
                 return AgentConnectionValidationResult(
                     ok=False,
                     reason=f"音频连线不能绑定为 {slot_val} 槽位（请使用 slot='audio_drive'）",
+                )
+            if max_aud_refs <= 0:
+                if (
+                    can_auto_upgrade_hailuo_h3
+                    and not has_keyframe_edges
+                    and raw_vmode != "first_last"
+                ):
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot=slot_val or "audio_drive",
+                        upgrade_target_model="minimax:MiniMax-H3",
+                        target_params_patch={"video_mode": "reference"},
+                        notice="已自动将目标视频节点升级为 海螺 MiniMax H3 以支持参考音频输入",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 不支持接入参考音频 / 音频驱动",
+                )
+            if (
+                can_auto_upgrade_video
+                and ark_enabled is False
+                and bool(dashscope_key_enabled)
+                and vid_family in ("wan3_0", "happywan")
+                and len(ff_edges) == 1
+                and not lf_edges
+                and img_ref_cnt == 0
+                and vid_ref_cnt == 0
+                and aud_ref_cnt == 0
+                and raw_vmode not in ("edit", "extend")
+                and _can_fit_s2v_params
+            ):
+                return AgentConnectionValidationResult(
+                    ok=True,
+                    resolved_slot="audio_drive",
+                    upgrade_target_model="dashscope:wan2.2-s2v",
+                    target_params_patch={"last_frame_url": None},
+                    notice="已自动将目标视频节点切换为 万相 Wan 2.2 数字人口型 以支持 1 图 + 1 音口型直驱",
                 )
             if raw_vmode == "first_last" or has_keyframe_edges:
                 return AgentConnectionValidationResult(
@@ -550,7 +917,30 @@ def validate_agent_connection(
                     reason="视频连线不能绑定为 audio_drive 槽位",
                 )
             if slot_val in ("first_frame", "last_frame"):
-                if has_omni_edges or raw_vmode in ("reference", "edit", "extend"):
+                if vid_family == "hailuo_2_3" and slot_val == "last_frame":
+                    if (
+                        can_auto_upgrade_hailuo_h3
+                        and not has_omni_edges
+                        and raw_vmode not in ("reference", "edit", "extend")
+                    ):
+                        return AgentConnectionValidationResult(
+                            ok=True,
+                            resolved_slot="last_frame",
+                            replace_edge_ids=[e.id for e in lf_edges],
+                            upgrade_target_model="minimax:MiniMax-H3",
+                            target_params_patch={"video_mode": "first_last"},
+                            notice="已自动将目标视频节点升级为 海螺 MiniMax-H3 以支持尾帧连线",
+                        )
+                    return AgentConnectionValidationResult(
+                        ok=False,
+                        reason=(
+                            f"{vid_model_label} 仅支持单张首帧输入，不支持尾帧 (last_frame)；"
+                            "首尾帧过渡请切换为 MiniMax-H3"
+                        ),
+                    )
+                if has_omni_edges or (
+                    not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")
+                ):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
@@ -559,6 +949,11 @@ def validate_agent_connection(
                             "请先切换为 video_mode='first_last' 并断开冲突参考连线，或改用 slot='video_ref'。"
                         ),
                     )
+                kf_vid_patch = (
+                    {"video_mode": "first_last"}
+                    if (is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend"))
+                    else {}
+                )
                 existing_slot_edges = ff_edges if slot_val == "first_frame" else lf_edges
                 replace_ids = [e.id for e in existing_slot_edges]
                 slot_cn = "首帧" if slot_val == "first_frame" else "尾帧"
@@ -566,7 +961,37 @@ def validate_agent_connection(
                     ok=True,
                     resolved_slot=slot_val,
                     replace_edge_ids=replace_ids,
+                    target_params_patch=kf_vid_patch,
                     notice=f"已替换原{slot_cn}连线" if replace_ids else None,
+                )
+            if max_vid_refs <= 0:
+                if (
+                    can_auto_upgrade_kling_omni
+                    and not has_keyframe_edges
+                    and raw_vmode != "first_last"
+                ):
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot=slot_val or "video_ref",
+                        upgrade_target_model="kling:kling-v3-omni",
+                        target_params_patch={"video_mode": "reference"},
+                        notice="已自动将目标视频节点升级为 可灵 Kling 3.0 Omni 以支持参考视频输入",
+                    )
+                if (
+                    can_auto_upgrade_hailuo_h3
+                    and not has_keyframe_edges
+                    and raw_vmode != "first_last"
+                ):
+                    return AgentConnectionValidationResult(
+                        ok=True,
+                        resolved_slot=slot_val or "video_ref",
+                        upgrade_target_model="minimax:MiniMax-H3",
+                        target_params_patch={"video_mode": "reference"},
+                        notice="已自动将目标视频节点升级为 海螺 MiniMax H3 以支持参考视频输入",
+                    )
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{vid_model_label} 不支持接入参考视频 (video_ref)",
                 )
             if raw_vmode == "first_last" or has_keyframe_edges:
                 return AgentConnectionValidationResult(
@@ -638,6 +1063,31 @@ def validate_agent_connection(
         existing_img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
         existing_aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
         existing_vid_cnt = sum(1 for _, sn in incoming if sn.node_type == "video")
+
+        eff_aud_low = eff_aud_model.lower().replace("_", "-")
+        is_minimax_audio = (
+            eff_aud_low.startswith("minimax:speech-")
+            or eff_aud_low.startswith("minimax:music-")
+            or eff_aud_low.startswith(("speech-2.8", "music-3.0"))
+        )
+        if is_minimax_audio:
+            aud_lbl = format_node_model_label(eff_aud_model) or eff_aud_model
+            if src_mod == "text":
+                return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
+            if src_mod == "image":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{aud_lbl} 不支持接入参考图片",
+                )
+            if src_mod == "video":
+                return AgentConnectionValidationResult(
+                    ok=False,
+                    reason=f"{aud_lbl} 不支持接入参考视频",
+                )
+            return AgentConnectionValidationResult(
+                ok=False,
+                reason=f"{aud_lbl} 不支持接入参考音频（声音复刻请切换为 CosyVoice v3 / Qwen3-TTS / 火山 ICL 2.0）",
+            )
 
         if is_voice_clone:
             if src_mod == "text":

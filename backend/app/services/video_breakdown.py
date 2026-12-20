@@ -43,6 +43,7 @@ from app.agents.aliases import is_group_node
 from app.agents.ops.serializers import (
     MODALITY_BADGES,
     _is_asset_authorized,
+    clamp_video_params_for_model,
     resolve_smart_default_node_model,
     serialize_edge_for_sse,
     serialize_node_for_sse,
@@ -87,6 +88,7 @@ logger = logging.getLogger(__name__)
 
 ARK_VIDEO_PUBLIC_URL_MAX_BYTES = 50 * 1024 * 1024
 ARK_VIDEO_INLINE_BASE64_MAX_BYTES = 18 * 1024 * 1024
+DASHSCOPE_INLINE_RAW_MAX_BYTES = 7 * 1024 * 1024
 _ARK_VIDEO_SUPPORTED_EXTS = frozenset({".mp4", ".mov", ".avi"})
 _ARK_VIDEO_UNSUPPORTED_EXTS = frozenset({".webm", ".mkv", ".flv", ".ogv", ".3gp", ".ts", ".wmv"})
 _ARK_VIDEO_SUPPORTED_MIMES = frozenset(
@@ -269,7 +271,12 @@ class VideoBreakdownAnalyzeResponse(BaseModel):
     source_title: str
     duration_seconds: float
     aspect_ratio: str
-    engine: Literal["seed_2_1_hybrid", "deepseek_vision_hybrid", "ffmpeg_heuristic"]
+    engine: Literal[
+        "seed_2_1_hybrid",
+        "qwen_omni_hybrid",
+        "deepseek_vision_hybrid",
+        "ffmpeg_heuristic",
+    ]
     summary: VideoBreakdownSummary
     shots: list[VideoBreakdownShotItem]
 
@@ -716,7 +723,8 @@ def _build_director_breakdown_prompt(
         '      "camera_angle": "平视/低机位仰拍/高机位俯拍/过肩/顶拍",\n'
         '      "camera_movement": "单一主导运镜（固定机位/缓慢推镜/拉镜/横摇/跟拍/环绕/手持微晃，每镜仅选其一）",\n'
         '      "action_desc": "原片该镜画面主体、构图与动作变化拆解（60字内）",\n'
-        '      "audio_dialogue": "该镜对应的台词、旁白或重音卡点音效（有台词按「角色台词（情绪）：“内容”」，旁白按「角色（V.O.）说：“内容”」，无则填 \\"\\"）",\n'
+        '      "audio_dialogue": "该镜对应的台词、旁白或重音卡点音效'
+        '（有台词按「角色台词（情绪）：“内容”」，旁白按「角色（V.O.）说：“内容”」，无则填 \\"\\"）",\n'
         '      "image_prompt": "用于 Seedream 生成该镜复刻首帧的高质量生图提示词'
         '（写清主体外观、景别构图、光影色温与材质细节，不含任何花字水印，80~160字）",\n'
         '      "video_prompt": "用于 Seedance 生成该镜动态画面的导演运镜提示词'
@@ -811,6 +819,50 @@ def _transcode_video_to_ark_mp4_sync(ffmpeg_exe: str, src_path: Path, work_dir: 
     return out_mp4
 
 
+def _transcode_video_to_dashscope_compact_mp4_sync(
+    ffmpeg_exe: str, src_path: Path, work_dir: Path
+) -> Path:
+    out_mp4 = work_dir / "ds_omni_breakdown_compact.mp4"
+    proc = run_ffmpeg_killable(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path.resolve()),
+            "-vf",
+            "scale='min(720,iw)':-2",
+            "-r",
+            "8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "31",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "48k",
+            "-movflags",
+            "+faststart",
+            str(out_mp4.resolve()),
+        ],
+        cwd=str(work_dir),
+        timeout=90.0,
+    )
+    if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+        err_tail = (proc.stderr or "").strip()[-240:]
+        raise RuntimeError(f"FFmpeg 视频轻量压缩 MP4 失败：{err_tail}")
+    return out_mp4
+
+
 async def _audited_breakdown_generate_text(
     prov: Any,
     req: TextGenerationRequest,
@@ -877,11 +929,15 @@ async def run_video_breakdown_pipeline_lockfree(
     """Run lock-free FFmpeg physical cut scan + VLM semantic breakdown + keyframe uploads (NO DB session held)."""
     started_mono = time.monotonic()
     has_ark = bool(models.settings.volcengine_ark_api_key)
+    has_dashscope = bool(getattr(models.settings, "dashscope_api_key", None))
     has_ds = bool(models.settings.deepseek_api_key)
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    engine_used: Literal["seed_2_1_hybrid", "deepseek_vision_hybrid", "ffmpeg_heuristic"] = (
-        "ffmpeg_heuristic"
-    )
+    engine_used: Literal[
+        "seed_2_1_hybrid",
+        "qwen_omni_hybrid",
+        "deepseek_vision_hybrid",
+        "ffmpeg_heuristic",
+    ] = "ffmpeg_heuristic"
     summary_obj = VideoBreakdownSummary()
     finalized_shots_meta: list[dict[str, Any]] = []
     keyframe_binaries: list[tuple[bytes, bytes]] = []
@@ -1101,7 +1157,139 @@ async def run_video_breakdown_pipeline_lockfree(
                         finalized_shots_meta = snapped_shots
         except Exception as exc:
             logger.warning(
-                "Ark VLM video breakdown failed (falling back to heuristic/DeepSeek): %s", exc
+                "Ark VLM video breakdown failed (falling back to DashScope/DeepSeek/heuristic): %s",
+                exc,
+            )
+            finalized_shots_meta = []
+
+    # 1B) Secondary Native Stream Path: Bailian `dashscope:qwen3.8-omni-flash` video stream breakdown!
+    rem_for_omni = total_budget_sec - (time.monotonic() - started_mono) - 10.0
+    if not finalized_shots_meta and has_dashscope and rem_for_omni >= 12.0:
+        try:
+            omni_timeout_budget = min(56.0, rem_for_omni)
+            omni_prov, omni_mid = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+            clean_mime_o = (src_mime_type or "").split(";", 1)[0].strip().lower()
+            src_ext_o = src_video_path.suffix.lower()
+            url_ext_o = (
+                Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if raw_url else ""
+            )
+            is_omni_supported_fmt = (
+                not (
+                    src_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
+                    or url_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
+                    or (
+                        clean_mime_o.startswith("video/")
+                        and clean_mime_o not in _ARK_VIDEO_SUPPORTED_MIMES
+                    )
+                )
+                and (
+                    clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES
+                    or src_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
+                    or url_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
+                )
+            )
+            file_size_o = src_video_path.stat().st_size
+            is_protected_o = bool(
+                _is_local_storage_backed(vout, raw_url, store)
+                or is_internal_storage_url(raw_url, storage=store)
+                or _extract_storage_object_key(vout, raw_url, store)
+            )
+            omni_video_urls: list[str] = []
+            if (
+                is_omni_supported_fmt
+                and file_size_o <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES
+                and raw_url.startswith(("http://", "https://"))
+                and not is_protected_o
+                and await _is_safe_download_url(raw_url)
+            ):
+                omni_video_urls = [raw_url]
+            else:
+                eff_vpath_o = src_video_path
+                eff_mime_o = (
+                    clean_mime_o if clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES else "video/mp4"
+                )
+                eff_vbytes_o = src_video_bytes
+                if (
+                    not is_omni_supported_fmt
+                    or eff_vpath_o.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES
+                ):
+                    eff_vpath_o = await asyncio.to_thread(
+                        _transcode_video_to_ark_mp4_sync, ffmpeg_exe, src_video_path, work_dir
+                    )
+                    eff_mime_o = "video/mp4"
+                    eff_vbytes_o = None
+                    if eff_vpath_o.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                        eff_vpath_o = await asyncio.to_thread(
+                            _transcode_video_to_dashscope_compact_mp4_sync,
+                            ffmpeg_exe,
+                            src_video_path,
+                            work_dir,
+                        )
+                if eff_vpath_o.stat().st_size <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                    raw_vb_o = (
+                        eff_vbytes_o
+                        if (
+                            eff_vbytes_o is not None
+                            and len(eff_vbytes_o) <= DASHSCOPE_INLINE_RAW_MAX_BYTES
+                        )
+                        else await asyncio.to_thread(eff_vpath_o.read_bytes)
+                    )
+                    b64_vo = base64.b64encode(raw_vb_o).decode("ascii")
+                    omni_video_urls = [f"data:{eff_mime_o};base64,{b64_vo}"]
+
+            if omni_video_urls:
+                prompt_txt_o = _build_director_breakdown_prompt(
+                    total_duration=total_duration,
+                    aspect_ratio=aspect_ratio,
+                    max_shots=payload.max_shots,
+                    physical_cuts=physical_cuts,
+                    adaptation_hint=payload.adaptation_hint,
+                    from_frames_only=False,
+                )
+                max_tok_o = (
+                    8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
+                )
+                omni_res = await _audited_breakdown_generate_text(
+                    omni_prov,
+                    TextGenerationRequest(
+                        model_id=omni_mid,
+                        prompt=prompt_txt_o,
+                        video_urls=omni_video_urls,
+                        thinking_enabled=False,
+                        params={"temperature": 0.2, "max_tokens": max_tok_o},
+                    ),
+                    canvas_id=canvas_id,
+                    engine_tag="qwen_omni_hybrid",
+                    params_meta={
+                        "max_shots": payload.max_shots,
+                        "sensitivity": payload.sensitivity,
+                        "duration_sec": total_duration,
+                    },
+                    timeout_sec=omni_timeout_budget,
+                )
+                parsed_omni = _parse_json_object_loose(omni_res.text)
+                if isinstance(parsed_omni, dict) and isinstance(parsed_omni.get("shots"), list):
+                    snapped_omni = _normalize_and_snap_model_shots(
+                        parsed_omni["shots"],
+                        total_duration=total_duration,
+                        physical_cuts=physical_cuts,
+                        max_shots=payload.max_shots,
+                    )
+                    if snapped_omni:
+                        engine_used = "qwen_omni_hybrid"
+                        raw_sum_o = parsed_omni.get("summary")
+                        if isinstance(raw_sum_o, dict):
+                            summary_obj = VideoBreakdownSummary(
+                                pacing=str(raw_sum_o.get("pacing") or "").strip()[:240],
+                                visual_style=str(raw_sum_o.get("visual_style") or "").strip()[:300],
+                                audio_bgm=str(raw_sum_o.get("audio_bgm") or "").strip()[:240],
+                                full_dialogue=str(raw_sum_o.get("full_dialogue") or "").strip()[:1200],
+                            )
+                        finalized_shots_meta = snapped_omni
+        except Exception as exc:
+            logger.warning(
+                "DashScope Qwen Omni video breakdown failed (falling back to keyframes/heuristic): %s",
+                exc,
             )
             finalized_shots_meta = []
 
@@ -1116,9 +1304,22 @@ async def run_video_breakdown_pipeline_lockfree(
             work_dir,
         )
         rem_for_ds = total_budget_sec - (time.monotonic() - started_mono) - 6.0
-        if has_ds and rem_for_ds >= 14.0:
+        if (has_ds or has_dashscope) and rem_for_ds >= 14.0:
             try:
-                ds_prov, ds_mid = models.resolve_agent_llm("deepseek:deepseek-flash")
+                use_ds_flash = has_ds
+                if use_ds_flash:
+                    ds_prov, ds_mid = models.resolve_agent_llm("deepseek:deepseek-flash")
+                    kf_req_params: dict[str, Any] = {
+                        "thinking_effort": "none",
+                        "max_output_tokens": 3600,
+                    }
+                    kf_engine_tag: Literal["deepseek_vision_hybrid", "qwen_omni_hybrid"] = (
+                        "deepseek_vision_hybrid"
+                    )
+                else:
+                    ds_prov, ds_mid = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+                    kf_req_params = {"temperature": 0.2, "max_tokens": 3600}
+                    kf_engine_tag = "qwen_omni_hybrid"
                 inline_uris = [
                     f"data:image/jpeg;base64,{base64.b64encode(tb).decode('ascii')}"
                     for _, tb in keyframe_binaries[:16]
@@ -1145,10 +1346,10 @@ async def run_video_breakdown_pipeline_lockfree(
                         prompt=ds_prompt,
                         image_urls=inline_uris,
                         thinking_enabled=False,
-                        params={"thinking_effort": "none", "max_output_tokens": 3600},
+                        params=kf_req_params,
                     ),
                     canvas_id=canvas_id,
-                    engine_tag="deepseek_vision_hybrid",
+                    engine_tag=kf_engine_tag,
                     params_meta={
                         "max_shots": len(base_intervals),
                         "sensitivity": payload.sensitivity,
@@ -1160,7 +1361,7 @@ async def run_video_breakdown_pipeline_lockfree(
                 parsed_ds = _parse_json_object_loose(ds_res.text)
                 ds_shots = list(parsed_ds.get("shots") or []) if isinstance(parsed_ds, dict) else []
                 if isinstance(parsed_ds, dict) and ds_shots:
-                    engine_used = "deepseek_vision_hybrid"
+                    engine_used = kf_engine_tag
                     raw_sum = parsed_ds.get("summary")
                     if isinstance(raw_sum, dict):
                         summary_obj = VideoBreakdownSummary(
@@ -1320,11 +1521,12 @@ async def analyze_node_video_breakdown(
     store = storage or get_storage_provider()
     models = models_override or await resolve_user_registry(db, requester_user_id)
     has_ark = bool(models.settings.volcengine_ark_api_key)
+    has_dashscope = bool(getattr(models.settings, "dashscope_api_key", None))
     has_ds = bool(models.settings.deepseek_api_key)
-    if not has_ark and not has_ds:
+    if not has_ark and not has_dashscope and not has_ds:
         raise HTTPException(
             status_code=400,
-            detail="请先在「个人设置 → 模型服务」配置火山方舟（推荐，支持原生视频拉片）或 DeepSeek API Key",
+            detail="请先在「个人设置 → 模型服务」配置火山方舟（推荐，支持原生视频拉片）、阿里云百炼或 DeepSeek API Key",
         )
 
     node_id = node.id
@@ -1706,15 +1908,71 @@ async def apply_video_breakdown_to_canvas(
     store = storage or get_storage_provider()
     now_iso = datetime.now(UTC).isoformat()
 
-    user_row = await db.get(User, requester_user_id)
+    user_row = await db.get(User, requester_user_id) if requester_user_id else None
     prefs = dict(user_row.preferences or {}) if user_row is not None else {}
     media_tier = str(prefs.get("media_tier") or prefs.get("media_quality_tier") or "auto")
     batch_cnt = len(payload.shots)
+
+    vb_ark_ok: bool | None = None
+    vb_ds_ws_ok: bool | None = None
+    vb_ds_key_ok = False
+    vb_mm_ok = False
+    vb_kl_ok = False
+    vb_deepseek_ok: bool | None = None
+    if requester_user_id:
+        try:
+            models_vb = await resolve_user_registry(db, requester_user_id)
+            m_set_vb = getattr(models_vb, "settings", None)
+            if m_set_vb is not None:
+                vb_ark_ok = bool(getattr(m_set_vb, "volcengine_ark_api_key", ""))
+                vb_ds_key_ok = bool(getattr(m_set_vb, "dashscope_api_key", ""))
+                vb_ds_ws_ok = bool(vb_ds_key_ok and getattr(m_set_vb, "dashscope_base_url", ""))
+                vb_mm_ok = bool(getattr(m_set_vb, "minimax_api_key", ""))
+                vb_kl_ok = bool(
+                    getattr(m_set_vb, "kling_api_key", "")
+                    or (
+                        getattr(m_set_vb, "kling_access_key", "")
+                        and getattr(m_set_vb, "kling_secret_key", "")
+                    )
+                )
+                vb_deepseek_ok = bool(getattr(m_set_vb, "deepseek_api_key", ""))
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve user registry in apply_video_breakdown_to_canvas: %s", exc
+            )
+
+    vendor_route_kw: dict[str, Any] = {
+        "ark_enabled": vb_ark_ok,
+        "dashscope_enabled": vb_ds_ws_ok,
+        "dashscope_audio_enabled": vb_ds_key_ok if vb_ark_ok is not None else None,
+        "dashscope_key_enabled": vb_ds_key_ok,
+        "minimax_enabled": vb_mm_ok,
+        "kling_enabled": vb_kl_ok,
+        "deepseek_enabled": vb_deepseek_ok,
+    }
     default_img_model = resolve_smart_default_node_model(
-        "image", media_tier=media_tier, batch_modality_count=batch_cnt
+        "image",
+        media_tier=media_tier,
+        batch_modality_count=batch_cnt,
+        upstream_image_ref_count=1 if payload.connect_original_frame_to_replica else 0,
+        **vendor_route_kw,
     )
     default_vid_model = resolve_smart_default_node_model(
-        "video", media_tier=media_tier, batch_modality_count=batch_cnt
+        "video",
+        media_tier=media_tier,
+        batch_modality_count=batch_cnt,
+        upstream_image_ref_count=1,
+        **vendor_route_kw,
+    )
+    default_txt_model = resolve_smart_default_node_model(
+        "text",
+        media_tier=media_tier,
+        **vendor_route_kw,
+    )
+    summary_txt_model = (
+        "volcengine:doubao-seed-2-1-pro-260915"
+        if vb_ark_ok is not False
+        else ("dashscope:qwen3.8-omni-flash" if vb_ds_key_ok else default_txt_model)
     )
 
     ratio = _match_canonical_ratio(0, 0, fallback=payload.aspect_ratio)
@@ -1938,7 +2196,7 @@ async def apply_video_breakdown_to_canvas(
                 width=summary_w,
                 height=summary_h,
                 config={
-                    "model": "volcengine:doubao-seed-2-1-pro-260915",
+                    "model": summary_txt_model,
                     "prompt": "",
                     "card_color": "violet",
                     "params": {},
@@ -2087,7 +2345,14 @@ async def apply_video_breakdown_to_canvas(
                     output={
                         **c_base,
                         "active_version": 1,
-                        "versions": [{**c_base, "version": 1, "prompt": f"本地上传: {tag_num}切片", "created_at": now_iso}],
+                        "versions": [
+                            {
+                                **c_base,
+                                "version": 1,
+                                "prompt": f"本地上传: {tag_num}切片",
+                                "created_at": now_iso,
+                            }
+                        ],
                         "error": None,
                     },
                     summary=f"{tag_num} 原片切片 ({c_dur:.1f}s)",
@@ -2119,7 +2384,7 @@ async def apply_video_breakdown_to_canvas(
                 width=script_w,
                 height=script_h,
                 config={
-                    "model": "deepseek:deepseek-flash",
+                    "model": default_txt_model,
                     "prompt": "",
                     "card_color": "default",
                     "params": {},
@@ -2196,26 +2461,43 @@ async def apply_video_breakdown_to_canvas(
                     created_edges.append(ed_orig_rep)
 
                 rep_vid_id = generate_id("nod")
-                seedance_dur = max(4, min(30, int(round(dur_sec))))
+                rep_vid_model_low = (default_vid_model or "").strip().lower().replace("_", "-")
+                raw_shot_dur = max(1, int(round(dur_sec)))
+                base_vid_dur = (
+                    max(2, min(45, raw_shot_dur))
+                    if rep_vid_model_low.startswith("dashscope:")
+                    else (
+                        max(3, min(45, raw_shot_dur))
+                        if ("kling-4.5" in rep_vid_model_low or "kling-4-5" in rep_vid_model_low)
+                        else (
+                            max(3, min(15, raw_shot_dur))
+                            if rep_vid_model_low.startswith("kling:")
+                            else max(4, min(30, raw_shot_dur))
+                        )
+                    )
+                )
                 rep_vid_prompt = (
                     shot.video_prompt.strip()
                     or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
                 )
-                rep_vid_model_low = (default_vid_model or "").strip().lower()
-                is_seedance_25_rep = (
-                    "seedance-2-5" in rep_vid_model_low
-                    or "seedance-2.5" in rep_vid_model_low
-                    or (
-                        "volcengine:" in rep_vid_model_low
-                        and "seedance-2-0" not in rep_vid_model_low
-                        and "seedance-2.0" not in rep_vid_model_low
-                    )
+                is_seedance_25_rep = rep_vid_model_low.startswith("volcengine:") and (
+                    "seedance-2-0" not in rep_vid_model_low
+                    and "seedance-2.0" not in rep_vid_model_low
                 )
+                rep_vid_params: dict[str, Any] = {
+                    "ratio": "adaptive" if is_seedance_25_rep else ratio,
+                    "resolution": "720p",
+                    "duration": base_vid_dur,
+                    "video_mode": "first_last",
+                    "generate_audio": True,
+                }
+                clamp_video_params_for_model(default_vid_model, rep_vid_params)
+                eff_rep_dur = rep_vid_params.get("duration", base_vid_dur)
                 rep_vid_node = CanvasNode(
                     id=rep_vid_id,
                     canvas_id=canvas_id,
                     node_type="video",
-                    title=f"{tag_num} · 复刻镜头 ({seedance_dur}s)",
+                    title=f"{tag_num} · 复刻镜头 ({eff_rep_dur}s)",
                     status="idle",
                     execution_mode=exec_mode,
                     position_x=cur_x,
@@ -2226,13 +2508,7 @@ async def apply_video_breakdown_to_canvas(
                         "prompt": rep_vid_prompt,
                         "model": default_vid_model,
                         "model_source": "auto",
-                        "params": {
-                            "ratio": "adaptive" if is_seedance_25_rep else ratio,
-                            "resolution": "720p",
-                            "duration": seedance_dur,
-                            "video_mode": "first_last",
-                            "generate_audio": True,
-                        },
+                        "params": rep_vid_params,
                         **_agent_badge_fields("video"),
                     },
                     output={},

@@ -118,9 +118,13 @@ export function App() {
         speechEnabled: false,
         dashscopeEnabled: false,
         dashscopeAudioEnabled: false,
+        dashscopeKeyEnabled: false,
+        dashscopeWorkspaceEnabled: false,
         volcengineIclEnabled: false,
         volcengineIclTrainEnabled: false,
         volcengineIclSpeakerId: undefined,
+        minimaxEnabled: false,
+        klingEnabled: false,
       });
       return;
     }
@@ -140,7 +144,11 @@ export function App() {
     fetchProviderSettingsApi()
       .then((res) => {
         if (cancelled) return;
-        useRuntimeStore.getState().setProviderStatus(mapProviderSettingsToRuntimeStatus(res));
+        const nextStatus = mapProviderSettingsToRuntimeStatus(res);
+        useRuntimeStore.getState().setProviderStatus(nextStatus);
+        if (!useRuntimeStore.getState().pendingByokAction) {
+          usePreferencesStore.getState().syncAgentModelForProviderStatus(nextStatus);
+        }
       })
       .catch(() => {});
     return () => {

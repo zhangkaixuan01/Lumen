@@ -28,35 +28,64 @@ import {
   getModalityIcon,
 } from '@/components/chat/chatHelpers';
 import {
+  ALL_AUDIO_VOICE_OPTIONS,
   AUDIO_MODELS,
   type AudioModelCapabilities,
+  clampImageResolutionForModel,
+  clampVideoDurationForModel,
+  clampVideoRatioForModel,
+  clampVideoResolutionForModel,
   estimateGenerationCostCny,
   getAudioModelCapabilities,
+  getMissingProviderHintForNodeModel,
   getShortNodeModelLabel,
+  getVoicePresetProvider,
+  HIGH_COST_APPROVAL_THRESHOLD_CNY,
   IMAGE_MODELS,
+  isCosyVoiceAudioModel,
   isFlashNodeModel,
   isHappyWanVideoModel,
+  isKling45VideoModel,
+  isKlingVideoModel,
+  isMiniMaxHailuo23FastModel,
+  isMiniMaxMusicModel,
+  isMiniMaxSpeechModel,
+  isNodeModelProviderConfigured,
+  isQwen3TtsVcModel,
   isSeedAudio15Model,
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
+  isWan22S2vModel,
+  isWan30VideoModel,
   resolveAudioPromptForModelSwitch,
   resolveCanonicalNodeModel,
   resolveTierTargetModel,
+  TEXT_MODELS,
   VIDEO_MODELS,
 } from '@/config/models';
 import {
+  getAudioModelSwitchBlockReason,
   getImageModelSwitchBlockReason,
+  getTextModelSwitchBlockReason,
   getVideoModelSwitchBlockReason,
   isDerivedEdge,
+  type VideoModelSwitchOptions,
   type VideoRefCounts,
 } from '@/lib/connectionValidator';
-import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
+import { extractMediaUrlStrings, inferImageMimeFromUrl } from '@/lib/mediaParams';
+import { hasMatchedCharacterCardImage } from '@/lib/templateSerializer';
+import {
+  mergeActiveCharacterCards,
+  runWithoutTemporalHistory,
+  useCanvasStore,
+} from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { type ProviderRuntimeStatus, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   AgentConfirmDisplayItem,
   AgentConfirmItem,
   AgentConfirmKind,
+  CharacterCardItem,
   NodeModality,
   TaskBoardItem,
 } from '@/types/canvas';
@@ -103,34 +132,9 @@ function haveParamsDiverged(
 }
 
 function collectParamMediaUrls(raw: unknown, out: Set<string>): void {
-  if (typeof raw === 'string') {
-    const s = raw.trim();
-    if (s) out.add(s);
-  } else if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (typeof item === 'string') {
-        const s = item.trim();
-        if (s) out.add(s);
-      } else if (item && typeof item === 'object' && 'url' in item) {
-        const s = String((item as Record<string, unknown>).url ?? '').trim();
-        if (s) out.add(s);
-      }
-    }
+  for (const u of extractMediaUrlStrings(raw)) {
+    out.add(u);
   }
-}
-
-function inferImageMimeFromUrl(rawUrl?: string | null): string | undefined {
-  const s = (rawUrl ?? '').trim().toLowerCase();
-  if (!s) return undefined;
-  if (s.startsWith('data:image/')) {
-    const m = /^data:(image\/[a-z0-9.+-]+)/i.exec(s);
-    return m?.[1];
-  }
-  const clean = s.split(/[?#]/)[0] ?? '';
-  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
-  if (clean.endsWith('.webp')) return 'image/webp';
-  if (clean.endsWith('.png')) return 'image/png';
-  return undefined;
 }
 
 function countParamMediaUrls(raw: unknown): number {
@@ -145,6 +149,8 @@ interface AudioTaskContextInput {
   hasVideoInputEdge: boolean;
   hasImageInputEdge: boolean;
   audioInputEdgeCount: number;
+  effectivePrompt?: string;
+  hasKnownEmptyPrompt?: boolean;
 }
 
 interface AudioModelOptionStatus {
@@ -226,12 +232,14 @@ function resolveCompatibleAudioModels(
   const hasVoiceCloneId = Boolean(voiceCloneId || rawVoiceRaw.startsWith('vcl_'));
 
   let effPurpose: 'music' | 'voice' | 'sfx' | 'separate' | 'dubbing' = 'voice';
+  const hasMusicParams =
+    Boolean(String(mergedParams.lyrics ?? '').trim()) || mergedParams.is_instrumental === true;
   const taskOrPurpose = rawTask || rawPurpose;
   if (['separate', 'split', 'stem', 'stems'].includes(taskOrPurpose)) {
     effPurpose = 'separate';
   } else if (['dubbing', 'dub', 'translate_dub'].includes(taskOrPurpose) || hasDubbingCfg) {
     effPurpose = 'dubbing';
-  } else if (rawPurpose === 'music') {
+  } else if (rawPurpose === 'music' || isMiniMaxMusicModel(modelSpec) || hasMusicParams) {
     effPurpose = 'music';
   } else if (rawPurpose === 'sfx') {
     effPurpose = 'sfx';
@@ -243,6 +251,7 @@ function resolveCompatibleAudioModels(
     rawPurpose === 'dialogue' ||
     hasVoiceCloneId ||
     Boolean(rawVoiceRaw) ||
+    isMiniMaxSpeechModel(modelSpec) ||
     isVoiceCloneAudioModel(modelSpec) ||
     isSeedAudio15Model(modelSpec)
   ) {
@@ -266,10 +275,12 @@ function resolveCompatibleAudioModels(
       incompatReason = '人声/伴奏分轨仅支持 Seed Audio 1.5';
     } else if (effPurpose === 'dubbing' && !caps.supportsDubbing) {
       incompatReason = '视频翻配仅支持 Seed Audio 1.5';
+    } else if (effPurpose === 'voice' && isMiniMaxMusicModel(m.id)) {
+      incompatReason = 'MiniMax Music 3.0 仅支持歌曲与配乐生成，不支持朗读配音';
     } else if (effPurpose === 'music' && !caps.supportsMusic) {
-      incompatReason = '声音复刻模型仅支持人声配音，不支持配乐';
+      incompatReason = '该模型仅支持人声配音，不支持配乐';
     } else if (effPurpose === 'sfx' && !caps.supportsSfx) {
-      incompatReason = '声音复刻模型仅支持人声配音，不支持音效';
+      incompatReason = '该模型不支持音效生成';
     } else if (hasVideoRef && !caps.supportsVideoRef) {
       incompatReason = '已连参考视频，请先提取音轨或使用 Seed Audio 1.5';
     } else if (hasImageRef && !caps.supportsImageRef) {
@@ -280,32 +291,24 @@ function resolveCompatibleAudioModels(
       incompatReason = `已连 ${audioRefCount} 段参考音，超出该模型上限 (${caps.maxAudioRefs})`;
     } else if (hasCustomSpeakerUri && !isSeedAudio15Model(m.id)) {
       incompatReason = '自定义 speaker:// / file:// 音色需使用 Seed Audio 1.5';
-    } else if (
-      caps.isVoiceClone &&
-      !hasAudioRef &&
-      !hasVoiceCloneId &&
-      !(caps.requiresSpeakerSlot && Boolean(iclSpeakerSlot))
-    ) {
-      incompatReason = '声音复刻需连接 3~20s 参考音频或绑定已有复刻音色';
+    } else {
+      const switchBlock = getAudioModelSwitchBlockReason(m.id, audioRefCount, mergedParams, {
+        prompt: item.effectivePrompt,
+        currentModel: modelSpec,
+        hasKnownEmptyPrompt: item.hasKnownEmptyPrompt,
+      });
+      if (switchBlock) {
+        incompatReason = switchBlock;
+      }
     }
 
     let configured = true;
     let unconfiguredReason: string | undefined;
     if (providerStatus.loaded) {
-      if (caps.provider === 'dashscope') {
-        configured = Boolean(
-          providerStatus.dashscopeAudioEnabled ?? providerStatus.dashscopeEnabled,
-        );
-        if (!configured) unconfiguredReason = '未配置百炼 API Key';
-      } else if (caps.requiresSpeakerSlot) {
-        configured = Boolean(providerStatus.volcengineIclEnabled ?? providerStatus.speechEnabled);
-        if (!configured) unconfiguredReason = '未配置火山语音 Key / S_ 槽位';
-      } else if (isSeedAudio15Model(m.id)) {
-        configured = Boolean(providerStatus.arkEnabled);
-        if (!configured) unconfiguredReason = '未配置火山方舟 Ark Key';
-      } else {
-        configured = Boolean(providerStatus.speechEnabled);
-        if (!configured) unconfiguredReason = '未配置火山语音 Key';
+      configured = isNodeModelProviderConfigured('audio', m.id, providerStatus);
+      if (!configured) {
+        unconfiguredReason =
+          getMissingProviderHintForNodeModel('audio', m.id) || '未配置对应厂商 API Key';
       }
     }
 
@@ -339,33 +342,39 @@ function resolveCompatibleAudioModels(
   };
 }
 
-let audioProviderHydratePromise: Promise<void> | null = null;
+let approvalProviderHydratePromise: Promise<void> | null = null;
 
-function useHydrateAudioProviderStatus(hasAudioTask: boolean): ProviderRuntimeStatus {
+function useHydrateApprovalProviderStatus(hasPendingTasks: boolean): ProviderRuntimeStatus {
   const providerStatus = useRuntimeStore((s) => s.providerStatus);
   useEffect(() => {
-    if (!hasAudioTask) return;
+    if (!hasPendingTasks) return;
     if (
       providerStatus.loaded &&
       providerStatus.dashscopeAudioEnabled !== undefined &&
-      providerStatus.volcengineIclEnabled !== undefined
+      providerStatus.dashscopeKeyEnabled !== undefined &&
+      providerStatus.volcengineIclEnabled !== undefined &&
+      providerStatus.minimaxEnabled !== undefined &&
+      providerStatus.klingEnabled !== undefined
     ) {
       return;
     }
-    if (!audioProviderHydratePromise) {
-      audioProviderHydratePromise = fetchProviderSettingsApi()
+    if (!approvalProviderHydratePromise) {
+      approvalProviderHydratePromise = fetchProviderSettingsApi()
         .then((res) => {
           useRuntimeStore.getState().setProviderStatus(mapProviderSettingsToRuntimeStatus(res));
         })
         .catch(() => {})
         .finally(() => {
-          audioProviderHydratePromise = null;
+          approvalProviderHydratePromise = null;
         });
     }
   }, [
-    hasAudioTask,
+    hasPendingTasks,
     providerStatus.dashscopeAudioEnabled,
+    providerStatus.dashscopeKeyEnabled,
+    providerStatus.klingEnabled,
     providerStatus.loaded,
+    providerStatus.minimaxEnabled,
     providerStatus.volcengineIclEnabled,
   ]);
   return providerStatus;
@@ -375,21 +384,52 @@ function resolveVideoTaskRefCounts(
   targetNodeId: string | undefined,
   mergedParams: Record<string, unknown>,
   edgeRefCountsByTargetId: Map<string, VideoRefCounts>,
+  options?: {
+    prompt?: string;
+    activeCharacterCards?: readonly CharacterCardItem[];
+  },
 ): VideoRefCounts {
   const edgeCounts = targetNodeId ? edgeRefCountsByTargetId.get(targetNodeId) : undefined;
-  const paramImgs = Array.isArray(mergedParams.reference_images)
-    ? mergedParams.reference_images.length
-    : 0;
-  const paramVids = Array.isArray(mergedParams.reference_videos)
-    ? mergedParams.reference_videos.length
-    : 0;
-  const paramAuds = Array.isArray(mergedParams.reference_audios)
-    ? mergedParams.reference_audios.length
-    : 0;
+  const paramImgUrls = new Set<string>();
+  collectParamMediaUrls(mergedParams.reference_images, paramImgUrls);
+  collectParamMediaUrls(mergedParams.first_frame_url, paramImgUrls);
+  collectParamMediaUrls(mergedParams.last_frame_url, paramImgUrls);
+  const paramVidUrls = new Set<string>();
+  collectParamMediaUrls(mergedParams.reference_videos, paramVidUrls);
+  collectParamMediaUrls(mergedParams.reference_video_url, paramVidUrls);
+  const paramAudUrls = new Set<string>();
+  collectParamMediaUrls(mergedParams.reference_audios, paramAudUrls);
+  collectParamMediaUrls(mergedParams.reference_audio_urls, paramAudUrls);
+  collectParamMediaUrls(mergedParams.audio_url, paramAudUrls);
+  collectParamMediaUrls(mergedParams.driving_audio_url, paramAudUrls);
+  let images = Math.max(edgeCounts?.images ?? 0, paramImgUrls.size);
+  const rawVideoMode = String(
+    mergedParams.omni_reference_task_type ?? mergedParams.video_mode ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  if (images === 0 && rawVideoMode !== 'edit' && rawVideoMode !== 'extend') {
+    const activeCards =
+      options?.activeCharacterCards ??
+      mergeActiveCharacterCards(
+        useCanvasStore.getState().folderCharacterCards,
+        useCanvasStore.getState().canvasCharacterCards,
+      );
+    const effPrompt = options?.prompt ?? String(mergedParams.prompt ?? '');
+    if (
+      hasMatchedCharacterCardImage({
+        prompt: effPrompt,
+        params: mergedParams,
+        activeCards,
+      })
+    ) {
+      images = 1;
+    }
+  }
   return {
-    images: Math.max(edgeCounts?.images ?? 0, paramImgs),
-    videos: Math.max(edgeCounts?.videos ?? 0, paramVids),
-    audios: Math.max(edgeCounts?.audios ?? 0, paramAuds),
+    images,
+    videos: Math.max(edgeCounts?.videos ?? 0, paramVidUrls.size),
+    audios: Math.max(edgeCounts?.audios ?? 0, paramAudUrls.size),
   };
 }
 
@@ -410,6 +450,7 @@ function resolveNextCompatibleImageModel(
   currentModel: string,
   refImageCount: number,
   mergedParams: Record<string, unknown>,
+  providerStatus: ProviderRuntimeStatus,
   switchOpts?: { prompt?: string; sourceMimeType?: string },
 ): { nextModel: string | null; skippedReasons: string[] } {
   const canonical = resolveCanonicalNodeModel('image', currentModel);
@@ -418,6 +459,15 @@ function resolveNextCompatibleImageModel(
   const skippedReasons: string[] = [];
   for (let offset = 1; offset < IMAGE_MODELS.length; offset += 1) {
     const candidate = IMAGE_MODELS[(baseIdx + offset) % IMAGE_MODELS.length];
+    if (
+      providerStatus.loaded &&
+      !isNodeModelProviderConfigured('image', candidate.id, providerStatus)
+    ) {
+      const hint =
+        getMissingProviderHintForNodeModel('image', candidate.id) || '未配置对应厂商 API Key';
+      if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
+      continue;
+    }
     const blockReason = getImageModelSwitchBlockReason(
       candidate.id,
       mergedParams,
@@ -427,7 +477,7 @@ function resolveNextCompatibleImageModel(
     if (!blockReason) {
       return { nextModel: candidate.id, skippedReasons };
     }
-    skippedReasons.push(blockReason);
+    if (!skippedReasons.includes(blockReason)) skippedReasons.push(blockReason);
   }
   return { nextModel: null, skippedReasons };
 }
@@ -436,6 +486,8 @@ function resolveNextCompatibleVideoModel(
   currentModel: string,
   refCounts: VideoRefCounts,
   mergedParams: Record<string, unknown>,
+  providerStatus: ProviderRuntimeStatus,
+  switchOpts?: VideoModelSwitchOptions,
 ): { nextModel: string | null; skippedReasons: string[] } {
   const canonical = resolveCanonicalNodeModel('video', currentModel);
   const startIdx = VIDEO_MODELS.findIndex((m) => m.id === canonical);
@@ -443,18 +495,62 @@ function resolveNextCompatibleVideoModel(
   const skippedReasons: string[] = [];
   for (let offset = 1; offset < VIDEO_MODELS.length; offset += 1) {
     const candidate = VIDEO_MODELS[(baseIdx + offset) % VIDEO_MODELS.length];
-    const blockReason = getVideoModelSwitchBlockReason(candidate.id, refCounts, mergedParams);
+    if (
+      providerStatus.loaded &&
+      !isNodeModelProviderConfigured('video', candidate.id, providerStatus)
+    ) {
+      const hint =
+        getMissingProviderHintForNodeModel('video', candidate.id) || '未配置对应厂商 API Key';
+      if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
+      continue;
+    }
+    const blockReason = getVideoModelSwitchBlockReason(
+      candidate.id,
+      refCounts,
+      mergedParams,
+      switchOpts,
+    );
     if (!blockReason) {
       return { nextModel: candidate.id, skippedReasons };
     }
-    skippedReasons.push(blockReason);
+    if (!skippedReasons.includes(blockReason)) skippedReasons.push(blockReason);
+  }
+  return { nextModel: null, skippedReasons };
+}
+
+function resolveNextCompatibleTextModel(
+  currentModel: string,
+  textRefs: { hasImageRef?: boolean; hasVideoRef?: boolean; hasAudioRef?: boolean },
+  providerStatus: ProviderRuntimeStatus,
+): { nextModel: string | null; skippedReasons: string[] } {
+  const canonical = resolveCanonicalNodeModel('text', currentModel);
+  const startIdx = TEXT_MODELS.findIndex((m) => m.id === canonical);
+  const baseIdx = startIdx >= 0 ? startIdx : 0;
+  const skippedReasons: string[] = [];
+  for (let offset = 1; offset < TEXT_MODELS.length; offset += 1) {
+    const candidate = TEXT_MODELS[(baseIdx + offset) % TEXT_MODELS.length];
+    const compatReason = getTextModelSwitchBlockReason(candidate.id, textRefs, providerStatus);
+    if (compatReason) {
+      if (!skippedReasons.includes(compatReason)) skippedReasons.push(compatReason);
+      continue;
+    }
+    if (
+      providerStatus.loaded &&
+      !isNodeModelProviderConfigured('text', candidate.id, providerStatus)
+    ) {
+      const hint =
+        getMissingProviderHintForNodeModel('text', candidate.id) || '未配置对应厂商 API Key';
+      if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
+      continue;
+    }
+    return { nextModel: candidate.id, skippedReasons };
   }
   return { nextModel: null, skippedReasons };
 }
 
 function applyTaskModelSwitch(
   task: TaskBoardItem,
-  modality: 'image' | 'video' | 'audio',
+  modality: 'image' | 'video' | 'audio' | 'text',
   nextModel: string,
   mergedParams: Record<string, unknown>,
 ) {
@@ -466,11 +562,79 @@ function applyTaskModelSwitch(
     : undefined;
 
   let nextPromptPatch: string | undefined;
-  let promptSwitchAction: 'extracted' | 'restored' | 'unchanged' = 'unchanged';
+  let promptSwitchAction = 'unchanged';
   let prevCurrentPrompt = '';
-  let pricingParams = mergedParams;
+  const paramUpdates: Record<string, unknown> = {};
+  const paramDeletions: string[] = [];
 
-  if (modality === 'audio') {
+  if (modality === 'image') {
+    const rawSize = typeof mergedParams.size === 'string' ? mergedParams.size.trim() : '';
+    const rawResolution =
+      typeof mergedParams.resolution === 'string' ? mergedParams.resolution.trim() : '';
+    const rawRes = rawSize || rawResolution;
+    if (rawRes) {
+      const clampedRes = clampImageResolutionForModel(rawRes, canonicalNext);
+      if (
+        clampedRes &&
+        (clampedRes !== rawRes || (rawResolution && clampedRes !== rawResolution))
+      ) {
+        paramUpdates.resolution = clampedRes;
+        if ('size' in mergedParams) {
+          paramUpdates.size = clampedRes;
+        }
+      }
+    }
+  } else if (modality === 'video') {
+    const rawRes =
+      typeof mergedParams.resolution === 'string' ? mergedParams.resolution.trim() : '';
+    let effectiveRes = rawRes;
+    if (rawRes) {
+      const clampedRes = clampVideoResolutionForModel(rawRes, canonicalNext);
+      effectiveRes = clampedRes;
+      if (clampedRes && clampedRes !== rawRes) {
+        paramUpdates.resolution = clampedRes;
+      }
+    }
+    if (
+      mergedParams.duration !== undefined &&
+      mergedParams.duration !== null &&
+      String(mergedParams.duration).trim() !== ''
+    ) {
+      const clampedDur = clampVideoDurationForModel(
+        mergedParams.duration,
+        canonicalNext,
+        effectiveRes || undefined,
+      );
+      if (Number.isFinite(clampedDur) && clampedDur !== mergedParams.duration) {
+        paramUpdates.duration = clampedDur;
+      }
+    }
+    if (typeof mergedParams.aspect_ratio === 'string' && mergedParams.aspect_ratio.trim()) {
+      const rawAr = mergedParams.aspect_ratio.trim();
+      const clampedAr = clampVideoRatioForModel(rawAr, canonicalNext);
+      if (clampedAr !== rawAr) {
+        paramUpdates.aspect_ratio = clampedAr;
+      }
+    }
+    if (typeof mergedParams.ratio === 'string' && mergedParams.ratio.trim()) {
+      const rawR = mergedParams.ratio.trim();
+      const clampedR = clampVideoRatioForModel(rawR, canonicalNext);
+      if (clampedR !== rawR) {
+        paramUpdates.ratio = clampedR;
+      }
+    }
+    if (isKlingVideoModel(canonicalNext) && !isKling45VideoModel(canonicalNext)) {
+      const nextKlingMode = effectiveRes.toLowerCase() === '1080p' ? 'pro' : 'std';
+      if (mergedParams.kling_mode !== nextKlingMode) {
+        paramUpdates.kling_mode = nextKlingMode;
+      }
+    } else if (
+      'kling_mode' in mergedParams ||
+      (curNode?.type === 'mediaNode' && 'kling_mode' in (curNode.data.params ?? {}))
+    ) {
+      paramDeletions.push('kling_mode');
+    }
+  } else if (modality === 'audio') {
     const taskExtra = task as TaskBoardItem & {
       prompt?: string;
       instruction?: string;
@@ -485,8 +649,9 @@ function applyTaskModelSwitch(
 
     const rawTaskType = String(mergedParams.audio_task_type ?? '').trim().toLowerCase();
     const rawPurposeVal = String(mergedParams.purpose ?? '').trim().toLowerCase();
-    const effPurpose =
-      rawTaskType && rawTaskType !== 'generate'
+    const effPurpose = isMiniMaxMusicModel(canonicalNext)
+      ? 'music'
+      : rawTaskType && rawTaskType !== 'generate'
         ? rawTaskType
         : rawPurposeVal || rawTaskType || 'voice';
 
@@ -496,71 +661,188 @@ function applyTaskModelSwitch(
       effPurpose,
       currentPrompt,
     );
-    promptSwitchAction = promptSwitch.action;
-    if (promptSwitch.action === 'extracted' || promptSwitch.action === 'restored') {
+    promptSwitchAction = String(promptSwitch.action);
+    if (
+      promptSwitchAction !== 'unchanged' ||
+      (currentPrompt && promptSwitch.nextPrompt !== currentPrompt)
+    ) {
       nextPromptPatch = promptSwitch.nextPrompt;
+    }
+
+    const nextAudioCaps = getAudioModelCapabilities(canonicalNext);
+    const nextIsVc = isVoiceCloneAudioModel(canonicalNext);
+    const nextIsIcl = isVolcengineIcl20Model(canonicalNext);
+    const nextIsCosyVc = isCosyVoiceAudioModel(canonicalNext);
+    const nextIsQwenVc = isQwen3TtsVcModel(canonicalNext);
+    const nextIsSeed15 = isSeedAudio15Model(canonicalNext);
+    const nextIsMiniMaxSpeech = isMiniMaxSpeechModel(canonicalNext);
+    const nextIsMiniMaxMusic = isMiniMaxMusicModel(canonicalNext);
+    const existingNodeParams =
+      curNode && curNode.type === 'mediaNode' ? (curNode.data.params ?? {}) : {};
+    const hasParamKey = (k: string) => k in mergedParams || k in existingNodeParams;
+    const addParamDeletion = (k: string) => {
+      if (!paramDeletions.includes(k)) {
+        paramDeletions.push(k);
+      }
+    };
+
+    if (!nextIsVc) {
+      for (const k of ['voice_clone_id', 'speaker_id', 'voice_reference_audio_url'] as const) {
+        if (hasParamKey(k)) addParamDeletion(k);
+      }
+    } else if (!nextIsIcl && hasParamKey('speaker_id')) {
+      addParamDeletion('speaker_id');
+    }
+
+    for (const vk of ['voice_id', 'voice_type', 'voice', 'speaker'] as const) {
+      const rawVoice = String(mergedParams[vk] ?? existingNodeParams[vk] ?? '').trim();
+      if (!rawVoice) continue;
+      const lowVoice = rawVoice.toLowerCase();
+      const presetProvider = getVoicePresetProvider(rawVoice);
+      const isBuiltinPreset =
+        Boolean(presetProvider) || ALL_AUDIO_VOICE_OPTIONS.some((o) => o.id === rawVoice);
+      const isPrivateCloneVoice =
+        rawVoice.startsWith('vcl_') ||
+        rawVoice.startsWith('S_') ||
+        lowVoice.startsWith('cosyvoice-') ||
+        lowVoice.startsWith('qwen-tts-vc-') ||
+        lowVoice.startsWith('qwen3-tts-vc-');
+      const isCustomSpeakerUri =
+        lowVoice.startsWith('speaker://') || lowVoice.startsWith('file://');
+
+      if (!nextIsVc) {
+        if (
+          isPrivateCloneVoice ||
+          (!nextIsSeed15 && isCustomSpeakerUri) ||
+          (presetProvider && presetProvider !== nextAudioCaps.provider) ||
+          (presetProvider && nextIsMiniMaxMusic)
+        ) {
+          addParamDeletion(vk);
+        }
+      } else {
+        const crossVcIncompatible =
+          isBuiltinPreset ||
+          lowVoice === 'auto' ||
+          isCustomSpeakerUri ||
+          (lowVoice.startsWith('cosyvoice-') && !nextIsCosyVc) ||
+          ((lowVoice.startsWith('qwen-tts-vc-') || lowVoice.startsWith('qwen3-tts-vc-')) &&
+            !nextIsQwenVc) ||
+          (rawVoice.startsWith('S_') && !nextIsIcl);
+        if (crossVcIncompatible) {
+          addParamDeletion(vk);
+        }
+      }
+    }
+
+    const rawFormat = String(mergedParams.format ?? existingNodeParams.format ?? '')
+      .trim()
+      .toLowerCase();
+    if (rawFormat) {
+      if (nextIsQwenVc && rawFormat !== 'wav') {
+        paramUpdates.format = 'wav';
+      } else if (nextIsMiniMaxMusic && rawFormat !== 'mp3') {
+        paramUpdates.format = 'mp3';
+      } else if ((nextIsCosyVc || nextIsMiniMaxSpeech) && rawFormat === 'ogg_opus') {
+        paramUpdates.format = 'wav';
+      }
+    }
+
+    if (!nextIsMiniMaxSpeech && hasParamKey('emotion')) {
+      addParamDeletion('emotion');
+    }
+    if (!nextIsMiniMaxMusic) {
+      if (hasParamKey('lyrics')) addParamDeletion('lyrics');
+      if (hasParamKey('is_instrumental')) addParamDeletion('is_instrumental');
+    }
+  }
+
+  const nextMergedParams: Record<string, unknown> = {
+    ...mergedParams,
+    ...paramUpdates,
+  };
+  for (const dk of paramDeletions) {
+    delete nextMergedParams[dk];
+  }
+
+  let pricingParams = nextMergedParams;
+  if (modality === 'audio') {
+    if (nextPromptPatch !== undefined) {
       pricingParams = {
-        ...mergedParams,
-        prompt: promptSwitch.nextPrompt,
-        ...(mergedParams.text !== undefined ? { text: promptSwitch.nextPrompt } : {}),
+        ...nextMergedParams,
+        prompt: nextPromptPatch,
+        ...(nextMergedParams.text !== undefined ? { text: nextPromptPatch } : {}),
       };
-    } else if (currentPrompt) {
+    } else if (prevCurrentPrompt) {
       pricingParams = {
-        ...mergedParams,
-        prompt: currentPrompt,
+        ...nextMergedParams,
+        prompt: prevCurrentPrompt,
       };
     }
   }
 
-  const nextEst = estimateGenerationCostCny(modality, canonicalNext, pricingParams);
+  const hasParamAdjustments =
+    Object.keys(paramUpdates).length > 0 || paramDeletions.length > 0;
+
+  const nextEst =
+    modality === 'text'
+      ? (task.estimatedCny ?? 0)
+      : estimateGenerationCostCny(modality, canonicalNext, pricingParams);
   const taskPatch: Partial<TaskBoardItem> & Record<string, unknown> = {
     modelSpec: canonicalNext,
     estimatedCny: nextEst,
   };
-  if (nextPromptPatch !== undefined) {
-    const taskRec = task as unknown as Record<string, unknown>;
-    if (typeof taskRec.prompt === 'string') {
-      taskPatch.prompt = nextPromptPatch;
+
+  if (nextPromptPatch !== undefined || hasParamAdjustments) {
+    if (nextPromptPatch !== undefined) {
+      const taskRec = task as unknown as Record<string, unknown>;
+      if (typeof taskRec.prompt === 'string') {
+        taskPatch.prompt = nextPromptPatch;
+      }
+      const prevNodePrompt =
+        curNode && curNode.type === 'mediaNode' ? String(curNode.data.prompt ?? '').trim() : '';
+      if (
+        typeof taskRec.summary === 'string' &&
+        ((prevNodePrompt && taskRec.summary.trim() === prevNodePrompt) ||
+          (prevCurrentPrompt && taskRec.summary.trim() === prevCurrentPrompt))
+      ) {
+        taskPatch.summary = nextPromptPatch;
+      }
     }
-    const prevNodePrompt =
-      curNode && curNode.type === 'mediaNode' ? String(curNode.data.prompt ?? '').trim() : '';
-    if (
-      typeof taskRec.summary === 'string' &&
-      ((prevNodePrompt && taskRec.summary.trim() === prevNodePrompt) ||
-        (prevCurrentPrompt && taskRec.summary.trim() === prevCurrentPrompt))
-    ) {
-      taskPatch.summary = nextPromptPatch;
+    const baseTaskParams = { ...(task.params ?? {}) };
+    Object.assign(baseTaskParams, paramUpdates);
+    for (const dk of paramDeletions) {
+      delete baseTaskParams[dk];
     }
-    if (task.params && ('prompt' in task.params || 'text' in task.params)) {
-      taskPatch.params = {
-        ...task.params,
-        ...('prompt' in task.params ? { prompt: nextPromptPatch } : {}),
-        ...('text' in task.params ? { text: nextPromptPatch } : {}),
-      };
+    if (nextPromptPatch !== undefined && ('prompt' in baseTaskParams || 'text' in baseTaskParams)) {
+      if ('prompt' in baseTaskParams) baseTaskParams.prompt = nextPromptPatch;
+      if ('text' in baseTaskParams) baseTaskParams.text = nextPromptPatch;
+    }
+    if (hasParamAdjustments || task.params) {
+      taskPatch.params = baseTaskParams;
     }
   }
   useRuntimeStore.getState().updateTaskBoardItem(task.id, taskPatch);
 
   if (task.targetNodeId) {
-    if (nextPromptPatch !== undefined) {
-      const existingNodeParams =
-        curNode && curNode.type === 'mediaNode' ? curNode.data.params : undefined;
-      const patchedNodeParams =
-        existingNodeParams && ('prompt' in existingNodeParams || 'text' in existingNodeParams)
-          ? {
-              ...existingNodeParams,
-              ...('prompt' in existingNodeParams ? { prompt: nextPromptPatch } : {}),
-              ...('text' in existingNodeParams ? { text: nextPromptPatch } : {}),
-            }
-          : undefined;
-      useCanvasStore.getState().updateNodeData(task.targetNodeId, {
-        model: canonicalNext,
-        prompt: nextPromptPatch,
-        ...(patchedNodeParams ? { params: patchedNodeParams } : {}),
-      });
-    } else {
-      useCanvasStore.getState().updateNodeData(task.targetNodeId, { model: canonicalNext });
+    const existingNodeParams =
+      curNode && curNode.type === 'mediaNode' ? (curNode.data.params ?? {}) : undefined;
+    let patchedNodeParams: Record<string, unknown> | undefined;
+    if (hasParamAdjustments || (nextPromptPatch !== undefined && existingNodeParams)) {
+      patchedNodeParams = { ...(existingNodeParams ?? {}) };
+      Object.assign(patchedNodeParams, paramUpdates);
+      for (const dk of paramDeletions) {
+        delete patchedNodeParams[dk];
+      }
+      if (nextPromptPatch !== undefined) {
+        if ('prompt' in patchedNodeParams) patchedNodeParams.prompt = nextPromptPatch;
+        if ('text' in patchedNodeParams) patchedNodeParams.text = nextPromptPatch;
+      }
     }
+    useCanvasStore.getState().updateNodeData(task.targetNodeId, {
+      model: canonicalNext,
+      ...(nextPromptPatch !== undefined ? { prompt: nextPromptPatch } : {}),
+      ...(patchedNodeParams !== undefined ? { params: patchedNodeParams } : {}),
+    });
   }
 
   if (promptSwitchAction === 'extracted') {
@@ -569,6 +851,10 @@ function applyTaskModelSwitch(
       .showToast('已自动剥离导演指令，仅保留待朗读纯台词', 'info');
   } else if (promptSwitchAction === 'restored') {
     useRuntimeStore.getState().showToast('已恢复原导演提示词', 'info');
+  } else if (promptSwitchAction === 'sanitized') {
+    useRuntimeStore
+      .getState()
+      .showToast('已自动清理跨厂商专属语气标记', 'info');
   }
 }
 
@@ -635,6 +921,9 @@ interface ApprovalTaskItemCardProps {
   mergedParams: Record<string, unknown>;
   effectiveEstCny: number;
   imageSwitchOpts?: { prompt?: string; sourceMimeType?: string };
+  videoSwitchOpts?: VideoModelSwitchOptions;
+  effectivePrompt?: string;
+  hasKnownEmptyPrompt?: boolean;
   isLocked: boolean;
   isCascaded: boolean;
   isChecked: boolean;
@@ -644,6 +933,7 @@ interface ApprovalTaskItemCardProps {
   hasImageInputEdge: boolean;
   audioInputEdgeCount: number;
   upstreamRefCountsByTargetId: Map<string, VideoRefCounts>;
+  activeCharacterCards: readonly CharacterCardItem[];
   providerStatus: ProviderRuntimeStatus;
   settingsOpen: boolean;
   onToggleTask: (taskId: string) => void;
@@ -658,6 +948,9 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   mergedParams,
   effectiveEstCny,
   imageSwitchOpts,
+  videoSwitchOpts,
+  effectivePrompt,
+  hasKnownEmptyPrompt,
   isLocked,
   isCascaded,
   isChecked,
@@ -667,12 +960,21 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   hasImageInputEdge,
   audioInputEdgeCount,
   upstreamRefCountsByTargetId,
+  activeCharacterCards,
   providerStatus,
   settingsOpen,
   onToggleTask,
   onToggleSettings,
   onFocusNode,
 }: ApprovalTaskItemCardProps) {
+  const handleOpenMissingProviderSettings = (hint?: string | null) => {
+    onToggleSettings(task.id);
+    const rt = useRuntimeStore.getState();
+    if (hint) {
+      rt.showToast(hint, 'info');
+    }
+    rt.openSettingsModal(true, 'providers');
+  };
   const audioCompat =
     resolvedModality === 'audio'
       ? resolveCompatibleAudioModels(
@@ -682,6 +984,8 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             hasVideoInputEdge,
             hasImageInputEdge,
             audioInputEdgeCount,
+            effectivePrompt,
+            hasKnownEmptyPrompt,
           },
           providerStatus,
         )
@@ -697,6 +1001,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           effectiveModelSpec,
           imageRefCount,
           mergedParams,
+          providerStatus,
           imageSwitchOpts,
         )
       : null;
@@ -705,14 +1010,59 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
 
   const videoRefCounts =
     resolvedModality === 'video'
-      ? resolveVideoTaskRefCounts(task.targetNodeId, mergedParams, upstreamRefCountsByTargetId)
+      ? resolveVideoTaskRefCounts(task.targetNodeId, mergedParams, upstreamRefCountsByTargetId, {
+          prompt: effectivePrompt,
+          activeCharacterCards,
+        })
       : { images: 0, videos: 0, audios: 0 };
   const videoCycleCheck =
     resolvedModality === 'video'
-      ? resolveNextCompatibleVideoModel(effectiveModelSpec, videoRefCounts, mergedParams)
+      ? resolveNextCompatibleVideoModel(
+          effectiveModelSpec,
+          videoRefCounts,
+          mergedParams,
+          providerStatus,
+          videoSwitchOpts,
+        )
       : null;
   const videoSwitchBlocked =
     resolvedModality === 'video' && videoCycleCheck !== null && videoCycleCheck.nextModel === null;
+
+  const textMediaRefs =
+    resolvedModality === 'text'
+      ? {
+          hasImageRef:
+            hasImageInputEdge ||
+            countParamMediaUrls(mergedParams.reference_images) > 0 ||
+            countParamMediaUrls(mergedParams.reference_image_url) > 0 ||
+            countParamMediaUrls(mergedParams.image_url) > 0,
+          hasVideoRef:
+            hasVideoInputEdge ||
+            countParamMediaUrls(mergedParams.reference_videos) > 0 ||
+            countParamMediaUrls(mergedParams.reference_video_url) > 0,
+          hasAudioRef:
+            audioInputEdgeCount > 0 ||
+            countParamMediaUrls(mergedParams.reference_audios) > 0 ||
+            countParamMediaUrls(mergedParams.reference_audio_urls) > 0 ||
+            countParamMediaUrls(mergedParams.reference_audio_url) > 0,
+        }
+      : { hasImageRef: false, hasVideoRef: false, hasAudioRef: false };
+  const textCycleCheck =
+    resolvedModality === 'text'
+      ? resolveNextCompatibleTextModel(effectiveModelSpec, textMediaRefs, providerStatus)
+      : null;
+  const textHasAnyMenuChoices =
+    resolvedModality === 'text' &&
+    TEXT_MODELS.some(
+      (m) =>
+        m.id !== effectiveModelSpec &&
+        !getTextModelSwitchBlockReason(m.id, textMediaRefs, providerStatus),
+    );
+  const textSwitchBlocked =
+    resolvedModality === 'text' &&
+    textCycleCheck !== null &&
+    textCycleCheck.nextModel === null &&
+    !textHasAnyMenuChoices;
 
   const audioHasSelectableAlt = Boolean(
     audioCompat &&
@@ -728,11 +1078,15 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     !isLocked &&
     ((resolvedModality === 'image' && !imageSwitchBlocked) ||
       (resolvedModality === 'video' && !videoSwitchBlocked) ||
+      (resolvedModality === 'text' && !textSwitchBlocked) ||
       (resolvedModality === 'audio' && (audioHasSelectableAlt || audioHasAnyMenuChoices)));
 
   const rowIsFlash = isFlashNodeModel(resolvedModality, effectiveModelSpec);
   const shortModelLabel =
-    resolvedModality === 'image' || resolvedModality === 'video' || resolvedModality === 'audio'
+    resolvedModality === 'image' ||
+    resolvedModality === 'video' ||
+    resolvedModality === 'audio' ||
+    resolvedModality === 'text'
       ? getShortNodeModelLabel(resolvedModality, effectiveModelSpec)
       : '';
   const ModIcon = getModalityIcon(resolvedModality);
@@ -742,6 +1096,11 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     resolvedModality === 'audio' &&
       isVolcengineIcl20Model(effectiveModelSpec) &&
       audioCompat?.hasAudioRef,
+  );
+  const showHailuoFastNoImageWarning = Boolean(
+    resolvedModality === 'video' &&
+      isMiniMaxHailuo23FastModel(effectiveModelSpec) &&
+      videoRefCounts.images === 0,
   );
   const isSeed15WithVideoRef = Boolean(
     resolvedModality === 'audio' &&
@@ -769,7 +1128,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
 
   const handleCycleModel = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (resolvedModality === 'audio') {
+    if (resolvedModality === 'audio' || resolvedModality === 'text') {
       // Open inline selector drawer so user sees compatible models & any unconfigured provider badges
       onToggleSettings(task.id);
       return;
@@ -785,19 +1144,30 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     !readOnly &&
     !isBusy &&
     !isLocked &&
-    (resolvedModality === 'audio' || resolvedModality === 'image' || resolvedModality === 'video');
+    (resolvedModality === 'audio' ||
+      resolvedModality === 'image' ||
+      resolvedModality === 'video' ||
+      resolvedModality === 'text');
 
+  const isWan22S2v =
+    resolvedModality === 'video' && isWan22S2vModel(effectiveModelSpec);
   const metaHints: string[] = [];
-  if (typeof mergedParams.aspect_ratio === 'string' && mergedParams.aspect_ratio.trim()) {
-    metaHints.push(mergedParams.aspect_ratio.trim());
-  } else if (typeof mergedParams.ratio === 'string' && mergedParams.ratio.trim()) {
-    metaHints.push(mergedParams.ratio.trim());
+  if (!isWan22S2v) {
+    if (typeof mergedParams.aspect_ratio === 'string' && mergedParams.aspect_ratio.trim()) {
+      metaHints.push(mergedParams.aspect_ratio.trim());
+    } else if (typeof mergedParams.ratio === 'string' && mergedParams.ratio.trim()) {
+      metaHints.push(mergedParams.ratio.trim());
+    }
   }
   if (typeof mergedParams.resolution === 'string' && mergedParams.resolution.trim()) {
-    metaHints.push(mergedParams.resolution.trim());
+    const rawR = mergedParams.resolution.trim();
+    metaHints.push(rawR === '2k' || rawR === '4k' ? rawR.toUpperCase() : rawR);
   }
-  if (typeof mergedParams.duration === 'number' && mergedParams.duration > 0) {
+  if (!isWan22S2v && typeof mergedParams.duration === 'number' && mergedParams.duration > 0) {
     metaHints.push(`${mergedParams.duration}s`);
+  }
+  if (isWan22S2v) {
+    metaHints.push('音画口型直驱');
   }
   if (resolvedModality === 'audio' && audioCompat) {
     const pLabel: Record<ResolvedAudioCompatibility['effPurpose'], string> = {
@@ -810,9 +1180,9 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     metaHints.push(pLabel[audioCompat.effPurpose]);
   }
 
-  const hasHappyWanAudioOrMultiRef =
+  const hasBailianHeavyVideoRef =
     resolvedModality === 'video' &&
-    isHappyWanVideoModel(effectiveModelSpec) &&
+    (isHappyWanVideoModel(effectiveModelSpec) || isWan30VideoModel(effectiveModelSpec)) &&
     (videoRefCounts.audios > 0 ||
       audioInputEdgeCount > 0 ||
       videoRefCounts.videos > 0 ||
@@ -820,6 +1190,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
       videoRefCounts.images + videoRefCounts.videos + videoRefCounts.audios > 1 ||
       countParamMediaUrls(mergedParams.audio_url) > 0 ||
       countParamMediaUrls(mergedParams.driving_audio_url) > 0);
+  const isHighCostItem = effectiveEstCny > HIGH_COST_APPROVAL_THRESHOLD_CNY;
 
   const targetThumbUrl = (() => {
     if (!task.targetNodeId) return '';
@@ -927,15 +1298,17 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                 title={
                   resolvedModality === 'audio'
                     ? '点击选择兼容音频模型（按当前用途、上游参考及已配置服务筛选）'
-                    : resolvedModality === 'image' &&
-                        imageCycleCheck &&
-                        imageCycleCheck.skippedReasons.length > 0
-                      ? `点击切换兼容模型（已自动跳过不兼容模型：${imageCycleCheck.skippedReasons.join('；')}）`
-                      : resolvedModality === 'video' &&
-                          videoCycleCheck &&
-                          videoCycleCheck.skippedReasons.length > 0
-                        ? `点击切换兼容模型（已自动跳过不兼容模型：${videoCycleCheck.skippedReasons.join('；')}）`
-                        : '点击循环切换该节点生成模型'
+                    : resolvedModality === 'text'
+                      ? '点击切换文本推理模型'
+                      : resolvedModality === 'image' &&
+                          imageCycleCheck &&
+                          imageCycleCheck.skippedReasons.length > 0
+                        ? `点击切换兼容模型（已自动跳过：${imageCycleCheck.skippedReasons.join('；')}）`
+                        : resolvedModality === 'video' &&
+                            videoCycleCheck &&
+                            videoCycleCheck.skippedReasons.length > 0
+                          ? `点击切换兼容模型（已自动跳过：${videoCycleCheck.skippedReasons.join('；')}）`
+                          : '点击循环切换该节点生成模型'
                 }
                 onClick={handleCycleModel}
                 className={`inline-flex items-center gap-1 rounded-[5px] border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
@@ -946,7 +1319,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
               >
                 {rowIsFlash && <Zap className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />}
                 <span>{shortModelLabel}</span>
-                {resolvedModality === 'audio' && (
+                {(resolvedModality === 'audio' || resolvedModality === 'text') && (
                   <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-75" strokeWidth={2} />
                 )}
               </button>
@@ -960,10 +1333,12 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         .slice(0, 2)
                         .join('；') || '当前任务无其他兼容模型'
                     : imageSwitchBlocked && imageCycleCheck
-                      ? `当前参数不兼容其他模型：${imageCycleCheck.skippedReasons.join('；')}`
+                      ? `暂无其他可用模型：${imageCycleCheck.skippedReasons.join('；')}`
                       : videoSwitchBlocked && videoCycleCheck
-                        ? `当前参数/参考不兼容其他模型：${videoCycleCheck.skippedReasons.join('；')}`
-                        : undefined
+                        ? `暂无其他可用模型：${videoCycleCheck.skippedReasons.join('；')}`
+                        : textSwitchBlocked && textCycleCheck
+                          ? `暂无其他可用模型：${textCycleCheck.skippedReasons.join('；')}`
+                          : undefined
                 }
                 className="rounded-[5px] border border-line/70 bg-control/70 px-1.5 py-0.5 text-[10.5px] font-medium text-fg-faint"
               >
@@ -978,13 +1353,23 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             </span>
           )}
 
-          {hasHappyWanAudioOrMultiRef && (
+          {hasBailianHeavyVideoRef && (
             <span
-              title="HappyWan 音频驱动/多参考视频合成通常需 3~5 分钟"
+              title={`${shortModelLabel || '百炼视频'} 音频驱动/多参考视频合成通常需 3~5 分钟`}
               className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-control/80 px-1.5 py-0.5 text-[10px] text-fg-faint"
             >
               <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
               <span>预计 3~5 分钟</span>
+            </span>
+          )}
+
+          {showHailuoFastNoImageWarning && (
+            <span
+              title="Hailuo 2.3 Fast 仅支持首帧图生视频，当前未检测到首帧图片或关联角色卡参考图，建议补充首帧或切换为 Hailuo 2.3 标准版 / MiniMax-H3"
+              className="inline-flex items-center gap-1 rounded-[5px] border border-warn/45 bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn"
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+              <span>缺少首帧图片（需补图或切换标准版）</span>
             </span>
           )}
 
@@ -1002,16 +1387,26 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {effectiveEstCny > 0 && (
+          {isHighCostItem && isChecked ? (
             <span
-              className={`rounded-[5px] border px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
-                isChecked
-                  ? 'border-line bg-control text-fg-muted'
-                  : 'border-line/60 bg-control/50 text-fg-faint line-through'
-              }`}
+              title={`单次生成预计超过 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}，确认前请核对时长与分辨率`}
+              className="inline-flex items-center gap-1 rounded-[5px] border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300 tabular-nums"
             >
-              约 ¥{formatCostCny(effectiveEstCny)}
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+              <span>高消耗任务 · 预计 ¥{formatCostCny(effectiveEstCny)}</span>
             </span>
+          ) : (
+            effectiveEstCny > 0 && (
+              <span
+                className={`rounded-[5px] border px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
+                  isChecked
+                    ? 'border-line bg-control text-fg-muted'
+                    : 'border-line/60 bg-control/50 text-fg-faint line-through'
+                }`}
+              >
+                约 ¥{formatCostCny(effectiveEstCny)}
+              </span>
+            )
           )}
           {canOpenSettings && (
             <button
@@ -1070,26 +1465,51 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             <div className="space-y-1">
               {audioCompat.compatibleOptions.map((opt) => {
                 const isSelected = opt.id === effectiveModelSpec;
-                const disabled = !opt.configured;
+                const isCompatBlocked = !isSelected && !opt.compatible;
+                const isUnconfiguredOnly = !isSelected && opt.compatible && !opt.configured;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    disabled={disabled}
-                    title={disabled ? opt.unconfiguredReason : opt.label}
+                    disabled={isCompatBlocked}
+                    aria-disabled={isUnconfiguredOnly ? true : undefined}
+                    title={
+                      isCompatBlocked
+                        ? opt.incompatReason
+                        : isUnconfiguredOnly
+                          ? opt.unconfiguredReason
+                          : opt.label
+                    }
                     onClick={() => {
-                      if (disabled || isSelected) return;
+                      if (isCompatBlocked || isSelected) return;
+                      if (!opt.configured) {
+                        handleOpenMissingProviderSettings(
+                          opt.unconfiguredReason ||
+                            getMissingProviderHintForNodeModel('audio', opt.id) ||
+                            '未配置对应厂商 API Key',
+                        );
+                        return;
+                      }
                       applyTaskModelSwitch(task, 'audio', opt.id, mergedParams);
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
                         ? 'border-accent bg-accent-soft/75 font-medium text-fg'
-                        : disabled
+                        : isCompatBlocked
                           ? 'border-line/60 bg-control/50 text-fg-faint opacity-65 cursor-not-allowed'
-                          : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
+                          : isUnconfiguredOnly
+                            ? 'border-line/60 bg-control/50 text-fg-faint opacity-65 hover:border-line cursor-pointer'
+                            : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
                     }`}
                   >
-                    <span className="min-w-0 truncate">{opt.label}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{opt.label}</span>
+                      {!opt.configured && opt.unconfiguredReason && (
+                        <span className="block truncate text-[9.5px] text-fg-faint">
+                          {opt.unconfiguredReason}
+                        </span>
+                      )}
+                    </span>
                     <span className="flex shrink-0 items-center gap-1">
                       {!opt.configured && (
                         <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
@@ -1106,7 +1526,13 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             <div className="space-y-1">
               {IMAGE_MODELS.map((m) => {
                 const isSelected = m.id === effectiveModelSpec;
-                const blockReason = isSelected
+                const configured =
+                  !providerStatus.loaded ||
+                  isNodeModelProviderConfigured('image', m.id, providerStatus);
+                const missingHint = !configured
+                  ? getMissingProviderHintForNodeModel('image', m.id) || '未配置对应厂商 API Key'
+                  : null;
+                const compatReason = isSelected
                   ? null
                   : getImageModelSwitchBlockReason(
                       m.id,
@@ -1114,29 +1540,52 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                       imageRefCount,
                       imageSwitchOpts,
                     );
-                const disabled = Boolean(blockReason);
+                const blockReason = compatReason ?? missingHint;
+                const isCompatBlocked = !isSelected && Boolean(compatReason);
+                const isUnconfiguredOnly = !isSelected && !compatReason && !configured;
                 return (
                   <button
                     key={m.id}
                     type="button"
-                    disabled={disabled}
+                    disabled={isCompatBlocked}
+                    aria-disabled={isUnconfiguredOnly ? true : undefined}
                     title={blockReason ?? m.label}
                     onClick={() => {
-                      if (disabled || isSelected) return;
+                      if (isCompatBlocked || isSelected) return;
+                      if (!configured) {
+                        handleOpenMissingProviderSettings(missingHint);
+                        return;
+                      }
                       applyTaskModelSwitch(task, 'image', m.id, mergedParams);
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
                         ? 'border-accent bg-accent-soft/75 font-medium text-fg'
-                        : disabled
+                        : isCompatBlocked
                           ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 cursor-not-allowed'
-                          : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
+                          : isUnconfiguredOnly
+                            ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 hover:border-line cursor-pointer'
+                            : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
                     }`}
                   >
-                    <span className="min-w-0 truncate">{m.label}</span>
-                    {isSelected && (
-                      <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2.25} />
-                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{m.label}</span>
+                      {(compatReason ?? missingHint) && (
+                        <span className="block truncate text-[9.5px] text-fg-faint">
+                          {compatReason ?? missingHint}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {!configured && (
+                        <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
+                          未配置
+                        </span>
+                      )}
+                      {isSelected && (
+                        <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2.25} />
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -1145,32 +1594,129 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
             <div className="space-y-1">
               {VIDEO_MODELS.map((m) => {
                 const isSelected = m.id === effectiveModelSpec;
-                const blockReason = isSelected
+                const configured =
+                  !providerStatus.loaded ||
+                  isNodeModelProviderConfigured('video', m.id, providerStatus);
+                const missingHint = !configured
+                  ? getMissingProviderHintForNodeModel('video', m.id) || '未配置对应厂商 API Key'
+                  : null;
+                const compatReason = isSelected
                   ? null
-                  : getVideoModelSwitchBlockReason(m.id, videoRefCounts, mergedParams);
-                const disabled = Boolean(blockReason);
+                  : getVideoModelSwitchBlockReason(
+                      m.id,
+                      videoRefCounts,
+                      mergedParams,
+                      videoSwitchOpts,
+                    );
+                const blockReason = compatReason ?? missingHint;
+                const isCompatBlocked = !isSelected && Boolean(compatReason);
+                const isUnconfiguredOnly = !isSelected && !compatReason && !configured;
                 return (
                   <button
                     key={m.id}
                     type="button"
-                    disabled={disabled}
+                    disabled={isCompatBlocked}
+                    aria-disabled={isUnconfiguredOnly ? true : undefined}
                     title={blockReason ?? m.label}
                     onClick={() => {
-                      if (disabled || isSelected) return;
+                      if (isCompatBlocked || isSelected) return;
+                      if (!configured) {
+                        handleOpenMissingProviderSettings(missingHint);
+                        return;
+                      }
                       applyTaskModelSwitch(task, 'video', m.id, mergedParams);
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
                         ? 'border-accent bg-accent-soft/75 font-medium text-fg'
-                        : disabled
+                        : isCompatBlocked
                           ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 cursor-not-allowed'
-                          : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
+                          : isUnconfiguredOnly
+                            ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 hover:border-line cursor-pointer'
+                            : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
                     }`}
                   >
-                    <span className="min-w-0 truncate">{m.label}</span>
-                    {isSelected && (
-                      <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2.25} />
-                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{m.label}</span>
+                      {(compatReason ?? missingHint) && (
+                        <span className="block truncate text-[9.5px] text-fg-faint">
+                          {compatReason ?? missingHint}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {!configured && (
+                        <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
+                          未配置
+                        </span>
+                      )}
+                      {isSelected && (
+                        <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2.25} />
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : resolvedModality === 'text' ? (
+            <div className="space-y-1">
+              {TEXT_MODELS.map((m) => {
+                const isSelected = m.id === effectiveModelSpec;
+                const configured =
+                  !providerStatus.loaded ||
+                  isNodeModelProviderConfigured('text', m.id, providerStatus);
+                const missingHint = !configured
+                  ? getMissingProviderHintForNodeModel('text', m.id) || '未配置对应厂商 API Key'
+                  : null;
+                const compatReason = isSelected
+                  ? null
+                  : getTextModelSwitchBlockReason(m.id, textMediaRefs, providerStatus);
+                const blockReason = compatReason ?? missingHint;
+                const isCompatBlocked = !isSelected && Boolean(compatReason);
+                const isUnconfiguredOnly = !isSelected && !compatReason && !configured;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={isCompatBlocked}
+                    aria-disabled={isUnconfiguredOnly ? true : undefined}
+                    title={blockReason ?? m.label}
+                    onClick={() => {
+                      if (isCompatBlocked || isSelected) return;
+                      if (!configured) {
+                        handleOpenMissingProviderSettings(missingHint);
+                        return;
+                      }
+                      applyTaskModelSwitch(task, 'text', m.id, mergedParams);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
+                      isSelected
+                        ? 'border-accent bg-accent-soft/75 font-medium text-fg'
+                        : isCompatBlocked
+                          ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 cursor-not-allowed'
+                          : isUnconfiguredOnly
+                            ? 'border-line/60 bg-control/50 text-fg-faint opacity-60 hover:border-line cursor-pointer'
+                            : 'border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg cursor-pointer'
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{m.label}</span>
+                      {(compatReason ?? missingHint) && (
+                        <span className="block truncate text-[9.5px] text-fg-faint">
+                          {compatReason ?? missingHint}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {!configured && (
+                        <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
+                          未配置
+                        </span>
+                      )}
+                      {isSelected && (
+                        <Check className="h-3 w-3 shrink-0 text-accent" strokeWidth={2.25} />
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -1216,7 +1762,17 @@ function getApprovalParamsObjId(params: Record<string, unknown> | undefined): nu
   return id;
 }
 
+let cachedApprovalNodesMetaVer = -1;
+let cachedApprovalNodesLen = -1;
+let cachedApprovalNodesSig = '';
+
 function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.getState>): string {
+  if (
+    cachedApprovalNodesMetaVer === state.graphMetaVersion &&
+    cachedApprovalNodesLen === state.nodes.length
+  ) {
+    return cachedApprovalNodesSig;
+  }
   let sig = '';
   for (const n of state.nodes) {
     if (n.type !== 'mediaNode' || n.hidden) continue;
@@ -1225,30 +1781,31 @@ function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.ge
     const url = d.modality === 'image' ? d.output?.url || d.output?.thumbnail_url || '' : '';
     sig += `${n.id}|${d.modality}|${d.locked ? 1 : 0}|${d.model ?? ''}|${d.prompt ?? ''}|${mime}|${url}|${getApprovalParamsObjId(d.params)};`;
   }
+  cachedApprovalNodesMetaVer = state.graphMetaVersion;
+  cachedApprovalNodesLen = state.nodes.length;
+  cachedApprovalNodesSig = sig;
   return sig;
 }
 
-export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBanner({
-  runId,
-  approvingRunId,
-  rejectingRunId,
-  onApprove,
-  onReject,
-  onFocusNode,
-  tasks,
-  readOnly = false,
-  className = '',
-}: {
+interface ApprovalTaskPricingInfo {
+  modality: NodeModality;
+  modelSpec: string;
+  mergedParams: Record<string, unknown>;
+  estimatedCny: number;
+  imageSwitchOpts?: { prompt?: string; sourceMimeType?: string };
+  videoSwitchOpts?: VideoModelSwitchOptions;
+  effectivePrompt: string;
+  hasKnownEmptyPrompt: boolean;
+}
+
+function useWaitingApprovalBatchState(options: {
   runId: string;
-  approvingRunId: string | null;
-  rejectingRunId: string | null;
-  onApprove: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onReject: (runId: string) => void;
-  onFocusNode?: (nodeId: string) => void;
   tasks?: TaskBoardItem[];
-  readOnly?: boolean;
-  className?: string;
+  readOnly: boolean;
+  isBusy: boolean;
+  suppressPlanNoteWhenStreamed: boolean;
 }) {
+  const { runId, tasks, readOnly, isBusy, suppressPlanNoteWhenStreamed } = options;
   const storeTasks = useRuntimeStore((s) => s.taskBoard);
   const planNote = useRuntimeStore((s) => {
     for (const info of Object.values(s.activeRunsByThread)) {
@@ -1259,6 +1816,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     return '';
   });
   const hasLiveStreamText = useChatStreamStore((s) => {
+    if (!suppressPlanNoteWhenStreamed) return false;
     for (const st of Object.values(s.streamingByThread)) {
       if (st?.runId === runId && st.text.trim().length > 0) {
         return true;
@@ -1266,13 +1824,21 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     }
     return false;
   });
-  const visiblePlanNote = !hasLiveStreamText ? planNote.trim() : '';
+  const visiblePlanNote = !(suppressPlanNoteWhenStreamed && hasLiveStreamText)
+    ? planNote.trim()
+    : '';
   const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
   const canvasNodes = useMemo(() => {
     void approvalNodesSig;
     return useCanvasStore.getState().nodes;
   }, [approvalNodesSig]);
   const canvasEdges = useCanvasStore((s) => s.edges);
+  const folderCharacterCards = useCanvasStore((s) => s.folderCharacterCards);
+  const canvasCharacterCards = useCanvasStore((s) => s.canvasCharacterCards);
+  const activeCharacterCards = useMemo(
+    () => mergeActiveCharacterCards(folderCharacterCards, canvasCharacterCards),
+    [folderCharacterCards, canvasCharacterCards],
+  );
 
   const {
     videoInputTargetIds,
@@ -1289,7 +1855,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         if (n.data.modality === 'image') {
           const mime =
             String(n.data.output?.mime_type ?? '').trim().toLowerCase() ||
-            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url);
+            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url) ||
+            '';
           if (mime) imageMimeByNodeId.set(n.id, mime);
         }
       }
@@ -1303,20 +1870,19 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
       if (isDerivedEdge(e)) continue;
       const srcMod = modalityByNodeId.get(e.source);
       if (!srcMod) continue;
-      if (srcMod === 'video') {
+      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
+      const isKeyframeVideoEdge =
+        srcMod === 'video' && (slot === 'first_frame' || slot === 'last_frame');
+      if (srcMod === 'video' && !isKeyframeVideoEdge) {
         videoTargets.add(e.target);
-      } else if (srcMod === 'image') {
+      } else if (srcMod === 'image' || isKeyframeVideoEdge) {
         imageTargets.add(e.target);
-        if (!imgMimeByTarget.has(e.target)) {
+        if (!imgMimeByTarget.has(e.target) && srcMod === 'image') {
           const srcMime = imageMimeByNodeId.get(e.source);
           if (srcMime) imgMimeByTarget.set(e.target, srcMime);
         }
       } else if (srcMod === 'audio') {
         audioCounts.set(e.target, (audioCounts.get(e.target) ?? 0) + 1);
-      }
-      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
-      if (slot === 'first_frame' || slot === 'last_frame') {
-        continue;
       }
       if (srcMod === 'image' || srcMod === 'video' || srcMod === 'audio') {
         let cur = countsByTarget.get(e.target);
@@ -1324,7 +1890,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
           cur = { images: 0, videos: 0, audios: 0 };
           countsByTarget.set(e.target, cur);
         }
-        if (srcMod === 'image') cur.images += 1;
+        if (srcMod === 'image' || isKeyframeVideoEdge) cur.images += 1;
         else if (srcMod === 'video') cur.videos += 1;
         else if (srcMod === 'audio') cur.audios += 1;
       }
@@ -1381,22 +1947,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   }, [runId, sourceTasks]);
 
   const [uncheckedIds, setUncheckedIds] = useState<Set<string>>(() => new Set());
-  const [openSettingsTaskId, setOpenSettingsTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     setUncheckedIds(new Set());
-    setOpenSettingsTaskId(null);
   }, [runId]);
 
-  const hasAudioPending = useMemo(
-    () =>
-      pendingTasks.some((t) => {
-        const rawMod = t.modality ?? (t.targetNodeId ? nodeInfoById.get(t.targetNodeId)?.modality : undefined);
-        return rawMod === 'audio';
-      }),
-    [nodeInfoById, pendingTasks],
-  );
-  const providerStatus = useHydrateAudioProviderStatus(hasAudioPending);
+  const providerStatus = useHydrateApprovalProviderStatus(pendingTasks.length > 0);
 
   const { lockedTaskIds, directSkipIds, cascadedSkipIds, approvedTasks, skippedTasks } =
     useMemo(() => {
@@ -1443,19 +1999,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
       };
     }, [nodeInfoById, pendingTasks, uncheckedIds]);
 
-  const isBusy = approvingRunId === runId || rejectingRunId === runId;
-
   const taskPricingById = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        modality: NodeModality;
-        modelSpec: string;
-        mergedParams: Record<string, unknown>;
-        estimatedCny: number;
-        imageSwitchOpts?: { prompt?: string; sourceMimeType?: string };
-      }
-    >();
+    const map = new Map<string, ApprovalTaskPricingInfo>();
     for (const task of pendingTasks) {
       const nodeInfo = task.targetNodeId ? nodeInfoById.get(task.targetNodeId) : undefined;
       const rawMod = task.modality ?? nodeInfo?.modality;
@@ -1489,9 +2034,27 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
             ? task.estimatedCny
             : estimateGenerationCostCny(modality, modelSpec, pricingParams);
 
+      const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
+      const effectivePrompt = String(
+        (nodeInfo?.prompt !== undefined ? nodeInfo.prompt : '') ||
+          taskExtra.prompt ||
+          taskExtra.instruction ||
+          mergedParams.prompt ||
+          (modality === 'audio' ? mergedParams.text : '') ||
+          '',
+      ).trim();
+      const hasKnownEmptyPrompt = Boolean(nodeInfo !== undefined && !effectivePrompt);
+      const videoSwitchOpts: VideoModelSwitchOptions | undefined =
+        modality === 'video'
+          ? {
+              prompt: effectivePrompt,
+              currentModel: modelSpec,
+              hasKnownEmptyPrompt,
+            }
+          : undefined;
+
       let imageSwitchOpts: { prompt?: string; sourceMimeType?: string } | undefined;
       if (modality === 'image') {
-        const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
         const promptText = String(
           taskExtra.instruction ||
             taskExtra.prompt ||
@@ -1507,54 +2070,27 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         const sourceMimeType =
           String(mergedParams.source_mime_type ?? mergedParams.mime_type ?? '').trim() ||
           (task.targetNodeId ? upstreamImageMimeByTargetId.get(task.targetNodeId) : undefined) ||
-          inferImageMimeFromUrl(firstParamUrl);
+          inferImageMimeFromUrl(firstParamUrl) ||
+          undefined;
         imageSwitchOpts = {
           ...(promptText ? { prompt: promptText } : {}),
           ...(sourceMimeType ? { sourceMimeType } : {}),
         };
       }
 
-      map.set(task.id, { modality, modelSpec, mergedParams, estimatedCny, imageSwitchOpts });
+      map.set(task.id, {
+        modality,
+        modelSpec,
+        mergedParams,
+        estimatedCny,
+        imageSwitchOpts,
+        videoSwitchOpts,
+        effectivePrompt,
+        hasKnownEmptyPrompt,
+      });
     }
     return map;
   }, [nodeInfoById, pendingTasks, upstreamImageMimeByTargetId]);
-
-  if (pendingTasks.length === 0) {
-    return (
-      <div
-        data-approval-banner="true"
-        className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] ${className}`}
-      >
-        <span className="font-medium text-fg">智能模式暂停：确认继续生成后续节点？</span>
-        {readOnly ? (
-          <span className="shrink-0 text-[12px] font-medium text-warn">
-            等待编辑者确认…
-          </span>
-        ) : (
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onReject(runId)}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg shadow-lm-sm transition hover:bg-control/75 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>跳过生成</span>
-            </button>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onApprove(runId)}
-              className="lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              {approvingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>{approvingRunId === runId ? '确认中...' : '全部生成'}</span>
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  }
 
   const unlockedSelectableTasks = pendingTasks.filter((t) => !lockedTaskIds.has(t.id));
   const allSelectableChecked =
@@ -1566,9 +2102,21 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     (sum, t) => sum + (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0),
     0,
   );
-  const hasAnyPrice = pendingTasks.some(
+  const hasAnyPendingPrice = pendingTasks.some(
     (t) => (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) > 0,
   );
+  const hasApprovedPrice = approvedTasks.some(
+    (t) => (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) > 0,
+  );
+
+  const highCostApprovedCount = approvedTasks.filter(
+    (t) =>
+      (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) >
+      HIGH_COST_APPROVAL_THRESHOLD_CNY,
+  ).length;
+  const isBatchHighCost =
+    selectedCount > 0 &&
+    (selectedTotalCny > HIGH_COST_APPROVAL_THRESHOLD_CNY || highCostApprovedCount > 0);
 
   const switchableApprovedTasks = approvedTasks.filter((t) => {
     const mod = taskPricingById.get(t.id)?.modality;
@@ -1583,6 +2131,14 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     if (!info || (info.modality !== 'video' && info.modality !== 'image')) return null;
     const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, toTier);
     if (targetModel === info.modelSpec) return null;
+    if (
+      providerStatus.loaded &&
+      !isNodeModelProviderConfigured(info.modality, targetModel, providerStatus)
+    ) {
+      return (
+        getMissingProviderHintForNodeModel(info.modality, targetModel) || '未配置目标厂商 API Key'
+      );
+    }
     if (info.modality === 'image') {
       const refImgCount = resolveImageTaskRefCount(
         task.targetNodeId,
@@ -1600,8 +2156,17 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
       task.targetNodeId,
       info.mergedParams,
       upstreamRefCountsByTargetId,
+      {
+        prompt: info.effectivePrompt,
+        activeCharacterCards,
+      },
     );
-    return getVideoModelSwitchBlockReason(targetModel, refCounts, info.mergedParams);
+    return getVideoModelSwitchBlockReason(
+      targetModel,
+      refCounts,
+      info.mergedParams,
+      info.videoSwitchOpts,
+    );
   };
 
   const economyBlockedReasons: string[] = [];
@@ -1687,6 +2252,176 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
       return next;
     });
   };
+
+  const collectApprovedTaskModels = (): Record<string, string> => {
+    const taskModelsPayload: Record<string, string> = {};
+    for (const t of approvedTasks) {
+      const pInfo = taskPricingById.get(t.id);
+      if (
+        pInfo &&
+        (pInfo.modality === 'image' ||
+          pInfo.modality === 'video' ||
+          pInfo.modality === 'audio' ||
+          pInfo.modality === 'text') &&
+        pInfo.modelSpec
+      ) {
+        taskModelsPayload[t.id] = pInfo.modelSpec;
+        persistIclOverwriteConfirmIfNeeded(
+          t,
+          pInfo.modality,
+          pInfo.modelSpec,
+          pInfo.mergedParams,
+          t.targetNodeId ? (audioInputCountByTargetId.get(t.targetNodeId) ?? 0) : 0,
+        );
+      }
+    }
+    return taskModelsPayload;
+  };
+
+  return {
+    visiblePlanNote,
+    pendingTasks,
+    approvedTasks,
+    skippedTasks,
+    lockedTaskIds,
+    directSkipIds,
+    cascadedSkipIds,
+    setUncheckedIds,
+    unlockedSelectableTasks,
+    allSelectableChecked,
+    selectedCount,
+    selectedTotalCny,
+    hasAnyPendingPrice,
+    hasApprovedPrice,
+    highCostApprovedCount,
+    isBatchHighCost,
+    taskPricingById,
+    videoInputTargetIds,
+    imageInputTargetIds,
+    audioInputCountByTargetId,
+    upstreamRefCountsByTargetId,
+    activeCharacterCards,
+    providerStatus,
+    switchableApprovedTasks,
+    economyBlockedReasons,
+    qualityBlockedReasons,
+    anyApprovedNotFlash,
+    allEconomyDowngradesBlocked,
+    allQualityUpgradesBlocked,
+    allBatchTierSwitchesBlocked,
+    batchTierDeltaCny,
+    handleBatchSwitchTier,
+    toggleTask,
+    collectApprovedTaskModels,
+  };
+}
+
+export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBanner({
+  runId,
+  approvingRunId,
+  rejectingRunId,
+  onApprove,
+  onReject,
+  onFocusNode,
+  tasks,
+  readOnly = false,
+  className = '',
+}: {
+  runId: string;
+  approvingRunId: string | null;
+  rejectingRunId: string | null;
+  onApprove: (runId: string, opts?: SelectiveApproveOptions) => void;
+  onReject: (runId: string) => void;
+  onFocusNode?: (nodeId: string) => void;
+  tasks?: TaskBoardItem[];
+  readOnly?: boolean;
+  className?: string;
+}) {
+  const isBusy = approvingRunId === runId || rejectingRunId === runId;
+  const [openSettingsTaskId, setOpenSettingsTaskId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setOpenSettingsTaskId(null);
+  }, [runId]);
+
+  const {
+    visiblePlanNote,
+    pendingTasks,
+    approvedTasks,
+    skippedTasks,
+    lockedTaskIds,
+    directSkipIds,
+    cascadedSkipIds,
+    setUncheckedIds,
+    unlockedSelectableTasks,
+    allSelectableChecked,
+    selectedCount,
+    selectedTotalCny,
+    hasAnyPendingPrice: hasAnyPrice,
+    highCostApprovedCount,
+    isBatchHighCost,
+    taskPricingById,
+    videoInputTargetIds,
+    imageInputTargetIds,
+    audioInputCountByTargetId,
+    upstreamRefCountsByTargetId,
+    activeCharacterCards,
+    providerStatus,
+    switchableApprovedTasks,
+    economyBlockedReasons,
+    qualityBlockedReasons,
+    anyApprovedNotFlash,
+    allEconomyDowngradesBlocked,
+    allQualityUpgradesBlocked,
+    allBatchTierSwitchesBlocked,
+    batchTierDeltaCny,
+    handleBatchSwitchTier,
+    toggleTask,
+    collectApprovedTaskModels,
+  } = useWaitingApprovalBatchState({
+    runId,
+    tasks,
+    readOnly,
+    isBusy,
+    suppressPlanNoteWhenStreamed: true,
+  });
+
+  if (pendingTasks.length === 0) {
+    return (
+      <div
+        data-approval-banner="true"
+        className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] ${className}`}
+      >
+        <span className="font-medium text-fg">智能模式暂停：确认继续生成后续节点？</span>
+        {readOnly ? (
+          <span className="shrink-0 text-[12px] font-medium text-warn">
+            等待编辑者确认…
+          </span>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onReject(runId)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg shadow-lm-sm transition hover:bg-control/75 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>跳过生成</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onApprove(runId)}
+              className="lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {approvingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
+              <span>{approvingRunId === runId ? '确认中...' : '全部生成'}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1792,6 +2527,9 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               mergedParams={pricingInfo?.mergedParams ?? {}}
               effectiveEstCny={effectiveEstCny}
               imageSwitchOpts={pricingInfo?.imageSwitchOpts}
+              videoSwitchOpts={pricingInfo?.videoSwitchOpts}
+              effectivePrompt={pricingInfo?.effectivePrompt}
+              hasKnownEmptyPrompt={pricingInfo?.hasKnownEmptyPrompt}
               isLocked={isLocked}
               isCascaded={isCascaded}
               isChecked={isChecked}
@@ -1807,6 +2545,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 task.targetNodeId ? (audioInputCountByTargetId.get(task.targetNodeId) ?? 0) : 0
               }
               upstreamRefCountsByTargetId={upstreamRefCountsByTargetId}
+              activeCharacterCards={activeCharacterCards}
               providerStatus={providerStatus}
               settingsOpen={openSettingsTaskId === task.id}
               onToggleTask={toggleTask}
@@ -1818,6 +2557,20 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
           );
         })}
       </div>
+
+      {isBatchHighCost && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+            <span className="truncate tabular-nums">
+              {highCostApprovedCount > 0
+                ? `高消耗任务提醒（含 ${highCostApprovedCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）· 预计 ¥${formatCostCny(selectedTotalCny)}`
+                : `高消耗任务 · 本批预计 ¥${formatCostCny(selectedTotalCny)}`}
+            </span>
+          </span>
+          <span className="shrink-0 text-[10.5px] opacity-85">请核对时长与分辨率后确认</span>
+        </div>
+      )}
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <span className="text-[11px] text-fg-muted tabular-nums">
@@ -1853,26 +2606,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                   onReject(runId);
                   return;
                 }
-                const taskModelsPayload: Record<string, string> = {};
-                for (const t of approvedTasks) {
-                  const pInfo = taskPricingById.get(t.id);
-                  if (
-                    pInfo &&
-                    (pInfo.modality === 'image' ||
-                      pInfo.modality === 'video' ||
-                      pInfo.modality === 'audio') &&
-                    pInfo.modelSpec
-                  ) {
-                    taskModelsPayload[t.id] = pInfo.modelSpec;
-                    persistIclOverwriteConfirmIfNeeded(
-                      t,
-                      pInfo.modality,
-                      pInfo.modelSpec,
-                      pInfo.mergedParams,
-                      t.targetNodeId ? (audioInputCountByTargetId.get(t.targetNodeId) ?? 0) : 0,
-                    );
-                  }
-                }
+                const taskModelsPayload = collectApprovedTaskModels();
                 onApprove(runId, {
                   approvedTaskIds: approvedTasks.map((t) => t.id),
                   skippedTaskIds: skippedTasks.map((t) => t.id),
@@ -2557,376 +3291,53 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   onReject: (runId: string) => void;
   readOnly?: boolean;
 }) {
-  const storeTasks = useRuntimeStore((s) => s.taskBoard);
-  const planNote = useRuntimeStore((s) => {
-    for (const info of Object.values(s.activeRunsByThread)) {
-      if (info.runId === approvalRunId && info.approvalPlanNote) {
-        return info.approvalPlanNote;
-      }
-    }
-    return '';
-  });
-  const visiblePlanNote = planNote.trim();
-  const approvalNodesSig = useCanvasStore(selectApprovalNodesSignature);
-  const canvasNodes = useMemo(() => {
-    void approvalNodesSig;
-    return useCanvasStore.getState().nodes;
-  }, [approvalNodesSig]);
-  const canvasEdges = useCanvasStore((s) => s.edges);
-
-  const {
-    floatingVideoInputTargetIds,
-    floatingImageInputTargetIds,
-    floatingAudioInputCountByTargetId,
-    floatingUpstreamRefCountsByTargetId,
-    upstreamImageMimeByTargetId,
-  } = useMemo(() => {
-    const modalityByNodeId = new Map<string, NodeModality>();
-    const imageMimeByNodeId = new Map<string, string>();
-    for (const n of canvasNodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        modalityByNodeId.set(n.id, n.data.modality);
-        if (n.data.modality === 'image') {
-          const mime =
-            String(n.data.output?.mime_type ?? '').trim().toLowerCase() ||
-            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url);
-          if (mime) imageMimeByNodeId.set(n.id, mime);
-        }
-      }
-    }
-    const videoTargets = new Set<string>();
-    const imageTargets = new Set<string>();
-    const audioCounts = new Map<string, number>();
-    const countsByTarget = new Map<string, VideoRefCounts>();
-    const imgMimeByTarget = new Map<string, string>();
-    for (const e of canvasEdges) {
-      if (isDerivedEdge(e)) continue;
-      const srcMod = modalityByNodeId.get(e.source);
-      if (!srcMod) continue;
-      if (srcMod === 'video') {
-        videoTargets.add(e.target);
-      } else if (srcMod === 'image') {
-        imageTargets.add(e.target);
-        if (!imgMimeByTarget.has(e.target)) {
-          const srcMime = imageMimeByNodeId.get(e.source);
-          if (srcMime) imgMimeByTarget.set(e.target, srcMime);
-        }
-      } else if (srcMod === 'audio') {
-        audioCounts.set(e.target, (audioCounts.get(e.target) ?? 0) + 1);
-      }
-      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
-      if (slot === 'first_frame' || slot === 'last_frame') continue;
-      if (srcMod !== 'image' && srcMod !== 'video' && srcMod !== 'audio') continue;
-      let cur = countsByTarget.get(e.target);
-      if (!cur) {
-        cur = { images: 0, videos: 0, audios: 0 };
-        countsByTarget.set(e.target, cur);
-      }
-      if (srcMod === 'image') cur.images += 1;
-      else if (srcMod === 'video') cur.videos += 1;
-      else if (srcMod === 'audio') cur.audios += 1;
-    }
-    return {
-      floatingVideoInputTargetIds: videoTargets,
-      floatingImageInputTargetIds: imageTargets,
-      floatingAudioInputCountByTargetId: audioCounts,
-      floatingUpstreamRefCountsByTargetId: countsByTarget,
-      upstreamImageMimeByTargetId: imgMimeByTarget,
-    };
-  }, [canvasEdges, canvasNodes]);
-
-  const runAwaitingTasks = useMemo(() => {
-    const runTasks = storeTasks.filter(
-      (t) => !t.supersededUnapproved && (!t.runId || t.runId === approvalRunId),
-    );
-    const awaiting = runTasks.filter(
-      (t) =>
-        t.awaitingApproval &&
-        t.status !== 'completed' &&
-        t.status !== 'cancelled' &&
-        t.status !== 'failed',
-    );
-    return awaiting.length > 0
-      ? awaiting
-      : runTasks.filter((t) => t.status === 'pending');
-  }, [approvalRunId, storeTasks]);
-
-  const floatingPricing = useMemo(() => {
-    const nodeMap = new Map<
-      string,
-      {
-        modality: NodeModality;
-        locked: boolean;
-        model?: string;
-        prompt?: string;
-        params?: Record<string, unknown>;
-      }
-    >();
-    for (const n of canvasNodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        nodeMap.set(n.id, {
-          modality: n.data.modality,
-          locked: Boolean(n.data.locked),
-          model: n.data.model,
-          prompt: n.data.prompt,
-          params: n.data.params,
-        });
-      }
-    }
-    const items = runAwaitingTasks.map((t) => {
-      const nInfo = t.targetNodeId ? nodeMap.get(t.targetNodeId) : undefined;
-      const rawMod = t.modality ?? nInfo?.modality;
-      const modality: NodeModality =
-        rawMod === 'text' || rawMod === 'image' || rawMod === 'video' || rawMod === 'audio'
-          ? rawMod
-          : 'image';
-      const rawModel = nInfo?.model ?? t.modelSpec;
-      const modelSpec = resolveCanonicalNodeModel(modality, rawModel);
-      const mergedParams = { ...(t.params ?? {}), ...(nInfo?.params ?? {}) };
-      const pricingParams =
-        modality === 'audio' && nInfo?.prompt
-          ? {
-              ...mergedParams,
-              prompt: nInfo.prompt,
-              ...(mergedParams.text !== undefined ? { text: nInfo.prompt } : {}),
-            }
-          : mergedParams;
-      const modelChanged = Boolean(
-        nInfo?.model &&
-          resolveCanonicalNodeModel(modality, nInfo.model) !==
-            resolveCanonicalNodeModel(modality, t.modelSpec),
-      );
-      const paramsChanged =
-        Boolean(nInfo?.params) && haveParamsDiverged(mergedParams, t.params);
-      const estimatedCny =
-        (modality === 'image' || modality === 'video' || modality === 'audio') &&
-        (modelChanged || paramsChanged || typeof t.estimatedCny !== 'number')
-          ? estimateGenerationCostCny(modality, modelSpec, pricingParams)
-          : typeof t.estimatedCny === 'number'
-            ? t.estimatedCny
-            : estimateGenerationCostCny(modality, modelSpec, pricingParams);
-      let imageSwitchOpts: { prompt?: string; sourceMimeType?: string } | undefined;
-      if (modality === 'image') {
-        const taskExtra = t as TaskBoardItem & { instruction?: string; prompt?: string };
-        const promptText = String(
-          taskExtra.instruction ||
-            taskExtra.prompt ||
-            nInfo?.prompt ||
-            mergedParams.prompt ||
-            '',
-        ).trim();
-        const paramUrlSet = new Set<string>();
-        collectParamMediaUrls(mergedParams.reference_images, paramUrlSet);
-        collectParamMediaUrls(mergedParams.reference_image_url, paramUrlSet);
-        collectParamMediaUrls(mergedParams.image_url, paramUrlSet);
-        const firstParamUrl = paramUrlSet.size === 1 ? Array.from(paramUrlSet)[0] : undefined;
-        const sourceMimeType =
-          String(mergedParams.source_mime_type ?? mergedParams.mime_type ?? '').trim() ||
-          (t.targetNodeId ? upstreamImageMimeByTargetId.get(t.targetNodeId) : undefined) ||
-          inferImageMimeFromUrl(firstParamUrl);
-        imageSwitchOpts = {
-          ...(promptText ? { prompt: promptText } : {}),
-          ...(sourceMimeType ? { sourceMimeType } : {}),
-        };
-      }
-      return {
-        task: t,
-        modality,
-        locked: Boolean(nInfo?.locked),
-        modelSpec,
-        mergedParams,
-        estimatedCny,
-        imageSwitchOpts,
-      };
-    });
-    return items;
-  }, [canvasNodes, runAwaitingTasks, upstreamImageMimeByTargetId]);
-
-  const [floatingUncheckedIds, setFloatingUncheckedIds] = useState<Set<string>>(() => new Set());
-  const [floatingSettingsTaskId, setFloatingSettingsTaskId] = useState<string | null>(null);
+  const floatingIsBusy = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
+  const [openSettingsTaskId, setOpenSettingsTaskId] = useState<string | null>(null);
 
   useEffect(() => {
-    setFloatingUncheckedIds(new Set());
-    setFloatingSettingsTaskId(null);
+    setOpenSettingsTaskId(null);
   }, [approvalRunId]);
 
-  const hasAudioFloating = useMemo(
-    () => floatingPricing.some((it) => it.modality === 'audio'),
-    [floatingPricing],
-  );
-  const floatingProviderStatus = useHydrateAudioProviderStatus(hasAudioFloating);
-
   const {
+    visiblePlanNote,
+    pendingTasks,
+    approvedTasks,
+    skippedTasks,
     lockedTaskIds,
     directSkipIds: floatingDirectSkipIds,
     cascadedSkipIds,
-    approvedFloatingItems,
-    skippedFloatingItems,
-  } = useMemo(() => {
-    const locked = new Set<string>();
-    const direct = new Set<string>();
-    for (const it of floatingPricing) {
-      if (it.locked) {
-        locked.add(it.task.id);
-        direct.add(it.task.id);
-      } else if (floatingUncheckedIds.has(it.task.id)) {
-        direct.add(it.task.id);
-      }
-    }
-    const cascaded = new Set<string>();
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const it of floatingPricing) {
-        if (direct.has(it.task.id) || cascaded.has(it.task.id)) continue;
-        const deps = it.task.dependsOn ?? [];
-        if (deps.some((depId) => direct.has(depId) || cascaded.has(depId))) {
-          cascaded.add(it.task.id);
-          changed = true;
-        }
-      }
-    }
-    const approved = floatingPricing.filter(
-      (it) => !direct.has(it.task.id) && !cascaded.has(it.task.id),
-    );
-    const skipped = floatingPricing.filter(
-      (it) => direct.has(it.task.id) || cascaded.has(it.task.id),
-    );
-    return {
-      lockedTaskIds: locked,
-      directSkipIds: direct,
-      cascadedSkipIds: cascaded,
-      approvedFloatingItems: approved,
-      skippedFloatingItems: skipped,
-    };
-  }, [floatingPricing, floatingUncheckedIds]);
+    selectedTotalCny: totalEstCny,
+    hasApprovedPrice: hasPrice,
+    highCostApprovedCount: floatingHighCostCount,
+    isBatchHighCost: isFloatingBatchHighCost,
+    taskPricingById,
+    videoInputTargetIds: floatingVideoInputTargetIds,
+    imageInputTargetIds: floatingImageInputTargetIds,
+    audioInputCountByTargetId: floatingAudioInputCountByTargetId,
+    upstreamRefCountsByTargetId: floatingUpstreamRefCountsByTargetId,
+    activeCharacterCards,
+    providerStatus: floatingProviderStatus,
+    switchableApprovedTasks: switchableFloating,
+    economyBlockedReasons: floatingEconomyBlockedReasons,
+    qualityBlockedReasons: floatingQualityBlockedReasons,
+    anyApprovedNotFlash: floatingAnyNotFlash,
+    allEconomyDowngradesBlocked: floatingAllEconomyBlocked,
+    allQualityUpgradesBlocked: floatingAllQualityBlocked,
+    allBatchTierSwitchesBlocked: floatingAllBatchBlocked,
+    batchTierDeltaCny: floatingDeltaCny,
+    handleBatchSwitchTier: handleFloatingBatchSwitch,
+    toggleTask: toggleFloatingTask,
+    collectApprovedTaskModels,
+  } = useWaitingApprovalBatchState({
+    runId: approvalRunId,
+    readOnly,
+    isBusy: floatingIsBusy,
+    suppressPlanNoteWhenStreamed: false,
+  });
 
-  const floatingIsBusy = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
-
-  const toggleFloatingTask = (taskId: string) => {
-    if (readOnly || floatingIsBusy || lockedTaskIds.has(taskId) || cascadedSkipIds.has(taskId)) {
-      return;
-    }
-    setFloatingUncheckedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(taskId)) {
-        next.delete(taskId);
-      } else {
-        next.add(taskId);
-      }
-      return next;
-    });
-  };
-
-  const totalEstCny = useMemo(
-    () => approvedFloatingItems.reduce((sum, it) => sum + it.estimatedCny, 0),
-    [approvedFloatingItems],
-  );
-  const hasPrice = approvedFloatingItems.some((it) => it.estimatedCny > 0);
   const itemCount =
-    floatingPricing.length > 0
-      ? approvedFloatingItems.length
-      : Math.max(1, approvalTitles.length);
-  const allExcludedByLock = floatingPricing.length > 0 && approvedFloatingItems.length === 0;
-  const switchableFloating = approvedFloatingItems.filter(
-    (it) => it.modality === 'image' || it.modality === 'video',
-  );
-  const getFloatingTierSwitchBlockReason = (
-    it: (typeof approvedFloatingItems)[number],
-    toTier: 'economy' | 'quality',
-  ): string | null => {
-    if (it.modality !== 'video' && it.modality !== 'image') return null;
-    const targetM = resolveTierTargetModel(it.modality, it.modelSpec, toTier);
-    if (targetM === it.modelSpec) return null;
-    if (it.modality === 'image') {
-      const refImgCount = resolveImageTaskRefCount(
-        it.task.targetNodeId,
-        it.mergedParams,
-        floatingUpstreamRefCountsByTargetId,
-      );
-      return getImageModelSwitchBlockReason(
-        targetM,
-        it.mergedParams,
-        refImgCount,
-        it.imageSwitchOpts,
-      );
-    }
-    const refCounts = resolveVideoTaskRefCounts(
-      it.task.targetNodeId,
-      it.mergedParams,
-      floatingUpstreamRefCountsByTargetId,
-    );
-    return getVideoModelSwitchBlockReason(targetM, refCounts, it.mergedParams);
-  };
-  const floatingEconomyBlockedReasons: string[] = [];
-  const floatingQualityBlockedReasons: string[] = [];
-  let floatingEligibleForEconomyCount = 0;
-  let floatingEligibleForQualityCount = 0;
-  for (const it of switchableFloating) {
-    if (it.modality !== 'image' && it.modality !== 'video') continue;
-    const econM = resolveTierTargetModel(it.modality, it.modelSpec, 'economy');
-    if (econM !== it.modelSpec) {
-      const reason = getFloatingTierSwitchBlockReason(it, 'economy');
-      if (reason) {
-        if (!floatingEconomyBlockedReasons.includes(reason)) {
-          floatingEconomyBlockedReasons.push(reason);
-        }
-      } else {
-        floatingEligibleForEconomyCount += 1;
-      }
-    }
-    const qualM = resolveTierTargetModel(it.modality, it.modelSpec, 'quality');
-    if (qualM !== it.modelSpec) {
-      const reason = getFloatingTierSwitchBlockReason(it, 'quality');
-      if (reason) {
-        if (!floatingQualityBlockedReasons.includes(reason)) {
-          floatingQualityBlockedReasons.push(reason);
-        }
-      } else {
-        floatingEligibleForQualityCount += 1;
-      }
-    }
-  }
-  const floatingAnyNotFlash = floatingEligibleForEconomyCount > 0;
-  const floatingAllEconomyBlocked =
-    !floatingAnyNotFlash &&
-    floatingEligibleForQualityCount === 0 &&
-    floatingEconomyBlockedReasons.length > 0;
-  const floatingAllQualityBlocked =
-    !floatingAnyNotFlash &&
-    floatingEligibleForQualityCount === 0 &&
-    !floatingAllEconomyBlocked &&
-    floatingQualityBlockedReasons.length > 0;
-  const floatingAllBatchBlocked = floatingAllEconomyBlocked || floatingAllQualityBlocked;
-  const floatingDeltaCny = switchableFloating.reduce((acc, it) => {
-    if (it.modality !== 'image' && it.modality !== 'video') return acc;
-    const targetTier: 'economy' | 'quality' = floatingAnyNotFlash ? 'economy' : 'quality';
-    if (getFloatingTierSwitchBlockReason(it, targetTier)) {
-      return acc;
-    }
-    const targetM = resolveTierTargetModel(it.modality, it.modelSpec, targetTier);
-    if (
-      targetM === it.modelSpec ||
-      (targetTier === 'economy' && isFlashNodeModel(it.modality, it.modelSpec))
-    ) {
-      return acc;
-    }
-    return acc + (estimateGenerationCostCny(it.modality, targetM, it.mergedParams) - it.estimatedCny);
-  }, 0);
-
-  const handleFloatingBatchSwitch = (toTier: 'economy' | 'quality') => {
-    const isBusyNow = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
-    if (readOnly || isBusyNow) return;
-    for (const it of switchableFloating) {
-      if (it.modality !== 'image' && it.modality !== 'video') continue;
-      const targetM = resolveTierTargetModel(it.modality, it.modelSpec, toTier);
-      if (targetM === it.modelSpec) continue;
-      if (getFloatingTierSwitchBlockReason(it, toTier)) {
-        continue;
-      }
-      applyTaskModelSwitch(it.task, it.modality, targetM, it.mergedParams);
-    }
-  };
+    pendingTasks.length > 0 ? approvedTasks.length : Math.max(1, approvalTitles.length);
+  const allExcludedByLock = pendingTasks.length > 0 && approvedTasks.length === 0;
 
   if (minimized) {
     return (
@@ -2955,7 +3366,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
           <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
           <span className="leading-snug text-[13px] font-semibold text-fg tabular-nums">
             智能模式待确认（{itemCount} 项生成节点已就绪
-            {skippedFloatingItems.length > 0 ? ` · ${skippedFloatingItems.length} 项跳过` : ''}
+            {skippedTasks.length > 0 ? ` · ${skippedTasks.length} 项跳过` : ''}
             {hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）
           </span>
         </div>
@@ -2975,45 +3386,51 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         </p>
       )}
 
-      {floatingPricing.length > 0 ? (
+      {pendingTasks.length > 0 ? (
         <div className="mt-2.5 max-h-[340px] space-y-1.5 overflow-y-auto pr-0.5">
-          {floatingPricing.map((it) => {
-            const isLocked = lockedTaskIds.has(it.task.id);
-            const isCascaded = cascadedSkipIds.has(it.task.id);
-            const isChecked = !floatingDirectSkipIds.has(it.task.id) && !isCascaded;
+          {pendingTasks.map((task) => {
+            const isLocked = lockedTaskIds.has(task.id);
+            const isCascaded = cascadedSkipIds.has(task.id);
+            const isChecked = !floatingDirectSkipIds.has(task.id) && !isCascaded;
+            const pricingInfo = taskPricingById.get(task.id);
+            const resolvedModality: NodeModality = pricingInfo?.modality ?? 'image';
             return (
               <ApprovalTaskItemCard
-                key={it.task.id}
-                task={it.task}
-                resolvedModality={it.modality}
-                effectiveModelSpec={it.modelSpec}
-                mergedParams={it.mergedParams}
-                effectiveEstCny={it.estimatedCny}
-                imageSwitchOpts={it.imageSwitchOpts}
+                key={task.id}
+                task={task}
+                resolvedModality={resolvedModality}
+                effectiveModelSpec={pricingInfo?.modelSpec ?? ''}
+                mergedParams={pricingInfo?.mergedParams ?? {}}
+                effectiveEstCny={pricingInfo?.estimatedCny ?? task.estimatedCny ?? 0}
+                imageSwitchOpts={pricingInfo?.imageSwitchOpts}
+                videoSwitchOpts={pricingInfo?.videoSwitchOpts}
+                effectivePrompt={pricingInfo?.effectivePrompt}
+                hasKnownEmptyPrompt={pricingInfo?.hasKnownEmptyPrompt}
                 isLocked={isLocked}
                 isCascaded={isCascaded}
                 isChecked={isChecked}
                 readOnly={readOnly}
                 isBusy={floatingIsBusy}
                 hasVideoInputEdge={Boolean(
-                  it.task.targetNodeId &&
-                    floatingVideoInputTargetIds.has(it.task.targetNodeId),
+                  task.targetNodeId &&
+                    floatingVideoInputTargetIds.has(task.targetNodeId),
                 )}
                 hasImageInputEdge={Boolean(
-                  it.task.targetNodeId &&
-                    floatingImageInputTargetIds.has(it.task.targetNodeId),
+                  task.targetNodeId &&
+                    floatingImageInputTargetIds.has(task.targetNodeId),
                 )}
                 audioInputEdgeCount={
-                  it.task.targetNodeId
-                    ? (floatingAudioInputCountByTargetId.get(it.task.targetNodeId) ?? 0)
+                  task.targetNodeId
+                    ? (floatingAudioInputCountByTargetId.get(task.targetNodeId) ?? 0)
                     : 0
                 }
                 upstreamRefCountsByTargetId={floatingUpstreamRefCountsByTargetId}
+                activeCharacterCards={activeCharacterCards}
                 providerStatus={floatingProviderStatus}
-                settingsOpen={floatingSettingsTaskId === it.task.id}
+                settingsOpen={openSettingsTaskId === task.id}
                 onToggleTask={toggleFloatingTask}
                 onToggleSettings={(tid) =>
-                  setFloatingSettingsTaskId((cur) => (cur === tid ? null : tid))
+                  setOpenSettingsTaskId((cur) => (cur === tid ? null : tid))
                 }
                 onFocusNode={focusAndSelectApprovalNode}
               />
@@ -3038,6 +3455,20 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         </div>
       ) : null}
 
+      {isFloatingBatchHighCost && (
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+            <span className="truncate tabular-nums">
+              {floatingHighCostCount > 0
+                ? `高消耗任务提醒（含 ${floatingHighCostCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）· 预计 ¥${formatCostCny(totalEstCny)}`
+                : `高消耗任务 · 本批预计 ¥${formatCostCny(totalEstCny)}`}
+            </span>
+          </span>
+          <span className="shrink-0 text-[10.5px] opacity-85">请核对时长与分辨率后确认</span>
+        </div>
+      )}
+
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -3051,11 +3482,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
           {!readOnly && switchableFloating.length > 0 && (
             <button
               type="button"
-              disabled={
-                rejectingRunId === approvalRunId ||
-                approvingRunId === approvalRunId ||
-                floatingAllBatchBlocked
-              }
+              disabled={floatingIsBusy || floatingAllBatchBlocked}
               onClick={() =>
                 handleFloatingBatchSwitch(floatingAnyNotFlash ? 'economy' : 'quality')
               }
@@ -3106,7 +3533,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={rejectingRunId === approvalRunId || approvingRunId === approvalRunId}
+              disabled={floatingIsBusy}
               onClick={() => onReject(approvalRunId)}
               className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
             >
@@ -3115,37 +3542,18 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
             </button>
             <button
               type="button"
-              disabled={approvingRunId === approvalRunId || rejectingRunId === approvalRunId}
+              disabled={floatingIsBusy}
               onClick={() => {
                 if (allExcludedByLock) {
                   onReject(approvalRunId);
                   return;
                 }
-                const taskModelsPayload: Record<string, string> = {};
-                for (const it of approvedFloatingItems) {
-                  if (
-                    (it.modality === 'image' ||
-                      it.modality === 'video' ||
-                      it.modality === 'audio') &&
-                    it.modelSpec
-                  ) {
-                    taskModelsPayload[it.task.id] = it.modelSpec;
-                    persistIclOverwriteConfirmIfNeeded(
-                      it.task,
-                      it.modality,
-                      it.modelSpec,
-                      it.mergedParams,
-                      it.task.targetNodeId
-                        ? (floatingAudioInputCountByTargetId.get(it.task.targetNodeId) ?? 0)
-                        : 0,
-                    );
-                  }
-                }
+                const taskModelsPayload = collectApprovedTaskModels();
                 const approveOpts: SelectiveApproveOptions | undefined =
-                  floatingPricing.length > 0
+                  pendingTasks.length > 0
                     ? {
-                        approvedTaskIds: approvedFloatingItems.map((it) => it.task.id),
-                        skippedTaskIds: skippedFloatingItems.map((it) => it.task.id),
+                        approvedTaskIds: approvedTasks.map((t) => t.id),
+                        skippedTaskIds: skippedTasks.map((t) => t.id),
                         ...(Object.keys(taskModelsPayload).length > 0
                           ? { taskModels: taskModelsPayload }
                           : {}),
@@ -3169,10 +3577,10 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                   : approvingRunId === approvalRunId
                     ? '启动中...'
                     : hasPrice
-                      ? skippedFloatingItems.length > 0
+                      ? skippedTasks.length > 0
                         ? `批准可用 (${itemCount} · 约 ¥${formatCostCny(totalEstCny)})`
                         : `全部生成 (约 ¥${formatCostCny(totalEstCny)})`
-                      : skippedFloatingItems.length > 0
+                      : skippedTasks.length > 0
                         ? `批准可用 (${itemCount})`
                         : '全部生成'}
               </span>

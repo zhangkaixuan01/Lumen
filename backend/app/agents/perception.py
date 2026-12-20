@@ -72,6 +72,8 @@ ARK_VIDEO_PUBLIC_URL_MAX_BYTES = 50 * 1024 * 1024
 ARK_VIDEO_BASE64_MAX_BYTES = 18 * 1024 * 1024
 ARK_AUDIO_PUBLIC_URL_MAX_BYTES = 25 * 1024 * 1024
 ARK_AUDIO_BASE64_MAX_BYTES = 20 * 1024 * 1024
+DASHSCOPE_INLINE_RAW_MAX_BYTES = 7 * 1024 * 1024
+DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES = 2 * 1024 * 1024
 ARK_AUDIO_MAX_DURATION_SEC = 7200.0
 ARK_MULTIMODAL_TIMEOUT_SEC = 45.0
 _ARK_VIDEO_SUPPORTED_MIMES = frozenset(
@@ -1187,6 +1189,93 @@ def _transcode_video_for_ark_sync(
     return out_mp4
 
 
+def _transcode_video_for_dashscope_compact_sync(
+    src_path: Path, out_dir: Path, ffmpeg_exe: str | None = None
+) -> Path:
+    """Compact downscaled MP4 transcoder ensuring Bailian inline video stays < `DASHSCOPE_INLINE_RAW_MAX_BYTES`."""
+    exe = ffmpeg_exe or imageio_ffmpeg.get_ffmpeg_exe()
+    out_mp4 = out_dir / "ds_omni_compact.mp4"
+    proc = subprocess.run(
+        [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path.resolve()),
+            "-vf",
+            "scale='min(720,iw)':-2",
+            "-r",
+            "8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "31",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "48k",
+            "-movflags",
+            "+faststart",
+            str(out_mp4.resolve()),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+    )
+    if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+        raise RuntimeError(
+            f"FFmpeg compact video conversion failed: {(proc.stderr or '')[-200:]}"
+        )
+    return out_mp4
+
+
+def _transcode_audio_for_dashscope_lowbitrate_sync(
+    src_path: Path, out_dir: Path, ffmpeg_exe: str | None = None
+) -> Path:
+    """24kbps mono 16kHz MP3 transcoder for long audio exceeding 7 MB at 64kbps."""
+    exe = ffmpeg_exe or imageio_ffmpeg.get_ffmpeg_exe()
+    out_mp3 = out_dir / "ds_audio_24k.mp3"
+    proc = subprocess.run(
+        [
+            exe,
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(src_path.resolve()),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "24k",
+            str(out_mp3.resolve()),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+    )
+    if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size == 0:
+        raise RuntimeError(
+            f"FFmpeg compact audio conversion failed: {(proc.stderr or '')[-200:]}"
+        )
+    return out_mp3
+
+
 async def _audited_vlm_generate_text(
     provider: Any,
     req: TextGenerationRequest,
@@ -1245,6 +1334,141 @@ async def _audited_vlm_generate_text(
     return res
 
 
+def is_vision_capable_agent_model(provider_name: str | None, model_id: str | None) -> bool:
+    """Return True when the Agent brain LLM accepts direct inline `BinaryContent` vision frames."""
+    prov = (provider_name or "").strip().lower()
+    mid = (model_id or "").strip().lower()
+    if ":" in mid:
+        p_prefix, mid = mid.split(":", 1)
+        mid = mid.strip()
+        if not prov:
+            prov = p_prefix.strip()
+    return (
+        (prov == "deepseek" and mid == "deepseek-flash")
+        or (
+            prov == "volcengine"
+            and (
+                "doubao-seed-evolving" in mid
+                or "doubao-seed-2-1-" in mid
+                or "doubao-seed-2.1-" in mid
+            )
+        )
+        or (prov == "dashscope" and ("omni" in mid or "vl" in mid or "qwen3.8" in mid))
+    )
+
+
+async def _run_dashscope_video_stream_understanding(
+    *,
+    models: ModelRegistry,
+    url: str,
+    out: dict[str, Any],
+    media: LoadedMedia | None,
+    is_external_public: bool,
+    prompt: str,
+    timeout_sec: float = ARK_MULTIMODAL_TIMEOUT_SEC,
+    node: CanvasNode | None = None,
+    user_id: str | None = None,
+) -> str:
+    """3rd-tier Bailian `dashscope:qwen3.8-omni-flash` video stream understanding fallback."""
+    if not getattr(models.settings, "dashscope_api_key", None):
+        return ""
+    try:
+        omni_provider, omni_id = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+        url_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if url else ""
+        hint_mime = (
+            (media.mime_type if media is not None else "") or str(out.get("mime_type") or "")
+        ).split(";", 1)[0].strip().lower()
+        known_size = int(
+            (media.size if media is not None and media.size else 0)
+            or out.get("size_bytes")
+            or 0
+        )
+        is_supported_fmt = (
+            hint_mime in _ARK_VIDEO_SUPPORTED_MIMES or url_ext in _ARK_VIDEO_SUPPORTED_EXTS
+        )
+        video_urls: list[str] = []
+        if (
+            is_external_public
+            and is_supported_fmt
+            and (known_size <= 0 or known_size <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES)
+        ):
+            video_urls = [url]
+        elif media is not None and (media.local_path is not None or media.data):
+            eff_mime = (media.mime_type or "").split(";", 1)[0].strip().lower()
+            src_ext = media.local_path.suffix.lower() if media.local_path else url_ext
+            eff_supported = (
+                eff_mime in _ARK_VIDEO_SUPPORTED_MIMES or src_ext in _ARK_VIDEO_SUPPORTED_EXTS
+            )
+            if (
+                eff_supported
+                and media.data
+                and len(media.data) <= DASHSCOPE_INLINE_RAW_MAX_BYTES
+                and eff_mime.startswith("video/")
+            ):
+                video_urls = [await media.to_data_uri_async()]
+            else:
+                with tempfile.TemporaryDirectory(prefix="lumen_ds_vid_") as td:
+                    td_path = Path(td)
+                    src_p: Path | None = (
+                        media.local_path
+                        if (media.local_path is not None and media.local_path.is_file())
+                        else None
+                    )
+                    if src_p is None and media.data:
+                        src_p = td_path / f"src{src_ext or '.mp4'}"
+                        await asyncio.to_thread(src_p.write_bytes, media.data)
+                    if src_p is not None:
+                        target_p = (
+                            src_p
+                            if (
+                                eff_supported
+                                and src_p.stat().st_size <= DASHSCOPE_INLINE_RAW_MAX_BYTES
+                            )
+                            else await asyncio.to_thread(
+                                _transcode_video_for_ark_sync, src_p, td_path
+                            )
+                        )
+                        if target_p.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                            target_p = await asyncio.to_thread(
+                                _transcode_video_for_dashscope_compact_sync,
+                                src_p,
+                                td_path,
+                            )
+                        if target_p.stat().st_size <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                            conv_b = await asyncio.to_thread(target_p.read_bytes)
+                            mime_u = (
+                                eff_mime
+                                if (target_p == src_p and eff_mime.startswith("video/"))
+                                else "video/mp4"
+                            )
+                            video_urls = [f"data:{mime_u};base64," + await _b64encode_async(conv_b)]
+        if not video_urls:
+            return ""
+        res = await _audited_vlm_generate_text(
+            omni_provider,
+            TextGenerationRequest(
+                model_id=omni_id,
+                prompt=prompt,
+                video_urls=video_urls,
+                thinking_enabled=False,
+            ),
+            action="vlm_video_understand",
+            node=node,
+            user_id=user_id,
+            timeout_sec=timeout_sec,
+        )
+        return (res.text or "").strip()
+    except TimeoutError:
+        logger.warning(
+            "DashScope Qwen Omni video stream understanding timed out after %.1fs",
+            timeout_sec,
+        )
+        return ""
+    except Exception as exc:
+        logger.warning("DashScope Qwen Omni video stream understanding failed: %s", exc)
+        return ""
+
+
 async def _run_ark_video_stream_understanding(
     *,
     models: ModelRegistry,
@@ -1260,140 +1484,175 @@ async def _run_ark_video_stream_understanding(
     node: CanvasNode | None = None,
     user_id: str | None = None,
 ) -> str:
-    """Native Volcengine Ark video+audio stream understanding with 50MB/format/Files-API guards."""
-    if not models.settings.volcengine_ark_api_key:
+    """Native Volcengine Ark video+audio stream understanding with DashScope Qwen Omni 3rd-tier fallback."""
+    has_ark = bool(models.settings.volcengine_ark_api_key)
+    has_dashscope = bool(getattr(models.settings, "dashscope_api_key", None))
+    if not has_ark and not has_dashscope:
         return ""
     owned_media: LoadedMedia | None = None
+    eff_media = media
     try:
-        if prefer_lite:
-            aud_spec = models.default_spec("audio_understanding")
-            if aud_spec.startswith("volcengine:"):
-                vlm_provider, vlm_id = models.resolve_llm(aud_spec)
-            else:
-                vlm_provider, vlm_id = models.resolve_llm("volcengine:doubao-seed-2-1-lite-260915")
-        else:
-            vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
+        if has_ark:
+            try:
+                if prefer_lite:
+                    aud_spec = models.default_spec("audio_understanding")
+                    if aud_spec.startswith("volcengine:"):
+                        vlm_provider, vlm_id = models.resolve_llm(aud_spec)
+                    else:
+                        vlm_provider, vlm_id = models.resolve_llm(
+                            "volcengine:doubao-seed-2-1-lite-260915"
+                        )
+                else:
+                    vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
 
-        if dur_sec is not None and dur_sec > 0:
-            if dur_sec <= 10.0:
-                ark_fps = 1.0
-            elif dur_sec <= 30.0:
-                ark_fps = 0.5
-            else:
-                ark_fps = max(0.2, min(0.5, round(15.0 / dur_sec, 2)))
-        else:
-            ark_fps = 0.5
-        ark_fps = max(0.2, min(1.0, ark_fps))
+                if dur_sec is not None and dur_sec > 0:
+                    if dur_sec <= 10.0:
+                        ark_fps = 1.0
+                    elif dur_sec <= 30.0:
+                        ark_fps = 0.5
+                    else:
+                        ark_fps = max(0.2, min(0.5, round(15.0 / dur_sec, 2)))
+                else:
+                    ark_fps = 0.5
+                ark_fps = max(0.2, min(1.0, ark_fps))
 
-        eff_media = media
-        url_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if url else ""
-        hint_mime = (
-            (eff_media.mime_type if eff_media is not None else "") or str(out.get("mime_type") or "")
-        ).split(";", 1)[0].strip().lower()
-        known_size = int(
-            (eff_media.size if eff_media is not None and eff_media.size else 0)
-            or out.get("size_bytes")
-            or 0
-        )
-        is_supported_fmt = (
-            hint_mime in _ARK_VIDEO_SUPPORTED_MIMES or url_ext in _ARK_VIDEO_SUPPORTED_EXTS
-        )
+                url_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if url else ""
+                hint_mime = (
+                    (eff_media.mime_type if eff_media is not None else "")
+                    or str(out.get("mime_type") or "")
+                ).split(";", 1)[0].strip().lower()
+                known_size = int(
+                    (eff_media.size if eff_media is not None and eff_media.size else 0)
+                    or out.get("size_bytes")
+                    or 0
+                )
+                is_supported_fmt = (
+                    hint_mime in _ARK_VIDEO_SUPPORTED_MIMES or url_ext in _ARK_VIDEO_SUPPORTED_EXTS
+                )
 
-        video_urls: list[str] = []
-        file_ids: list[dict[str, str]] = []
+                video_urls: list[str] = []
+                file_ids: list[dict[str, str]] = []
 
-        if (
-            is_external_public
-            and is_supported_fmt
-            and (known_size <= 0 or known_size <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES)
-        ):
-            video_urls = [url]
-        else:
-            if eff_media is None and callable(load_media_cb):
+                if (
+                    is_external_public
+                    and is_supported_fmt
+                    and (known_size <= 0 or known_size <= ARK_VIDEO_PUBLIC_URL_MAX_BYTES)
+                ):
+                    video_urls = [url]
+                else:
+                    if eff_media is None and callable(load_media_cb):
+                        owned_media = await load_media_cb()
+                        eff_media = owned_media
+                    if eff_media is not None and (
+                        eff_media.local_path is not None or eff_media.data
+                    ):
+                        eff_mime = (eff_media.mime_type or "").split(";", 1)[0].strip().lower()
+                        src_ext = (
+                            eff_media.local_path.suffix.lower()
+                            if eff_media.local_path
+                            else url_ext
+                        )
+                        eff_supported = (
+                            eff_mime in _ARK_VIDEO_SUPPORTED_MIMES
+                            or src_ext in _ARK_VIDEO_SUPPORTED_EXTS
+                        )
+                        with tempfile.TemporaryDirectory(prefix="lumen_ark_vid_") as td:
+                            td_path = Path(td)
+                            src_p: Path | None = (
+                                eff_media.local_path
+                                if (
+                                    eff_media.local_path is not None
+                                    and eff_media.local_path.is_file()
+                                )
+                                else None
+                            )
+                            if not eff_supported:
+                                if src_p is None and eff_media.data:
+                                    src_p = td_path / f"src{src_ext or '.webm'}"
+                                    await asyncio.to_thread(src_p.write_bytes, eff_media.data)
+                                if src_p is not None:
+                                    conv_mp4 = await asyncio.to_thread(
+                                        _transcode_video_for_ark_sync, src_p, td_path
+                                    )
+                                    conv_sz = conv_mp4.stat().st_size
+                                    if conv_sz <= ARK_VIDEO_BASE64_MAX_BYTES:
+                                        conv_b = await asyncio.to_thread(conv_mp4.read_bytes)
+                                        video_urls = [
+                                            "data:video/mp4;base64,"
+                                            + await _b64encode_async(conv_b)
+                                        ]
+                                    elif hasattr(vlm_provider, "upload_media_file"):
+                                        fid = await asyncio.wait_for(
+                                            vlm_provider.upload_media_file(  # type: ignore[attr-defined]
+                                                conv_mp4, video_model_id=vlm_id, video_fps=ark_fps
+                                            ),
+                                            timeout=timeout_sec,
+                                        )
+                                        file_ids = [{"type": "input_video", "file_id": fid}]
+                            else:
+                                if (
+                                    eff_media.data
+                                    and len(eff_media.data) <= ARK_VIDEO_BASE64_MAX_BYTES
+                                    and eff_mime.startswith("video/")
+                                ):
+                                    video_urls = [await eff_media.to_data_uri_async()]
+                                else:
+                                    if src_p is None and eff_media.data:
+                                        src_p = td_path / f"upload{src_ext or '.mp4'}"
+                                        await asyncio.to_thread(src_p.write_bytes, eff_media.data)
+                                    if src_p is not None and hasattr(
+                                        vlm_provider, "upload_media_file"
+                                    ):
+                                        fid = await asyncio.wait_for(
+                                            vlm_provider.upload_media_file(  # type: ignore[attr-defined]
+                                                src_p, video_model_id=vlm_id, video_fps=ark_fps
+                                            ),
+                                            timeout=timeout_sec,
+                                        )
+                                        file_ids = [{"type": "input_video", "file_id": fid}]
+
+                if video_urls or file_ids:
+                    res = await _audited_vlm_generate_text(
+                        vlm_provider,
+                        _build_text_gen_request(
+                            model_id=vlm_id,
+                            prompt=prompt,
+                            video_urls=video_urls,
+                            file_ids=file_ids,
+                            video_fps=ark_fps if video_urls else None,
+                            thinking_enabled=False,
+                        ),
+                        action="vlm_video_understand",
+                        node=node,
+                        user_id=user_id,
+                        timeout_sec=timeout_sec,
+                    )
+                    ans = (res.text or "").strip()
+                    if ans:
+                        return ans
+            except TimeoutError:
+                logger.warning(
+                    "Volcengine Ark video stream understanding timed out after %.1fs",
+                    timeout_sec,
+                )
+            except Exception as exc:
+                logger.warning("Volcengine Ark video stream understanding failed: %s", exc)
+
+        if has_dashscope:
+            if not is_external_public and eff_media is None and callable(load_media_cb):
                 owned_media = await load_media_cb()
                 eff_media = owned_media
-            if eff_media is None or (eff_media.local_path is None and not eff_media.data):
-                return ""
-            eff_mime = (eff_media.mime_type or "").split(";", 1)[0].strip().lower()
-            src_ext = eff_media.local_path.suffix.lower() if eff_media.local_path else url_ext
-            eff_supported = (
-                eff_mime in _ARK_VIDEO_SUPPORTED_MIMES or src_ext in _ARK_VIDEO_SUPPORTED_EXTS
-            )
-            with tempfile.TemporaryDirectory(prefix="lumen_ark_vid_") as td:
-                td_path = Path(td)
-                src_p: Path | None = (
-                    eff_media.local_path
-                    if (eff_media.local_path is not None and eff_media.local_path.is_file())
-                    else None
-                )
-                if not eff_supported:
-                    if src_p is None and eff_media.data:
-                        src_p = td_path / f"src{src_ext or '.webm'}"
-                        await asyncio.to_thread(src_p.write_bytes, eff_media.data)
-                    if src_p is None:
-                        return ""
-                    conv_mp4 = await asyncio.to_thread(_transcode_video_for_ark_sync, src_p, td_path)
-                    conv_sz = conv_mp4.stat().st_size
-                    if conv_sz <= ARK_VIDEO_BASE64_MAX_BYTES:
-                        conv_b = await asyncio.to_thread(conv_mp4.read_bytes)
-                        video_urls = [
-                            "data:video/mp4;base64," + await _b64encode_async(conv_b)
-                        ]
-                    elif hasattr(vlm_provider, "upload_media_file"):
-                        fid = await asyncio.wait_for(
-                            vlm_provider.upload_media_file(  # type: ignore[attr-defined]
-                                conv_mp4, video_model_id=vlm_id, video_fps=ark_fps
-                            ),
-                            timeout=timeout_sec,
-                        )
-                        file_ids = [{"type": "input_video", "file_id": fid}]
-                else:
-                    if (
-                        eff_media.data
-                        and len(eff_media.data) <= ARK_VIDEO_BASE64_MAX_BYTES
-                        and eff_mime.startswith("video/")
-                    ):
-                        video_urls = [await eff_media.to_data_uri_async()]
-                    else:
-                        if src_p is None and eff_media.data:
-                            src_p = td_path / f"upload{src_ext or '.mp4'}"
-                            await asyncio.to_thread(src_p.write_bytes, eff_media.data)
-                        if src_p is not None and hasattr(vlm_provider, "upload_media_file"):
-                            fid = await asyncio.wait_for(
-                                vlm_provider.upload_media_file(  # type: ignore[attr-defined]
-                                    src_p, video_model_id=vlm_id, video_fps=ark_fps
-                                ),
-                                timeout=timeout_sec,
-                            )
-                            file_ids = [{"type": "input_video", "file_id": fid}]
-
-        if not (video_urls or file_ids):
-            return ""
-
-        res = await _audited_vlm_generate_text(
-            vlm_provider,
-            _build_text_gen_request(
-                model_id=vlm_id,
+            return await _run_dashscope_video_stream_understanding(
+                models=models,
+                url=url,
+                out=out,
+                media=eff_media,
+                is_external_public=is_external_public,
                 prompt=prompt,
-                video_urls=video_urls,
-                file_ids=file_ids,
-                video_fps=ark_fps if video_urls else None,
-                thinking_enabled=False,
-            ),
-            action="vlm_video_understand",
-            node=node,
-            user_id=user_id,
-            timeout_sec=timeout_sec,
-        )
-        return (res.text or "").strip()
-    except TimeoutError:
-        logger.warning(
-            "Volcengine Ark video stream understanding timed out after %.1fs",
-            timeout_sec,
-        )
-        return ""
-    except Exception as exc:
-        logger.warning("Volcengine Ark video stream understanding failed: %s", exc)
+                timeout_sec=timeout_sec,
+                node=node,
+                user_id=user_id,
+            )
         return ""
     finally:
         if owned_media is not None:
@@ -1583,6 +1842,32 @@ async def answer_visual_question_with_vlm(
                 return res.text.strip()
         except Exception as exc:
             logger.warning("Volcengine Ark VLM Q&A failed: %s", exc)
+
+    if (
+        (ark_all_imgs or video_urls)
+        and getattr(models.settings, "dashscope_api_key", None)
+        and not any_heic
+    ):
+        try:
+            omni_provider, omni_id = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+            res = await _audited_vlm_generate_text(
+                omni_provider,
+                TextGenerationRequest(
+                    model_id=omni_id,
+                    prompt=qa_prompt,
+                    image_urls=ark_all_imgs,
+                    video_urls=list(video_urls)[:1],
+                    thinking_enabled=False,
+                ),
+                action="vlm_visual_qa",
+                node=node,
+                canvas_id=eff_canvas_id,
+                user_id=requester_user_id,
+            )
+            if res.text.strip():
+                return res.text.strip()
+        except Exception as exc:
+            logger.warning("DashScope Qwen Omni VLM Q&A failed: %s", exc)
 
     return ""
 
@@ -2104,37 +2389,71 @@ async def _perceive_single_node(
                 if (
                     media is not None
                     and media.data
-                    and media.mime_type in ("image/heic", "image/heif")
-                    and models.settings.volcengine_ark_api_key
+                    and media.mime_type.startswith("image/")
+                    and media.mime_type != "image/svg+xml"
                 ):
-                    try:
-                        vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
-                        heic_prompt = (
-                            f"导演审片提问：{clean_question}\n{IMAGE_PERCEPTION_PROMPT}"
-                            if bypass_cache
-                            else IMAGE_PERCEPTION_PROMPT
-                        )
-                        use_xhigh = bypass_cache and _question_needs_xhigh_detail(clean_question, 1)
-                        res = await _audited_vlm_generate_text(
-                            vlm_provider,
-                            _build_text_gen_request(
-                                model_id=vlm_id,
-                                prompt=heic_prompt,
-                                image_urls=[await media.to_data_uri_async()],
-                                thinking_enabled=False,
-                                image_detail="xhigh" if use_xhigh else None,
-                            ),
-                            action="vlm_image_caption",
-                            node=node,
-                            user_id=requester_user_id,
-                        )
-                        if res.text.strip():
-                            cap_h = res.text.strip()
-                            if can_persist_caption:
-                                _save_caption_on_node(node, url, cap_h)
-                            return cap_h, None, can_persist_caption, (0, 0)
-                    except Exception as exc:
-                        logger.warning("Ark VLM fallback for HEIC image node %s failed: %s", node.id, exc)
+                    is_heic_vis = media.mime_type in ("image/heic", "image/heif")
+                    fb_prompt = (
+                        f"导演审片提问：{clean_question}\n{IMAGE_PERCEPTION_PROMPT}"
+                        if bypass_cache
+                        else IMAGE_PERCEPTION_PROMPT
+                    )
+                    if models.settings.volcengine_ark_api_key:
+                        try:
+                            vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
+                            use_xhigh = bypass_cache and _question_needs_xhigh_detail(
+                                clean_question, 1
+                            )
+                            res = await _audited_vlm_generate_text(
+                                vlm_provider,
+                                _build_text_gen_request(
+                                    model_id=vlm_id,
+                                    prompt=fb_prompt,
+                                    image_urls=[await media.to_data_uri_async()],
+                                    thinking_enabled=False,
+                                    image_detail="xhigh" if use_xhigh else None,
+                                ),
+                                action="vlm_image_caption",
+                                node=node,
+                                user_id=requester_user_id,
+                            )
+                            if res.text.strip():
+                                cap_h = res.text.strip()
+                                if can_persist_caption:
+                                    _save_caption_on_node(node, url, cap_h)
+                                return cap_h, None, can_persist_caption, (0, 0)
+                        except Exception as exc:
+                            logger.warning(
+                                "Ark VLM fallback for image node %s failed: %s", node.id, exc
+                            )
+                    if not is_heic_vis and getattr(models.settings, "dashscope_api_key", None):
+                        try:
+                            omni_prov, omni_id = models.resolve_llm(
+                                "dashscope:qwen3.8-omni-flash"
+                            )
+                            res = await _audited_vlm_generate_text(
+                                omni_prov,
+                                TextGenerationRequest(
+                                    model_id=omni_id,
+                                    prompt=fb_prompt,
+                                    image_urls=[await media.to_data_uri_async()],
+                                    thinking_enabled=False,
+                                ),
+                                action="vlm_image_caption",
+                                node=node,
+                                user_id=requester_user_id,
+                            )
+                            if res.text.strip():
+                                cap_ds = res.text.strip()
+                                if can_persist_caption:
+                                    _save_caption_on_node(node, url, cap_ds)
+                                return cap_ds, None, can_persist_caption, (0, 0)
+                        except Exception as exc:
+                            logger.warning(
+                                "DashScope Omni fallback for image node %s failed: %s",
+                                node.id,
+                                exc,
+                            )
                 if cached_caption and not bypass_cache:
                     return (
                         f"{MEDIA_UNREADABLE_NOTICE}（历史摘要仅供参考：{cached_caption}）",
@@ -2150,12 +2469,54 @@ async def _perceive_single_node(
             )
             return q_note, binary_img, False, img_dims
 
-        if (
+        is_valid_non_svg_image = bool(
             media
             and media.data
-            and media.mime_type in ("image/heic", "image/heif")
-            and models.settings.volcengine_ark_api_key
+            and (
+                media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+                or (
+                    media.mime_type.startswith("image/")
+                    and media.mime_type != "image/svg+xml"
+                )
+            )
+        )
+        is_heic_img = bool(
+            media and media.mime_type in ("image/heic", "image/heif")
+        )
+
+        # Tier 1: DeepSeek Flash Vision (non-HEIC <= 2 MiB)
+        if (
+            is_valid_non_svg_image
+            and media is not None
+            and media.data is not None
+            and not is_heic_img
+            and media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
+            and len(media.data) <= MAX_DEEPSEEK_VISION_BYTES
+            and models.settings.deepseek_api_key
         ):
+            try:
+                flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
+                res = await _audited_vlm_generate_text(
+                    flash_llm,
+                    TextGenerationRequest(
+                        model_id=flash_id,
+                        prompt=IMAGE_PERCEPTION_PROMPT,
+                        image_urls=[await media.to_data_uri_async()],
+                        params={"reasoning_effort": "low"},
+                    ),
+                    action="vlm_image_caption",
+                    node=node,
+                    user_id=requester_user_id,
+                )
+                if res.text.strip():
+                    if can_persist_caption:
+                        _save_caption_on_node(node, url, res.text)
+                    return res.text.strip(), None, can_persist_caption, (0, 0)
+            except Exception as exc:
+                logger.warning("DeepSeek VLM caption for image node %s failed: %s", node.id, exc)
+
+        # Tier 2: Volcengine Ark VLM (`doubao-seed-2-1-pro` / `doubao-seed-evolving`) for HEIC AND PNG/JPG/WEBP
+        if is_valid_non_svg_image and media is not None and models.settings.volcengine_ark_api_key:
             try:
                 vlm_provider, vlm_id = models.resolve_llm(models.default_spec("vlm"))
                 res = await _audited_vlm_generate_text(
@@ -2175,35 +2536,38 @@ async def _perceive_single_node(
                         _save_caption_on_node(node, url, res.text)
                     return res.text.strip(), None, can_persist_caption, (0, 0)
             except Exception as exc:
-                logger.warning("Ark VLM perception for HEIC image node %s failed: %s", node.id, exc)
+                logger.warning("Ark VLM perception for image node %s failed: %s", node.id, exc)
 
+        # Tier 3: Bailian `dashscope:qwen3.8-omni-flash` VLM fallback
         if (
-            media
-            and media.data
-            and media.mime_type in DEEPSEEK_SUPPORTED_IMAGE_MIMES
-            and len(media.data) <= MAX_DEEPSEEK_VISION_BYTES
+            is_valid_non_svg_image
+            and media is not None
+            and not is_heic_img
+            and getattr(models.settings, "dashscope_api_key", None)
         ):
-            if models.settings.deepseek_api_key:
-                try:
-                    flash_llm, flash_id = models.resolve_agent_llm("deepseek:deepseek-flash")
-                    res = await _audited_vlm_generate_text(
-                        flash_llm,
-                        TextGenerationRequest(
-                            model_id=flash_id,
-                            prompt=IMAGE_PERCEPTION_PROMPT,
-                            image_urls=[await media.to_data_uri_async()],
-                            params={"reasoning_effort": "low"},
-                        ),
-                        action="vlm_image_caption",
-                        node=node,
-                        user_id=requester_user_id,
-                    )
-                    if res.text.strip():
-                        if can_persist_caption:
-                            _save_caption_on_node(node, url, res.text)
-                        return res.text.strip(), None, can_persist_caption, (0, 0)
-                except Exception:
-                    pass
+            try:
+                omni_provider, omni_id = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+                res = await _audited_vlm_generate_text(
+                    omni_provider,
+                    TextGenerationRequest(
+                        model_id=omni_id,
+                        prompt=IMAGE_PERCEPTION_PROMPT,
+                        image_urls=[await media.to_data_uri_async()],
+                        thinking_enabled=False,
+                    ),
+                    action="vlm_image_caption",
+                    node=node,
+                    user_id=requester_user_id,
+                )
+                if res.text.strip():
+                    if can_persist_caption:
+                        _save_caption_on_node(node, url, res.text)
+                    return res.text.strip(), None, can_persist_caption, (0, 0)
+            except Exception as exc:
+                logger.warning(
+                    "DashScope Qwen Omni perception for image node %s failed: %s", node.id, exc
+                )
+
         return MEDIA_UNREADABLE_NOTICE, None, False, (0, 0)
 
     # 2. Video Node
@@ -2305,7 +2669,13 @@ async def _perceive_single_node(
                 # Non-blocking initial video TTFT: only invoke 45s Ark video stream when an explicit
                 # `question` is set (`bypass_cache`). On initial TTFT, inject fast Contact Sheet +
                 # cached caption immediately and let the Agent call `inspect(detail="video_audio")` on demand.
-                should_run_ark_av = bool(models.settings.volcengine_ark_api_key and bypass_cache)
+                should_run_ark_av = bool(
+                    (
+                        models.settings.volcengine_ark_api_key
+                        or getattr(models.settings, "dashscope_api_key", None)
+                    )
+                    and bypass_cache
+                )
                 should_run_sauc_vis = bool(
                     include_sauc_asr
                     and bypass_cache
@@ -2440,7 +2810,9 @@ async def _perceive_single_node(
                 async def _noop_sauc_nv() -> str:
                     return ""
 
-                if models.settings.volcengine_ark_api_key:
+                if models.settings.volcengine_ark_api_key or getattr(
+                    models.settings, "dashscope_api_key", None
+                ):
                     ark_qa_ans, sauc_asr_nv = await asyncio.gather(
                         _run_ark_video_stream_understanding(
                             models=models,
@@ -2655,8 +3027,10 @@ async def _perceive_single_node(
                 if v_media is not None:
                     v_media.cleanup()
 
-        # Contact sheet extraction failed or unavailable: fall back to Ark native video stream
-        if models.settings.volcengine_ark_api_key:
+        # Contact sheet extraction failed or unavailable: fall back to Ark / DashScope native video stream
+        if models.settings.volcengine_ark_api_key or getattr(
+            models.settings, "dashscope_api_key", None
+        ):
             ark_nonvis_cap = await _run_ark_video_stream_understanding(
                 models=models,
                 url=url,
@@ -2752,9 +3126,11 @@ async def _perceive_single_node(
                         pass
         if cached_caption:
             return cached_caption, None, False, (0, 0)
-        if not models.settings.volcengine_ark_api_key:
+        if not models.settings.volcengine_ark_api_key and not getattr(
+            models.settings, "dashscope_api_key", None
+        ):
             return (
-                "（未配置火山方舟多模态 Key，暂无法直接解析该视频画面细节；"
+                "（未配置火山方舟或百炼多模态 Key，暂无法直接解析该视频画面细节；"
                 "请依据标题/提示词或向用户确认，勿凭空猜测画面内容）",
                 None,
                 False,
@@ -2881,162 +3257,292 @@ async def _perceive_single_node(
                 )
 
             async def _run_ark_aud_understand() -> str:
-                if not models.settings.volcengine_ark_api_key:
+                has_ark_aud = bool(models.settings.volcengine_ark_api_key)
+                has_ds_aud = bool(getattr(models.settings, "dashscope_api_key", None))
+                if not has_ark_aud and not has_ds_aud:
                     return ""
                 if dur_sec is not None and dur_sec > ARK_AUDIO_MAX_DURATION_SEC:
                     logger.warning(
-                        "Audio node %s duration %.1fs exceeds Ark 120-minute cap; skipping Ark audio perception",
+                        "Audio node %s duration %.1fs exceeds 120-minute cap; skipping audio perception",
                         node.id,
                         dur_sec,
                     )
                     return ""
                 nonlocal aud_media
-                try:
-                    aud_llm, aud_id = models.resolve_llm(
-                        models.default_spec("audio_understanding")
-                    )
-                    audio_urls: list[str] = []
-                    file_ids: list[dict[str, str]] = []
-                    known_aud_size = int(
-                        (aud_media.size if aud_media is not None and aud_media.size else 0)
-                        or out.get("size_bytes")
-                        or 0
-                    )
-                    url_aud_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
-                    raw_aud_mime = (
-                        (aud_media.mime_type if aud_media is not None else "")
-                        or str(out.get("mime_type") or "")
-                    ).split(";", 1)[0].strip().lower()
-                    if raw_aud_mime == "audio/mp4" or url_aud_ext == ".m4a":
-                        raw_aud_mime = "audio/x-m4a"
-                    is_aud_fmt_supported = (
-                        raw_aud_mime in _ARK_AUDIO_SUPPORTED_MIMES
-                        or url_aud_ext in _ARK_AUDIO_SUPPORTED_EXTS
-                    )
-
-                    if (
-                        is_external_public
-                        and is_aud_fmt_supported
-                        and (
-                            known_aud_size <= 0
-                            or known_aud_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES
+                aud_prompt = (
+                    f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
+                    if bypass_cache
+                    else AUDIO_PERCEPTION_PROMPT
+                )
+                if has_ark_aud:
+                    try:
+                        aud_llm, aud_id = models.resolve_llm(
+                            models.default_spec("audio_understanding")
                         )
-                    ):
-                        audio_urls = [url]
-                    else:
-                        if aud_media is None:
-                            aud_media = await load_node_media(
-                                node,
-                                storage,
-                                target_url=url,
-                                max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
-                                db=db,
-                                requester_user_id=requester_user_id,
-                                preauthorized_keys=preauthorized_keys,
-                                allow_temp_file=True,
+                        audio_urls: list[str] = []
+                        file_ids: list[dict[str, str]] = []
+                        known_aud_size = int(
+                            (aud_media.size if aud_media is not None and aud_media.size else 0)
+                            or out.get("size_bytes")
+                            or 0
+                        )
+                        url_aud_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+                        raw_aud_mime = (
+                            (aud_media.mime_type if aud_media is not None else "")
+                            or str(out.get("mime_type") or "")
+                        ).split(";", 1)[0].strip().lower()
+                        if raw_aud_mime == "audio/mp4" or url_aud_ext == ".m4a":
+                            raw_aud_mime = "audio/x-m4a"
+                        is_aud_fmt_supported = (
+                            raw_aud_mime in _ARK_AUDIO_SUPPORTED_MIMES
+                            or url_aud_ext in _ARK_AUDIO_SUPPORTED_EXTS
+                        )
+
+                        if (
+                            is_external_public
+                            and is_aud_fmt_supported
+                            and (
+                                known_aud_size <= 0
+                                or known_aud_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES
                             )
-                        if aud_media is not None and (
-                            aud_media.local_path is not None or aud_media.data
                         ):
-                            eff_amime = (
-                                (aud_media.mime_type or "").split(";", 1)[0].strip().lower()
-                            )
-                            src_aext = (
-                                aud_media.local_path.suffix.lower()
-                                if aud_media.local_path is not None
-                                else url_aud_ext
-                            )
-                            if eff_amime == "audio/mp4" or src_aext == ".m4a":
-                                eff_amime = "audio/x-m4a"
-                            eff_supported = (
-                                eff_amime in _ARK_AUDIO_SUPPORTED_MIMES
-                                or src_aext in _ARK_AUDIO_SUPPORTED_EXTS
-                            )
-                            with tempfile.TemporaryDirectory(prefix="lumen_ark_audp_") as atd:
-                                atd_p = Path(atd)
-                                ap_src = (
-                                    aud_media.local_path
-                                    if (
-                                        aud_media.local_path is not None
-                                        and aud_media.local_path.is_file()
-                                    )
-                                    else None
+                            audio_urls = [url]
+                        else:
+                            if aud_media is None:
+                                aud_media = await load_node_media(
+                                    node,
+                                    storage,
+                                    target_url=url,
+                                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                    db=db,
+                                    requester_user_id=requester_user_id,
+                                    preauthorized_keys=preauthorized_keys,
+                                    allow_temp_file=True,
                                 )
-                                if not eff_supported:
-                                    if ap_src is None and aud_media.data:
-                                        ap_src = atd_p / f"src{src_aext or '.ogg'}"
-                                        await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
-                                    if ap_src is not None:
-                                        mp3_p = await asyncio.to_thread(
-                                            _transcode_audio_for_ark_sync, ap_src, atd_p
+                            if aud_media is not None and (
+                                aud_media.local_path is not None or aud_media.data
+                            ):
+                                eff_amime = (
+                                    (aud_media.mime_type or "").split(";", 1)[0].strip().lower()
+                                )
+                                src_aext = (
+                                    aud_media.local_path.suffix.lower()
+                                    if aud_media.local_path is not None
+                                    else url_aud_ext
+                                )
+                                if eff_amime == "audio/mp4" or src_aext == ".m4a":
+                                    eff_amime = "audio/x-m4a"
+                                eff_supported = (
+                                    eff_amime in _ARK_AUDIO_SUPPORTED_MIMES
+                                    or src_aext in _ARK_AUDIO_SUPPORTED_EXTS
+                                )
+                                with tempfile.TemporaryDirectory(prefix="lumen_ark_audp_") as atd:
+                                    atd_p = Path(atd)
+                                    ap_src = (
+                                        aud_media.local_path
+                                        if (
+                                            aud_media.local_path is not None
+                                            and aud_media.local_path.is_file()
                                         )
-                                        if mp3_p.stat().st_size <= ARK_AUDIO_BASE64_MAX_BYTES:
-                                            mp3_b = await asyncio.to_thread(mp3_p.read_bytes)
-                                            audio_urls = [
-                                                "data:audio/mpeg;base64,"
-                                                + await _b64encode_async(mp3_b)
-                                            ]
-                                        elif hasattr(aud_llm, "upload_media_file"):
+                                        else None
+                                    )
+                                    if not eff_supported:
+                                        if ap_src is None and aud_media.data:
+                                            ap_src = atd_p / f"src{src_aext or '.ogg'}"
+                                            await asyncio.to_thread(
+                                                ap_src.write_bytes, aud_media.data
+                                            )
+                                        if ap_src is not None:
+                                            mp3_p = await asyncio.to_thread(
+                                                _transcode_audio_for_ark_sync, ap_src, atd_p
+                                            )
+                                            if mp3_p.stat().st_size <= ARK_AUDIO_BASE64_MAX_BYTES:
+                                                mp3_b = await asyncio.to_thread(mp3_p.read_bytes)
+                                                audio_urls = [
+                                                    "data:audio/mpeg;base64,"
+                                                    + await _b64encode_async(mp3_b)
+                                                ]
+                                            elif hasattr(aud_llm, "upload_media_file"):
+                                                fid = await asyncio.wait_for(
+                                                    aud_llm.upload_media_file(mp3_p),  # type: ignore[attr-defined]
+                                                    timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
+                                                )
+                                                file_ids = [
+                                                    {"type": "input_audio", "file_id": fid}
+                                                ]
+                                    elif (
+                                        aud_media.data
+                                        and len(aud_media.data) <= ARK_AUDIO_BASE64_MAX_BYTES
+                                        and eff_amime.startswith("audio/")
+                                    ):
+                                        audio_urls = [
+                                            f"data:{eff_amime};base64,"
+                                            + await _b64encode_async(aud_media.data)
+                                        ]
+                                    else:
+                                        if ap_src is None and aud_media.data:
+                                            ap_src = atd_p / f"upload{src_aext or '.wav'}"
+                                            await asyncio.to_thread(
+                                                ap_src.write_bytes, aud_media.data
+                                            )
+                                        if ap_src is not None and hasattr(
+                                            aud_llm, "upload_media_file"
+                                        ):
                                             fid = await asyncio.wait_for(
-                                                aud_llm.upload_media_file(mp3_p),  # type: ignore[attr-defined]
+                                                aud_llm.upload_media_file(ap_src),  # type: ignore[attr-defined]
                                                 timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
                                             )
                                             file_ids = [{"type": "input_audio", "file_id": fid}]
-                                elif (
-                                    aud_media.data
-                                    and len(aud_media.data) <= ARK_AUDIO_BASE64_MAX_BYTES
-                                    and eff_amime.startswith("audio/")
+
+                        if audio_urls or file_ids:
+                            res = await _audited_vlm_generate_text(
+                                aud_llm,
+                                TextGenerationRequest(
+                                    model_id=aud_id,
+                                    prompt=aud_prompt,
+                                    audio_urls=audio_urls,
+                                    file_ids=file_ids,
+                                    thinking_enabled=False,
+                                ),
+                                action="vlm_audio_understand",
+                                node=node,
+                                user_id=requester_user_id,
+                                timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
+                            )
+                            ark_txt = res.text.strip()
+                            if ark_txt:
+                                return ark_txt
+                    except TimeoutError:
+                        logger.warning(
+                            "Volcengine Ark audio perception timed out after %.1fs for node %s",
+                            ARK_MULTIMODAL_TIMEOUT_SEC,
+                            node.id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Volcengine Ark audio perception failed for node %s: %s",
+                            node.id,
+                            exc,
+                        )
+
+                if has_ds_aud:
+                    try:
+                        omni_llm, omni_id = models.resolve_llm("dashscope:qwen3.8-omni-flash")
+                        ds_audio_urls: list[str] = []
+                        url_aud_ext = Path(url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+                        known_aud_size = int(
+                            (aud_media.size if aud_media is not None and aud_media.size else 0)
+                            or out.get("size_bytes")
+                            or 0
+                        )
+                        if (
+                            is_external_public
+                            and url_aud_ext in (".mp3", ".wav")
+                            and (
+                                known_aud_size <= 0
+                                or known_aud_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES
+                            )
+                        ):
+                            ds_audio_urls = [url]
+                        else:
+                            if aud_media is None:
+                                aud_media = await load_node_media(
+                                    node,
+                                    storage,
+                                    target_url=url,
+                                    max_inline_bytes=MAX_MEDIA_INLINE_BYTES,
+                                    db=db,
+                                    requester_user_id=requester_user_id,
+                                    preauthorized_keys=preauthorized_keys,
+                                    allow_temp_file=True,
+                                )
+                            if aud_media is not None and (
+                                aud_media.local_path is not None or aud_media.data
+                            ):
+                                eff_amime = (
+                                    (aud_media.mime_type or "").split(";", 1)[0].strip().lower()
+                                )
+                                src_aext = (
+                                    aud_media.local_path.suffix.lower()
+                                    if aud_media.local_path is not None
+                                    else url_aud_ext
+                                )
+                                is_mp3_ds = (
+                                    src_aext == ".mp3"
+                                    or "mpeg" in eff_amime
+                                    or "mp3" in eff_amime
+                                )
+                                is_wav_ds = src_aext == ".wav" or "wav" in eff_amime
+                                ds_raw_cap = (
+                                    DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES
+                                    if is_wav_ds
+                                    else DASHSCOPE_INLINE_RAW_MAX_BYTES
+                                )
+                                if (
+                                    (is_mp3_ds or is_wav_ds)
+                                    and aud_media.data
+                                    and len(aud_media.data) <= ds_raw_cap
                                 ):
-                                    audio_urls = [
-                                        f"data:{eff_amime};base64,"
+                                    mime_hdr = "audio/mpeg" if is_mp3_ds else "audio/wav"
+                                    ds_audio_urls = [
+                                        f"data:{mime_hdr};base64,"
                                         + await _b64encode_async(aud_media.data)
                                     ]
                                 else:
-                                    if ap_src is None and aud_media.data:
-                                        ap_src = atd_p / f"upload{src_aext or '.wav'}"
-                                        await asyncio.to_thread(ap_src.write_bytes, aud_media.data)
-                                    if ap_src is not None and hasattr(
-                                        aud_llm, "upload_media_file"
-                                    ):
-                                        fid = await asyncio.wait_for(
-                                            aud_llm.upload_media_file(ap_src),  # type: ignore[attr-defined]
-                                            timeout=ARK_MULTIMODAL_TIMEOUT_SEC,
+                                    with tempfile.TemporaryDirectory(
+                                        prefix="lumen_ds_audp_"
+                                    ) as dtd:
+                                        dtd_p = Path(dtd)
+                                        ap_src = (
+                                            aud_media.local_path
+                                            if (
+                                                aud_media.local_path is not None
+                                                and aud_media.local_path.is_file()
+                                            )
+                                            else None
                                         )
-                                        file_ids = [{"type": "input_audio", "file_id": fid}]
-
-                    if audio_urls or file_ids:
-                        aud_prompt = (
-                            f"听觉核查问题：{clean_question}\n{AUDIO_PERCEPTION_PROMPT}"
-                            if bypass_cache
-                            else AUDIO_PERCEPTION_PROMPT
+                                        if ap_src is None and aud_media.data:
+                                            ap_src = dtd_p / f"src{src_aext or '.audio'}"
+                                            await asyncio.to_thread(
+                                                ap_src.write_bytes, aud_media.data
+                                            )
+                                        if ap_src is not None:
+                                            mp3_p = await asyncio.to_thread(
+                                                _transcode_audio_for_ark_sync, ap_src, dtd_p
+                                            )
+                                            if mp3_p.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                                                mp3_p = await asyncio.to_thread(
+                                                    _transcode_audio_for_dashscope_lowbitrate_sync,
+                                                    ap_src,
+                                                    dtd_p,
+                                                )
+                                            if mp3_p.stat().st_size <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                                                mp3_b = await asyncio.to_thread(mp3_p.read_bytes)
+                                                ds_audio_urls = [
+                                                    "data:audio/mpeg;base64,"
+                                                    + await _b64encode_async(mp3_b)
+                                                ]
+                        if ds_audio_urls:
+                            res_ds = await _audited_vlm_generate_text(
+                                omni_llm,
+                                TextGenerationRequest(
+                                    model_id=omni_id,
+                                    prompt=aud_prompt,
+                                    audio_urls=ds_audio_urls,
+                                    thinking_enabled=False,
+                                ),
+                                action="vlm_audio_understand",
+                                node=node,
+                                user_id=requester_user_id,
+                                timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
+                            )
+                            return (res_ds.text or "").strip()
+                    except Exception as exc:
+                        logger.warning(
+                            "DashScope Qwen Omni audio perception failed for node %s: %s",
+                            node.id,
+                            exc,
                         )
-                        res = await _audited_vlm_generate_text(
-                            aud_llm,
-                            TextGenerationRequest(
-                                model_id=aud_id,
-                                prompt=aud_prompt,
-                                audio_urls=audio_urls,
-                                file_ids=file_ids,
-                                thinking_enabled=False,
-                            ),
-                            action="vlm_audio_understand",
-                            node=node,
-                            user_id=requester_user_id,
-                            timeout_sec=ARK_MULTIMODAL_TIMEOUT_SEC,
-                        )
-                        return res.text.strip()
-                except TimeoutError:
-                    logger.warning(
-                        "Volcengine Ark audio perception timed out after %.1fs for node %s",
-                        ARK_MULTIMODAL_TIMEOUT_SEC,
-                        node.id,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Volcengine Ark audio perception failed for node %s: %s",
-                        node.id,
-                        exc,
-                    )
                 return ""
 
             if want_sauc_aud:
@@ -3090,9 +3596,12 @@ async def _perceive_single_node(
                     (0, 0),
                 )
 
-            if not models.settings.volcengine_ark_api_key:
+            if not models.settings.volcengine_ark_api_key and not getattr(
+                models.settings, "dashscope_api_key", None
+            ):
                 fallback_notice = (
-                    "（未配置火山方舟多模态 Key，暂无法直接听写该音频文件；请依据标题或向用户确认，勿凭空猜测音频内容）"
+                    "（未配置火山方舟或百炼多模态 Key，暂无法直接听写该音频文件；"
+                    "请依据标题或向用户确认，勿凭空猜测音频内容）"
                 )
                 return (
                     " | ".join([*meta_bits, fallback_notice]) if meta_bits else fallback_notice,
@@ -4190,7 +4699,7 @@ async def perceive_media_nodes_for_agent(
         return PerceptionBundle()
 
     llm_provider, model_id = models.resolve_agent_llm(agent_model_spec)
-    agent_supports_vision = llm_provider.provider_name == "deepseek" and model_id == "deepseek-flash"
+    agent_supports_vision = is_vision_capable_agent_model(llm_provider.provider_name, model_id)
 
     # Pre-authorize storage `object_key`s sequentially (cached by unique `(prefix, target_id)`)
     # and batch-load any missing crop annotation target nodes BEFORE `release_readonly_tx(db)` + `gather`!

@@ -65,6 +65,10 @@ import { GroupNode } from '@/components/canvas/nodes/GroupNode';
 import { MediaNode } from '@/components/canvas/nodes/MediaNode';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { Avatar, Badge, Button, IconButton, Kbd } from '@/components/ui';
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { useCanvasHotkeys } from '@/hooks/useCanvasHotkeys';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -2090,7 +2094,11 @@ function CanvasInner() {
       if (!anchorNode || anchorNode.type !== 'mediaNode') return;
 
       const direction = sess.handleType === 'source' ? 'downstream' : 'upstream';
-      const candidates = getCompatibleDropCreateCandidates(anchorNode, direction);
+      const candidates = getCompatibleDropCreateCandidates(
+        anchorNode,
+        direction,
+        useRuntimeStore.getState().providerStatus,
+      );
       if (candidates.length === 0) return;
 
       const flowPos = screenToFlowPosition({ x: coords.x, y: coords.y });
@@ -2686,6 +2694,7 @@ function CanvasInner() {
 
   const providerStatus = useRuntimeStore((s) => s.providerStatus);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const agentModel = usePreferencesStore((s) => s.agentModel);
   const snapToGrid = Boolean(canvasSettings.snap_to_grid);
   const savedComments = canvasSettings.comments ?? [];
   const activeComment = savedComments.find((c) => c.id === activeCommentId) ?? null;
@@ -2742,7 +2751,8 @@ function CanvasInner() {
       {/* Empty Canvas Read-Only / Missing BYOK Notice (No redundant center tutorial box) */}
       {isCanvasEmpty &&
         canvasToolMode === 'select' &&
-        (!canEditActiveCanvas || (providerStatus.loaded && !providerStatus.deepseekEnabled)) && (
+        (!canEditActiveCanvas ||
+          (providerStatus.loaded && !isAgentProviderConfigured(agentModel, providerStatus))) && (
           <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 select-none">
             {!canEditActiveCanvas ? (
               <div className="pointer-events-auto rounded-[10px] border border-line bg-panel/90 px-4 py-2.5 text-[12px] text-fg-faint shadow-lm-sm backdrop-blur-sm">
@@ -2751,7 +2761,11 @@ function CanvasInner() {
             ) : (
               <div className="pointer-events-auto inline-flex flex-wrap items-center justify-center gap-2 rounded-[10px] border border-warn/30 bg-panel/90 px-3.5 py-2 text-[12px] font-medium text-warn shadow-lm-sm backdrop-blur-sm">
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span>尚未配置 DeepSeek API Key</span>
+                <span>
+                  {isVolcengineAgentModel(agentModel)
+                    ? '尚未配置火山方舟 API Key'
+                    : '尚未配置 DeepSeek API Key'}
+                </span>
                 <button
                   type="button"
                   onClick={() => openSettingsModal(true, 'providers')}

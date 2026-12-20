@@ -67,6 +67,8 @@ logger = logging.getLogger(__name__)
 AUDIO_CLIP_MAX_BYTES = 100 * 1024 * 1024
 ARK_AUDIO_BASE64_MAX_BYTES = 20 * 1024 * 1024
 ARK_AUDIO_PUBLIC_URL_MAX_BYTES = 25 * 1024 * 1024
+DASHSCOPE_INLINE_RAW_MAX_BYTES = 7 * 1024 * 1024
+DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES = 2 * 1024 * 1024
 ARK_AUDIO_MAX_DURATION_SEC = 7200.0
 _ARK_SUPPORTED_AUDIO_MIMES = frozenset(
     {
@@ -530,8 +532,15 @@ def _is_ark_supported_audio(mime: str | None, path_or_url: str = "") -> bool:
     return False
 
 
-def _transcode_audio_to_ark_mp3_sync(ffmpeg_exe: str, src_path: Path, out_dir: Path) -> Path:
-    out_path = out_dir / "ark_audio_16k.mp3"
+def _transcode_audio_to_ark_mp3_sync(
+    ffmpeg_exe: str,
+    src_path: Path,
+    out_dir: Path,
+    *,
+    bitrate: str = "64k",
+    out_filename: str = "ark_audio_16k.mp3",
+) -> Path:
+    out_path = out_dir / out_filename
     proc = run_ffmpeg_killable(
         [
             ffmpeg_exe,
@@ -547,7 +556,7 @@ def _transcode_audio_to_ark_mp3_sync(ffmpeg_exe: str, src_path: Path, out_dir: P
             "-c:a",
             "libmp3lame",
             "-b:a",
-            "64k",
+            bitrate,
             str(out_path.resolve()),
         ],
         cwd=str(out_dir),
@@ -719,7 +728,18 @@ async def _prepare_ark_audio_inputs(
 
     hint_path = str(src_path_candidate or audio_url or "")
     norm_mime = _normalize_ark_audio_mime(raw_mime, hint_path)
-    is_supported_fmt = _is_ark_supported_audio(raw_mime, hint_path)
+    is_dashscope_prov = getattr(aud_llm, "provider_name", "") == "dashscope"
+    if is_dashscope_prov:
+        ext_low = Path(hint_path.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+        is_supported_fmt = norm_mime in (
+            "audio/mpeg",
+            "audio/mp3",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/wave",
+        ) or ext_low in (".mp3", ".wav")
+    else:
+        is_supported_fmt = _is_ark_supported_audio(raw_mime, hint_path)
     is_protected_internal = bool(
         _is_local_storage_backed(aout, audio_url, storage)
         or is_internal_storage_url(audio_url, storage=storage)
@@ -744,8 +764,19 @@ async def _prepare_ark_audio_inputs(
         except (TypeError, ValueError):
             known_size = 0
 
-    if not is_supported_fmt:
-        # Convert unsupported formats (e.g. ogg/flac/webm) to mono 16k MP3 before sending to Ark
+    ext_low_hint = Path(hint_path.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+    is_wav_fmt = norm_mime in ("audio/wav", "audio/x-wav", "audio/wave") or ext_low_hint == ".wav"
+    ds_inline_cap = (
+        DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES if is_wav_fmt else DASHSCOPE_INLINE_RAW_MAX_BYTES
+    )
+    needs_ds_compact = (
+        is_dashscope_prov
+        and not is_external_public
+        and (known_size <= 0 or known_size > ds_inline_cap)
+    )
+
+    if not is_supported_fmt or needs_ds_compact:
+        # Convert unsupported formats or >7MB (>2MB WAV) Bailian local audio to mono 16k MP3
         with tempfile.TemporaryDirectory(prefix="lumen_ark_aud_") as owned_tmp:
             eff_dir = work_dir or Path(owned_tmp)
             if src_path_candidate is None and media is not None and getattr(media, "data", None):
@@ -763,7 +794,20 @@ async def _prepare_ark_audio_inputs(
                 _transcode_audio_to_ark_mp3_sync, ffmpeg_exe, src_path_candidate, eff_dir
             )
             mp3_size = mp3_path.stat().st_size
-            if mp3_size <= ARK_AUDIO_BASE64_MAX_BYTES:
+            eff_b64_cap = (
+                DASHSCOPE_INLINE_RAW_MAX_BYTES if is_dashscope_prov else ARK_AUDIO_BASE64_MAX_BYTES
+            )
+            if is_dashscope_prov and mp3_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                mp3_path = await asyncio.to_thread(
+                    _transcode_audio_to_ark_mp3_sync,
+                    ffmpeg_exe,
+                    src_path_candidate,
+                    eff_dir,
+                    bitrate="24k",
+                    out_filename="ds_audio_24k.mp3",
+                )
+                mp3_size = mp3_path.stat().st_size
+            if mp3_size <= eff_b64_cap:
                 mp3_bytes = await asyncio.to_thread(mp3_path.read_bytes)
                 b64 = base64.b64encode(mp3_bytes).decode("ascii")
                 return [f"data:audio/mpeg;base64,{b64}"], []
@@ -775,10 +819,11 @@ async def _prepare_ark_audio_inputs(
     if is_external_public and (known_size <= 0 or known_size <= ARK_AUDIO_PUBLIC_URL_MAX_BYTES):
         return [audio_url], []
 
+    eff_raw_b64_cap = ds_inline_cap if is_dashscope_prov else ARK_AUDIO_BASE64_MAX_BYTES
     if (
         norm_mime.startswith("audio/")
         and known_size > 0
-        and known_size <= ARK_AUDIO_BASE64_MAX_BYTES
+        and known_size <= eff_raw_b64_cap
     ):
         raw_b = (
             media.data
@@ -789,7 +834,7 @@ async def _prepare_ark_audio_inputs(
                 else None
             )
         )
-        if raw_b:
+        if raw_b and len(raw_b) <= eff_raw_b64_cap:
             b64 = base64.b64encode(raw_b).decode("ascii")
             return [f"data:{norm_mime};base64,{b64}"], []
 
@@ -836,72 +881,84 @@ async def _transcribe_via_volcengine_if_configured(
     except Exception as exc:
         logger.warning("Failed to resolve user registry for audio transcription: %s", exc)
         return ""
-    if not models.settings.volcengine_ark_api_key:
+    has_ark = bool(models.settings.volcengine_ark_api_key)
+    has_dashscope = bool(getattr(models.settings, "dashscope_api_key", None))
+    if not has_ark and not has_dashscope:
         return ""
 
-    try:
-        aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
-        audio_urls, file_ids = await _prepare_ark_audio_inputs(
-            aud_llm=aud_llm,
-            audio_url=audio_url,
-            aout=aout,
-            media=media,
-            storage=storage,
-            local_fallback_path=local_fallback_path,
-            dur_sec=dur_sec,
-            work_dir=work_dir,
-        )
-        if not audio_urls and not file_ids:
-            return ""
+    candidate_specs: list[str] = []
+    if has_ark:
+        candidate_specs.append(models.default_spec("audio_understanding"))
+    if has_dashscope:
+        candidate_specs.append("dashscope:qwen3.8-omni-flash")
 
-        sub_audit = await begin_audit(
-            category="vlm",
-            provider=getattr(aud_llm, "provider_name", None),
-            model_id=aud_id,
-            action="subtitle_extract",
-            input_summary="音频台词转写",
-            input_payload={
-                "mode": "transcribe",
-                "audio_url_count": len(audio_urls),
-                "file_count": len(file_ids),
-                "duration_sec": dur_sec,
-            },
-            params={"thinking_enabled": False, "mode": "transcribe"},
-            user_id=requester_user_id,
-        )
+    for spec in candidate_specs:
         try:
-            with sub_audit.bind():
-                res = await aud_llm.generate_text(
-                    TextGenerationRequest(
-                        model_id=aud_id,
-                        prompt=(
-                            "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
-                            "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
-                        ),
-                        audio_urls=audio_urls,
-                        file_ids=file_ids,
-                        thinking_enabled=False,
+            aud_llm, aud_id = models.resolve_llm(spec)
+            audio_urls, file_ids = await _prepare_ark_audio_inputs(
+                aud_llm=aud_llm,
+                audio_url=audio_url,
+                aout=aout,
+                media=media,
+                storage=storage,
+                local_fallback_path=local_fallback_path,
+                dur_sec=dur_sec,
+                work_dir=work_dir,
+            )
+            if not audio_urls and not file_ids:
+                continue
+
+            sub_audit = await begin_audit(
+                category="vlm",
+                provider=getattr(aud_llm, "provider_name", None),
+                model_id=aud_id,
+                action="subtitle_extract",
+                input_summary="音频台词转写",
+                input_payload={
+                    "mode": "transcribe",
+                    "audio_url_count": len(audio_urls),
+                    "file_count": len(file_ids),
+                    "duration_sec": dur_sec,
+                },
+                params={"thinking_enabled": False, "mode": "transcribe"},
+                user_id=requester_user_id,
+            )
+            try:
+                with sub_audit.bind():
+                    res = await aud_llm.generate_text(
+                        TextGenerationRequest(
+                            model_id=aud_id,
+                            prompt=(
+                                "请逐句准确提取并转写这段音频中的全部人声台词或歌词，每句一行，只输出纯台词文本；"
+                                "若音频为纯音乐且无人声台词，请仅输出空字符串，不要输出任何解释或旁注。"
+                            ),
+                            audio_urls=audio_urls,
+                            file_ids=file_ids,
+                            thinking_enabled=False,
+                        )
                     )
-                )
-        except BaseException as exc:
-            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-            await sub_audit.finish(status=st, error=exc)
+            except BaseException as exc:
+                st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                await sub_audit.finish(status=st, error=exc)
+                raise
+            cleaned = (res.text or "").strip()
+            await sub_audit.finish(
+                status="success",
+                usage=getattr(res, "usage", None),
+                vendor_request_id=getattr(res, "vendor_request_id", None),
+                duration_sec=dur_sec,
+                output_summary=cleaned or None,
+                output_payload={"text_length": len(cleaned)},
+            )
+            if _is_non_speech_reply(cleaned):
+                return ""
+            if cleaned:
+                return cleaned
+        except asyncio.CancelledError:
             raise
-        cleaned = (res.text or "").strip()
-        await sub_audit.finish(
-            status="success",
-            usage=getattr(res, "usage", None),
-            vendor_request_id=getattr(res, "vendor_request_id", None),
-            duration_sec=dur_sec,
-            output_summary=cleaned or None,
-            output_payload={"text_length": len(cleaned)},
-        )
-        if _is_non_speech_reply(cleaned):
-            return ""
-        return cleaned
-    except Exception as exc:
-        logger.warning("Volcengine Ark audio transcription failed: %s", exc)
-        return ""
+        except Exception as exc:
+            logger.warning("Multimodal audio transcription (%s) failed: %s", spec, exc)
+    return ""
 
 
 async def _run_ark_tier2_subtitle_extraction(
@@ -917,106 +974,120 @@ async def _run_ark_tier2_subtitle_extraction(
     work_dir: Path | None = None,
     is_sa15: bool = False,
 ) -> tuple[str, str]:
-    """Tier 2 subtitle extraction via Ark `doubao-seed-2-1-lite-260915` (alignment or diarized ASR)."""
-    if models is None or not getattr(getattr(models, "settings", None), "volcengine_ark_api_key", None):
+    """Tier 2 subtitle extraction via Ark `doubao-seed-2-1-lite` or Bailian `qwen3.8-omni-flash`."""
+    settings = getattr(models, "settings", None) if models is not None else None
+    has_ark = bool(getattr(settings, "volcengine_ark_api_key", None))
+    has_dashscope = bool(getattr(settings, "dashscope_api_key", None))
+    if not has_ark and not has_dashscope:
         return "", ""
 
-    try:
-        aud_llm, aud_id = models.resolve_llm(models.default_spec("audio_understanding"))
-        audio_urls, file_ids = await _prepare_ark_audio_inputs(
-            aud_llm=aud_llm,
-            audio_url=audio_url,
-            aout=aout,
-            media=media,
-            storage=storage,
-            local_fallback_path=local_fallback_path,
-            dur_sec=dur_sec if dur_sec > 0 else None,
-            work_dir=work_dir,
+    clean_known = known_dialogue.strip()
+    align_source = (
+        _extract_dialogue_for_subtitle_fallback(clean_known, force_strip=True)
+        if (clean_known and is_sa15)
+        else clean_known
+    )
+    if clean_known:
+        prompt = (
+            "请根据音频内容，为下方已知台词精准对齐起止时间戳，严格保留原文文字不得增删或改写。\n"
+            "每句一行，严格按以下格式输出（时间单位为秒，保留两位小数）：\n"
+            "[开始秒-结束秒]原文句子\n"
+            "例如：[0.00-2.35]第一句台词。\n"
+            "若音频完全无人声，请仅输出空字符串，不要输出任何解释或旁注。\n\n"
+            f"已知台词：\n{align_source[:6000]}"
         )
-        if not audio_urls and not file_ids:
-            return "", ""
+    else:
+        prompt = (
+            "请对这段音频进行精准语音识别并附带说话人区分与句级起止时间戳（时间单位为秒，保留两位小数）。\n"
+            "每句一行，严格按以下格式输出：\n"
+            "[spk1][开始秒-结束秒]台词原文\n"
+            "例如：[spk1][0.00-2.40]你好，欢迎光临。\n"
+            "若为单人说话也请标注 [spk1]；若音频为纯音乐或纯环境音效且无人声台词，"
+            "请仅输出空字符串，不要输出任何解释或旁注。"
+        )
+    tier2_mode = "align" if clean_known else "diarized_asr"
 
-        clean_known = known_dialogue.strip()
-        align_source = (
-            _extract_dialogue_for_subtitle_fallback(clean_known, force_strip=True)
-            if (clean_known and is_sa15)
-            else clean_known
-        )
-        if clean_known:
-            prompt = (
-                "请根据音频内容，为下方已知台词精准对齐起止时间戳，严格保留原文文字不得增删或改写。\n"
-                "每句一行，严格按以下格式输出（时间单位为秒，保留两位小数）：\n"
-                "[开始秒-结束秒]原文句子\n"
-                "例如：[0.00-2.35]第一句台词。\n"
-                "若音频完全无人声，请仅输出空字符串，不要输出任何解释或旁注。\n\n"
-                f"已知台词：\n{align_source[:6000]}"
-            )
-        else:
-            prompt = (
-                "请对这段音频进行精准语音识别并附带说话人区分与句级起止时间戳（时间单位为秒，保留两位小数）。\n"
-                "每句一行，严格按以下格式输出：\n"
-                "[spk1][开始秒-结束秒]台词原文\n"
-                "例如：[spk1][0.00-2.40]你好，欢迎光临。\n"
-                "若为单人说话也请标注 [spk1]；若音频为纯音乐或纯环境音效且无人声台词，"
-                "请仅输出空字符串，不要输出任何解释或旁注。"
-            )
+    candidate_specs: list[str] = []
+    if has_ark:
+        candidate_specs.append(models.default_spec("audio_understanding"))
+    if has_dashscope:
+        candidate_specs.append("dashscope:qwen3.8-omni-flash")
 
-        tier2_mode = "align" if clean_known else "diarized_asr"
-        tier2_audit = await begin_audit(
-            category="vlm",
-            provider=getattr(aud_llm, "provider_name", None),
-            model_id=aud_id,
-            action="subtitle_extract",
-            input_summary=f"音频字幕提取 ({'时间轴对齐' if clean_known else '说话人转写'})",
-            input_payload={
-                "mode": tier2_mode,
-                "has_known_dialogue": bool(clean_known),
-                "audio_url_count": len(audio_urls),
-                "file_count": len(file_ids),
-                "duration_sec": dur_sec if dur_sec > 0 else None,
-            },
-            params={"thinking_enabled": False, "mode": tier2_mode, "is_sa15": is_sa15},
-        )
+    fallback_plain_out = ""
+    for spec in candidate_specs:
         try:
-            with tier2_audit.bind():
-                res = await aud_llm.generate_text(
-                    TextGenerationRequest(
-                        model_id=aud_id,
-                        prompt=prompt,
-                        audio_urls=audio_urls,
-                        file_ids=file_ids,
-                        thinking_enabled=False,
-                    )
-                )
-        except BaseException as exc:
-            st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-            await tier2_audit.finish(status=st, error=exc)
-            raise
-        raw_out = (res.text or "").strip()
-        await tier2_audit.finish(
-            status="success",
-            usage=getattr(res, "usage", None),
-            vendor_request_id=getattr(res, "vendor_request_id", None),
-            duration_sec=dur_sec if dur_sec > 0 else None,
-            output_summary=raw_out or None,
-            output_payload={"text_length": len(raw_out), "mode": tier2_mode},
-        )
-        if _is_non_speech_reply(raw_out):
-            return "", ""
+            aud_llm, aud_id = models.resolve_llm(spec)
+            audio_urls, file_ids = await _prepare_ark_audio_inputs(
+                aud_llm=aud_llm,
+                audio_url=audio_url,
+                aout=aout,
+                media=media,
+                storage=storage,
+                local_fallback_path=local_fallback_path,
+                dur_sec=dur_sec if dur_sec > 0 else None,
+                work_dir=work_dir,
+            )
+            if not audio_urls and not file_ids:
+                continue
 
-        srt_md, plain_txt = _parse_ark_timed_lines_to_srt_markdown(
-            raw_out,
-            total_duration=dur_sec,
-        )
-        if srt_md:
-            return srt_md, plain_txt or align_source
-        # If timestamp parsing failed on ASR mode, return plain text so Tier 3 can segment it
-        if not clean_known:
-            return "", raw_out
-        return "", ""
-    except Exception as exc:
-        logger.warning("Tier 2 Volcengine Ark subtitle alignment/ASR failed: %s", exc)
-        return "", ""
+            tier2_audit = await begin_audit(
+                category="vlm",
+                provider=getattr(aud_llm, "provider_name", None),
+                model_id=aud_id,
+                action="subtitle_extract",
+                input_summary=f"音频字幕提取 ({'时间轴对齐' if clean_known else '说话人转写'})",
+                input_payload={
+                    "mode": tier2_mode,
+                    "has_known_dialogue": bool(clean_known),
+                    "audio_url_count": len(audio_urls),
+                    "file_count": len(file_ids),
+                    "duration_sec": dur_sec if dur_sec > 0 else None,
+                },
+                params={"thinking_enabled": False, "mode": tier2_mode, "is_sa15": is_sa15},
+            )
+            try:
+                with tier2_audit.bind():
+                    res = await aud_llm.generate_text(
+                        TextGenerationRequest(
+                            model_id=aud_id,
+                            prompt=prompt,
+                            audio_urls=audio_urls,
+                            file_ids=file_ids,
+                            thinking_enabled=False,
+                        )
+                    )
+            except BaseException as exc:
+                st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                await tier2_audit.finish(status=st, error=exc)
+                raise
+            raw_out = (res.text or "").strip()
+            await tier2_audit.finish(
+                status="success",
+                usage=getattr(res, "usage", None),
+                vendor_request_id=getattr(res, "vendor_request_id", None),
+                duration_sec=dur_sec if dur_sec > 0 else None,
+                output_summary=raw_out or None,
+                output_payload={"text_length": len(raw_out), "mode": tier2_mode},
+            )
+            if _is_non_speech_reply(raw_out):
+                return "", ""
+
+            srt_md, plain_txt = _parse_ark_timed_lines_to_srt_markdown(
+                raw_out,
+                total_duration=dur_sec,
+            )
+            if srt_md:
+                return srt_md, plain_txt or align_source
+            if not clean_known and raw_out and not fallback_plain_out:
+                fallback_plain_out = raw_out
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Tier 2 subtitle alignment/ASR (%s) failed: %s", spec, exc)
+
+    if fallback_plain_out:
+        return "", fallback_plain_out
+    return "", ""
 
 
 async def _extract_timed_srt_via_ark_if_configured(
@@ -1172,9 +1243,11 @@ async def extract_subtitles_via_ark_waterfall(
                     strip_stage_directions=is_sa15_node,
                 )
 
-    # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` alignment / diarized timestamp ASR
-    if not srt_md and models is not None and getattr(
-        getattr(models, "settings", None), "volcengine_ark_api_key", None
+    # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` or Bailian `qwen3.8-omni-flash` alignment / diarized ASR
+    wf_settings = getattr(models, "settings", None) if models is not None else None
+    if not srt_md and models is not None and (
+        getattr(wf_settings, "volcengine_ark_api_key", None)
+        or getattr(wf_settings, "dashscope_api_key", None)
     ):
         eff_media = media
         if eff_media is None and local_fallback_path is not None and local_fallback_path.is_file():

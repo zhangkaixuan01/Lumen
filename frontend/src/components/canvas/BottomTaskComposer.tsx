@@ -91,6 +91,8 @@ import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
 import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
 } from '@/config/models';
@@ -452,6 +454,8 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
         code === 'invalid_api_key' ||
         code === '401' ||
         code === 'deepseek_401' ||
+        code === 'ark_401' ||
+        code === 'volcengine_401' ||
         code === 'missing_ark_key' ||
         code === 'missing_speech_key' ||
         msg.includes('API Key') ||
@@ -646,6 +650,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const setWaitingApprovalMinimized = useRuntimeStore((s) => s.setWaitingApprovalMinimized);
   const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
 
   const pendingConfirmations = useRuntimeStore((s) => s.pendingConfirmations);
   const confirmingRequestIds = useRuntimeStore((s) => s.confirmingRequestIds);
@@ -1621,7 +1626,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
 
     const curProvider = useRuntimeStore.getState().providerStatus;
-    if (!opts?.bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+    const curAgentModel = usePreferencesStore.getState().agentModel;
+    if (
+      !opts?.bypassByok &&
+      curProvider.loaded &&
+      !isAgentProviderConfigured(curAgentModel, curProvider)
+    ) {
       setPendingByokAction(() =>
         submitTaskToReceptionRef.current(clean, {
           bypassByok: true,
@@ -1635,7 +1645,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           explicitThreadId: opts?.explicitThreadId,
         }).then(() => undefined),
       );
-      showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+      showToast(
+        isVolcengineAgentModel(curAgentModel)
+          ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
+          : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
+        'info',
+      );
       openSettingsModal(true, 'providers');
       return false;
     }
@@ -3154,17 +3169,24 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         <div
                           role="listbox"
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-52 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                          className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
                           {AGENT_MODEL_OPTIONS.map((opt) => {
                             const selected = opt.id === agentModel;
+                            const optConfigured =
+                              !providerStatus.loaded ||
+                              isAgentProviderConfigured(opt.id, providerStatus);
                             return (
                               <button
                                 key={opt.id}
                                 type="button"
                                 role="option"
                                 aria-selected={selected}
-                                title={opt.desc}
+                                title={
+                                  optConfigured
+                                    ? opt.desc
+                                    : `${opt.desc}（${isVolcengineAgentModel(opt.id) ? '需先配置火山方舟 API Key' : '需先配置 DeepSeek API Key'}）`
+                                }
                                 onClick={() => {
                                   setAgentModel(opt.id);
                                   setModelPopoverOpen(false);
@@ -3175,10 +3197,17 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                                     : 'text-fg-muted hover:bg-hover hover:text-fg'
                                 }`}
                               >
-                                <span className="truncate">
+                                <span className="min-w-0 truncate">
                                   {opt.shortLabel} · {opt.label}
                                 </span>
-                                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                                <span className="flex shrink-0 items-center gap-1">
+                                  {!optConfigured && (
+                                    <span className="rounded-[4px] border border-warn/30 bg-warn/10 px-1 py-0.2 text-[10px] font-normal text-warn">
+                                      需配 Key
+                                    </span>
+                                  )}
+                                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                                </span>
                               </button>
                             );
                           })}
@@ -3491,9 +3520,19 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       if (!clean || !originCanvasId) return;
 
       const curProvider = rt.providerStatus;
-      if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+      const curAgentModel = usePreferencesStore.getState().agentModel;
+      if (
+        !bypassByok &&
+        curProvider.loaded &&
+        !isAgentProviderConfigured(curAgentModel, curProvider)
+      ) {
         rt.setPendingByokAction(() => handleOpenDrawerRetryPrompt(info, true));
-        rt.showToast('请先配置 DeepSeek API Key，保存后将自动发送你的指令', 'info');
+        rt.showToast(
+          isVolcengineAgentModel(curAgentModel)
+            ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
+            : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
+          'info',
+        );
         rt.openSettingsModal(true, 'providers');
         return;
       }

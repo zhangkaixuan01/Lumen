@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import serialize_node_for_sse
-from app.agents.ops.serializers import normalize_edge_slot, normalize_node_model_spec
+from app.agents.ops.serializers import (
+    clamp_video_params_for_model,
+    normalize_edge_slot,
+    normalize_node_model_spec,
+)
 from app.api.deps import (
     can_manage_canvas,
     cancel_agent_run_in_tx,
@@ -416,6 +420,7 @@ _VERSION_MEDIA_SYNC_KEYS = (
     "resolution",
     "width",
     "height",
+    "extra_image_urls",
 )
 
 
@@ -434,11 +439,26 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                     cfg_patch["timeline_spec"],
                 )
             merged_cfg = {**dict(node.config or {}), **cfg_patch}
-            if "model" in cfg_patch and cfg_patch.get("model"):
-                norm_m, _ = normalize_node_model_spec(node.node_type, cfg_patch.get("model"))
-                if norm_m:
-                    merged_cfg["model"] = norm_m
-                merged_cfg.pop("model_source", None)
+            if node.node_type != "group" and not bool(merged_cfg.get("is_group")):
+                if "model" in cfg_patch:
+                    merged_cfg.pop("model_source", None)
+                    raw_patch_m = cfg_patch.get("model")
+                    if raw_patch_m is None or not str(raw_patch_m).strip():
+                        merged_cfg["model"] = None
+                    else:
+                        norm_m, m_err = normalize_node_model_spec(node.node_type, raw_patch_m)
+                        if m_err is not None:
+                            raise HTTPException(status_code=400, detail=m_err)
+                        merged_cfg["model"] = norm_m
+                if (
+                    node.node_type == "video"
+                    and merged_cfg.get("model")
+                    and isinstance(merged_cfg.get("params"), dict)
+                    and ("model" in cfg_patch or "params" in cfg_patch)
+                ):
+                    clamped_params = dict(merged_cfg["params"])
+                    clamp_video_params_for_model(str(merged_cfg["model"]), clamped_params)
+                    merged_cfg["params"] = clamped_params
             node.config = merged_cfg
             flag_modified(node, "config")
             changed = True
@@ -494,8 +514,11 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         if mv_num is not None:
                             merged_out["active_version"] = mv_num
                     for mkey in _VERSION_MEDIA_SYNC_KEYS:
-                        if mkey not in raw_out and mkey in matched_ver:
-                            merged_out[mkey] = matched_ver[mkey]
+                        if mkey not in raw_out:
+                            if mkey in matched_ver:
+                                merged_out[mkey] = matched_ver[mkey]
+                            else:
+                                merged_out.pop(mkey, None)
                     snap = matched_ver.get("timeline_spec")
                     if (not explicit_timeline_spec_in_cfg) and isinstance(snap, dict):
                         cur_cfg = dict(node.config or {})
@@ -739,6 +762,27 @@ async def create_node(
         node_id = generate_id("nod")
 
     clean_cfg = dict(payload.config or {})
+    if payload.node_type != "group" and not bool(clean_cfg.get("is_group")):
+        if "model" in clean_cfg:
+            raw_create_model = clean_cfg.get("model")
+            if raw_create_model is None or not str(raw_create_model).strip():
+                clean_cfg.pop("model", None)
+            else:
+                norm_m, m_err = normalize_node_model_spec(payload.node_type, raw_create_model)
+                if m_err is not None:
+                    raise HTTPException(status_code=400, detail=m_err)
+                if norm_m is None:
+                    clean_cfg.pop("model", None)
+                else:
+                    clean_cfg["model"] = norm_m
+        if (
+            payload.node_type == "video"
+            and clean_cfg.get("model")
+            and isinstance(clean_cfg.get("params"), dict)
+        ):
+            clamped_create_params = dict(clean_cfg["params"])
+            clamp_video_params_for_model(str(clean_cfg["model"]), clamped_create_params)
+            clean_cfg["params"] = clamped_create_params
     if clean_cfg.get("timeline_spec") is not None:
         clean_cfg["timeline_spec"] = _normalize_validated_timeline_spec_dict(
             payload.node_type,

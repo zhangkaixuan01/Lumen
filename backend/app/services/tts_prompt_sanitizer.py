@@ -101,6 +101,40 @@ _TRAILING_RECORDING_CLAUSE_RE = re.compile(
 _TERMINAL_PUNCT_CHARS = frozenset("。！？!?…；;，,、：:.")
 _ASCII_ALNUM_RE = re.compile(r"^[A-Za-z0-9]")
 
+# MiniMax Speech 2.8 inline paralinguistic vocalization tags & `<#seconds#>` pause markers.
+# Preserved when `preserve_paralinguistic_tags=True`; stripped for verbatim voice-clone / Bailian / Volcengine TTS.
+_PARALINGUISTIC_TAG_PATTERN = (
+    r"\(\s*(?:laughs?|sighs?|gasps?|coughs?|chuckles?|sniffs?|groans?|yawns?)\s*\)"
+    r"|<#\d+(?:\.\d+)?#>"
+)
+_PARALINGUISTIC_TAG_RE = re.compile(_PARALINGUISTIC_TAG_PATTERN, re.IGNORECASE)
+_CHAINED_DIALOGUE_GLUE_WITH_TAGS_RE = re.compile(
+    rf"^(?:[\s、，,。；;！？!?…—\-]|{_PARALINGUISTIC_TAG_PATTERN})+$",
+    re.IGNORECASE,
+)
+_LEADING_ATTACHED_TAGS_RE = re.compile(
+    rf"(?:^|[：:\s])((?:(?:{_PARALINGUISTIC_TAG_PATTERN})\s*)+)$",
+    re.IGNORECASE,
+)
+_TRAILING_ATTACHED_TAGS_RE = re.compile(
+    rf"^\s*((?:(?:{_PARALINGUISTIC_TAG_PATTERN})\s*)+)",
+    re.IGNORECASE,
+)
+_CJK_PUNCT_SPACE_LEFT_RE = re.compile(r"[ \t]+([，。！？；：、）】》」』”])")
+_CJK_PUNCT_SPACE_RIGHT_RE = re.compile(r"([（【《「『“])[ \t]+")
+
+
+def _strip_paralinguistic_tags(text: str) -> tuple[str, bool]:
+    """Strip English paralinguistic tags `(laughs)` and `<#0.5#>` pause markers for non-MiniMax TTS."""
+    if not text or not _PARALINGUISTIC_TAG_RE.search(text):
+        return text, False
+    cleaned = _PARALINGUISTIC_TAG_RE.sub(" ", text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = _CJK_PUNCT_SPACE_LEFT_RE.sub(r"\1", cleaned)
+    cleaned = _CJK_PUNCT_SPACE_RIGHT_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned).strip()
+    return cleaned, cleaned != text
+
 
 def _join_dialogue_pieces(pieces: list[str]) -> str:
     cleaned: list[str] = []
@@ -116,24 +150,49 @@ def _join_dialogue_pieces(pieces: list[str]) -> str:
     for idx, seg in enumerate(cleaned):
         if idx > 0:
             last_ch = buf[-1][-1]
-            both_ascii = ord(last_ch) < 128 and bool(_ASCII_ALNUM_RE.match(seg))
-            if last_ch not in _TERMINAL_PUNCT_CHARS:
-                buf.append(", " if both_ascii else "，")
-            elif both_ascii:
+            prev_ends_with_tag = buf[-1].endswith((")", "#>"))
+            next_starts_with_tag = seg.startswith(("(", "<#"))
+            if prev_ends_with_tag or next_starts_with_tag:
                 buf.append(" ")
+            else:
+                both_ascii = ord(last_ch) < 128 and bool(_ASCII_ALNUM_RE.match(seg))
+                if last_ch not in _TERMINAL_PUNCT_CHARS:
+                    buf.append(", " if both_ascii else "，")
+                elif both_ascii:
+                    buf.append(" ")
         buf.append(seg)
     return "".join(buf)
 
 
-def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str, bool]:
+def _finalize_extracted_tts(
+    candidate: str,
+    original_text: str,
+    was_extracted: bool,
+    *,
+    preserve_paralinguistic_tags: bool,
+) -> tuple[str, bool]:
+    if preserve_paralinguistic_tags:
+        return candidate, was_extracted or (candidate != original_text)
+    stripped, tag_removed = _strip_paralinguistic_tags(candidate)
+    return stripped, was_extracted or tag_removed or (stripped != original_text)
+
+
+def extract_spoken_script_for_verbatim_tts(
+    raw_prompt: str | None,
+    preserve_paralinguistic_tags: bool = False,
+) -> tuple[str, bool]:
     """Extract pure spoken dialogue when `raw_prompt` is an LLM/Seed-Audio-1.5 director prompt.
 
     Returns `(spoken_text, was_extracted)`:
     - If `raw_prompt` is a normal spoken script (including emphasis quotes, tutorials, or
-      audiobook narration), returns `(raw_prompt.strip(), False)` untouched.
+      audiobook narration), returns `(raw_prompt.strip(), False)` untouched (unless
+      `preserve_paralinguistic_tags=False` strips `(laughs)` / `<#0.5#>` tags).
     - If `raw_prompt` contains explicit director framing (`@音频1`, `参考 @角色 音色`,
       `参考原视频...音色...说：“...”`, Seedance `{...+...+{...}}`, etc.), strips all non-spoken
       instructions and meta-emphasis quotes (`重音落在“...”`) and returns `(extracted_dialogue, True)`.
+    - When `preserve_paralinguistic_tags=True` (`minimax:speech-2.8-*`), inline vocalizations
+      `(laughs)`, `(sighs)`, `(gasps)`, `(coughs)`, `(chuckle)` and `<#...#>` pauses are preserved
+      even when placed outside/around dialogue quotes.
     """
     text = (raw_prompt or "").strip()
     if not text:
@@ -145,7 +204,12 @@ def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str,
     if seedance_matches:
         joined_sd = _join_dialogue_pieces(seedance_matches)
         if joined_sd and joined_sd != text:
-            return joined_sd, True
+            return _finalize_extracted_tts(
+                joined_sd,
+                text,
+                True,
+                preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+            )
 
     # 2. Quoted dialogue inside director-framed prompt
     matches = list(_QUOTED_SPAN_RE.finditer(text))
@@ -174,21 +238,27 @@ def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str,
             prev_was_speech = False
             saw_speech_intro = False
             prev_end = -1
+            glue_re = _CHAINED_DIALOGUE_GLUE_WITH_TAGS_RE
 
-            for m in matches:
+            for idx_m, m in enumerate(matches):
                 inner = next((g for g in m.groups() if g is not None), "").strip()
                 if not inner:
                     continue
                 between = text[prev_end : m.start()] if prev_end >= 0 else text[: m.start()]
-                prefix_window = text[max(0, m.start() - 32) : m.start()]
-                suffix_window = text[m.end() : min(len(text), m.end() + 16)]
+                prefix_window = text[max(0, m.start() - 48) : m.start()]
+                suffix_window = text[m.end() : min(len(text), m.end() + 24)]
+                next_start = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(text)
+                after_until_next = text[m.end() : next_start]
+
+                # Strip paralinguistic tags from `prefix_window` solely for speech-verb / meta detection
+                prefix_for_detect = _PARALINGUISTIC_TAG_RE.sub("", prefix_window)
 
                 is_chained_meta = (
                     prev_was_meta
                     and prev_end >= 0
                     and bool(_CHAINED_QUOTE_GLUE_RE.fullmatch(between))
                 )
-                is_direct_meta = bool(_META_QUOTE_PREFIX_RE.search(prefix_window))
+                is_direct_meta = bool(_META_QUOTE_PREFIX_RE.search(prefix_for_detect))
 
                 if is_direct_meta or is_chained_meta:
                     prev_was_meta = True
@@ -197,11 +267,11 @@ def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str,
                     continue
 
                 prev_was_meta = False
-                is_speech_intro = bool(_SPEECH_VERB_PREFIX_RE.search(prefix_window))
+                is_speech_intro = bool(_SPEECH_VERB_PREFIX_RE.search(prefix_for_detect))
                 is_descriptive = (
                     not is_speech_intro
                     and (
-                        bool(_DESCRIPTIVE_QUOTE_PREFIX_RE.search(prefix_window))
+                        bool(_DESCRIPTIVE_QUOTE_PREFIX_RE.search(prefix_for_detect))
                         or bool(_DESCRIPTIVE_QUOTE_SUFFIX_RE.search(suffix_window))
                     )
                 )
@@ -211,27 +281,55 @@ def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str,
                     continue
 
                 is_followup_speech = saw_speech_intro and (
-                    bool(_COLON_INTRO_PREFIX_RE.search(prefix_window))
+                    bool(_COLON_INTRO_PREFIX_RE.search(prefix_for_detect))
                     or (
                         prev_was_speech
                         and prev_end >= 0
-                        and bool(_CHAINED_DIALOGUE_GLUE_RE.fullmatch(between))
+                        and bool(glue_re.fullmatch(between))
                     )
                 )
 
+                piece = inner
+                if preserve_paralinguistic_tags:
+                    # Capture paralinguistic tags immediately preceding this quote (without duplicating
+                    # tags already captured as trailing tags of the previous quote!).
+                    lead_scan = between if (prev_was_speech and prev_end >= 0) else prefix_window
+                    if not (prev_was_speech and prev_end >= 0):
+                        m_lead = _LEADING_ATTACHED_TAGS_RE.search(lead_scan)
+                        if m_lead:
+                            lead_tags = " ".join(
+                                t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_lead.group(1))
+                            )
+                            if lead_tags:
+                                piece = f"{lead_tags} {piece}"
+                    # Capture paralinguistic tags immediately following this quote (including tags between
+                    # chained dialogue quotes so order `quote1 + tags + quote2` is preserved verbatim).
+                    m_trail = _TRAILING_ATTACHED_TAGS_RE.match(after_until_next)
+                    if m_trail:
+                        trail_tags = " ".join(
+                            t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_trail.group(1))
+                        )
+                        if trail_tags:
+                            piece = f"{piece} {trail_tags}"
+
                 prev_end = m.end()
-                non_meta_pieces.append(inner)
+                non_meta_pieces.append(piece)
                 if is_speech_intro or is_followup_speech:
                     saw_speech_intro = True
                     prev_was_speech = True
-                    speech_verb_pieces.append(inner)
+                    speech_verb_pieces.append(piece)
                 else:
                     prev_was_speech = False
 
             chosen = speech_verb_pieces if speech_verb_pieces else non_meta_pieces
             joined = _join_dialogue_pieces(chosen)
             if joined and joined != text:
-                return joined, True
+                return _finalize_extracted_tts(
+                    joined,
+                    text,
+                    True,
+                    preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+                )
 
     # 3. Unquoted `@音频1 ... 说：...` fallback
     m_unq = _UNQUOTED_AT_AUDIO_PREFIX_RE.match(text)
@@ -239,12 +337,28 @@ def extract_spoken_script_for_verbatim_tts(raw_prompt: str | None) -> tuple[str,
         body = m_unq.group(1).strip()
         body = _TRAILING_RECORDING_CLAUSE_RE.sub("", body).strip()
         if body and body != text:
-            return body, True
+            return _finalize_extracted_tts(
+                body,
+                text,
+                True,
+                preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+            )
 
-    return text, False
+    return _finalize_extracted_tts(
+        text,
+        text,
+        False,
+        preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+    )
 
 
-def sanitize_verbatim_tts_prompt(raw_prompt: str | None) -> str:
+def sanitize_verbatim_tts_prompt(
+    raw_prompt: str | None,
+    preserve_paralinguistic_tags: bool = False,
+) -> str:
     """Convenience wrapper returning the cleaned spoken script string."""
-    cleaned, _ = extract_spoken_script_for_verbatim_tts(raw_prompt)
+    cleaned, _ = extract_spoken_script_for_verbatim_tts(
+        raw_prompt,
+        preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+    )
     return cleaned

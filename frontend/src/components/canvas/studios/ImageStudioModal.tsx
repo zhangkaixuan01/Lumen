@@ -39,6 +39,14 @@ import {
   Switch,
   Textarea,
 } from '@/components/ui';
+import {
+  clampImageResolutionForModel,
+  getMissingProviderHintForNodeModel,
+  getShortNodeModelLabel,
+  isDashScopeImageModel,
+  isNodeModelProviderConfigured,
+  resolveCanonicalNodeModel,
+} from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { executeNodeDirect, uploadAssetFile } from '@/lib/api';
@@ -60,6 +68,9 @@ const EMPTY_NODES: LumenNode[] = [];
 const MAX_MASK_SIDE = 1280;
 const MAX_UNDO_STEPS = 15;
 const SEEDREAM_55_MODEL_ID = 'volcengine:doubao-seedream-5-5-261028';
+const WAN_27_IMAGE_PRO_MODEL_ID = 'dashscope:wan2.7-image-pro';
+const ARK_CUTOUT_EXCLUSIVE_HINT =
+  '透明抠图与图层拆分为火山 Seedream 5.5 专属能力，请先配置火山方舟 API Key';
 
 const STUDIO_TOOL_OPTIONS: SegmentedOption<ImageStudioTool>[] = [
   { value: 'crop', label: '裁剪', icon: <Crop className="h-3.5 w-3.5" /> },
@@ -77,6 +88,7 @@ const ANNOTATE_SWATCHES = ['#ffffff', '#e5675f', '#4cb88a', '#6fa0e0', '#e0a84b'
 
 function buildCleanStudioBaseParams(
   rawParams?: Record<string, unknown> | null,
+  targetModel?: string,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = {
     ...(rawParams ?? {}),
@@ -97,6 +109,24 @@ function buildCleanStudioBaseParams(
   delete next.optimize_prompt_mode;
   delete next.sequential_image_generation;
   delete next.sequential_image_generation_options;
+  delete next.enable_sequential;
+  delete next.sequential_count;
+  delete next.n;
+  delete next.image_count;
+  delete next.num_images;
+  if (targetModel && isDashScopeImageModel(targetModel)) {
+    delete next.transparent_bg;
+    delete next.background;
+  }
+  if (targetModel && (next.size !== undefined || next.resolution !== undefined)) {
+    const clamped = clampImageResolutionForModel(
+      next.size ?? next.resolution,
+      targetModel,
+      '2K',
+    );
+    next.size = clamped;
+    next.resolution = clamped;
+  }
   return next;
 }
 
@@ -107,6 +137,9 @@ export function ImageStudioModal() {
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const showToast = useRuntimeStore((s) => s.showToast);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const isArkCutoutBlocked = providerStatus.loaded && !providerStatus.arkEnabled;
 
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
@@ -449,30 +482,72 @@ export function ImageStudioModal() {
     }
   };
 
+  const resolveEffectiveStudioImageModel = (rawNodeModel?: string | null): string => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const trimmed = typeof rawNodeModel === 'string' ? rawNodeModel.trim() : '';
+    const isUploadedSource = Boolean(activeNode.data.params?.is_uploaded);
+    if (trimmed && !isUploadedSource) {
+      const canonical = resolveCanonicalNodeModel('image', trimmed);
+      if (!curStatus.loaded || isNodeModelProviderConfigured('image', canonical, curStatus)) {
+        return canonical;
+      }
+    }
+    if (!curStatus.loaded) {
+      return resolveCanonicalNodeModel('image', trimmed || undefined);
+    }
+    if (curStatus.arkEnabled) {
+      return SEEDREAM_55_MODEL_ID;
+    }
+    if (curStatus.dashscopeKeyEnabled) {
+      return WAN_27_IMAGE_PRO_MODEL_ID;
+    }
+    return resolveCanonicalNodeModel('image', trimmed || undefined);
+  };
+
+  const guardConfiguredStudioImageModel = (targetModel: string): boolean => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('image', targetModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('image', targetModel), 'info');
+      openSettingsModal(true, 'providers');
+      return false;
+    }
+    return true;
+  };
+
   const handleRelightAiGenerate = () => {
     if (!canEditActiveCanvas) return;
+    const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+    if (!guardConfiguredStudioImageModel(effectiveModel)) return;
+    const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
     const dirDesc = `${lightPos.x < 0.4 ? '左侧' : lightPos.x > 0.6 ? '右侧' : '正面'}${lightPos.y < 0.4 ? '顶光' : '柔光'}`;
     const tempDesc = warmth > 15 ? '暖金色调' : warmth < -15 ? '清冷蓝调' : '自然中性色温';
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [AI 重新打光：${dirDesc}，${tempDesc}，轮廓光强度 ${rimLight}%]`;
     const nextParams = {
-      ...buildCleanStudioBaseParams(activeNode.data.params),
+      ...buildCleanStudioBaseParams(activeNode.data.params, effectiveModel),
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: 'Seedream 正在重打光...' });
+    setNodeRuntime(newId, {
+      status: 'generating',
+      progress: 20,
+      message: `${modelShortLabel} 正在重打光...`,
+    });
     openImageStudio(null);
-    setComposerBanner({ kind: 'delivered', agentText: '正在右侧新节点生成 AI 重打光结果' });
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: `正在右侧新节点使用 ${modelShortLabel} 生成 AI 重打光结果`,
+    });
     void (async () => {
       try {
         await updateNodeData(newId, {
           title: `${activeNode.data.title} · AI重打光`,
           prompt,
-          model: activeNode.data.model,
+          model: effectiveModel,
           params: nextParams,
         });
         await flushPendingNodeMutations([newId]);
-        await executeNodeDirect(newId, prompt, activeNode.data.model, nextParams);
+        await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -605,7 +680,9 @@ export function ImageStudioModal() {
         return;
       }
 
-      const baseParams = buildCleanStudioBaseParams(activeNode.data.params);
+      const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+      const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
+      const baseParams = buildCleanStudioBaseParams(activeNode.data.params, effectiveModel);
 
       if (activeTool === 'annotate') {
         const compFile = await compositeMaskOverlayToFile(
@@ -620,6 +697,10 @@ export function ImageStudioModal() {
           setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
           return;
         }
+        if (!guardConfiguredStudioImageModel(effectiveModel)) {
+          setBusy(false);
+          return;
+        }
         const uploadedRef = await uploadAssetFile(compFile, resolveActiveCanvasUploadSpace());
         const label = '按画笔标注修改';
         const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
@@ -632,19 +713,26 @@ export function ImageStudioModal() {
         delete nextParams.mask_bbox_pct;
         const newId = branchDownstreamNode(activeNode.id, 'image');
         if (!newId) return;
-        setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}生成中...` });
+        setNodeRuntime(newId, {
+          status: 'generating',
+          progress: 20,
+          message: `${modelShortLabel} · ${label}生成中...`,
+        });
         openImageStudio(null);
-        setComposerBanner({ kind: 'delivered', agentText: `正在右侧新节点执行「${label}」` });
+        setComposerBanner({
+          kind: 'delivered',
+          agentText: `正在右侧新节点使用 ${modelShortLabel} 执行「${label}」`,
+        });
         void (async () => {
           try {
             await updateNodeData(newId, {
               title: `${activeNode.data.title} · ${label}`,
               prompt,
-              model: activeNode.data.model,
+              model: effectiveModel,
               params: nextParams,
             });
             await flushPendingNodeMutations([newId]);
-            await executeNodeDirect(newId, prompt, activeNode.data.model, nextParams);
+            await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
           } catch (err) {
             const msg = err instanceof Error ? err.message : '生成失败';
             setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -654,6 +742,10 @@ export function ImageStudioModal() {
         return;
       }
 
+      if (!guardConfiguredStudioImageModel(effectiveModel)) {
+        setBusy(false);
+        return;
+      }
       const uploadedMask = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
       const label = activeTool === 'erase' ? '智能擦除涂抹区域' : '局部重绘';
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
@@ -665,19 +757,26 @@ export function ImageStudioModal() {
       };
       const newId = branchDownstreamNode(activeNode.id, 'image');
       if (!newId) return;
-      setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}生成中...` });
+      setNodeRuntime(newId, {
+        status: 'generating',
+        progress: 20,
+        message: `${modelShortLabel} · ${label}生成中...`,
+      });
       openImageStudio(null);
-      setComposerBanner({ kind: 'delivered', agentText: `正在右侧新节点执行「${label}」` });
+      setComposerBanner({
+        kind: 'delivered',
+        agentText: `正在右侧新节点使用 ${modelShortLabel} 执行「${label}」`,
+      });
       void (async () => {
         try {
           await updateNodeData(newId, {
             title: `${activeNode.data.title} · ${label}`,
             prompt,
-            model: activeNode.data.model,
+            model: effectiveModel,
             params: nextParams,
           });
           await flushPendingNodeMutations([newId]);
-          await executeNodeDirect(newId, prompt, activeNode.data.model, nextParams);
+          await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
         } catch (err) {
           const msg = err instanceof Error ? err.message : '生成失败';
           setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -698,27 +797,37 @@ export function ImageStudioModal() {
 
   const handleMultiAngleGenerate = () => {
     if (!canEditActiveCanvas) return;
+    const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+    if (!guardConfiguredStudioImageModel(effectiveModel)) return;
+    const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
     const yawLabel = yaw === 0 ? '正面 0°' : yaw > 0 ? `右旋 ${yaw}°` : `左旋 ${Math.abs(yaw)}°`;
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [多角度重拍：水平旋转 ${yawLabel}，${pitch}视角，${shotZoom}景别，保持人物与主体细节完全一致]`;
     const nextParams = {
-      ...buildCleanStudioBaseParams(activeNode.data.params),
+      ...buildCleanStudioBaseParams(activeNode.data.params, effectiveModel),
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: '多角度生成中...' });
+    setNodeRuntime(newId, {
+      status: 'generating',
+      progress: 20,
+      message: `${modelShortLabel} · 多角度生成中...`,
+    });
     openImageStudio(null);
-    setComposerBanner({ kind: 'delivered', agentText: `正在右侧生成「${yawLabel} · ${pitch}」新视角` });
+    setComposerBanner({
+      kind: 'delivered',
+      agentText: `正在右侧使用 ${modelShortLabel} 生成「${yawLabel} · ${pitch}」新视角`,
+    });
     void (async () => {
       try {
         await updateNodeData(newId, {
           title: `${activeNode.data.title} · ${yawLabel}${pitch}`,
           prompt,
-          model: activeNode.data.model,
+          model: effectiveModel,
           params: nextParams,
         });
         await flushPendingNodeMutations([newId]);
-        await executeNodeDirect(newId, prompt, activeNode.data.model, nextParams);
+        await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
@@ -757,6 +866,11 @@ export function ImageStudioModal() {
 
   const handleSmartCutoutGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
+    if (isArkCutoutBlocked) {
+      showToast(ARK_CUTOUT_EXCLUSIVE_HINT, 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     const model = SEEDREAM_55_MODEL_ID;
     const prompt = '保留原图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG';
     const nextParams: Record<string, unknown> = {
@@ -797,6 +911,11 @@ export function ImageStudioModal() {
 
   const handleLayerDecompositionGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
+    if (isArkCutoutBlocked) {
+      showToast(ARK_CUTOUT_EXCLUSIVE_HINT, 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     const model = SEEDREAM_55_MODEL_ID;
     const prompt = layerPrompt.trim();
     const clampedMaxImages = Math.max(4, Math.min(30, Math.round(layerMaxImages)));
@@ -918,19 +1037,23 @@ export function ImageStudioModal() {
             >
               {STUDIO_TOOL_OPTIONS.map((opt) => {
                 const active = opt.value === activeTool;
+                const isCutoutLocked = opt.value === 'cutout' && isArkCutoutBlocked;
                 return (
                   <button
                     key={opt.value}
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    title={isCutoutLocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
                     onClick={() => {
                       if (!busy) openImageStudio(activeNode.id, opt.value);
                     }}
                     className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
                       active
                         ? 'bg-panel text-fg shadow-lm-sm'
-                        : 'text-fg-muted hover:text-fg'
+                        : isCutoutLocked
+                          ? 'text-fg-faint opacity-65 hover:text-fg-muted'
+                          : 'text-fg-muted hover:text-fg'
                     }`}
                   >
                     {opt.icon}
@@ -1309,6 +1432,24 @@ export function ImageStudioModal() {
             {activeTool === 'cutout' && (
               <div className="space-y-3">
                 <div className="text-[14px] font-semibold text-fg">智能抠图与分层拆解</div>
+
+                {isArkCutoutBlocked && (
+                  <div className="rounded-[10px] border border-warn/35 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div>
+                        <div>{ARK_CUTOUT_EXCLUSIVE_HINT}</div>
+                        <button
+                          type="button"
+                          onClick={() => openSettingsModal(true, 'providers')}
+                          className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
+                        >
+                          前往设置配置火山方舟 API Key →
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <SegmentedControl<'cutout' | 'layers'>
                   size="sm"
@@ -1709,7 +1850,8 @@ export function ImageStudioModal() {
               {activeTool === 'cutout' && cutoutSubMode === 'cutout' && (
                 <Button
                   variant="primary"
-                  disabled={busy || !canEditActiveCanvas}
+                  disabled={busy || !canEditActiveCanvas || isArkCutoutBlocked}
+                  title={isArkCutoutBlocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
                   onClick={handleSmartCutoutGenerate}
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full"
@@ -1721,7 +1863,8 @@ export function ImageStudioModal() {
               {activeTool === 'cutout' && cutoutSubMode === 'layers' && (
                 <Button
                   variant="primary"
-                  disabled={busy || !canEditActiveCanvas}
+                  disabled={busy || !canEditActiveCanvas || isArkCutoutBlocked}
+                  title={isArkCutoutBlocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
                   onClick={handleLayerDecompositionGenerate}
                   icon={<Layers className="h-3.5 w-3.5" />}
                   className="w-full"

@@ -1660,7 +1660,7 @@ async def test_p2_9_p2_10_p2_16_extract_audio_bounds_aliases_skills_and_header_c
     assert links_at == [{"title": "Hero · 场景 [1], (全身)", "node_id": "nod_al_p29", "occ": 0}]
 
     # P2-10 skills contract
-    assert "Seedance 全系 3 模型" in SKILL_CARDS["video_motion"]
+    assert "Seedance 全系 4 模型" in SKILL_CARDS["video_motion"]
     assert "Seedance 全系 5 模型" not in SKILL_CARDS["video_motion"]
     assert "ken_burns_in" in SKILL_CARDS["storyboard"]
     assert "duration_sec" in SKILL_CARDS["storyboard"]
@@ -1778,6 +1778,9 @@ def test_voice_clone_catalog_aliases_smart_default_and_dashscope_key_check() -> 
         "dashscope:qwen3-tts-vc-realtime-2026-01-15",
         "volcengine:seed-icl-2.0",
         "deepseek:deepseek-tts",
+        "minimax:speech-2.8-hd",
+        "minimax:speech-2.8-turbo",
+        "minimax:music-3.0",
     ]
     assert DEFAULT_NODE_MODELS["audio"] == "volcengine:seed-audio-1.0"
 
@@ -1899,10 +1902,30 @@ def test_voice_clone_catalog_aliases_smart_default_and_dashscope_key_check() -> 
         volcengine_speech_access_token="",
         dashscope_api_key="sk-bailian-only",
         dashscope_base_url="",
+        minimax_api_key="",
+        kling_api_key="",
+        kling_access_key="",
+        kling_secret_key="",
     )
     assert _modality_lacks_any_provider_key("audio", only_ds_settings) is False
-    assert _modality_lacks_any_provider_key("video", only_ds_settings) is True
+    assert _modality_lacks_any_provider_key("image", only_ds_settings) is False
+    # `dashscope_api_key` alone unlocks `dashscope:wan2.2-s2v` (no workspace endpoint required)
+    assert _modality_lacks_any_provider_key("video", only_ds_settings) is False
     assert _has_any_media_provider_key(only_ds_settings) is True
+    no_key_settings = Settings(
+        deepseek_api_key="",
+        volcengine_ark_api_key="",
+        volcengine_speech_api_key="",
+        volcengine_speech_app_id="",
+        volcengine_speech_access_token="",
+        dashscope_api_key="",
+        dashscope_base_url="",
+        minimax_api_key="",
+        kling_api_key="",
+        kling_access_key="",
+        kling_secret_key="",
+    )
+    assert _modality_lacks_any_provider_key("video", no_key_settings) is True
 
 
 # ---------------------------------------------------------------------------

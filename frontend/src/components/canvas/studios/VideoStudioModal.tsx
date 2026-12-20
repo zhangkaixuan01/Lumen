@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
   AudioLines,
   Camera,
   Captions,
@@ -36,8 +37,17 @@ import {
 } from '@/components/ui';
 import {
   clampVideoDurationForModel,
+  clampVideoRatioForModel,
   clampVideoResolutionForModel,
+  getMissingProviderHintForNodeModel,
   getVideoModelCapabilities,
+  isKling45VideoModel,
+  isKlingVideoModel,
+  isNodeModelProviderConfigured,
+  isWan22S2vModel,
+  isWan30VideoModel,
+  resolveCanonicalNodeModel,
+  VIDEO_MODELS,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
@@ -69,6 +79,11 @@ import type { LumenMediaNode, LumenNode } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
 const SEEDANCE_25_FLAGSHIP_MODEL_ID = 'volcengine:doubao-seedance-2-5-260628';
+const WAN_30_VIDEO_MODEL_ID = 'dashscope:wan3.0-video';
+const VIDEO_REPLACE_ERASE_PROVIDER_HINT =
+  '局部替换/擦除需配置火山方舟（Seedance）或阿里云百炼（万相 Wan 3.0）';
+const VIDEO_RETAKE_PREPEND_PROVIDER_HINT =
+  '镜头重拍与片头延长需配置火山方舟（Seedance）或阿里云百炼（万相 Wan 3.0）';
 
 const VIDEO_TOOL_OPTIONS: SegmentedOption<VideoStudioTool>[] = [
   { value: 'breakdown', label: '分镜拉片', icon: <Clapperboard className="h-3.5 w-3.5" /> },
@@ -101,6 +116,20 @@ export function VideoStudioModal() {
   const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const hasNativeVideoEditProvider =
+    !providerStatus.loaded ||
+    providerStatus.arkEnabled ||
+    isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, providerStatus);
+  const hasAnyConfiguredI2vVideoProvider =
+    !providerStatus.loaded ||
+    VIDEO_MODELS.some(
+      (m) =>
+        !isWan22S2vModel(m.id) &&
+        getVideoModelCapabilities(m.id).maxImages >= 1 &&
+        isNodeModelProviderConfigured('video', m.id, providerStatus),
+    );
 
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
@@ -614,10 +643,54 @@ export function VideoStudioModal() {
     }
   };
 
-  const resolveEditExtendTargetModel = (): string | undefined =>
-    getVideoModelCapabilities(activeNode.data.model).supportsEditExtend
-      ? activeNode.data.model
-      : SEEDANCE_25_FLAGSHIP_MODEL_ID;
+  const resolveEditExtendTargetModel = (): string | null => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const rawNodeModel =
+      typeof activeNode.data.model === 'string' ? activeNode.data.model.trim() : '';
+    const isUploadedSource = Boolean(activeNode.data.params?.is_uploaded);
+    if (rawNodeModel && !isUploadedSource) {
+      const canonical = resolveCanonicalNodeModel('video', rawNodeModel);
+      const curCaps = getVideoModelCapabilities(canonical);
+      if (
+        curCaps.supportsEditExtend &&
+        (!curStatus.loaded || isNodeModelProviderConfigured('video', canonical, curStatus))
+      ) {
+        return canonical;
+      }
+    }
+    if (!curStatus.loaded || curStatus.arkEnabled) {
+      return SEEDANCE_25_FLAGSHIP_MODEL_ID;
+    }
+    if (isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, curStatus)) {
+      return WAN_30_VIDEO_MODEL_ID;
+    }
+    return null;
+  };
+
+  const resolveForwardExtendFallbackModel = (): string | null => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const rawNodeModel =
+      typeof activeNode.data.model === 'string' ? activeNode.data.model.trim() : '';
+    const isUploadedSource = Boolean(activeNode.data.params?.is_uploaded);
+    if (rawNodeModel && !isUploadedSource) {
+      const canonical = resolveCanonicalNodeModel('video', rawNodeModel);
+      const curCaps = getVideoModelCapabilities(canonical);
+      if (
+        !isWan22S2vModel(canonical) &&
+        curCaps.maxImages >= 1 &&
+        (!curStatus.loaded || isNodeModelProviderConfigured('video', canonical, curStatus))
+      ) {
+        return canonical;
+      }
+    }
+    const firstConfigured = VIDEO_MODELS.find(
+      (m) =>
+        !isWan22S2vModel(m.id) &&
+        getVideoModelCapabilities(m.id).maxImages >= 1 &&
+        (!curStatus.loaded || isNodeModelProviderConfigured('video', m.id, curStatus)),
+    );
+    return firstConfigured?.id ?? null;
+  };
 
   const buildInheritedVideoRefParams = (
     overrides: Record<string, unknown>,
@@ -641,30 +714,219 @@ export function VideoStudioModal() {
       ...overrides,
     };
     const effModel = targetModel ?? activeNode.data.model;
-    if (merged.duration !== undefined) {
-      merged.duration = clampVideoDurationForModel(merged.duration, effModel);
-    }
+    const effRes = clampVideoResolutionForModel(
+      merged.resolution,
+      effModel,
+      '720p',
+    );
     if (merged.resolution !== undefined) {
-      merged.resolution = clampVideoResolutionForModel(merged.resolution, effModel, '720p');
+      merged.resolution = effRes;
+    }
+    if (merged.duration !== undefined) {
+      merged.duration = clampVideoDurationForModel(merged.duration, effModel, effRes);
+    }
+    if (merged.ratio !== undefined) {
+      merged.ratio = clampVideoRatioForModel(merged.ratio, effModel);
+    }
+    if (effModel && isKlingVideoModel(effModel) && !isKling45VideoModel(effModel)) {
+      merged.kling_mode = effRes === '1080p' ? 'pro' : 'std';
+    } else {
+      delete merged.kling_mode;
     }
     return merged;
+  };
+
+  const handleForwardExtendViaLastFrame = async (continuationModel: string) => {
+    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    setBusy(true);
+    setBusyMessage('正在提取原视频尾帧作为续拍首帧...');
+    try {
+      const isStaticImageFrameUrl = (cand?: string | null): boolean => {
+        if (!cand) return false;
+        const trimmed = cand.trim();
+        if (!trimmed || trimmed === activeVideoUrl) return false;
+        const low = trimmed.toLowerCase();
+        if (low.startsWith('data:video/')) return false;
+        const cleanPath = low.split('?')[0].split('#')[0];
+        if (
+          cleanPath.endsWith('.mp4') ||
+          cleanPath.endsWith('.mov') ||
+          cleanPath.endsWith('.webm') ||
+          cleanPath.endsWith('.mkv') ||
+          cleanPath.endsWith('.avi') ||
+          cleanPath.endsWith('.m4v')
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const safeThumbFallback = isStaticImageFrameUrl(activeNode.data.output?.thumbnail_url)
+        ? (activeNode.data.output?.thumbnail_url ?? '').trim()
+        : '';
+      let resolvedFrameUrl = activeNode.data.output?.last_frame_url || '';
+      if (!resolvedFrameUrl && isRealVideo && activeVideoUrl) {
+        try {
+          const frameFile = await captureVideoFrameToFile(
+            activeVideoUrl,
+            'last',
+            `${activeNode.id}_extend_last_frame.png`,
+            videoRef.current,
+            { canvasId: originCanvasId, nodeId: activeNode.id },
+          );
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          resolvedFrameUrl = uploaded.url;
+        } catch {
+          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          resolvedFrameUrl = safeThumbFallback || (!isRealVideo ? activeVideoUrl : '');
+        }
+      }
+      if (!resolvedFrameUrl) {
+        resolvedFrameUrl = safeThumbFallback || (!isRealVideo ? activeVideoUrl : '');
+      }
+      if (!resolvedFrameUrl) {
+        showToast('未能提取当前视频尾帧画面', 'warning');
+        return;
+      }
+
+      if (!activeNode.data.output?.last_frame_url && resolvedFrameUrl !== activeVideoUrl) {
+        void updateNodeData(activeNode.id, {
+          output: {
+            ...activeNode.data.output,
+            last_frame_url: resolvedFrameUrl,
+          },
+        });
+      }
+
+      const contCaps = getVideoModelCapabilities(continuationModel);
+      const contRes = clampVideoResolutionForModel(
+        activeNode.data.params?.resolution,
+        continuationModel,
+        '720p',
+      );
+      const contDur = clampVideoDurationForModel(
+        activeNode.data.params?.duration ?? 5,
+        continuationModel,
+        contRes,
+      );
+      const fallbackRatio = String(
+        activeNode.data.output?.ratio || activeNode.data.params?.ratio || '16:9',
+      ).trim();
+      const contRatio = clampVideoRatioForModel(fallbackRatio || '16:9', continuationModel);
+      const continuationParams = buildInheritedVideoRefParams(
+        {
+          video_mode: 'first_last',
+          first_frame_url: resolvedFrameUrl,
+          last_frame_url: null,
+          ratio: contRatio,
+          resolution: contRes,
+          duration: contDur,
+          generate_audio: contCaps.supportsAudioGenerate
+            ? Boolean(activeNode.data.params?.generate_audio ?? true)
+            : false,
+        },
+        continuationModel,
+      );
+      delete continuationParams.omni_reference_task_type;
+
+      const newId = branchDownstreamNode(
+        activeNode.id,
+        'video',
+        { slot: 'first_frame' },
+        {
+          model: continuationModel,
+          params: continuationParams,
+        },
+      );
+      if (!newId) return;
+
+      const contPrompt =
+        extendPrompt.trim() ||
+        '承接首帧画面自然延续主体动作、神态与镜头运动，保持人物外观与光影环境连续一致';
+      const fallbackNotice = '当前模型不支持原生视频流延长，已自动提取尾帧作为首帧接续生成';
+      setNodeRuntime(newId, { status: 'generating', progress: 20, message: '尾帧接续生成中...' });
+      openVideoStudio(null);
+      showToast(fallbackNotice, 'info');
+      setComposerBanner({ kind: 'delivered', agentText: fallbackNotice });
+      runStudioDirect(
+        newId,
+        `${activeNode.data.title} · 片尾后置延长`,
+        contPrompt,
+        continuationParams,
+        continuationModel,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '提取尾帧接续延长失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      setBusy(false);
+      setBusyMessage('');
+    }
   };
 
   // Prepend shot (placed to the left, still wired activeNode -> newNode as video_ref!) vs append shot (placed to the right)
   const handleExtendShot = (direction: 'prepend' | 'append') => {
     if (!guardWritable() || busy) return;
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const rawNodeModel =
+      typeof activeNode.data.model === 'string' ? activeNode.data.model.trim() : '';
+    const isUploadedSource = Boolean(activeNode.data.params?.is_uploaded);
+    const currentCanonical =
+      rawNodeModel && !isUploadedSource
+        ? resolveCanonicalNodeModel('video', rawNodeModel)
+        : null;
+    const currentCaps = currentCanonical ? getVideoModelCapabilities(currentCanonical) : null;
+
+    const dashKeyReady = isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, curStatus);
+    const currentModelConfigured = Boolean(
+      currentCanonical &&
+        (!curStatus.loaded || isNodeModelProviderConfigured('video', currentCanonical, curStatus)),
+    );
+    if (
+      direction === 'append' &&
+      (Boolean(
+        currentCanonical && currentCaps && !currentCaps.supportsEditExtend && currentModelConfigured,
+      ) ||
+        (curStatus.loaded && !curStatus.arkEnabled && !dashKeyReady))
+    ) {
+      const fallbackModel = resolveForwardExtendFallbackModel();
+      if (!fallbackModel) {
+        const hintModel = currentCanonical || SEEDANCE_25_FLAGSHIP_MODEL_ID;
+        showToast(getMissingProviderHintForNodeModel('video', hintModel), 'info');
+        openSettingsModal(true, 'providers');
+        return;
+      }
+      void handleForwardExtendViaLastFrame(fallbackModel);
+      return;
+    }
+
     const targetModel = resolveEditExtendTargetModel();
+    if (!targetModel) {
+      showToast(VIDEO_RETAKE_PREPEND_PROVIDER_HINT, 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+    const isWan30 = isWan30VideoModel(targetModel);
     const label = direction === 'prepend' ? '片头前置延长' : '片尾后置延长';
     const desc = extendPrompt.trim() || '自然衔接主体动作与镜头运动';
     const prompt =
       direction === 'prepend'
-        ? `向前延长@视频1。在原视频开始之前，${desc}。延长片段的最后一个画面自然衔接@视频1首帧，后续角色、道具与特效不得提前出现。`
-        : `向后延长@视频1。延长片段的第一个画面直接承接@视频1尾帧，${desc}，保持同一主体连续一致。`;
+        ? isWan30
+          ? `向前延长视频1。在原视频开始之前，${desc}。延长片段的最后一个画面自然衔接视频1首帧，后续角色、道具与特效不得提前出现。`
+          : `向前延长@视频1。在原视频开始之前，${desc}。延长片段的最后一个画面自然衔接@视频1首帧，后续角色、道具与特效不得提前出现。`
+        : isWan30
+          ? `顺着视频1片尾自然延展。延长片段的第一个画面直接承接视频1尾帧，${desc}，保持同一主体连续一致。`
+          : `向后延长@视频1。延长片段的第一个画面直接承接@视频1尾帧，${desc}，保持同一主体连续一致。`;
+    const fallbackRatio = String(
+      activeNode.data.output?.ratio || activeNode.data.params?.ratio || '16:9',
+    ).trim();
     const extendParams = buildInheritedVideoRefParams(
       {
         video_mode: 'extend',
         omni_reference_task_type: 'extend',
-        ratio: 'adaptive',
+        ratio: isWan30 ? fallbackRatio || '16:9' : 'adaptive',
         duration: 5,
       },
       targetModel,
@@ -733,13 +995,24 @@ export function VideoStudioModal() {
   const handleCameraRetake = () => {
     if (!guardWritable() || busy) return;
     const targetModel = resolveEditExtendTargetModel();
-    const prompt = `编辑视频：修改@视频1的运镜为${cameraMove}、景别为${shotScale}；@视频1是唯一编辑母版，除机位运镜外其余人物、场景、动作与事件顺序保持原样。`;
+    if (!targetModel) {
+      showToast(VIDEO_RETAKE_PREPEND_PROVIDER_HINT, 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+    const isWan30 = isWan30VideoModel(targetModel);
+    const prompt = isWan30
+      ? `对视频1进行修改：将视频1的运镜调整为${cameraMove}、景别调整为${shotScale}；除机位运镜外其余人物、场景、动作与事件顺序保持视频1原样。`
+      : `编辑视频：修改@视频1的运镜为${cameraMove}、景别为${shotScale}；@视频1是唯一编辑母版，除机位运镜外其余人物、场景、动作与事件顺序保持原样。`;
+    const fallbackRatio = String(
+      activeNode.data.output?.ratio || activeNode.data.params?.ratio || '16:9',
+    ).trim();
     const retakeParams = buildInheritedVideoRefParams(
       {
         video_mode: 'edit',
         omni_reference_task_type: 'edit',
-        ratio: 'adaptive',
-        duration: -1,
+        ratio: isWan30 ? fallbackRatio || '16:9' : 'adaptive',
+        duration: isWan30 ? Math.max(2, Math.round(videoDuration || 5)) : -1,
       },
       targetModel,
     );
@@ -767,6 +1040,12 @@ export function VideoStudioModal() {
     const isErase = activeTool === 'erase';
     const refNode = isErase ? null : selectedRefImageNode;
     const targetModel = resolveEditExtendTargetModel();
+    if (!targetModel) {
+      showToast(VIDEO_REPLACE_ERASE_PROVIDER_HINT, 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+    const isWan30 = isWan30VideoModel(targetModel);
     const label = isErase ? '视频物体删除' : '视频主体替换';
     const cleanTarget = targetDesc.trim();
     const cleanReplace = replaceDesc.trim();
@@ -782,16 +1061,25 @@ export function VideoStudioModal() {
       return;
     }
     const prompt = isErase
-      ? `编辑视频：删除@视频1中的${cleanTarget}并自然补全背景，其余主体、构图、镜头与声音保持@视频1原样。`
+      ? isWan30
+        ? `对视频1进行修改：删除视频1中的${cleanTarget}并自然补全背景，其余主体、构图、镜头与声音保持视频1原样。`
+        : `编辑视频：删除@视频1中的${cleanTarget}并自然补全背景，其余主体、构图、镜头与声音保持@视频1原样。`
       : refNode
-        ? `编辑视频：把@视频1中的${cleanTarget}替换为@图片1中的主体（仅采用外观与材质，不采用图片背景），继承原对象出现、运动与遮挡时序，其余保持@视频1原样。`
-        : `编辑视频：把@视频1中的${cleanTarget}替换为${cleanReplace}，继承原对象运动与遮挡时序，其余保持@视频1原样。`;
+        ? isWan30
+          ? `对视频1进行修改：把视频1中的${cleanTarget}替换为图1中的主体（仅采用外观与材质，不采用图片背景），继承原对象出现、运动与遮挡时序，其余保持视频1原样。`
+          : `编辑视频：把@视频1中的${cleanTarget}替换为@图片1中的主体（仅采用外观与材质，不采用图片背景），继承原对象出现、运动与遮挡时序，其余保持@视频1原样。`
+        : isWan30
+          ? `对视频1进行修改：把视频1中的${cleanTarget}替换为${cleanReplace}，继承原对象运动与遮挡时序，其余保持视频1原样。`
+          : `编辑视频：把@视频1中的${cleanTarget}替换为${cleanReplace}，继承原对象运动与遮挡时序，其余保持@视频1原样。`;
+    const fallbackRatio = String(
+      activeNode.data.output?.ratio || activeNode.data.params?.ratio || '16:9',
+    ).trim();
     const editParams = buildInheritedVideoRefParams(
       {
         video_mode: 'edit',
         omni_reference_task_type: 'edit',
-        ratio: 'adaptive',
-        duration: -1,
+        ratio: isWan30 ? fallbackRatio || '16:9' : 'adaptive',
+        duration: isWan30 ? Math.max(2, Math.round(videoDuration || 5)) : -1,
       },
       targetModel,
     );
@@ -1707,6 +1995,26 @@ export function VideoStudioModal() {
               <div className="space-y-3.5">
                 <div className="text-[14px] font-semibold text-fg">视频重拍与前后延长</div>
 
+                {!hasNativeVideoEditProvider && (
+                  <div className="rounded-[10px] border border-warn/35 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div>
+                        <div>
+                          {VIDEO_RETAKE_PREPEND_PROVIDER_HINT}；「片尾延长」可自动提取尾帧使用当前已配置模型接续生成。
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openSettingsModal(true, 'providers')}
+                          className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
+                        >
+                          前往设置配置 API Key →
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <span className="block text-[12px] text-fg-muted">机位运动方式</span>
                   <div className="grid grid-cols-2 gap-1.5">
@@ -1753,7 +2061,12 @@ export function VideoStudioModal() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={busy || !canEditActiveCanvas}
+                      disabled={busy || !canEditActiveCanvas || !hasNativeVideoEditProvider}
+                      title={
+                        !hasNativeVideoEditProvider
+                          ? VIDEO_RETAKE_PREPEND_PROVIDER_HINT
+                          : undefined
+                      }
                       onClick={() => handleExtendShot('prepend')}
                     >
                       ← 片头延长
@@ -1761,7 +2074,11 @@ export function VideoStudioModal() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={busy || !canEditActiveCanvas}
+                      disabled={
+                        busy ||
+                        !canEditActiveCanvas ||
+                        (!hasNativeVideoEditProvider && !hasAnyConfiguredI2vVideoProvider)
+                      }
                       onClick={() => handleExtendShot('append')}
                     >
                       片尾延长 →
@@ -1776,6 +2093,24 @@ export function VideoStudioModal() {
                 <div className="text-[14px] font-semibold text-fg">
                   {activeTool === 'replace' ? '视频主体/元素替换' : '视频杂物/主体删除'}
                 </div>
+
+                {!hasNativeVideoEditProvider && (
+                  <div className="rounded-[10px] border border-warn/35 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div>
+                        <div>{VIDEO_REPLACE_ERASE_PROVIDER_HINT}</div>
+                        <button
+                          type="button"
+                          onClick={() => openSettingsModal(true, 'providers')}
+                          className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
+                        >
+                          前往设置配置 API Key →
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-1">
                   <span className="block text-[12px] text-fg-muted">
@@ -1884,7 +2219,10 @@ export function VideoStudioModal() {
               {activeTool === 'retake' && (
                 <Button
                   variant="primary"
-                  disabled={busy || !canEditActiveCanvas}
+                  disabled={busy || !canEditActiveCanvas || !hasNativeVideoEditProvider}
+                  title={
+                    !hasNativeVideoEditProvider ? VIDEO_RETAKE_PREPEND_PROVIDER_HINT : undefined
+                  }
                   onClick={handleCameraRetake}
                   icon={<Camera className="h-3.5 w-3.5" />}
                   className="w-full"
@@ -1899,9 +2237,11 @@ export function VideoStudioModal() {
                   disabled={
                     busy ||
                     !canEditActiveCanvas ||
+                    !hasNativeVideoEditProvider ||
                     !targetDesc.trim() ||
                     (activeTool === 'replace' && !selectedRefImageNode && !replaceDesc.trim())
                   }
+                  title={!hasNativeVideoEditProvider ? VIDEO_REPLACE_ERASE_PROVIDER_HINT : undefined}
                   onClick={handleReplaceOrErase}
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full"

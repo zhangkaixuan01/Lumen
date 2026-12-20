@@ -206,8 +206,8 @@ def test_blackboard_configured_media_engines_voice_clone_visibility() -> None:
     )
     assert "火山语音(ICL 2.0声音复刻已配 S_ 槽位 / Seed Audio 1.0)" in line_ds_audio_only
     assert (
-        "阿里云百炼视频(dashscope:happywan / happywan-prime 未配业务空间域名，不可生视频；"
-        "但百炼声音复刻 CosyVoice v3 Flash 可直接执行)"
+        "阿里云百炼视频(仅 dashscope:happywan / happywan-prime 需配业务空间域名；"
+        "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)"
         in line_ds_audio_only
     )
 
@@ -700,7 +700,7 @@ async def test_generation_done_wake_notice_state_persistence_and_new_turn_reset(
                 "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
                 in init_prompt
             )
-            assert "但百炼声音复刻 CosyVoice v3 Flash 可直接执行" in init_prompt
+            assert "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行" in init_prompt
     finally:
         await engine.dispose()
 

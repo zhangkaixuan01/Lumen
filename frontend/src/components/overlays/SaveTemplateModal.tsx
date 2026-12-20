@@ -181,6 +181,7 @@ export function SaveTemplateModal() {
         keepTextBody,
         keepMediaUrls,
         activeCharacterCards,
+        spaceType: scope,
       });
 
       await createTemplateApi({

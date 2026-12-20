@@ -50,6 +50,10 @@ import {
   SegmentedControl,
   type SegmentedOption,
 } from '@/components/ui';
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { downloadMediaFile } from '@/api/library';
 import {
@@ -69,6 +73,7 @@ import {
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, NodeVersionItem } from '@/types/canvas';
 
@@ -948,8 +953,17 @@ export function FullscreenMediaModal() {
     const clean = followUpText.trim();
     if (!clean || !activeCanvasId || sendingFollowUp) return;
     const rt = useRuntimeStore.getState();
-    if (rt.providerStatus.loaded && !rt.providerStatus.deepseekEnabled) {
-      rt.showToast('请先配置 DeepSeek API Key 后再向智能体发送追问', 'warning');
+    const curAgentModel = usePreferencesStore.getState().agentModel;
+    if (
+      rt.providerStatus.loaded &&
+      !isAgentProviderConfigured(curAgentModel, rt.providerStatus)
+    ) {
+      rt.showToast(
+        isVolcengineAgentModel(curAgentModel)
+          ? '请先在设置中配置火山方舟 API Key 后再向智能体发送追问'
+          : '请先在设置中配置 DeepSeek API Key 后再向智能体发送追问',
+        'warning',
+      );
       rt.openSettingsModal(true, 'providers');
       return;
     }

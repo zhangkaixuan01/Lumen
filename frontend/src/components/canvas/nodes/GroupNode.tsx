@@ -690,6 +690,12 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         canvasState.folderCharacterCards,
         canvasState.canvasCharacterCards,
       );
+      const teamState = useTeamStore.getState();
+      const isTeamScope = canvasState.activeSpaceType === 'team';
+      const resolvedTeamId = teamState.activeTeamId || teamState.teams[0]?.id || null;
+      const targetSpaceType: 'personal' | 'team' =
+        isTeamScope && resolvedTeamId ? 'team' : 'personal';
+
       const { graphData, coverUrl } = serializeTemplateGraphData({
         mediaNodes: insideMedia,
         edges: canvasState.edges,
@@ -698,17 +704,14 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         keepTextBody: true,
         keepMediaUrls: false,
         activeCharacterCards,
+        spaceType: targetSpaceType,
       });
-
-      const teamState = useTeamStore.getState();
-      const isTeamScope = canvasState.activeSpaceType === 'team';
-      const resolvedTeamId = teamState.activeTeamId || teamState.teams[0]?.id || null;
 
       await createTemplateApi({
         name: cleanName,
         description: tplDesc.trim(),
-        space_type: isTeamScope && resolvedTeamId ? 'team' : 'personal',
-        ...(isTeamScope && resolvedTeamId ? { team_id: resolvedTeamId } : {}),
+        space_type: targetSpaceType,
+        ...(targetSpaceType === 'team' && resolvedTeamId ? { team_id: resolvedTeamId } : {}),
         cover_url: coverUrl,
         graph_data: graphData,
       });

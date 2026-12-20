@@ -43,10 +43,15 @@ from app.storage.local import LocalStorageProvider
 
 DEFAULT_CONFIGURED_ENGINES: tuple[str, ...] = ("ark", "dashscope", "speech")
 
+_SENTINEL_DEEPSEEK_KEY = "eval-mock-deepseek-key"
 _SENTINEL_ARK_KEY = "eval-mock-ark-key"
 _SENTINEL_DASHSCOPE_KEY = "eval-mock-dashscope-key"
 _SENTINEL_DASHSCOPE_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1"
 _SENTINEL_SPEECH_KEY = "eval-mock-speech-key"
+_SENTINEL_MINIMAX_KEY = "eval-mock-minimax-key"
+_SENTINEL_MINIMAX_BASE_URL = "https://api.minimaxi.com"
+_SENTINEL_KLING_KEY = "eval-mock-kling-key"
+_SENTINEL_KLING_BASE_URL = "https://api-beijing.klingai.com"
 
 _SAFE_ALIAS_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -607,9 +612,25 @@ class EvalMockMediaRegistry(ModelRegistry):
         self.configured_engines: frozenset[str] = frozenset(engines)
 
         cand_provider = ""
-        if candidate_model_spec and ":" in candidate_model_spec:
-            cand_provider, _ = parse_model_spec(candidate_model_spec)
-            cand_provider = cand_provider.lower()
+        if candidate_model_spec:
+            if ":" in candidate_model_spec:
+                cand_provider, _ = parse_model_spec(candidate_model_spec)
+                cand_provider = cand_provider.lower()
+            else:
+                cand_low = candidate_model_spec.strip().lower()
+                if cand_low.startswith("deepseek"):
+                    cand_provider = "deepseek"
+                elif cand_low.startswith(("doubao-", "seed-", "ep-")):
+                    cand_provider = "volcengine"
+
+        deepseek_uses_sentinel = False
+        if "deepseek" in engines or cand_provider == "deepseek":
+            eff_deepseek_key = (raw_settings.deepseek_api_key or "").strip()
+            if not eff_deepseek_key:
+                eff_deepseek_key = _SENTINEL_DEEPSEEK_KEY
+                deepseek_uses_sentinel = True
+        else:
+            eff_deepseek_key = ""
 
         ark_uses_sentinel = False
         if "ark" in engines:
@@ -622,11 +643,24 @@ class EvalMockMediaRegistry(ModelRegistry):
         else:
             eff_ark_key = ""
 
-        if "dashscope" in engines:
-            eff_ds_key = (raw_settings.dashscope_api_key or "").strip() or _SENTINEL_DASHSCOPE_KEY
+        dashscope_uses_sentinel = False
+        if "dashscope" in engines or "bailian" in engines:
+            eff_ds_key = (raw_settings.dashscope_api_key or "").strip()
+            if not eff_ds_key:
+                eff_ds_key = _SENTINEL_DASHSCOPE_KEY
+                dashscope_uses_sentinel = True
             eff_ds_url = (
                 (raw_settings.dashscope_base_url or "").strip() or _SENTINEL_DASHSCOPE_ENDPOINT
             )
+        elif "dashscope_key" in engines or "bailian_key" in engines:
+            eff_ds_key = (raw_settings.dashscope_api_key or "").strip()
+            if not eff_ds_key:
+                eff_ds_key = _SENTINEL_DASHSCOPE_KEY
+                dashscope_uses_sentinel = True
+            eff_ds_url = ""
+        elif cand_provider == "dashscope":
+            eff_ds_key = (raw_settings.dashscope_api_key or "").strip()
+            eff_ds_url = (raw_settings.dashscope_base_url or "").strip()
         else:
             eff_ds_key = ""
             eff_ds_url = ""
@@ -638,40 +672,119 @@ class EvalMockMediaRegistry(ModelRegistry):
         else:
             eff_speech_key = ""
 
+        minimax_uses_sentinel = False
+        if "minimax" in engines or "hailuo" in engines:
+            eff_mm_key = (getattr(raw_settings, "minimax_api_key", "") or "").strip()
+            if not eff_mm_key:
+                eff_mm_key = _SENTINEL_MINIMAX_KEY
+                minimax_uses_sentinel = True
+            eff_mm_url = (
+                (getattr(raw_settings, "minimax_base_url", "") or "").strip()
+                or _SENTINEL_MINIMAX_BASE_URL
+            )
+        elif cand_provider == "minimax":
+            eff_mm_key = (getattr(raw_settings, "minimax_api_key", "") or "").strip()
+            eff_mm_url = (
+                (getattr(raw_settings, "minimax_base_url", "") or "").strip()
+                or _SENTINEL_MINIMAX_BASE_URL
+            )
+        else:
+            eff_mm_key = ""
+            eff_mm_url = _SENTINEL_MINIMAX_BASE_URL
+
+        if "kling" in engines:
+            eff_kling_key = (
+                (getattr(raw_settings, "kling_api_key", "") or "").strip() or _SENTINEL_KLING_KEY
+            )
+            eff_kling_url = (
+                (getattr(raw_settings, "kling_base_url", "") or "").strip()
+                or _SENTINEL_KLING_BASE_URL
+            )
+        else:
+            eff_kling_key = ""
+            eff_kling_url = _SENTINEL_KLING_BASE_URL
+
         scoped = raw_settings.model_copy(
             update={
+                "deepseek_api_key": eff_deepseek_key,
                 "volcengine_ark_api_key": eff_ark_key,
                 "dashscope_api_key": eff_ds_key,
                 "dashscope_base_url": eff_ds_url,
                 "volcengine_speech_api_key": eff_speech_key,
                 "volcengine_speech_app_id": "",
                 "volcengine_speech_access_token": "",
+                "minimax_api_key": eff_mm_key,
+                "minimax_base_url": eff_mm_url,
+                "kling_api_key": eff_kling_key,
+                "kling_access_key": "",
+                "kling_secret_key": "",
+                "kling_base_url": eff_kling_url,
             }
         )
 
         self.vlm_calls: list[dict[str, Any]] = []
         self.stub_image_provider = StubImageProvider("volcengine")
+        self.stub_image_dash_provider = StubImageProvider("dashscope")
         self.stub_video_volc_provider = StubVideoProvider("volcengine")
         self.stub_video_dash_provider = StubVideoProvider("dashscope")
+        self.stub_video_minimax_provider = StubVideoProvider("minimax")
+        self.stub_video_kling_provider = StubVideoProvider("kling")
         self.stub_audio_volc_provider = StubAudioProvider("volcengine")
+        self.stub_audio_dash_provider = StubAudioProvider("dashscope")
+        self.stub_audio_minimax_provider = StubAudioProvider("minimax")
         self.stub_audio_ds_provider = StubAudioProvider("deepseek")
 
         super().__init__(scoped, allow_unrestricted_agent_models=True)
 
-        # Replace media providers with deterministic stubs
+        # Replace media providers across all 4 vendors + deepseek with deterministic zero-network stubs
         self.register_image("volcengine", self.stub_image_provider)
+        self.register_image("dashscope", self.stub_image_dash_provider)
         self.register_video("volcengine", self.stub_video_volc_provider)
         self.register_video("dashscope", self.stub_video_dash_provider)
+        self.register_video("minimax", self.stub_video_minimax_provider)
+        self.register_video("kling", self.stub_video_kling_provider)
         self.register_audio("volcengine", self.stub_audio_volc_provider)
+        self.register_audio("dashscope", self.stub_audio_dash_provider)
+        self.register_audio("minimax", self.stub_audio_minimax_provider)
         self.register_audio("deepseek", self.stub_audio_ds_provider)
 
-        # Wrap volcengine & deepseek LLMs to intercept VLM/multimodal calls while keeping Agent LLM real
+        # Wrap LLMs to intercept VLM/multimodal & canvas text-node calls while keeping Agent LLM real
         if "volcengine" in self._llm:
             self.register_llm(
                 "volcengine",
                 _EvalMockMultimodalLLMWrapper(
                     self._llm["volcengine"],
-                    stub_all_text_generation=ark_uses_sentinel or ("ark" in engines),
+                    stub_all_text_generation=ark_uses_sentinel
+                    or ("ark" in engines and cand_provider != "volcengine"),
+                    vlm_call_log=self.vlm_calls,
+                ),
+            )
+        if "dashscope" in self._llm:
+            self.register_llm(
+                "dashscope",
+                _EvalMockMultimodalLLMWrapper(
+                    self._llm["dashscope"],
+                    stub_all_text_generation=dashscope_uses_sentinel
+                    or (
+                        bool(
+                            {"dashscope", "bailian", "dashscope_key", "bailian_key"}
+                            & engines
+                        )
+                        and cand_provider != "dashscope"
+                    ),
+                    vlm_call_log=self.vlm_calls,
+                ),
+            )
+        if "minimax" in self._llm:
+            self.register_llm(
+                "minimax",
+                _EvalMockMultimodalLLMWrapper(
+                    self._llm["minimax"],
+                    stub_all_text_generation=minimax_uses_sentinel
+                    or (
+                        ("minimax" in engines or "hailuo" in engines)
+                        and cand_provider != "minimax"
+                    ),
                     vlm_call_log=self.vlm_calls,
                 ),
             )
@@ -680,7 +793,8 @@ class EvalMockMediaRegistry(ModelRegistry):
                 "deepseek",
                 _EvalMockMultimodalLLMWrapper(
                     self._llm["deepseek"],
-                    stub_all_text_generation=False,
+                    stub_all_text_generation=deepseek_uses_sentinel
+                    or ("deepseek" in engines and cand_provider not in ("", "deepseek")),
                     vlm_call_log=self.vlm_calls,
                 ),
             )
@@ -744,8 +858,14 @@ class EvalSearchStub:
                 "date": "2026-06-01",
                 "score": round(0.95 - idx * 0.05, 2),
                 "authority": 3 if idx == 1 else 2,
-                "snippet": f"关于「{primary_q}」的第 {idx} 条模拟联网检索摘要，涵盖视觉风格、构图与最新趋势要点。",
-                "summary": f"关于「{primary_q}」的模拟检索结果 #{idx}：整理了核心背景事实、视觉美学参考与实操建议，供创作策划参考。",
+                "snippet": (
+                    f"关于「{primary_q}」的第 {idx} 条模拟联网检索摘要，"
+                    "涵盖视觉风格、构图与最新趋势要点。"
+                ),
+                "summary": (
+                    f"关于「{primary_q}」的模拟检索结果 #{idx}："
+                    "整理了核心背景事实、视觉美学参考与实操建议，供创作策划参考。"
+                ),
             }
             if need_content:
                 item["content"] = (

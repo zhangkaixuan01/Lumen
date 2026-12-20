@@ -51,6 +51,7 @@ from app.agents.perception import (
     answer_visual_question_with_vlm,
     batch_hydrate_character_cards,
     build_video_keyframes_sheet,
+    is_vision_capable_agent_model,
     load_node_media,
     perceive_media_nodes_for_agent,
     probe_node_media_timeline,
@@ -630,11 +631,15 @@ def _extract_pcm_16k_from_video_sync(
     return proc.returncode == 0 and pcm_path.is_file() and pcm_path.stat().st_size > 0
 
 
+DASHSCOPE_INLINE_RAW_MAX_BYTES = 7 * 1024 * 1024
+
+
 def _extract_mp3_16k_from_video_sync(
     video_path: Path,
     mp3_path: Path,
     max_sec: int = _VIDEO_ASR_MAX_SEC,
     *,
+    bitrate: str = "64k",
     cancel_token: Any = None,
 ) -> bool:
     import imageio_ffmpeg
@@ -658,7 +663,7 @@ def _extract_mp3_16k_from_video_sync(
         "-ar",
         "16000",
         "-b:a",
-        "64k",
+        bitrate,
         str(mp3_path.resolve()),
     ]
     proc = run_ffmpeg_killable(
@@ -686,7 +691,8 @@ async def _run_video_audio_asr_extract(
     settings = getattr(deps.models, "settings", None)
     has_speech = _has_volcengine_speech_creds(settings)
     has_ark = bool(getattr(settings, "volcengine_ark_api_key", None))
-    if not has_speech and not has_ark:
+    has_dashscope = bool(getattr(settings, "dashscope_api_key", None))
+    if not has_speech and not has_ark and not has_dashscope:
         return ""
 
     from app.services.image_studio import (
@@ -697,7 +703,7 @@ async def _run_video_audio_asr_extract(
 
     cancel_token = SubprocessCancelToken()
 
-    def _extract_audio_bytes_sync(kind: Literal["pcm", "mp3"]) -> bytes | None:
+    def _extract_audio_bytes_sync(kind: Literal["pcm", "mp3", "mp3_compact"]) -> bytes | None:
         ctx_tok = activate_subprocess_cancel_token(cancel_token)
         try:
             with tempfile.TemporaryDirectory(
@@ -720,7 +726,10 @@ async def _run_video_audio_asr_extract(
                 else:
                     out_p = td / "track_16k.mp3"
                     ok = _extract_mp3_16k_from_video_sync(
-                        src_video_path, out_p, cancel_token=cancel_token
+                        src_video_path,
+                        out_p,
+                        bitrate="24k" if kind == "mp3_compact" else "64k",
+                        cancel_token=cancel_token,
                     )
                 if not ok:
                     return None
@@ -753,46 +762,92 @@ async def _run_video_audio_asr_extract(
             except Exception as exc:
                 logger.warning("video_audio SAUC 2.0 ASR failed; will fallback if Ark available: %s", exc)
 
-        # Path 2: Fallback audio-only transcription via Ark `doubao-seed-2-1-lite`
-        if has_ark:
-            try:
-                from app.providers import TextGenerationRequest
+        # Path 2: Fallback audio-only transcription via Ark `doubao-seed-2-1-lite` or DashScope `qwen3.8-omni-flash`
+        mp3_bytes: bytes | None = None
+        asr_prompt = (
+            "请逐句精准听写这段音频中的真实人声台词（包括高音调的人类幼崽/萌宝奶音/童声、卡通音与激动喊叫对白；"
+            "不要猜测或脑补，不要描述画面），"
+            "每句一行按 `[开始秒s–结束秒s] 原话台词` 输出（例如 `[1.20s–4.50s] 我不想上班`）；"
+            "若纯音乐/纯环境音确无词句，只输出空字符串。"
+        )
+        if has_ark or has_dashscope:
+            mp3_bytes = await asyncio.to_thread(_extract_audio_bytes_sync, "mp3")
+            if not mp3_bytes or len(mp3_bytes) > 18 * 1024 * 1024:
+                return ""
+            data_uri = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
 
-                mp3_bytes = await asyncio.to_thread(_extract_audio_bytes_sync, "mp3")
-                if not mp3_bytes or len(mp3_bytes) > 18 * 1024 * 1024:
-                    return ""
-                data_uri = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
-                aud_spec = deps.models.default_spec("audio_understanding")
-                if not aud_spec.startswith("volcengine:"):
-                    aud_spec = "volcengine:doubao-seed-2-1-lite-260915"
-                llm_prov, llm_id = deps.models.resolve_llm(aud_spec)
-                asr_prompt = (
-                    "请逐句精准听写这段音频中的真实人声台词（包括高音调的人类幼崽/萌宝奶音/童声、卡通音与激动喊叫对白；"
-                    "不要猜测或脑补，不要描述画面），"
-                    "每句一行按 `[开始秒s–结束秒s] 原话台词` 输出（例如 `[1.20s–4.50s] 我不想上班`）；"
-                    "若纯音乐/纯环境音确无词句，只输出空字符串。"
-                )
-                res = await _audited_vlm_generate_text(
-                    llm_prov,
-                    TextGenerationRequest(
-                        model_id=llm_id,
-                        prompt=asr_prompt,
-                        audio_urls=[data_uri],
-                        thinking_enabled=False,
-                        params={"max_tokens": 800, "temperature": 0.0},
-                    ),
-                    action="vlm_audio_asr_fallback",
-                    node=node,
-                    canvas_id=deps.canvas_id,
-                    user_id=deps.requester_user_id,
-                )
-                raw_ans = str(getattr(res, "text", "") or "").strip()
-                if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
-                    return raw_ans
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("video_audio Ark lite ASR fallback failed: %s", exc)
+            if has_ark:
+                try:
+                    from app.providers import TextGenerationRequest
+
+                    aud_spec = deps.models.default_spec("audio_understanding")
+                    if not aud_spec.startswith("volcengine:"):
+                        aud_spec = "volcengine:doubao-seed-2-1-lite-260915"
+                    llm_prov, llm_id = deps.models.resolve_llm(aud_spec)
+                    res = await _audited_vlm_generate_text(
+                        llm_prov,
+                        TextGenerationRequest(
+                            model_id=llm_id,
+                            prompt=asr_prompt,
+                            audio_urls=[data_uri],
+                            thinking_enabled=False,
+                            params={"max_tokens": 800, "temperature": 0.0},
+                        ),
+                        action="vlm_audio_asr_fallback",
+                        node=node,
+                        canvas_id=deps.canvas_id,
+                        user_id=deps.requester_user_id,
+                    )
+                    raw_ans = str(getattr(res, "text", "") or "").strip()
+                    if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
+                        return raw_ans
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("video_audio Ark lite ASR fallback failed: %s", exc)
+
+            if has_dashscope:
+                try:
+                    from app.providers import TextGenerationRequest
+
+                    ds_mp3_bytes = mp3_bytes
+                    if len(ds_mp3_bytes) > DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                        compact_b = await asyncio.to_thread(
+                            _extract_audio_bytes_sync, "mp3_compact"
+                        )
+                        if compact_b:
+                            ds_mp3_bytes = compact_b
+                    if len(ds_mp3_bytes) <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
+                        ds_data_uri = (
+                            data_uri
+                            if ds_mp3_bytes is mp3_bytes
+                            else "data:audio/mpeg;base64,"
+                            + base64.b64encode(ds_mp3_bytes).decode("ascii")
+                        )
+                        omni_prov, omni_id = deps.models.resolve_llm(
+                            "dashscope:qwen3.8-omni-flash"
+                        )
+                        res = await _audited_vlm_generate_text(
+                            omni_prov,
+                            TextGenerationRequest(
+                                model_id=omni_id,
+                                prompt=asr_prompt,
+                                audio_urls=[ds_data_uri],
+                                thinking_enabled=False,
+                                params={"max_tokens": 800, "temperature": 0.0},
+                            ),
+                            action="vlm_audio_asr_fallback",
+                            node=node,
+                            canvas_id=deps.canvas_id,
+                            user_id=deps.requester_user_id,
+                        )
+                        raw_ans = str(getattr(res, "text", "") or "").strip()
+                        if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
+                            return raw_ans
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("video_audio DashScope Qwen Omni ASR fallback failed: %s", exc)
         return ""
 
     async def _reap_ffmpeg() -> None:
@@ -839,8 +894,10 @@ async def _run_native_video_audio_review(
     """Native video+audio VLM review + parallel SAUC 2.0 / Ark-lite ASR without sharing `db` across tasks."""
     settings = getattr(deps.models, "settings", None)
     has_ark = bool(getattr(settings, "volcengine_ark_api_key", None))
+    has_dashscope = bool(getattr(settings, "dashscope_api_key", None))
+    has_native_av = has_ark or has_dashscope
     has_speech = _has_volcengine_speech_creds(settings)
-    if not has_ark and not (include_asr and has_speech):
+    if not has_native_av and not (include_asr and has_speech):
         return ""
 
     eff_meta = (
@@ -872,8 +929,10 @@ async def _run_native_video_audio_review(
     # (never share SQLAlchemy `db` AsyncSession across `asyncio.gather`!).
     owned_media: LoadedMedia | None = None
     eff_media = shared_media
-    want_asr = bool(include_asr and has_audio_track is not False and (has_speech or has_ark))
-    need_preload = eff_media is None and (want_asr or (has_ark and not is_ext_pub))
+    want_asr = bool(
+        include_asr and has_audio_track is not False and (has_speech or has_ark or has_dashscope)
+    )
+    need_preload = eff_media is None and (want_asr or (has_native_av and not is_ext_pub))
     if need_preload:
         try:
             owned_media = await load_node_media(
@@ -899,7 +958,7 @@ async def _run_native_video_audio_review(
     )
 
     async def _vlm_task() -> str:
-        if not has_ark:
+        if not has_native_av:
             return ""
         try:
             return (
@@ -1206,7 +1265,7 @@ async def inspect(
 
         if detail == "keyframes":
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
-            supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
+            supports_vis = is_vision_capable_agent_model(llm_prov.provider_name, model_id)
 
             kf_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
             auth_items: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
@@ -1350,8 +1409,10 @@ async def inspect(
 
         if detail == "video_audio":
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
-            supports_vis = llm_prov.provider_name == "deepseek" and model_id == "deepseek-flash"
+            supports_vis = is_vision_capable_agent_model(llm_prov.provider_name, model_id)
             has_ark = bool(getattr(deps.models.settings, "volcengine_ark_api_key", None))
+            has_dashscope_va = bool(getattr(deps.models.settings, "dashscope_api_key", None))
+            has_native_va = has_ark or has_dashscope_va
 
             va_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
             auth_items_va: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
@@ -1472,7 +1533,7 @@ async def inspect(
 
                     aud_asr_s = (aud_asr or "").strip()[:1200]
                     aud_cap_raw = (aud_cap or "").strip()
-                    if aud_asr_s and "未配置火山方舟" in aud_cap_raw:
+                    if aud_asr_s and ("未配置火山方舟" in aud_cap_raw or "未配置火山方舟或百炼" in aud_cap_raw):
                         kept_aud_segs = [
                             seg.strip()
                             for seg in aud_cap_raw.split("|")
@@ -1652,22 +1713,22 @@ async def inspect(
                         f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）原生音画审片：\n  {native_va}",
                         attached_bin,
                     )
-                if not has_ark:
+                if not has_native_va:
                     if attached_visual:
                         return (
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟或百炼多模态 Key，"
                             "已附带关键帧视觉画面，无法直接听取原生音轨内容。",
                             attached_bin,
                         )
                     if vlm_fallback_ans:
                         return (
-                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                            f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟或百炼多模态 Key，"
                             "无法直接听取原生音轨内容；已回退关键帧视觉审片：\n"
                             f"  {vlm_fallback_ans}",
                             None,
                         )
                     return (
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟 Key，"
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）：未配置火山方舟或百炼多模态 Key，"
                         "且未能获取关键帧视觉画面或原生音轨解析（请勿猜测画面与声音细节）。",
                         None,
                     )

@@ -60,6 +60,9 @@ from app.orchestration.lease import (
     cleanup_run_messages_checkpoints,
     pop_run_messages_checkpoint_meta,
 )
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
 from app.providers.registry import close_cached_registries, get_model_registry
 from app.services.timeline_jobs import (
     cleanup_expired_timeline_previews,
@@ -71,11 +74,6 @@ from app.storage import get_storage_provider
 from app.storage.base import aclose_shared_mirror_http_client
 
 logger = logging.getLogger(__name__)
-
-
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
 async def on_worker_startup(ctx: dict[str, Any]) -> None:

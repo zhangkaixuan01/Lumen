@@ -45,10 +45,13 @@ import {
   Textarea,
 } from '@/components/ui';
 import {
+  ALL_AUDIO_VOICE_OPTIONS,
   AUDIO_MODELS,
   AUDIO_VOICE_OPTIONS,
   getShortNodeModelLabel,
+  getVoicePresetProvider,
   isVolcengineIcl20Model,
+  MINIMAX_AUDIO_VOICE_OPTIONS,
   resolveCanonicalNodeModel,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -1059,16 +1062,26 @@ export function CharacterCardsModal() {
                         )
                       : undefined;
                   const voiceMeta = card.voice_id
-                    ? AUDIO_VOICE_OPTIONS.find((v) => v.id === card.voice_id)
+                    ? ALL_AUDIO_VOICE_OPTIONS.find((v) => v.id === card.voice_id)
                     : null;
+                  const voicePresetVendor =
+                    !matchedClone && !card.voice_clone_id && card.voice_id && card.voice_id !== 'auto'
+                      ? getVoicePresetProvider(card.voice_id)
+                      : null;
+                  const voiceVendorTag =
+                    voicePresetVendor === 'minimax'
+                      ? 'MiniMax · '
+                      : voicePresetVendor === 'volcengine'
+                        ? '火山 · '
+                        : '';
                   const cardVoiceLabel = matchedClone
                     ? `复刻 · ${matchedClone.name}`
                     : card.voice_clone_id
                       ? `复刻音色${card.voice_model_spec ? ` (${getShortNodeModelLabel('audio', card.voice_model_spec)})` : ''}`
                       : voiceMeta
-                        ? voiceMeta.label
+                        ? `${voiceVendorTag}${voiceMeta.label}`
                         : card.voice_id
-                          ? card.voice_id
+                          ? `${voiceVendorTag}${card.voice_id}`
                           : null;
                   const isCardClonedVoice = Boolean(matchedClone || card.voice_clone_id);
 
@@ -1605,11 +1618,22 @@ export function CharacterCardsModal() {
                             const pid = rawVal.startsWith('preset:')
                               ? rawVal.slice('preset:'.length)
                               : rawVal;
+                            const cleanPid = pid || null;
+                            const presetVendor =
+                              cleanPid && cleanPid !== 'auto'
+                                ? getVoicePresetProvider(cleanPid)
+                                : null;
+                            const nextVoiceModelSpec =
+                              presetVendor === 'minimax'
+                                ? 'minimax:speech-2.8-hd'
+                                : presetVendor === 'volcengine'
+                                  ? 'volcengine:doubao-seed-audio-1-5-261128'
+                                  : null;
                             setDraft((d) => ({
                               ...d,
-                              voice_id: pid || null,
+                              voice_id: cleanPid,
                               voice_clone_id: null,
-                              voice_model_spec: null,
+                              voice_model_spec: nextVoiceModelSpec,
                               voice_reference_audio_url: null,
                             }));
                           }}
@@ -1642,20 +1666,29 @@ export function CharacterCardsModal() {
                               </option>
                             )}
                           </optgroup>
-                          <optgroup label="内置预设音色">
+                          <optgroup label="火山豆包预设音色">
                             {AUDIO_VOICE_OPTIONS.map((v) => (
                               <option key={v.id} value={`preset:${v.id}`}>
-                                {v.label}（{v.desc}）
+                                [火山] {v.label}（{v.desc}）
                               </option>
                             ))}
-                            {!draft.voice_clone_id &&
-                              draft.voice_id &&
-                              !AUDIO_VOICE_OPTIONS.some((v) => v.id === draft.voice_id) && (
+                          </optgroup>
+                          <optgroup label="MiniMax 情绪预设音色">
+                            {MINIMAX_AUDIO_VOICE_OPTIONS.map((v) => (
+                              <option key={v.id} value={`preset:${v.id}`}>
+                                [MiniMax] {v.label}（{v.desc}）
+                              </option>
+                            ))}
+                          </optgroup>
+                          {!draft.voice_clone_id &&
+                            draft.voice_id &&
+                            !ALL_AUDIO_VOICE_OPTIONS.some((v) => v.id === draft.voice_id) && (
+                              <optgroup label="自定义音色">
                                 <option value={`preset:${draft.voice_id}`}>
                                   自定义音色 ({draft.voice_id})
                                 </option>
-                              )}
-                          </optgroup>
+                              </optgroup>
+                            )}
                         </select>
 
                         <Button
@@ -1682,7 +1715,7 @@ export function CharacterCardsModal() {
                         </Button>
                       </div>
 
-                      {draft.voice_clone_id && (
+                      {draft.voice_clone_id ? (
                         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-fg-faint">
                           {draft.voice_model_spec && (
                             <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 text-[10px] font-medium text-fg-muted">
@@ -1696,7 +1729,23 @@ export function CharacterCardsModal() {
                             <span className="text-[10px] text-ok">已存参考音（支持跨成员复刻）</span>
                           )}
                         </div>
-                      )}
+                      ) : draft.voice_id && draft.voice_id !== 'auto' ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-fg-faint">
+                          <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 text-[10px] font-medium text-fg-muted">
+                            厂商：
+                            {getVoicePresetProvider(draft.voice_id) === 'minimax'
+                              ? 'MiniMax'
+                              : getVoicePresetProvider(draft.voice_id) === 'volcengine'
+                                ? '火山'
+                                : '自定义'}
+                          </span>
+                          {draft.voice_model_spec && (
+                            <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.5 text-[10px] font-medium text-fg-muted">
+                              引擎：{getShortNodeModelLabel('audio', draft.voice_model_spec)}
+                            </span>
+                          )}
+                        </div>
+                      ) : null}
 
                       {/* Inline Quick-Clone from Canvas Audio Drawer */}
                       {canEditCurrentTab && quickCloneOpen && (

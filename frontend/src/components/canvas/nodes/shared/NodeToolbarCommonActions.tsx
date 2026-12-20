@@ -97,7 +97,9 @@ export function NodeComposerVoiceSendControls({
   hasPrompt,
   sendTitle,
   onSend,
+  sendDisabled = false,
   polishing = false,
+  polishDisabled = false,
   onPolish,
   canUndoPolish = false,
   onUndoPolish,
@@ -108,11 +110,14 @@ export function NodeComposerVoiceSendControls({
   hasPrompt: boolean;
   sendTitle: string;
   onSend: () => void;
+  sendDisabled?: boolean;
   polishing?: boolean;
+  polishDisabled?: boolean;
   onPolish?: () => void;
   canUndoPolish?: boolean;
   onUndoPolish?: () => void;
 }) {
+  const isPolishDisabled = !hasPrompt || isBusy || polishing || polishDisabled;
   return (
     <div className="flex items-center gap-1">
       {canUndoPolish && onUndoPolish && !polishing && !isBusy && (
@@ -131,14 +136,14 @@ export function NodeComposerVoiceSendControls({
       {onPolish && (
         <button
           type="button"
-          disabled={!hasPrompt || isBusy || polishing}
+          disabled={isPolishDisabled}
           onMouseDown={(e) => e.preventDefault()}
           onClick={onPolish}
           title="AI 润色提示词"
           className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
             polishing
               ? 'bg-accent-soft text-accent'
-              : hasPrompt && !isBusy
+              : !isPolishDisabled
                 ? 'text-fg-muted hover:bg-control hover:text-fg'
                 : 'text-fg-faint/45 cursor-not-allowed'
           }`}
@@ -166,7 +171,7 @@ export function NodeComposerVoiceSendControls({
 
       <button
         type="button"
-        disabled={(!hasPrompt && !isBusy) || isBusy || polishing}
+        disabled={(!hasPrompt && !isBusy) || isBusy || polishing || sendDisabled}
         onMouseDown={(e) => e.preventDefault()}
         onClick={onSend}
         title={sendTitle}

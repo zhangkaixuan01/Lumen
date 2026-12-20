@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { RuntimeActiveRunSnapshot, RuntimeSnapshotResponse } from '@/lib/api';
 import type { TimelineRenderJob } from '@/api/timeline';
+import { registerAgentProviderStatusGetter } from '@/config/agentPreferences';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import {
@@ -197,9 +198,13 @@ export interface ProviderRuntimeStatus {
   speechEnabled: boolean;
   dashscopeEnabled: boolean;
   dashscopeAudioEnabled?: boolean;
+  dashscopeKeyEnabled: boolean;
+  dashscopeWorkspaceEnabled: boolean;
   volcengineIclEnabled?: boolean;
   volcengineIclTrainEnabled?: boolean;
   volcengineIclSpeakerId?: string;
+  minimaxEnabled: boolean;
+  klingEnabled: boolean;
 }
 
 export type LibraryTab = 'assets' | 'templates' | 'history';
@@ -2048,6 +2053,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     arkEnabled: false,
     speechEnabled: false,
     dashscopeEnabled: false,
+    dashscopeAudioEnabled: false,
+    dashscopeKeyEnabled: false,
+    dashscopeWorkspaceEnabled: false,
+    minimaxEnabled: false,
+    klingEnabled: false,
   },
   pendingByokAction: null,
 
@@ -5262,6 +5272,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         arkEnabled: false,
         speechEnabled: false,
         dashscopeEnabled: false,
+        dashscopeAudioEnabled: false,
+        dashscopeKeyEnabled: false,
+        dashscopeWorkspaceEnabled: false,
+        minimaxEnabled: false,
+        klingEnabled: false,
       },
       pendingByokAction: null,
       canvasToolMode: 'select',
@@ -5292,3 +5307,5 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   },
 })),
 );
+
+registerAgentProviderStatusGetter(() => useRuntimeStore.getState().providerStatus);

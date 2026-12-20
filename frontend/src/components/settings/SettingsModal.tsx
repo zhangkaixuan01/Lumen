@@ -46,10 +46,23 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  checkKlingConnectionApi,
+  checkMinimaxConnectionApi,
+  type KlingCheckResult,
+  type MinimaxCheckResult,
+} from '@/api/settings';
+import {
   deleteVoiceCloneApi,
   listVoiceClonesApi,
   type VoiceCloneRecord,
 } from '@/api/voiceClones';
+import {
+  AGENT_MODEL_OPTIONS,
+  type AgentModelSpec,
+  DEFAULT_AGENT_MODEL,
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { getShortNodeModelLabel, isVolcengineIcl20Model } from '@/config/models';
 import {
   MemoryTierListEditor,
@@ -1121,11 +1134,14 @@ function PreferencesSection({
 
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
+  const agentModel = usePreferencesStore((s) => s.agentModel);
+  const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
   const currentMediaTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
   const prefGenMode = usePreferencesStore((s) => s.generationMode);
   const setPrefGenerationMode = usePreferencesStore((s) => s.setGenerationMode);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
   const { locale, setLocale, t } = useI18n();
 
   const normalizeBudgetPref = (val: unknown): string =>
@@ -1346,6 +1362,19 @@ function PreferencesSection({
     [],
   );
 
+  const agentModelOptions = useMemo<SegmentedOption<AgentModelSpec>[]>(
+    () =>
+      AGENT_MODEL_OPTIONS.map((opt) => ({
+        value: opt.id,
+        label: opt.shortLabel,
+        title: `${opt.label} · ${opt.desc}`,
+      })),
+    [],
+  );
+
+  const selectedAgentBrainUnconfigured =
+    providerStatus.loaded && !isAgentProviderConfigured(agentModel, providerStatus);
+
   return (
     <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
       {/* Left Column: Appearance + Global Creative Instructions */}
@@ -1406,6 +1435,42 @@ function PreferencesSection({
       <div className={`${PANEL_CLS} flex flex-col justify-between`}>
         <div>
           <div className="mb-3.5 text-[14px] font-semibold text-fg">Agent 生成与思考策略</div>
+
+          <FieldBlock
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <span>Agent 主脑模型</span>
+                <HelpTip label="支持在 DeepSeek（Flash / V4 Pro）与火山方舟 Doubao Seed Evolving 全模态主脑间自由切换" />
+              </span>
+            }
+            className="mb-4"
+            hint={
+              selectedAgentBrainUnconfigured ? (
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-warn">
+                  <span>
+                    {isVolcengineAgentModel(agentModel)
+                      ? '当前尚未配置火山方舟 API Key'
+                      : '当前尚未配置 DeepSeek API Key'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void onNavigateSection('providers')}
+                    className="font-medium underline underline-offset-2 hover:opacity-85 cursor-pointer"
+                  >
+                    前往配置 →
+                  </button>
+                </span>
+              ) : undefined
+            }
+          >
+            <SegmentedControl
+              size="sm"
+              fullWidth
+              value={agentModel}
+              onChange={setAgentModel}
+              options={agentModelOptions}
+            />
+          </FieldBlock>
 
           <FieldBlock
             label={
@@ -1771,7 +1836,7 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'deepseek_api_key',
     title: 'DeepSeek',
-    subtitle: 'Agent 推理与规划底座',
+    subtitle: 'Agent 推理与规划主脑（Flash / V4 Pro）',
     placeholder: '粘贴 DeepSeek API Key (sk-...)',
     apiKeyUrl: 'https://platform.deepseek.com/api_keys',
     apiKeyLinkLabel: '获取 Key',
@@ -1779,7 +1844,7 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'volcengine_ark_api_key',
     title: '火山方舟',
-    subtitle: 'Volcengine Ark · 文本 / 图像 / 视频 / 音频 1.5',
+    subtitle: 'Volcengine Ark · Seed Evolving 主脑 / 图像 / 视频 2.6 / 音频 1.5',
     tip: '首次使用需在「开通管理」启用对应模型',
     placeholder: '粘贴火山方舟 API Key',
     apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
@@ -1791,11 +1856,18 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
     key: 'volcengine_speech_api_key',
     title: '火山语音',
     subtitle: 'Volcengine Speech · 音频 1.0、语音识别与 ICL 2.0 声音复刻',
-    tip: '未配置时由 DeepSeek 提供语音识别兜底；支持展开配置 ICL 2.0 复刻槽位',
+    tip: '未配置时自动启用多模态语音识别兜底；支持展开配置 ICL 2.0 复刻槽位',
     placeholder: '粘贴火山语音 API Key',
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
     apiKeyLinkLabel: '获取 Key',
   },
+];
+
+type KlingAuthMode = 'api_key' | 'ak_sk';
+
+const KLING_AUTH_MODE_OPTIONS: readonly SegmentedOption<KlingAuthMode>[] = [
+  { value: 'api_key', label: '单一 API Key' },
+  { value: 'ak_sk', label: 'AK + SK 双密钥 JWT' },
 ];
 
 const ALL_PROVIDER_SETTING_KEYS: readonly ProviderSettingKey[] = [
@@ -1807,6 +1879,10 @@ const ALL_PROVIDER_SETTING_KEYS: readonly ProviderSettingKey[] = [
   'volcengine_icl_speaker_id',
   'dashscope_api_key',
   'dashscope_endpoint',
+  'minimax_api_key',
+  'kling_api_key',
+  'kling_access_key',
+  'kling_secret_key',
 ];
 
 function ProvidersSection({
@@ -1839,6 +1915,15 @@ function ProvidersSection({
   const [dashCheckLoading, setDashCheckLoading] = useState(false);
   const [dashCheckError, setDashCheckError] = useState('');
 
+  const [minimaxCheck, setMinimaxCheck] = useState<MinimaxCheckResult | null>(null);
+  const [minimaxCheckLoading, setMinimaxCheckLoading] = useState(false);
+  const [minimaxCheckError, setMinimaxCheckError] = useState('');
+
+  const [klingAuthMode, setKlingAuthMode] = useState<KlingAuthMode>('api_key');
+  const [klingCheck, setKlingCheck] = useState<KlingCheckResult | null>(null);
+  const [klingCheckLoading, setKlingCheckLoading] = useState(false);
+  const [klingCheckError, setKlingCheckError] = useState('');
+
   // Volcengine ICL 2.0 collapsible advanced credentials section
   const [iclAdvancedOpen, setIclAdvancedOpen] = useState(false);
 
@@ -1853,11 +1938,21 @@ function ProvidersSection({
   const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
+  const currentAgentModel = usePreferencesStore((s) => s.agentModel);
 
   const isDirty = useMemo(() => {
     if (cleared.size > 0) return true;
-    return ALL_PROVIDER_SETTING_KEYS.some((k) => Boolean((drafts[k] ?? '').trim()));
-  }, [drafts, cleared]);
+    return ALL_PROVIDER_SETTING_KEYS.some((k) => {
+      if (klingAuthMode === 'ak_sk' && k === 'kling_api_key') return false;
+      if (
+        klingAuthMode === 'api_key' &&
+        (k === 'kling_access_key' || k === 'kling_secret_key')
+      ) {
+        return false;
+      }
+      return Boolean((drafts[k] ?? '').trim());
+    });
+  }, [drafts, cleared, klingAuthMode]);
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -1867,6 +1962,8 @@ function ProvidersSection({
   const balanceReqSeqRef = useRef(0);
   const volcengineCheckSeqRef = useRef(0);
   const dashScopeCheckSeqRef = useRef(0);
+  const minimaxCheckSeqRef = useRef(0);
+  const klingCheckSeqRef = useRef(0);
   const voiceClonesReqSeqRef = useRef(0);
 
   const stopCloneAudition = useCallback(() => {
@@ -1965,6 +2062,8 @@ function ProvidersSection({
       balanceReqSeqRef.current += 1;
       volcengineCheckSeqRef.current += 1;
       dashScopeCheckSeqRef.current += 1;
+      minimaxCheckSeqRef.current += 1;
+      klingCheckSeqRef.current += 1;
       voiceClonesReqSeqRef.current += 1;
       const el = cloneAudioRef.current;
       if (el) {
@@ -2035,12 +2134,64 @@ function ProvidersSection({
     }
   }, []);
 
+  const runMinimaxCheck = useCallback(async (draftKey?: string) => {
+    const seq = ++minimaxCheckSeqRef.current;
+    setMinimaxCheckLoading(true);
+    setMinimaxCheckError('');
+    try {
+      const res = await checkMinimaxConnectionApi(draftKey ? { apiKey: draftKey } : {});
+      if (seq !== minimaxCheckSeqRef.current) return;
+      setMinimaxCheck(res);
+    } catch (err) {
+      if (seq !== minimaxCheckSeqRef.current) return;
+      setMinimaxCheck(null);
+      setMinimaxCheckError(err instanceof Error ? err.message : '检测 MiniMax 连通状态失败');
+    } finally {
+      if (seq === minimaxCheckSeqRef.current) {
+        setMinimaxCheckLoading(false);
+      }
+    }
+  }, []);
+
+  const runKlingCheck = useCallback(
+    async (opts?: { apiKey?: string; accessKey?: string; secretKey?: string }) => {
+      const seq = ++klingCheckSeqRef.current;
+      setKlingCheckLoading(true);
+      setKlingCheckError('');
+      try {
+        const res = await checkKlingConnectionApi(opts ?? {});
+        if (seq !== klingCheckSeqRef.current) return;
+        setKlingCheck(res);
+      } catch (err) {
+        if (seq !== klingCheckSeqRef.current) return;
+        setKlingCheck(null);
+        setKlingCheckError(err instanceof Error ? err.message : '检测快手可灵连通状态失败');
+      } finally {
+        if (seq === klingCheckSeqRef.current) {
+          setKlingCheckLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
   const applyLoaded = useCallback(
-    (next: ProviderSettingsData) => {
+    (
+      next: ProviderSettingsData,
+      opts?: { fromSave?: boolean; savedKeys?: ReadonlySet<ProviderSettingKey> },
+    ) => {
       setData(next);
       setDrafts({});
       setCleared(new Set());
-      useRuntimeStore.getState().setProviderStatus(mapProviderSettingsToRuntimeStatus(next));
+      const nextStatus = mapProviderSettingsToRuntimeStatus(next);
+      useRuntimeStore.getState().setProviderStatus(nextStatus);
+
+      const hasKlingAkSk = Boolean(
+        next.fields?.kling_access_key?.configured || next.fields?.kling_secret_key?.configured,
+      );
+      const hasKlingApiKey = Boolean(next.fields?.kling_api_key?.configured);
+      setKlingAuthMode(hasKlingAkSk && !hasKlingApiKey ? 'ak_sk' : 'api_key');
+
       if (next.deepseek_enabled) {
         void loadBalance();
       } else {
@@ -2065,14 +2216,49 @@ function ProvidersSection({
         setDashCheck(null);
         setDashCheckError('');
       }
-      if (next.deepseek_enabled && useRuntimeStore.getState().pendingByokAction) {
-        const pending = useRuntimeStore.getState().consumePendingByokAction();
-        if (pending) {
-          closeModal({ keepPendingByok: true });
-          useRuntimeStore
-            .getState()
-            .showToast('DeepSeek 服务已就绪，正在继续执行创作指令…', 'success');
-          void pending();
+      if (!nextStatus.minimaxEnabled && !next.fields?.minimax_api_key?.configured) {
+        minimaxCheckSeqRef.current += 1;
+        setMinimaxCheckLoading(false);
+        setMinimaxCheck(null);
+        setMinimaxCheckError('');
+      }
+      if (!nextStatus.klingEnabled && !hasKlingApiKey && !hasKlingAkSk) {
+        klingCheckSeqRef.current += 1;
+        setKlingCheckLoading(false);
+        setKlingCheck(null);
+        setKlingCheckError('');
+      }
+
+      const hasPendingByok = Boolean(useRuntimeStore.getState().pendingByokAction);
+      if (!hasPendingByok) {
+        usePreferencesStore.getState().syncAgentModelForProviderStatus(nextStatus);
+      }
+
+      if (hasPendingByok) {
+        const activeBrain = usePreferencesStore.getState().agentModel;
+        const selectedBrainReady = isAgentProviderConfigured(activeBrain, nextStatus);
+        let effectiveBrain: AgentModelSpec | null = null;
+        if (selectedBrainReady) {
+          effectiveBrain = activeBrain;
+        } else if (opts?.fromSave) {
+          if (opts.savedKeys?.has('volcengine_ark_api_key') && nextStatus.arkEnabled) {
+            effectiveBrain = 'volcengine:doubao-seed-evolving';
+            usePreferencesStore.getState().setAgentModel(effectiveBrain);
+          } else if (opts.savedKeys?.has('deepseek_api_key') && nextStatus.deepseekEnabled) {
+            effectiveBrain = DEFAULT_AGENT_MODEL;
+            usePreferencesStore.getState().setAgentModel(effectiveBrain);
+          }
+        }
+        if (effectiveBrain) {
+          const pending = useRuntimeStore.getState().consumePendingByokAction();
+          if (pending) {
+            closeModal({ keepPendingByok: true });
+            const readyLabel = isVolcengineAgentModel(effectiveBrain) ? '火山方舟' : 'DeepSeek';
+            useRuntimeStore
+              .getState()
+              .showToast(`${readyLabel} 服务已就绪，正在继续执行创作指令…`, 'success');
+            void pending();
+          }
         }
       }
     },
@@ -2098,10 +2284,66 @@ function ProvidersSection({
   const save = useCallback(async () => {
     const patch: Partial<Record<ProviderSettingKey, string>> = {};
     for (const k of ALL_PROVIDER_SETTING_KEYS) {
+      if (cleared.has(k)) {
+        patch[k] = '';
+        continue;
+      }
+      if (klingAuthMode === 'ak_sk' && k === 'kling_api_key') {
+        continue;
+      }
+      if (
+        klingAuthMode === 'api_key' &&
+        (k === 'kling_access_key' || k === 'kling_secret_key')
+      ) {
+        continue;
+      }
       const draft = (drafts[k] ?? '').trim();
-      if (cleared.has(k)) patch[k] = '';
-      else if (draft) patch[k] = draft;
+      if (draft) patch[k] = draft;
     }
+
+    const klKeyDraft = klingAuthMode === 'api_key' ? (drafts.kling_api_key ?? '').trim() : '';
+    const klAkDraft = klingAuthMode === 'ak_sk' ? (drafts.kling_access_key ?? '').trim() : '';
+    const klSkDraft = klingAuthMode === 'ak_sk' ? (drafts.kling_secret_key ?? '').trim() : '';
+
+    const prevKlKeyConfigured = Boolean(data?.fields?.kling_api_key?.configured);
+    const prevKlAkConfigured = Boolean(data?.fields?.kling_access_key?.configured);
+    const prevKlSkConfigured = Boolean(data?.fields?.kling_secret_key?.configured);
+
+    const hasFinalAk =
+      Boolean(klAkDraft) || (prevKlAkConfigured && !cleared.has('kling_access_key'));
+    const hasFinalSk =
+      Boolean(klSkDraft) || (prevKlSkConfigured && !cleared.has('kling_secret_key'));
+
+    const touchingKlingAkSk = 'kling_access_key' in patch || 'kling_secret_key' in patch;
+    const savingKlingCreds = touchingKlingAkSk || 'kling_api_key' in patch;
+    if (
+      (klingAuthMode === 'ak_sk' && savingKlingCreds && hasFinalAk !== hasFinalSk) ||
+      (klingAuthMode === 'api_key' && touchingKlingAkSk && !klKeyDraft && hasFinalAk !== hasFinalSk)
+    ) {
+      const errMsg = '可灵 AK + SK 鉴权需同时填写完整的 Access Key 与 Secret Key';
+      setKlingCheckError(errMsg);
+      throw new Error(errMsg);
+    }
+
+    if (
+      klingAuthMode === 'ak_sk' &&
+      savingKlingCreds &&
+      hasFinalAk &&
+      hasFinalSk &&
+      !klKeyDraft &&
+      prevKlKeyConfigured
+    ) {
+      patch.kling_api_key = '';
+    } else if (
+      klingAuthMode === 'api_key' &&
+      Boolean(klKeyDraft) &&
+      !klAkDraft &&
+      !klSkDraft
+    ) {
+      patch.kling_access_key = '';
+      patch.kling_secret_key = '';
+    }
+
     if (Object.keys(patch).length === 0) return;
     if ('volcengine_ark_api_key' in patch) {
       setModelCheck(null);
@@ -2111,9 +2353,22 @@ function ProvidersSection({
       setDashCheck(null);
       setDashCheckError('');
     }
+    if ('minimax_api_key' in patch) {
+      setMinimaxCheck(null);
+      setMinimaxCheckError('');
+    }
+    if (
+      'kling_api_key' in patch ||
+      'kling_access_key' in patch ||
+      'kling_secret_key' in patch
+    ) {
+      setKlingCheck(null);
+      setKlingCheckError('');
+    }
+    const savedKeys = new Set(Object.keys(patch) as ProviderSettingKey[]);
     const next = await updateProviderSettingsApi(patch);
-    applyLoaded(next);
-  }, [drafts, cleared, applyLoaded]);
+    applyLoaded(next, { fromSave: true, savedKeys });
+  }, [drafts, cleared, applyLoaded, data, klingAuthMode]);
 
   const canSave = Boolean(data) && !loadError;
 
@@ -2848,19 +3103,44 @@ function ProvidersSection({
     );
   };
 
+  const mappedStatus = mapProviderSettingsToRuntimeStatus(data);
+  const dashKeyReady = Boolean(
+    mappedStatus.dashscopeKeyEnabled ??
+      data.dashscope_audio_enabled ??
+      data.fields.dashscope_api_key?.configured,
+  );
+  const dashWorkspaceReady = Boolean(
+    mappedStatus.dashscopeWorkspaceEnabled ?? data.dashscope_enabled,
+  );
+  const minimaxReady = Boolean(
+    mappedStatus.minimaxEnabled ?? data.fields.minimax_api_key?.configured,
+  );
+  const klingReady = Boolean(
+    mappedStatus.klingEnabled ??
+      (data.fields.kling_api_key?.configured ||
+        (data.fields.kling_access_key?.configured && data.fields.kling_secret_key?.configured)),
+  );
+  const selectedBrainReady = isAgentProviderConfigured(currentAgentModel, mappedStatus);
+
   return (
     <div className="space-y-4">
       {/* Pending Cold-Start BYOK Relay Banner */}
-      {Boolean(pendingByokAction) && !data.deepseek_enabled && (
+      {Boolean(pendingByokAction) && !selectedBrainReady && (
         <div className="flex items-center gap-2.5 rounded-[12px] border border-accent/35 bg-accent-soft px-4 py-2.5 text-[13px] font-medium text-fg">
           <KeyRound className="h-4 w-4 shrink-0 text-accent" />
-          <span>已暂存你刚才提交的创作指令，填写并保存 DeepSeek API Key 后将自动继续执行。</span>
+          <span>
+            {isVolcengineAgentModel(currentAgentModel)
+              ? '已暂存你刚才提交的创作指令，填写并保存火山方舟 API Key 后将自动继续执行。'
+              : !mappedStatus.deepseekEnabled && !mappedStatus.arkEnabled
+                ? '已暂存你刚才提交的创作指令，填写并保存 DeepSeek 或火山方舟 API Key 后将自动继续执行。'
+                : '已暂存你刚才提交的创作指令，填写并保存 DeepSeek API Key 后将自动继续执行。'}
+          </span>
         </div>
       )}
 
-      {/* Crisp Connection Status Header Strip */}
-      <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-line">
-        <div className="flex items-center gap-2.5 lg:pr-3">
+      {/* Crisp Connection Status Header Strip (6 Providers) */}
+      <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="flex items-center gap-2.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2873,13 +3153,15 @@ function ProvidersSection({
               {data.deepseek_enabled
                 ? primaryBalance
                   ? `已连接 · 余额 ${primarySym}${primaryBalance.total_balance}`
-                  : '已连接'
-                : '未配置 · Agent 不可用'}
+                  : '已连接 · 主脑就绪'
+                : data.ark_enabled
+                  ? '未配置 · 可用火山主脑'
+                  : '未配置'}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 lg:px-3">
+        <div className="flex items-center gap-2.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2892,31 +3174,27 @@ function ProvidersSection({
               {data.ark_enabled
                 ? modelCheck
                   ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
-                  : '已连接'
-                : '未配置 · 节点生成不可用'}
+                  : '已连接 · 全模态与主脑就绪'
+                : '未配置'}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 lg:px-3">
+        <div className="flex items-center gap-2.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
               backgroundColor:
-                data.dashscope_enabled ||
-                data.dashscope_audio_enabled ||
-                data.fields.dashscope_api_key?.configured
-                  ? 'var(--lm-ok)'
-                  : 'var(--lm-fg-faint)',
+                dashWorkspaceReady || dashKeyReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
             <div className="truncate text-[11px] text-fg-faint">
-              {data.dashscope_enabled
-                ? '已连接 · 视频与声音复刻就绪'
-                : data.dashscope_audio_enabled || data.fields.dashscope_api_key?.configured
-                  ? '声音复刻已就绪 · 补业务空间可用 HappyWan'
+              {dashWorkspaceReady
+                ? '已连接 · 全量模型与专属空间就绪'
+                : dashKeyReady
+                  ? '基础能力就绪 · 补专属域名可解锁 HappyWan'
                   : data.fields.dashscope_endpoint?.configured
                     ? '配置未完整 · 请补齐 API Key'
                     : '未配置 · 可选'}
@@ -2924,7 +3202,37 @@ function ProvidersSection({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 lg:pl-3">
+        <div className="flex items-center gap-2.5">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: minimaxReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">MiniMax 开放平台</div>
+            <div className="truncate text-[11px] text-fg-faint">
+              {minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : '未配置 · 可选'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: klingReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+            }}
+          />
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-fg">快手可灵开放平台</div>
+            <div className="truncate text-[11px] text-fg-faint">
+              {klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : '未配置 · 可选'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
@@ -2936,9 +3244,9 @@ function ProvidersSection({
             <div className="truncate text-[11px] text-fg-faint">
               {data.speech_enabled
                 ? '已连接'
-                : data.deepseek_enabled
+                : data.deepseek_enabled || data.ark_enabled || dashKeyReady
                   ? '未配置 · 已启用语音兜底'
-                  : '未配置'}
+                  : '未配置 · 可选'}
             </div>
           </div>
         </div>
@@ -2972,7 +3280,7 @@ function ProvidersSection({
       {/* Full-Width Volcengine Ark Card (with 2-Col 9-Model Probe List) */}
       {renderProviderCard(arkMeta)}
 
-      {/* Full-Width Alibaba Cloud Bailian / HappyWan Card */}
+      {/* Full-Width Alibaba Cloud Bailian / Model Studio Card */}
       {(() => {
         const keySt = data.fields.dashscope_api_key;
         const epSt = data.fields.dashscope_endpoint;
@@ -2981,43 +3289,89 @@ function ProvidersSection({
         const keyCleared = cleared.has('dashscope_api_key');
         const epCleared = cleared.has('dashscope_endpoint');
         const keyRevealed = revealed.has('dashscope_api_key');
-        const keyConfigured = Boolean(keySt?.configured) && !keyCleared;
+        const keyConfigured =
+          (Boolean(mappedStatus.dashscopeKeyEnabled ?? keySt?.configured) && !keyCleared) ||
+          false;
         const epConfigured = Boolean(epSt?.configured) && !epCleared;
-        const fullyConfigured = keyConfigured && epConfigured;
-        const audioReadyOnly = keyConfigured && !epConfigured && !epCleared;
+        const workspaceConfigured =
+          keyConfigured &&
+          (Boolean(mappedStatus.dashscopeWorkspaceEnabled ?? epSt?.configured) && !epCleared);
         const missingKeyOnly = !keyConfigured && epConfigured && !keyCleared;
 
         return (
           <div className={PANEL_CLS}>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[14px] font-semibold text-fg">阿里云百炼</span>
-                  <HelpTip label="API Key 须与业务空间属同一地域" />
+                  <HelpTip label="仅填 API Key 即可保存并启用百炼双生图、万相 Wan 3.0、口型视频、全模态理解与声音复刻；若需使用 HappyWan（最长 45s），请同时填写同地域的业务空间专属域名" />
                   <Badge
                     tone={
-                      fullyConfigured || audioReadyOnly
+                      keyConfigured
                         ? 'ok'
-                        : keyCleared || epCleared
+                        : keyCleared
                           ? 'danger'
                           : missingKeyOnly
                             ? 'warn'
                             : 'neutral'
                     }
                   >
-                    {fullyConfigured
-                      ? '已配置'
-                      : keyCleared || epCleared
-                        ? '待清除'
-                        : audioReadyOnly
-                          ? '声音复刻已就绪'
+                    {keyConfigured
+                      ? 'API Key 已就绪'
+                      : keyCleared
+                        ? 'Key 待清除'
+                        : missingKeyOnly
+                          ? '缺少 API Key'
+                          : '未配 Key'}
+                  </Badge>
+                  <Badge
+                    tone={
+                      workspaceConfigured
+                        ? 'ok'
+                        : epCleared
+                          ? 'danger'
                           : missingKeyOnly
-                            ? '配置不完整'
-                            : '未配置'}
+                            ? 'warn'
+                            : 'neutral'
+                    }
+                  >
+                    {workspaceConfigured
+                      ? '专属空间已就绪'
+                      : epCleared
+                        ? '空间待清除'
+                        : missingKeyOnly
+                          ? '需补 Key'
+                          : '专属空间可选'}
                   </Badge>
                 </div>
-                <div className="mt-0.5 text-[11px] text-fg-faint">
-                  Model Studio · Qwen3-TTS / CosyVoice 声音复刻（仅需 Key）与 HappyWan 视频生成
+                <div className="mt-1.5 flex flex-col gap-1 text-[11px] text-fg-faint">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${
+                        keyConfigured
+                          ? 'border-ok/30 bg-ok/10 text-ok'
+                          : 'border-line bg-control text-fg-muted'
+                      }`}
+                    >
+                      仅需 API Key
+                    </span>
+                    <span>
+                      Qwen-Image 3.0 Pro · Wan 2.7 Image Pro · 万相 Wan 3.0 / Prime · Wan 2.2 数字人口型 ·
+                      Qwen 3.8 Omni · CosyVoice / Qwen3-TTS 声音复刻
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${
+                        workspaceConfigured
+                          ? 'border-ok/30 bg-ok/10 text-ok'
+                          : 'border-line bg-control text-fg-muted'
+                      }`}
+                    >
+                      + 业务空间专属域名
+                    </span>
+                    <span>HappyWan · HappyWan Prime</span>
+                  </div>
                 </div>
               </div>
 
@@ -3131,7 +3485,7 @@ function ProvidersSection({
               </FieldBlock>
 
               <FieldBlock
-                label="业务空间 ID 或专属域名"
+                label="业务空间专属域名（可选）"
                 meta={
                   epCleared ? (
                     <button
@@ -3167,7 +3521,7 @@ function ProvidersSection({
                         ? '点击右下角保存后将清除'
                         : epSt?.configured
                           ? `当前：${epSt.value}`
-                          : '如 llm-xxxx 或 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
+                          : '可选，如 llm-xxxx 或 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
                     }
                     className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
                   />
@@ -3188,7 +3542,10 @@ function ProvidersSection({
                         setDashCheckError('请先填写阿里云百炼 API Key');
                         return;
                       }
-                      void runDashScopeCheck(dKey || undefined, dEp || undefined);
+                      void runDashScopeCheck(
+                        dKey || undefined,
+                        epCleared ? '' : dEp || undefined,
+                      );
                     }}
                   >
                     {dashCheckLoading ? '检测中' : '测试连通'}
@@ -3249,6 +3606,691 @@ function ProvidersSection({
           </div>
         );
       })()}
+
+      {/* 2-Column Domestic Direct Providers: MiniMax + Kling */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {/* MiniMax Open Platform Card */}
+        {(() => {
+          const mmSt = data.fields.minimax_api_key;
+          const mmDraft = drafts.minimax_api_key ?? '';
+          const mmCleared = cleared.has('minimax_api_key');
+          const mmRevealed = revealed.has('minimax_api_key');
+          const mmConfigured =
+            (Boolean(mappedStatus.minimaxEnabled ?? mmSt?.configured) && !mmCleared) || false;
+
+          const mmProbeStatus = String(
+            (minimaxCheck as unknown as { status?: string } | null)?.status ?? '',
+          );
+          const isMmQuotaWarn = mmProbeStatus === 'quota_error';
+          const isMmOk = Boolean(minimaxCheck && !isMmQuotaWarn && (minimaxCheck.ok || mmProbeStatus === 'available'));
+
+          return (
+            <div className={`${PANEL_CLS} flex flex-col justify-between`}>
+              <div>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-fg">MiniMax 开放平台</span>
+                      <Badge
+                        tone={mmConfigured ? 'ok' : mmCleared ? 'danger' : 'neutral'}
+                      >
+                        {mmConfigured ? '已配置' : mmCleared ? '待清除' : '未配置'}
+                      </Badge>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        Speech 2.8 HD/Turbo
+                      </span>
+                      <span
+                        className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5"
+                        title="MiniMax 官方对新开通账号已关闭 Music API（错误码 2153），仅存量老付费账号可用"
+                      >
+                        Music 3.0（存量老号）
+                      </span>
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        海螺 MiniMax H3 / Hailuo 2.3
+                      </span>
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        MiniMax M4
+                      </span>
+                    </div>
+                  </div>
+
+                  <a
+                    href="https://platform.minimaxi.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg"
+                  >
+                    <span>控制台</span>
+                    <ExternalLink className="h-3 w-3 opacity-75" />
+                  </a>
+                </div>
+
+                <FieldBlock
+                  label="API Key"
+                  className="mt-3.5"
+                  meta={
+                    mmCleared ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleSet(setCleared, 'minimax_api_key', false)}
+                        className="text-accent hover:underline cursor-pointer"
+                      >
+                        撤销清除
+                      </button>
+                    ) : undefined
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    <div className="relative min-w-0 flex-1">
+                      <input
+                        type={
+                          !mmRevealed &&
+                          mmDraft &&
+                          !(
+                            typeof document !== 'undefined' &&
+                            'WebkitTextSecurity' in document.documentElement.style
+                          )
+                            ? 'password'
+                            : 'text'
+                        }
+                        name="lumen_api_token_minimax_api_key"
+                        autoComplete="off"
+                        style={
+                          !mmRevealed &&
+                          mmDraft &&
+                          typeof document !== 'undefined' &&
+                          'WebkitTextSecurity' in document.documentElement.style
+                            ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                            : undefined
+                        }
+                        data-1p-ignore="true"
+                        data-lpignore="true"
+                        spellCheck={false}
+                        value={mmDraft}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            onSubmitEnter();
+                          }
+                        }}
+                        onChange={(e) => {
+                          setDrafts((prev) => ({ ...prev, minimax_api_key: e.target.value }));
+                          if (mmCleared) toggleSet(setCleared, 'minimax_api_key', false);
+                          if (minimaxCheckError) setMinimaxCheckError('');
+                        }}
+                        placeholder={
+                          mmCleared
+                            ? '点击右下角保存后将删除你的 Key'
+                            : mmSt?.configured
+                              ? `已配置 ${mmSt.value}（留空保持不变）`
+                              : '粘贴 MiniMax API Key'
+                        }
+                        className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                      />
+                      <button
+                        type="button"
+                        title={mmRevealed ? '隐藏密钥' : '显示密钥'}
+                        onClick={() => toggleSet(setRevealed, 'minimax_api_key', !mmRevealed)}
+                        className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                      >
+                        {mmRevealed ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      disabled={minimaxCheckLoading}
+                      icon={
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${minimaxCheckLoading ? 'animate-spin' : ''}`}
+                        />
+                      }
+                      onClick={() => {
+                        const dKey = mmDraft.trim();
+                        if (!dKey && (!mmSt?.configured || mmCleared)) {
+                          setMinimaxCheckError('请先粘贴你的 MiniMax API Key');
+                          return;
+                        }
+                        void runMinimaxCheck(dKey || undefined);
+                      }}
+                    >
+                      {minimaxCheckLoading ? '检测中' : '检测连通性'}
+                    </Button>
+
+                    {((mmSt?.configured && !mmCleared) || Boolean(mmDraft)) && (
+                      <IconButton
+                        tone="danger"
+                        size="md"
+                        title={mmSt?.configured && !mmCleared ? '清除已保存的 Key' : '清空输入'}
+                        onClick={() => {
+                          if (mmSt?.configured && !mmCleared) {
+                            toggleSet(setCleared, 'minimax_api_key', true);
+                          }
+                          setDrafts((prev) => ({ ...prev, minimax_api_key: '' }));
+                          setMinimaxCheck(null);
+                          setMinimaxCheckError('');
+                        }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </IconButton>
+                    )}
+                  </div>
+                </FieldBlock>
+
+                {minimaxCheckError && (
+                  <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{minimaxCheckError}</span>
+                  </div>
+                )}
+
+                {!minimaxCheckError && minimaxCheck && (
+                  <div
+                    className={`mt-3 flex items-center gap-2 rounded-[8px] border px-3 py-2 text-[12px] ${
+                      isMmQuotaWarn
+                        ? 'border-warn/35 bg-warn/10 text-warn'
+                        : isMmOk
+                          ? 'border-ok/30 bg-ok/8 text-fg'
+                          : 'border-danger/30 bg-danger/8 text-danger'
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: isMmQuotaWarn
+                          ? 'var(--lm-warn)'
+                          : isMmOk
+                            ? 'var(--lm-ok)'
+                            : 'var(--lm-danger)',
+                      }}
+                    />
+                    <span className="min-w-0 break-words">{minimaxCheck.detail}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Kling AI Open Platform Card */}
+        {(() => {
+          const klKeySt = data.fields.kling_api_key;
+          const klAkSt = data.fields.kling_access_key;
+          const klSkSt = data.fields.kling_secret_key;
+
+          const klKeyDraft = drafts.kling_api_key ?? '';
+          const klAkDraft = drafts.kling_access_key ?? '';
+          const klSkDraft = drafts.kling_secret_key ?? '';
+
+          const klKeyCleared = cleared.has('kling_api_key');
+          const klAkCleared = cleared.has('kling_access_key');
+          const klSkCleared = cleared.has('kling_secret_key');
+
+          const klKeyRevealed = revealed.has('kling_api_key');
+          const klSkRevealed = revealed.has('kling_secret_key');
+
+          const apiKeyConfigured = Boolean(klKeySt?.configured) && !klKeyCleared;
+          const akConfigured = Boolean(klAkSt?.configured) && !klAkCleared;
+          const skConfigured = Boolean(klSkSt?.configured) && !klSkCleared;
+
+          const klConfigured = apiKeyConfigured || (akConfigured && skConfigured);
+          const klPartialAkSk = !apiKeyConfigured && akConfigured !== skConfigured;
+          const klAnyCleared =
+            !klConfigured && (klKeyCleared || klAkCleared || klSkCleared);
+
+          const klProbeStatus = String(
+            (klingCheck as unknown as { status?: string } | null)?.status ?? '',
+          );
+          const isKlQuotaWarn = klProbeStatus === 'quota_error';
+          const isKlOk = Boolean(
+            klingCheck && !isKlQuotaWarn && (klingCheck.ok || klProbeStatus === 'available'),
+          );
+
+          const handleProbeKling = () => {
+            if (klingAuthMode === 'api_key') {
+              const dKey = klKeyDraft.trim();
+              if (!dKey && !apiKeyConfigured) {
+                setKlingCheckError('请先粘贴你的可灵 API Key');
+                return;
+              }
+              void runKlingCheck(dKey ? { apiKey: dKey } : {});
+            } else {
+              const dAk = klAkDraft.trim();
+              const dSk = klSkDraft.trim();
+              const hasAk = Boolean(dAk) || akConfigured;
+              const hasSk = Boolean(dSk) || skConfigured;
+              if (!hasAk || !hasSk) {
+                setKlingCheckError('请完整填写可灵 Access Key 与 Secret Key');
+                return;
+              }
+              if (dAk || dSk) {
+                void runKlingCheck({
+                  apiKey: '',
+                  ...(dAk ? { accessKey: dAk } : {}),
+                  ...(dSk ? { secretKey: dSk } : {}),
+                });
+              } else {
+                void runKlingCheck({ apiKey: '' });
+              }
+            }
+          };
+
+          return (
+            <div className={`${PANEL_CLS} flex flex-col justify-between`}>
+              <div>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-fg">快手可灵开放平台</span>
+                      <Badge
+                        tone={
+                          klConfigured
+                            ? 'ok'
+                            : klAnyCleared
+                              ? 'danger'
+                              : klPartialAkSk
+                                ? 'warn'
+                                : 'neutral'
+                        }
+                      >
+                        {klConfigured
+                          ? '已配置'
+                          : klAnyCleared
+                            ? '待清除'
+                            : klPartialAkSk
+                              ? '配置不完整'
+                              : '未配置'}
+                      </Badge>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        Kling 3.0
+                      </span>
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        Kling 3.0 Omni
+                      </span>
+                      <span className="rounded-[5px] border border-line bg-control/75 px-1.5 py-0.5">
+                        Kling 4.5 Preview
+                      </span>
+                    </div>
+                  </div>
+
+                  <a
+                    href="https://app.klingai.com/cn/dev/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:text-fg"
+                  >
+                    <span>控制台</span>
+                    <ExternalLink className="h-3 w-3 opacity-75" />
+                  </a>
+                </div>
+
+                <div className="mt-3">
+                  <SegmentedControl
+                    size="sm"
+                    fullWidth
+                    value={klingAuthMode}
+                    onChange={(mode) => {
+                      setKlingAuthMode(mode);
+                      setKlingCheckError('');
+                    }}
+                    options={KLING_AUTH_MODE_OPTIONS}
+                  />
+                </div>
+
+                {klingAuthMode === 'api_key' ? (
+                  <FieldBlock
+                    label="API Key"
+                    className="mt-3"
+                    meta={
+                      klKeyCleared ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleSet(setCleared, 'kling_api_key', false)}
+                          className="text-accent hover:underline cursor-pointer"
+                        >
+                          撤销清除
+                        </button>
+                      ) : undefined
+                    }
+                  >
+                    <div className="flex items-center gap-2">
+                      <div className="relative min-w-0 flex-1">
+                        <input
+                          type={
+                            !klKeyRevealed &&
+                            klKeyDraft &&
+                            !(
+                              typeof document !== 'undefined' &&
+                              'WebkitTextSecurity' in document.documentElement.style
+                            )
+                              ? 'password'
+                              : 'text'
+                          }
+                          name="lumen_api_token_kling_api_key"
+                          autoComplete="off"
+                          style={
+                            !klKeyRevealed &&
+                            klKeyDraft &&
+                            typeof document !== 'undefined' &&
+                            'WebkitTextSecurity' in document.documentElement.style
+                              ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                              : undefined
+                          }
+                          data-1p-ignore="true"
+                          data-lpignore="true"
+                          spellCheck={false}
+                          value={klKeyDraft}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              onSubmitEnter();
+                            }
+                          }}
+                          onChange={(e) => {
+                            setDrafts((prev) => ({ ...prev, kling_api_key: e.target.value }));
+                            if (klKeyCleared) toggleSet(setCleared, 'kling_api_key', false);
+                            if (klingCheckError) setKlingCheckError('');
+                          }}
+                          placeholder={
+                            klKeyCleared
+                              ? '点击右下角保存后将删除你的 Key'
+                              : klKeySt?.configured
+                                ? `已配置 ${klKeySt.value}（留空保持不变）`
+                                : '粘贴可灵单一 API Key'
+                          }
+                          className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                        />
+                        <button
+                          type="button"
+                          title={klKeyRevealed ? '隐藏密钥' : '显示密钥'}
+                          onClick={() => toggleSet(setRevealed, 'kling_api_key', !klKeyRevealed)}
+                          className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                        >
+                          {klKeyRevealed ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        disabled={klingCheckLoading}
+                        icon={
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${klingCheckLoading ? 'animate-spin' : ''}`}
+                          />
+                        }
+                        onClick={handleProbeKling}
+                      >
+                        {klingCheckLoading ? '检测中' : '检测连通性'}
+                      </Button>
+
+                      {(apiKeyConfigured || Boolean(klKeyDraft)) && (
+                        <IconButton
+                          tone="danger"
+                          size="md"
+                          title={apiKeyConfigured ? '清除已保存的 Key' : '清空输入'}
+                          onClick={() => {
+                            if (apiKeyConfigured) {
+                              toggleSet(setCleared, 'kling_api_key', true);
+                            }
+                            setDrafts((prev) => ({ ...prev, kling_api_key: '' }));
+                            setKlingCheck(null);
+                            setKlingCheckError('');
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </IconButton>
+                      )}
+                    </div>
+                  </FieldBlock>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    <FieldBlock
+                      label="Access Key (AK)"
+                      meta={
+                        klAkCleared ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const undoBoth =
+                                klAkCleared &&
+                                klSkCleared &&
+                                !klAkDraft.trim() &&
+                                !klSkDraft.trim();
+                              toggleSet(setCleared, 'kling_access_key', false);
+                              if (undoBoth) {
+                                toggleSet(setCleared, 'kling_secret_key', false);
+                              }
+                            }}
+                            className="text-accent hover:underline cursor-pointer"
+                          >
+                            撤销清除
+                          </button>
+                        ) : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          name="lumen_kling_access_key"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={klAkDraft}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              onSubmitEnter();
+                            }
+                          }}
+                          onChange={(e) => {
+                            setDrafts((prev) => ({ ...prev, kling_access_key: e.target.value }));
+                            if (klAkCleared) toggleSet(setCleared, 'kling_access_key', false);
+                            if (klingCheckError) setKlingCheckError('');
+                          }}
+                          placeholder={
+                            klAkCleared
+                              ? '点击保存后将删除 AK'
+                              : klAkSt?.configured
+                                ? `已配置 ${klAkSt.value}（留空保持不变）`
+                                : '粘贴可灵 Access Key'
+                          }
+                          className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                        />
+                        {(akConfigured || Boolean(klAkDraft)) && (
+                          <IconButton
+                            tone="danger"
+                            size="md"
+                            title={akConfigured ? '清除已保存的 AK' : '清空输入'}
+                            onClick={() => {
+                              if (akConfigured) {
+                                toggleSet(setCleared, 'kling_access_key', true);
+                                if (skConfigured && !klSkDraft.trim()) {
+                                  toggleSet(setCleared, 'kling_secret_key', true);
+                                }
+                              }
+                              setDrafts((prev) => ({ ...prev, kling_access_key: '' }));
+                              setKlingCheck(null);
+                              setKlingCheckError('');
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      </div>
+                    </FieldBlock>
+
+                    <FieldBlock
+                      label="Secret Key (SK)"
+                      meta={
+                        klSkCleared ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const undoBoth =
+                                klAkCleared &&
+                                klSkCleared &&
+                                !klAkDraft.trim() &&
+                                !klSkDraft.trim();
+                              toggleSet(setCleared, 'kling_secret_key', false);
+                              if (undoBoth) {
+                                toggleSet(setCleared, 'kling_access_key', false);
+                              }
+                            }}
+                            className="text-accent hover:underline cursor-pointer"
+                          >
+                            撤销清除
+                          </button>
+                        ) : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2">
+                        <div className="relative min-w-0 flex-1">
+                          <input
+                            type={
+                              !klSkRevealed &&
+                              klSkDraft &&
+                              !(
+                                typeof document !== 'undefined' &&
+                                'WebkitTextSecurity' in document.documentElement.style
+                              )
+                                ? 'password'
+                                : 'text'
+                            }
+                            name="lumen_api_token_kling_secret_key"
+                            autoComplete="off"
+                            style={
+                              !klSkRevealed &&
+                              klSkDraft &&
+                              typeof document !== 'undefined' &&
+                              'WebkitTextSecurity' in document.documentElement.style
+                                ? ({ WebkitTextSecurity: 'disc' } as CSSProperties)
+                                : undefined
+                            }
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            spellCheck={false}
+                            value={klSkDraft}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                onSubmitEnter();
+                              }
+                            }}
+                            onChange={(e) => {
+                              setDrafts((prev) => ({ ...prev, kling_secret_key: e.target.value }));
+                              if (klSkCleared) toggleSet(setCleared, 'kling_secret_key', false);
+                              if (klingCheckError) setKlingCheckError('');
+                            }}
+                            placeholder={
+                              klSkCleared
+                                ? '点击保存后将删除 SK'
+                                : klSkSt?.configured
+                                  ? `已配置 ${klSkSt.value}（留空保持不变）`
+                                  : '粘贴可灵 Secret Key'
+                            }
+                            className="h-8 w-full rounded-[8px] border border-line bg-control pr-8 pl-3 font-mono text-[12px] text-fg outline-none transition-colors placeholder:font-sans placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring"
+                          />
+                          <button
+                            type="button"
+                            title={klSkRevealed ? '隐藏密钥' : '显示密钥'}
+                            onClick={() => toggleSet(setRevealed, 'kling_secret_key', !klSkRevealed)}
+                            className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+                          >
+                            {klSkRevealed ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          disabled={klingCheckLoading}
+                          icon={
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${klingCheckLoading ? 'animate-spin' : ''}`}
+                            />
+                          }
+                          onClick={handleProbeKling}
+                        >
+                          {klingCheckLoading ? '检测中' : '检测连通性'}
+                        </Button>
+
+                        {(skConfigured || Boolean(klSkDraft)) && (
+                          <IconButton
+                            tone="danger"
+                            size="md"
+                            title={skConfigured ? '清除已保存的 SK' : '清空输入'}
+                            onClick={() => {
+                              if (skConfigured) {
+                                toggleSet(setCleared, 'kling_secret_key', true);
+                                if (akConfigured && !klAkDraft.trim()) {
+                                  toggleSet(setCleared, 'kling_access_key', true);
+                                }
+                              }
+                              setDrafts((prev) => ({ ...prev, kling_secret_key: '' }));
+                              setKlingCheck(null);
+                              setKlingCheckError('');
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </IconButton>
+                        )}
+                      </div>
+                    </FieldBlock>
+                  </div>
+                )}
+
+                {klingCheckError && (
+                  <div className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{klingCheckError}</span>
+                  </div>
+                )}
+
+                {!klingCheckError && klingCheck && (
+                  <div
+                    className={`mt-3 flex items-center gap-2 rounded-[8px] border px-3 py-2 text-[12px] ${
+                      isKlQuotaWarn
+                        ? 'border-warn/35 bg-warn/10 text-warn'
+                        : isKlOk
+                          ? 'border-ok/30 bg-ok/8 text-fg'
+                          : 'border-danger/30 bg-danger/8 text-danger'
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: isKlQuotaWarn
+                          ? 'var(--lm-warn)'
+                          : isKlOk
+                            ? 'var(--lm-ok)'
+                            : 'var(--lm-danger)',
+                      }}
+                    />
+                    <span className="min-w-0 break-words">{klingCheck.detail}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+      </div>
 
       {/* Compact My Cloned Voices Management Card */}
       <div className={PANEL_CLS}>

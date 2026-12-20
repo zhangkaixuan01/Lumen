@@ -5,11 +5,13 @@ from __future__ import annotations
 SKILL_INDEX_LINES = (
     "可用按需参数规范卡（仅在涉及以下精细生成/后期工坊/排版任务前调用 "
     "`load_skill(name)` 查阅，日常简单任务无需调用）：\n"
-    "- `image_edit`: 图像生成、交互编辑(<point>/<bbox>)/透明底/拆层、写实人像分场景锁脸合规、"
-    "网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
-    "- `video_motion`: Seedance 2.5/2.0/HappyWan 能力边界、2.5阶段/四符号/闸门/编辑延长与2.0兜底包、"
-    "写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
-    "- `audio_voice`: Seed Audio 1.5/1.0 纯音乐/音效与多模态配音、逐字保真与不猜音色、"
+    "- `image_edit`: 图像生成(Seedream 5.x / 百炼 Qwen-Image 3.0 Pro & Wan 2.7)、交互编辑(<point>/<bbox>)/透明底/拆层、"
+    "写实人像分场景锁脸合规、网格切图/裁剪/多角度/重打光/智能消除(image_process/multi_angle/relight/erase)规范\n"
+    "- `video_motion`: 四厂视频引擎(Seedance 2.6~2.0 / 百炼 Wan 3.0 & Wan 2.2 S2V & HappyWan / "
+    "可灵 Kling 3.0~4.5 / 海螺 MiniMax)能力边界、"
+    "提示词方言隔离、槽位闸门/编辑延长、写实人像合规与抽帧剪辑(extract_video_frame/video_clip)规范\n"
+    "- `audio_voice`: Seed Audio 1.5/1.0、百炼 CosyVoice/Qwen-VC 声音复刻、"
+    "MiniMax Speech 2.8 副语言配音 & Music 3.0 词曲、"
     "画面→声音转写、分轨(separate)/翻配(dubbing)与音频裁剪(audio_clip)规范\n"
     "- `storyboard`: 制片圣经(upsert_production_bible)、"
     "角色卡增改删/跨画布复用(upsert/delete_character_card)、素材库与目录管理、模板改删、"
@@ -20,16 +22,20 @@ SKILL_INDEX_LINES = (
 SKILL_CARDS: dict[str, str] = {
     "image_edit": (
         "【Skill · image_edit 图像生成、交互编辑、透明底/拆层与工坊精修规范】\n"
-        "- 模型 (`model`，须带 `volcengine:` 前缀；省略时按档位智能分层)：\n"
-        '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与多图一致性，约 ¥0.25）\n'
+        "- 模型 (`model`，须带 `<provider>:` 前缀；省略时按已配置密钥与档位智能分层)：\n"
+        '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与最多14图一致性，约 ¥0.25）\n'
         '  - `"volcengine:doubao-seedream-5-0-pro"`'
         '（5.0 Pro：上限 2K、独占 `optimize_prompt_options:{mode:"fast"}`，约 ¥0.25）\n'
         '  - `"volcengine:doubao-seedream-5-0-flash"`（5.0 Flash：上限 2K、批量草稿极速低成本，约 ¥0.16）\n'
+        '  - `"dashscope:qwen-image-3.0-pro"`（百炼 Qwen-Image 3.0 Pro：中英长字排版/电商海报字体首选，'
+        "上限 `2K`、最多 **3 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层，约 ¥0.20）\n"
+        '  - `"dashscope:wan2.7-image-pro"`（百炼万相 Wan 2.7 Image Pro：`4K` 写实摄影质感与多主体一致性，'
+        "最多 **4 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层，约 ¥0.25）\n"
         "- `params` 核心参数：\n"
         '  - `ratio`: `"1:1"|"16:9"|"9:16"|"4:3"|"3:4"|"3:2"|"2:3"|"4:5"|"21:9"`'
-        '（默认 `"16:9"`）；原生支持 14 语种文字渲染。\n'
+        '（默认 `"16:9"`）；原生支持 14 语种文字渲染（复杂中文海报优先 `qwen-image-3.0-pro` 或 `5.5`）。\n'
         '  - `size`: `"1K" | "1.5K" | "2K"(默认) | '
-        '"4K"(仅 Seedream 5.5，16:9 最高 3840×2160；5.0 Pro/Flash 上限 2K)`。\n'
+        '"4K"(仅 Seedream 5.5 与 Wan 2.7 Image Pro 支持，16:9 最高 3840×2160；5.0 Pro/Flash 与 Qwen-Image 上限 2K)`。\n'
         '  - `background`: `"opaque"`（多轮 RGB 编辑推荐，保一致性）| `"transparent"`'
         "（文生 RGBA 与普通 RGB 抠图**仅 5.5 支持**，5.0 仅限单张已带透明通道 PNG）。\n"
         "  - `layer_decomposition: true`：仅单张 `png/jpeg`、**禁传 `background`**、"
@@ -63,9 +69,11 @@ SKILL_CARDS: dict[str, str] = {
         'question="核查手部/文字/@角色一致性")`।'
     ),
     "video_motion": (
-        "【Skill · video_motion 视频模型边界、槽位闸门、2.5/2.0 提示词铁律与人像合规】\n"
+        "【Skill · video_motion 四厂视频模型边界、方言隔离、槽位闸门、2.6/2.5/2.0 铁律与人像合规】\n"
         "\n"
-        "### ① 模型与参数边界\n"
+        "### ① 模型与参数边界（务必认准黑板已配置引擎，严禁建无 Key 厂商节点）\n"
+        '- `"volcengine:doubao-seedance-2-6-261215"`（2.6 影视旗舰，`quality` 档默认）：`duration` `4~30`s/`-1`，'
+        "上限 **30图/10视/10音(总≤50)**，**`720p(默认)|1080p|4k(并发仅1)`（不支持 `480p` 与 `is_draft`）**。\n"
         '- `"volcengine:doubao-seedance-2-5-260628"`（2.5 旗舰）：`duration` `4~30`s/`-1`，'
         "上限 **30图/10视/10音(总≤50)**，`480p|720p(默认)|1080p|4k(并发仅1)`；"
         "支持 `is_draft:true` 480p 样片 → `draft_task_id` 升清 `1080p/4k`（升清禁带他参）；"
@@ -74,9 +82,28 @@ SKILL_CARDS: dict[str, str] = {
         "**10图/5视/5音(总≤20)**，**仅 `480p/720p`，无 `1080p/4k/is_draft`**。\n"
         '- `"volcengine:doubao-seedance-2-0"`（2.0 全模态）：`4~15`s/`-1`，'
         "**9图/3视/3音(总≤15)**，无 `mov/is_draft`，**禁纯音频或「文+音」**（须含≥1图或视频）。\n"
-        '- `"dashscope:happywan"` / `"dashscope:happywan-prime"`：`2~45`s/`-1`（长片 31~45s 首选），50图/10视/10音。\n'
-        "- **共性**：**Seedance 全系 3 模型纯 T2V 均支持 `web_search: true`**；"
-        "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`、`generate_audio` 默认 `true`；"
+        '- **阿里云百炼万相**：\n'
+        '  - `"dashscope:wan2.2-s2v"`（**数字人说话/唱歌口型直驱**，仅需 `dashscope_api_key`）：'
+        "**严格 1 张人像 (`first_frame`/`reference`) + 1 段干声 (`audio_drive` ≤20s)**，`480p/720p`（无 `1080p`），"
+        "**`prompt` 可留空**（音画直驱，禁连 `last_frame`/`video_ref`）；\n"
+        '  - `"dashscope:wan3.0-video"` / `"dashscope:wan3.0-video-prime"`：'
+        "`2~30`s/`-1`，**10图/5视/5音**（仅需百炼 Key）；\n"
+        '  - `"dashscope:happywan"` / `"dashscope:happywan-prime"`：'
+        "`2~45`s/`-1`（长片 31~45s 首选），50图/10视/10音（需百炼 Key+专属空间域名）。\n"
+        '- **可灵 Kling（大动态动作爆发/武打追逐，画幅仅 `16:9|9:16|1:1`，`kling_mode:"std"|"pro"`）**：\n'
+        '  - `"kling:kling-v3"`（`3~15`s，首尾帧 ≤2 图，0视/0音）& '
+        '`"kling:kling-4.5-preview"`（`3~45`s 长镜大动态，首尾帧 ≤2 图）；\n'
+        '  - `"kling:kling-v3-omni"`（`3~15`s，**≤7 图 + ≤1 `video_ref`**，0音；'
+        "提示词**必须用 `<<<image_1>>>`/`<<<video_1>>>` 尖括号指代**）。\n"
+        "- **海螺 MiniMax（细腻微表情演技特写）**：\n"
+        '  - `"minimax:MiniMax-Hailuo-2.3"` / `"minimax:MiniMax-Hailuo-2.3-Fast"`：'
+        "时长**仅 `6`s 或 `10`s**，`768p/1080p`"
+        "（**`1080p` 强制锁 `6`s**），0视/0音；"
+        "`Hailuo-2.3` 文生视频/单首帧 I2V ≤1 图，"
+        "`Hailuo-2.3-Fast` **仅单首帧 I2V 1 图**（首尾帧/多参用 `MiniMax-H3`）；\n"
+        '  - `"minimax:MiniMax-H3"`：`4~15`s，最高 `2k`，**4图/1视/1音**。\n'
+        "- **共性**：**Seedance 全系 4 模型纯 T2V 均支持 `web_search: true`**；"
+        "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`（可灵仅三标准比例）、`generate_audio` 默认 `true`；"
         '**禁用废弃参数 `camera_fixed`/`seed`/`frames`/`prompt_extend`/`service_tier="flex"`**'
         "（定机位写「固定机位」）。\n"
         "\n"
@@ -112,8 +139,17 @@ SKILL_CARDS: dict[str, str] = {
         "工坊 `video_breakdown`、`extract_video_frame`、`video_clip`（含 `burn_subtitles`）、"
         '`inspect(detail="keyframes"|"video_audio"|"timeline")`。\n'
         "\n"
-        "### ③ 2.5 vs 2.0 叙事、四通道符号与工艺红线\n"
-        "- **2.5 默认结构**：无数字 **`阶段一/二/三（每段单变化+可观察结束状态）+ 保持一致`**；"
+        "### ③ 厂商提示词方言隔离、2.6/2.5 vs 2.0 叙事与四通道符号\n"
+        "- **🚨 异厂提示词方言隔离红线（严禁跨厂混写语法）**：\n"
+        "  - **Seedance 2.6/2.5/2.0**：独占 `@图片1`/`@视频1`/`@音频1` 与四通道符号 "
+        "`{台词}<音效>(音乐)` 及 `【生成目标】` 头；\n"
+        "  - **可灵 `kling-v3-omni`**：参考素材**只准写 `<<<image_1>>>`、`<<<video_1>>>`**，"
+        "**严禁**写 `@图片1` 或 `{}`/`<>`/`()` 括号；\n"
+        "  - **可灵 `kling-v3` / `4.5-preview` & 海螺 `MiniMax-*`**："
+        "写**纯净自然电影运镜、物理动作与微表情描写**，**严禁**出现 `@图片1`、`【生成目标】` 或 `{}`/`<>` 括号；\n"
+        "  - **百炼 `wan3.0-video*` / `happywan*`**：用自然 `图1`/`视频1`/`音频1` 指代参考素材，"
+        "对白音效写自然中文句子，禁套 `{}` 括号；`wan2.2-s2v` 提示词留空即可。\n"
+        "- **2.6/2.5 默认结构**：无数字 **`阶段一/二/三（每段单变化+可观察结束状态）+ 保持一致`**；"
         "仅用户已给或明求卡点时用连续整数秒；**严禁据 `duration` 反造数字时间段或把时长/画幅写进正文**；"
         "**2.5 严禁自动加通用画质/稳定/水印兜底包**。\n"
         "- **2.0 A/B 分流与必挂兜底包**：简单 1 段 vs 复杂 3 段配 `镜头1/2/3`（禁秒数时间戳）；"
@@ -136,8 +172,12 @@ SKILL_CARDS: dict[str, str] = {
         "- **🔒 锁脸硬红线（绝不私自用纯 T2I 换脸）**：当用户要求「样貌不变 / 同一个人 / 形象一致 / 锁脸」时，"
         "**严禁推荐或擅自改走纯零图 Seedream T2I 换脸**（纯 T2I 仅适用于原创虚拟角色或用户明确同意换新面孔的场景）。\n"
         "- **用户锁定外部写实人像做视频时（严格路由优先级与「原帧直驱 vs Seedream 重绘决策树」）**：\n"
-        "  1. **首选百炼 `HappyWan`（若黑板已配置百炼 Key+Endpoint）**：\n"
-        "     - **原帧直驱（形象/场景不变首选快车道）**：当原视频帧**干净无烧录旧字幕/贴纸/水印**、"
+        "  1. **首选外部人像免拦截引擎（按已配置密钥自动就近选择：百炼 `HappyWan`/`Wan 3.0`/`Wan 2.2 S2V`、"
+        "可灵 `Kling 3.0 Omni/v3`、海螺 `Hailuo 2.3/H3`）**：\n"
+        "     - 单人正脸 ≤20s 说话/播报且配了 `dashscope_api_key`："
+        "`1人像 + 1配音` 直连 `dashscope:wan2.2-s2v`（零 Endpoint 门槛、口型极准）；\n"
+        "     - **原帧直驱（形象/场景不变首选快车道，若黑板已配置百炼 Key+Endpoint）**："
+        "当原视频帧**干净无烧录旧字幕/贴纸/水印**、"
         "**同画幅**且**无需大改姿态/场景**时，"
         "直接抽最清晰有表现力的原帧 + 克隆配音 → `dashscope:happywan`"
         "（`video_mode=\"reference\"` + 原帧 `reference` + 音轨 `audio_drive`，"
@@ -202,6 +242,19 @@ SKILL_CARDS: dict[str, str] = {
         '  - `"volcengine:seed-audio-1.0"`（**1.0，豆包语音 Key**）：'
         "**20 语种（含印尼语/瑞典语）**、纯配乐/纯 SFX/单人口播，最长 2 分钟（约 ¥0.08）；"
         "纯配音写干净台词，连参考音频勿同传 `voice_id`。\n"
+        '  - `"minimax:speech-2.8-hd"` / `"minimax:speech-2.8-turbo"`'
+        "（**MiniMax Speech 2.8 情感与副语言配音，0 媒体参考线**）："
+        "`prompt` 写纯朗读台词（无导演前缀），支持 `params.emotion`"
+        "（`happy|sad|angry|fearful|disgusted|surprised|calm|fluent|whisper`）、"
+        "预设 `voice_id`（如 `Chinese (Mandarin)_Warm_Bestie`、"
+        "`Chinese (Mandarin)_News_Anchor`、`male-qn-qingse`、`female-shaonv`）"
+        "及行内副语言与停顿标签 `(laughs)`/`(sighs)`/`(gasps)`/`(coughs)`/`(chuckle)`/`<#0.5#>`"
+        "（**注意：`(laughs)`/`<#0.5#>` 仅限 `minimax:speech-2.8-*`，严禁写入百炼/火山复刻台词以防被误读出声**）。\n"
+        '  - `"minimax:music-3.0"`（**MiniMax Music 3.0 人声歌曲与 BGM，0 媒体参考线；'
+        "注意新注册 MiniMax 账号官方已停开该接口 2153，已配火山时配乐/歌曲优先用 `Seed Audio 1.5 / 1.0`**）："
+        "`prompt` 写曲风流派/情绪/BPM/乐器编配（10~2000 字），有人声演唱歌词写入 `params.lyrics`"
+        "（支持 `[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` 结构标签，≤3000 字；"
+        "已填 `lyrics` 或设 `params.is_instrumental: true` 时 `prompt` 可简写或留空）。\n"
         "- **Seed Audio 1.5 六大核心铁律 (`seed-audio-1-5-pe`)**：\n"
         "  1. **台词 100% 逐字保真**：双引号包裹原词，零增删改字/数字/叠词（仅微调句间标点）；"
         "重音/语气写引号外（如 `重音轻落在“...”`）；**绝不朗读屏幕字幕或招牌**。\n"

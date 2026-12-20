@@ -63,17 +63,27 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
     invalidate_spec_snapshot_cache()
     snap = build_current_agent_spec_snapshot(force_refresh=True)
     entries = load_spec_changelog_entries()
-    assert entries[-1]["tag"] == "v0004-intent-portrait-ux-and-dag-layout"
+    assert entries[-2]["tag"] == "v0004-intent-portrait-ux-and-dag-layout"
+    assert entries[-1]["tag"] == "v0005-domestic-models-4p-18s-and-multibrain"
     assert entries[-1]["match_latest_if_unmatched"] is True
+    md_v4, src_v4 = _resolve_initial_changelog(
+        spec_hash=snap["spec_hash"],
+        git_commit=None,
+        version_tag="v0004-intent-portrait-ux-and-dag-layout",
+        diff_summary={"is_initial": False, "changed_components": []},
+        existing_changelogs=set(),
+    )
+    assert src_v4 == "git_yaml"
+    assert "DAG" in md_v4
     md, src = _resolve_initial_changelog(
         spec_hash=snap["spec_hash"],
         git_commit=None,
-        version_tag="v0004",
+        version_tag="v0005",
         diff_summary={"is_initial": False, "changed_components": []},
         existing_changelogs=set(),
     )
     assert src == "git_yaml"
-    assert "DAG" in md
+    assert "四大国产厂商" in md
 
 
 @pytest.mark.asyncio

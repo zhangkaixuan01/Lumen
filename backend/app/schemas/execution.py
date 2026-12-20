@@ -38,7 +38,22 @@ class ReceptionPromptRequest(BaseModel):
     selected_node_ids: list[str] = Field(default_factory=list, max_length=200)
     attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     model: str | None = Field(default=None, max_length=64)
-    thinking_effort: Literal["auto", "none", "low", "high", "max", "off", "fast", "expert"] | None = None
+    thinking_effort: (
+        Literal[
+            "auto",
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "off",
+            "fast",
+            "expert",
+        ]
+        | None
+    ) = None
     web_search: bool | None = None
     mcp_connector_ids: list[str] | None = Field(
         default=None,

@@ -42,7 +42,12 @@ from app.agents.character_cards import (
     resolve_voice_preset,
     sanitize_character_cards,
 )
-from app.agents.ops.serializers import is_voice_clone_audio_model, normalize_edge_slot
+from app.agents.ops.serializers import (
+    is_voice_clone_audio_model,
+    normalize_edge_slot,
+    normalize_node_model_spec,
+    resolve_smart_default_node_model,
+)
 from app.agents.perception import (
     MAX_MEDIA_INLINE_BYTES,
     _extract_storage_object_key,
@@ -68,6 +73,9 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
 from app.models.voice_clone import UserVoiceClone
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
 from app.orchestration.sandbox import (
     synthesize_sandbox_svg,
     synthesize_sandbox_text,
@@ -89,6 +97,7 @@ from app.providers.volcengine.audio import (
     is_seed_audio_1_5_model,
     is_seed_icl_2_0_model,
 )
+from app.services.image_studio import SubprocessCancelToken, run_ffmpeg_killable
 from app.services.tts_prompt_sanitizer import sanitize_verbatim_tts_prompt
 from app.services.usage_audit import (
     audit_scope,
@@ -129,7 +138,12 @@ async def _b64decode_async(payload: str, *, validate: bool = False) -> bytes:
     return base64.b64decode(payload, validate=validate)
 
 
-def _extract_video_poster_jpeg_sync(video_path: Path, out_path: Path) -> bytes | None:
+def _extract_video_poster_jpeg_sync(
+    video_path: Path,
+    out_path: Path,
+    *,
+    cancel_token: SubprocessCancelToken | None = None,
+) -> bytes | None:
     """Extract a fast 1st-frame JPEG poster via ffmpeg (`-ss 0.1 -frames:v 1`, 8s timeout)."""
     try:
         import imageio_ffmpeg
@@ -139,7 +153,7 @@ def _extract_video_poster_jpeg_sync(video_path: Path, out_path: Path) -> bytes |
         return None
     for seek_ts in ("0.1", "0"):
         try:
-            proc = subprocess.run(
+            proc = run_ffmpeg_killable(
                 [
                     ffmpeg_exe,
                     "-y",
@@ -158,14 +172,112 @@ def _extract_video_poster_jpeg_sync(video_path: Path, out_path: Path) -> bytes |
                     "scale='min(960,iw)':-2",
                     str(out_path),
                 ],
-                capture_output=True,
-                timeout=8,
+                timeout=8.0,
+                cancel_token=cancel_token,
             )
             if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
                 return out_path.read_bytes()
         except Exception:
             break
     return None
+
+
+def _extract_video_last_frame_sync(
+    video_path: str | Path,
+    *,
+    cancel_token: SubprocessCancelToken | None = None,
+) -> bytes | None:
+    """Extract a full-resolution tail-frame JPEG via ffmpeg (`-sseof -0.1` -> `-0.5` -> `-ss 0.1`)."""
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+    src_str = str(video_path or "").strip()
+    if not src_str or not Path(src_str).is_file():
+        return None
+    seek_attempts: tuple[tuple[str, str], ...] = (
+        ("-sseof", "-0.1"),
+        ("-sseof", "-0.5"),
+        ("-ss", "0.1"),
+        ("-ss", "0"),
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="lumen_vid_last_frame_", ignore_cleanup_errors=True
+    ) as td:
+        out_jpg = Path(td) / "last_frame.jpg"
+        for seek_flag, seek_val in seek_attempts:
+            try:
+                if out_jpg.exists():
+                    out_jpg.unlink(missing_ok=True)
+                proc = run_ffmpeg_killable(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        seek_flag,
+                        seek_val,
+                        "-i",
+                        src_str,
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "2",
+                        str(out_jpg),
+                    ],
+                    timeout=10.0,
+                    cancel_token=cancel_token,
+                )
+                if proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                    return out_jpg.read_bytes()
+            except subprocess.TimeoutExpired:
+                break
+            except Exception:
+                continue
+    return None
+
+
+async def _run_ffmpeg_with_cancel_check(
+    fn: Callable[..., bytes | None],
+    *args: Any,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
+) -> bytes | None:
+    token = SubprocessCancelToken()
+    if cancel_check is None:
+        try:
+            return await asyncio.to_thread(fn, *args, cancel_token=token)
+        finally:
+            token.cancel_and_kill_all()
+    if await cancel_check():
+        token.cancel_and_kill_all()
+        return None
+    done_ev = asyncio.Event()
+
+    async def _watch_cancel() -> None:
+        while not done_ev.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(done_ev.wait(), timeout=0.5)
+            if done_ev.is_set():
+                return
+            try:
+                if await cancel_check():
+                    token.cancel_and_kill_all()
+                    return
+            except Exception:
+                pass
+
+    watcher = asyncio.create_task(_watch_cancel())
+    try:
+        return await asyncio.to_thread(fn, *args, cancel_token=token)
+    finally:
+        done_ev.set()
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher
+        token.cancel_and_kill_all()
 
 
 def _sync_pending_asset_thumbnail(
@@ -180,6 +292,100 @@ def _sync_pending_asset_thumbnail(
             return
 
 
+async def _maybe_extract_video_last_frame(
+    entry: dict[str, Any],
+    *,
+    storage: StorageProvider,
+    canvas_id: str,
+    node_id: str,
+    video_bytes: bytes | None = None,
+    local_video_path: Path | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
+    db: AsyncSession | None = None,
+    node: CanvasNode | None = None,
+    requester_user_id: str | None = None,
+    pending_assets: list[Asset] | None = None,
+) -> None:
+    """Extract a full-resolution tail frame (`last_frame_url`) when vendor did not return one."""
+    if str(entry.get("last_frame_url") or "").strip():
+        return
+    vid_url = str(entry.get("url") or "").strip()
+    obj_key = str(entry.get("object_key") or "").strip()
+    has_local_video = (
+        local_video_path is not None
+        and local_video_path.is_file()
+        and local_video_path.stat().st_size > 0
+    )
+    if not has_local_video and not video_bytes and not obj_key and not vid_url:
+        return
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="lumen_vid_lf_", ignore_cleanup_errors=True
+        ) as td:
+            td_path = Path(td)
+            src_path: Path | None = local_video_path if has_local_video else None
+            if src_path is None and video_bytes:
+                src_path = td_path / "input.mp4"
+                await asyncio.to_thread(src_path.write_bytes, video_bytes)
+            elif src_path is None and obj_key:
+                resolve_local = getattr(storage, "_resolve_safe_path", None)
+                if callable(resolve_local):
+                    try:
+                        cand_local = resolve_local(obj_key)
+                        if isinstance(cand_local, Path) and cand_local.is_file():
+                            src_path = cand_local
+                    except Exception:
+                        src_path = None
+                if src_path is None:
+                    dl_fn = getattr(storage, "download_to_file", None)
+                    if callable(dl_fn):
+                        dl_path = td_path / "input.mp4"
+                        n_written = await dl_fn(
+                            obj_key, dl_path, max_bytes=350 * 1024 * 1024
+                        )
+                        if n_written and n_written > 0:
+                            src_path = dl_path
+            if src_path is None and vid_url and db is not None and node is not None:
+                loaded_v_bytes = await _load_media_bytes_for_processing(
+                    vid_url,
+                    db=db,
+                    node=node,
+                    storage=storage,
+                    requester_user_id=requester_user_id,
+                )
+                await release_readonly_tx(db)
+                if loaded_v_bytes:
+                    src_path = td_path / "input.mp4"
+                    await asyncio.to_thread(src_path.write_bytes, loaded_v_bytes)
+            if src_path is None:
+                return
+            lf_bytes = await _run_ffmpeg_with_cancel_check(
+                _extract_video_last_frame_sync,
+                str(src_path),
+                cancel_check=cancel_check,
+            )
+            if not lf_bytes:
+                return
+            lf_key = storage.build_object_key(
+                category=f"canvas/{canvas_id}/frames",
+                filename=f"{node_id}_last_frame.jpg",
+                content_type="image/jpeg",
+            )
+            stored_lf = await storage.put_bytes(
+                lf_bytes, object_key=lf_key, content_type="image/jpeg"
+            )
+            entry["last_frame_url"] = stored_lf.public_url
+            cur_thumb = str(entry.get("thumbnail_url") or "").strip()
+            if not cur_thumb or _is_video_url_or_same_as_video(cur_thumb, vid_url):
+                entry["thumbnail_url"] = stored_lf.public_url
+                if pending_assets is not None:
+                    _sync_pending_asset_thumbnail(
+                        pending_assets, entry.get("asset_id"), stored_lf.public_url
+                    )
+    except Exception as lf_exc:
+        logger.debug("Best-effort video last-frame extraction skipped for node %s: %s", node_id, lf_exc)
+
+
 async def _maybe_extract_video_poster(
     entry: dict[str, Any],
     *,
@@ -187,6 +393,8 @@ async def _maybe_extract_video_poster(
     canvas_id: str,
     node_id: str,
     video_bytes: bytes | None = None,
+    local_video_path: Path | None = None,
+    cancel_check: Callable[[], Awaitable[bool]] | None = None,
     pending_assets: list[Asset] | None = None,
 ) -> None:
     """Best-effort fast 1st-frame JPEG poster extraction when video lacks a real image thumbnail."""
@@ -195,7 +403,12 @@ async def _maybe_extract_video_poster(
     if cur_thumb and not _is_video_url_or_same_as_video(cur_thumb, vid_url):
         return
     obj_key = str(entry.get("object_key") or "").strip()
-    if not video_bytes and not obj_key:
+    has_local_video = (
+        local_video_path is not None
+        and local_video_path.is_file()
+        and local_video_path.stat().st_size > 0
+    )
+    if not has_local_video and not video_bytes and not obj_key:
         return
     try:
         with tempfile.TemporaryDirectory(
@@ -203,11 +416,11 @@ async def _maybe_extract_video_poster(
         ) as td:
             td_path = Path(td)
             out_jpg = td_path / "poster.jpg"
-            src_path: Path | None = None
-            if video_bytes:
+            src_path: Path | None = local_video_path if has_local_video else None
+            if src_path is None and video_bytes:
                 src_path = td_path / "input.mp4"
                 await asyncio.to_thread(src_path.write_bytes, video_bytes)
-            elif obj_key:
+            elif src_path is None and obj_key:
                 resolve_local = getattr(storage, "_resolve_safe_path", None)
                 if callable(resolve_local):
                     try:
@@ -219,14 +432,17 @@ async def _maybe_extract_video_poster(
                 if src_path is None:
                     dl_path = td_path / "input.mp4"
                     n_written = await storage.download_to_file(
-                        obj_key, dl_path, max_bytes=256 * 1024 * 1024
+                        obj_key, dl_path, max_bytes=350 * 1024 * 1024
                     )
                     if n_written and n_written > 0:
                         src_path = dl_path
             if src_path is None:
                 return
-            poster_bytes = await asyncio.to_thread(
-                _extract_video_poster_jpeg_sync, src_path, out_jpg
+            poster_bytes = await _run_ffmpeg_with_cancel_check(
+                _extract_video_poster_jpeg_sync,
+                src_path,
+                out_jpg,
+                cancel_check=cancel_check,
             )
             if not poster_bytes:
                 return
@@ -291,6 +507,7 @@ async def _call_persist_media_result(
     media_type_override: str | None = None,
     max_mirror_bytes: int | None = None,
     pending_assets: list[Asset] | None = None,
+    local_copy_path: Path | None = None,
 ) -> dict[str, Any]:
     """Invoke `_persist_media_result` passing optional kwargs only when supported (monkeypatch-safe)."""
     sig_params = inspect.signature(_persist_media_result).parameters
@@ -302,6 +519,8 @@ async def _call_persist_media_result(
         extra_kw["max_mirror_bytes"] = max_mirror_bytes
     if pending_assets is not None and (has_var_kw or "pending_assets" in sig_params):
         extra_kw["pending_assets"] = pending_assets
+    if local_copy_path is not None and (has_var_kw or "local_copy_path" in sig_params):
+        extra_kw["local_copy_path"] = local_copy_path
     return await _persist_media_result(
         db,
         node,
@@ -313,6 +532,7 @@ async def _call_persist_media_result(
         prompt=prompt,
         **extra_kw,
     )
+MAX_VIDEO_MIRROR_BYTES = 350 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEEDANCE = 35 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5 = 60 * 1024 * 1024
 _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES = 90 * 1024 * 1024
@@ -355,6 +575,18 @@ _SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR = (
 _SEEDANCE_LOCAL_VIDEO_ERROR = (
     "Seedance 不支持 Base64 视频输入（也不可读取本机/内网视频地址），"
     "请在系统设置中配置 TOS/OSS 公网对象存储，或使用公网 HTTP(S) 视频链接 / 方舟 asset:// 资产 ID"
+)
+_KLING_LOCAL_VIDEO_ERROR = (
+    "可灵 Kling 参考视频仅支持公网 http(s):// 链接（不支持本地 Base64 视频直传），"
+    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网视频链接"
+)
+_MINIMAX_LOCAL_VIDEO_ERROR = (
+    "海螺 MiniMax 参考视频仅支持公网 http(s):// 链接（不支持本地 Base64 视频直传），"
+    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网视频链接"
+)
+_MINIMAX_LOCAL_AUDIO_ERROR = (
+    "海螺 MiniMax-H3 参考音频仅支持公网 http(s):// 链接（不支持本地 Base64 音频直传），"
+    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网音频链接"
 )
 _LOCAL_INLINE_BUDGET_EXCEEDED_ERROR = (
     "本地存储模式下当前参考素材总体积超过云端请求体上限，"
@@ -432,6 +664,278 @@ def _is_seedance_2_5_flash_model(model_spec: str | None) -> bool:
             return False
     low = low.strip()
     return ("seedance-2-5" in low or "seedance-2.5" in low) and "flash" in low
+
+
+def _is_seedance_2_6_model(model_spec: str | None) -> bool:
+    low = (model_spec or "").strip().lower()
+    if ":" in low:
+        prov, low = low.split(":", 1)
+        if prov.strip() not in ("volcengine", "ark", "doubao"):
+            return False
+    low = low.strip()
+    return (
+        "seedance-2-6" in low
+        or "seedance-2.6" in low
+        or "seedance2.6" in low
+        or "seedance2-6" in low
+    )
+
+
+def _infer_video_provider_name(model_spec: str | None) -> str:
+    low = (model_spec or "").strip().lower()
+    if ":" in low:
+        prov = low.split(":", 1)[0].strip()
+        if prov in ("bailian", "aliyun", "dashscope"):
+            return "dashscope"
+        if prov in ("minimax", "hailuo"):
+            return "minimax"
+        if prov == "kling":
+            return "kling"
+        if prov in ("volcengine", "ark", "doubao"):
+            return "volcengine"
+    if "kling" in low:
+        return "kling"
+    if any(k in low for k in ("minimax", "hailuo")):
+        return "minimax"
+    if any(k in low for k in ("happywan", "happy-wan", "wan3", "wan2", "wanx", "wan-")):
+        return "dashscope"
+    return "volcengine"
+
+
+def _is_happywan_model(model_spec: str | None) -> bool:
+    low = (model_spec or "").strip().lower()
+    return "happywan" in low or "happy-wan" in low
+
+
+def _is_wan3_video_model(model_spec: str | None) -> bool:
+    low = (model_spec or "").strip().lower()
+    if ":" in low:
+        low = low.split(":", 1)[1].strip()
+    return low.startswith(("wan3.0", "wan3-0", "wan-3.0", "wan3"))
+
+
+def _is_wan22_s2v_model(model_spec: str | None) -> bool:
+    low = (model_spec or "").strip().lower()
+    if ":" in low:
+        low = low.split(":", 1)[1].strip()
+    return "wan2.2-s2v" in low or "wan2-2-s2v" in low or low == "s2v"
+
+
+def _is_minimax_h3_model(model_spec: str | None) -> bool:
+    if _infer_video_provider_name(model_spec) != "minimax":
+        return False
+    low = (model_spec or "").strip().lower()
+    if ":" in low:
+        low = low.split(":", 1)[1].strip()
+    return "h3" in low
+
+
+def _is_minimax_hailuo_23_model(model_spec: str | None) -> bool:
+    return _infer_video_provider_name(model_spec) == "minimax" and not _is_minimax_h3_model(
+        model_spec
+    )
+
+
+def _is_kling_omni_model(model_spec: str | None) -> bool:
+    if _infer_video_provider_name(model_spec) != "kling":
+        return False
+    return "omni" in (model_spec or "").strip().lower()
+
+
+def _is_kling_45_model(model_spec: str | None) -> bool:
+    if _infer_video_provider_name(model_spec) != "kling":
+        return False
+    low = (model_spec or "").strip().lower()
+    return "4.5" in low or "4-5" in low
+
+
+def _is_kling_v3_std_model(model_spec: str | None) -> bool:
+    return (
+        _infer_video_provider_name(model_spec) == "kling"
+        and not _is_kling_omni_model(model_spec)
+        and not _is_kling_45_model(model_spec)
+    )
+
+
+def _is_non_omni_single_i2v_video_model(model_spec: str | None) -> bool:
+    return (
+        _is_kling_v3_std_model(model_spec)
+        or _is_kling_45_model(model_spec)
+        or _is_minimax_hailuo_23_model(model_spec)
+        or _is_wan22_s2v_model(model_spec)
+    )
+
+
+def _image_model_max_refs(model_spec: str | None, *, has_mask: bool = False) -> int:
+    low = (model_spec or "").strip().lower()
+    if "qwen-image" in low:
+        return 2 if has_mask else 3
+    if "wan2.7-image" in low or "wan-2.7-image" in low or "wanx" in low:
+        return 3 if has_mask else 4
+    return 9 if has_mask else 10
+
+
+_CANONICAL_IMAGE_RATIO_BUCKETS: tuple[tuple[str, float], ...] = (
+    ("1:1", 1.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("4:5", 4.0 / 5.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("21:9", 21.0 / 9.0),
+)
+_CANONICAL_IMAGE_RATIO_SET: frozenset[str] = frozenset(
+    k for k, _ in _CANONICAL_IMAGE_RATIO_BUCKETS
+)
+
+
+def _closest_canonical_image_ratio(width: int | float, height: int | float) -> str | None:
+    try:
+        w_f = float(width)
+        h_f = float(height)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(w_f) and math.isfinite(h_f)) or w_f <= 0.0 or h_f <= 0.0:
+        return None
+    ar = w_f / h_f
+    best_lbl = "1:1"
+    best_dist = float("inf")
+    for lbl, target_ar in _CANONICAL_IMAGE_RATIO_BUCKETS:
+        dist = abs(math.log(ar / target_ar))
+        if dist < best_dist:
+            best_dist = dist
+            best_lbl = lbl
+    return best_lbl
+
+
+_KLING_VIDEO_RATIO_MAP: dict[str, str] = {
+    "16:9": "16:9",
+    "4:3": "16:9",
+    "3:2": "16:9",
+    "21:9": "16:9",
+    "adaptive": "16:9",
+    "auto": "16:9",
+    "9:16": "9:16",
+    "3:4": "9:16",
+    "2:3": "9:16",
+    "4:5": "9:16",
+    "1:1": "1:1",
+}
+_SEEDANCE_CONTROL_BOILERPLATE_RE = re.compile(
+    r"请注意[，,]?这不是视频编辑[。！!]?\s*"
+    r"|【未采用素材】[^\r\n【]*\s*"
+    r"|【生成目标】[：:]?\s*"
+)
+_MINIMAX_PARALINGUISTIC_TAG_RE = re.compile(
+    r"\((?:laughs|sighs|gasps|coughs|chuckle)\)|<#\d+(?:\.\d+)?#>",
+    re.IGNORECASE,
+)
+_VOLC_ONLY_AUDIO_VOICE_PREFIXES = (
+    "speaker://",
+    "file://",
+    "zh_",
+    "icl_",
+    "s_",
+    "saturn_",
+    "uranus_",
+    "bv",
+    "en_female_",
+    "en_male_",
+    "multi_",
+)
+_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES = (
+    "chinese (mandarin)_",
+    "chinese (yue)_",
+    "cantonese_",
+    "english_",
+    "japanese_",
+    "korean_",
+    "male-qn-",
+    "female-",
+    "presenter_",
+    "audiobook_",
+)
+_MINIMAX_ONLY_AUDIO_VOICE_EXACT = frozenset(
+    {
+        "clever_boy",
+        "cute_boy",
+        "lovely_girl",
+        "cartoon_pig",
+        "bingjiao_dd",
+        "junlang_nanyou",
+        "chunzhen_xuedi",
+        "lengdan_xiongzhang",
+        "badao_shaoye",
+        "tianxin_xiaoling",
+        "qiaopi_mengmei",
+        "wumei_yujie",
+        "diadia_xuemei",
+        "danya_xuejie",
+    }
+)
+_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
+
+
+def _filter_voice_id_for_audio_provider(
+    voice_id: str | None,
+    provider_name: str | None,
+    *,
+    is_voice_clone_model: bool | None = None,
+) -> str | None:
+    """Strip cross-vendor incompatible `voice_id` tokens before provider dispatch."""
+    v = (voice_id or "").strip()
+    if not v:
+        return None
+    vlow = v.lower()
+    pname = (provider_name or "").strip().lower()
+    if pname == "minimax":
+        if (
+            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith("vcl_")
+        ):
+            return None
+    elif pname == "volcengine":
+        if (
+            vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
+            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
+            or (is_voice_clone_model is False and vlow.startswith("vcl_"))
+        ):
+            return None
+    elif pname == "dashscope":
+        if (
+            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
+        ):
+            return None
+    return v
+
+
+def _sanitize_verbatim_tts_for_engine(
+    raw_prompt: str | None,
+    *,
+    preserve_paralinguistic_tags: bool,
+) -> str:
+    """Sanitize spoken TTS prompt while preserving or stripping MiniMax paralinguistic tags."""
+    sig = inspect.signature(sanitize_verbatim_tts_prompt)
+    if "preserve_paralinguistic_tags" in sig.parameters:
+        cleaned = sanitize_verbatim_tts_prompt(
+            raw_prompt,
+            preserve_paralinguistic_tags=preserve_paralinguistic_tags,
+        )
+    else:
+        cleaned = sanitize_verbatim_tts_prompt(raw_prompt)
+    text_out = cleaned or (raw_prompt or "")
+    if not preserve_paralinguistic_tags and text_out:
+        stripped = _MINIMAX_PARALINGUISTIC_TAG_RE.sub("", text_out)
+        stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+        if stripped:
+            text_out = stripped
+    return text_out
 
 
 def _is_processed_thumbnail_url(url: str | None) -> bool:
@@ -872,9 +1376,21 @@ def _sanitize_label_for_display(raw: str | None, fallback: str) -> str:
 
 
 def _video_model_ref_limits(model_spec: str | None) -> tuple[int, int, int]:
-    low = (model_spec or "").strip().lower()
-    if low.startswith(("dashscope:", "bailian:")) or "happywan" in low or "happy-wan" in low:
+    vid_prov = _infer_video_provider_name(model_spec)
+    if vid_prov == "dashscope":
+        if _is_wan22_s2v_model(model_spec):
+            return (1, 0, 1)
+        if _is_wan3_video_model(model_spec):
+            return (10, 5, 5)
         return (50, 10, 10)
+    if vid_prov == "minimax":
+        if _is_minimax_h3_model(model_spec):
+            return (4, 1, 1)
+        return (1, 0, 0)
+    if vid_prov == "kling":
+        if _is_kling_omni_model(model_spec):
+            return (7, 1, 0)
+        return (2, 0, 0)
     if _is_seedance_2_0_model(model_spec):
         return (9, 3, 3)
     if _is_seedance_2_5_flash_model(model_spec):
@@ -1011,8 +1527,13 @@ def compute_node_input_ref_mapping(
                         if c_key not in seen_img_keys_i:
                             seen_img_keys_i.add(c_key)
                             img_out_i.append(f"{cname}(角色卡)")
+        max_img_map_refs = (
+            1
+            if is_layer_decomp
+            else _image_model_max_refs(eff_model, has_mask=bool(eff_params.get("mask_url")))
+        )
         return {
-            "images": img_out_i[:1] if is_layer_decomp else img_out_i[:10],
+            "images": img_out_i[:max_img_map_refs],
             "videos": [],
             "audios": [],
             "first_frame": None,
@@ -1021,13 +1542,11 @@ def compute_node_input_ref_mapping(
         }
 
     if node.node_type == "video":
-        eff_model_low = eff_model.lower()
-        is_happywan = (
-            eff_model_low.startswith(("dashscope:", "bailian:"))
-            or "happywan" in eff_model_low
-            or "happy-wan" in eff_model_low
-        )
-        is_seedance = not is_happywan
+        vid_prov_map = _infer_video_provider_name(eff_model)
+        is_seedance = vid_prov_map == "volcengine"
+        is_wan22_s2v_map = vid_prov_map == "dashscope" and _is_wan22_s2v_model(eff_model)
+        is_hailuo_23_map = vid_prov_map == "minimax" and _is_minimax_hailuo_23_model(eff_model)
+        is_non_omni_i2v_map = _is_non_omni_single_i2v_video_model(eff_model)
         raw_mode = str(
             eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
         ).strip().lower()
@@ -1223,9 +1742,11 @@ def compute_node_input_ref_mapping(
             return {
                 "images": [],
                 "videos": [],
-                "audios": [],
+                "audios": [lbl for _, lbl in (*param_aud_entries, *edge_aud_entries)][:1]
+                if is_wan22_s2v_map
+                else [],
                 "first_frame": ff_out,
-                "last_frame": lf_out,
+                "last_frame": None if (is_wan22_s2v_map or is_hailuo_23_map) else lf_out,
                 "use_frame_roles": True,
             }
 
@@ -1255,6 +1776,7 @@ def compute_node_input_ref_mapping(
                 str(u or "").strip()
                 for u in list(mc.get("reference_image_urls") or [])
                 if str(u or "").strip()
+                and (is_seedance or not str(u or "").strip().startswith(("asset://", "asset-")))
             ]
             unresolved_sids: list[str] = []
             for raw_sid in list(mc.get("source_node_ids") or []):
@@ -1270,13 +1792,13 @@ def compute_node_input_ref_mapping(
                 else:
                     unresolved_sids.append(sid)
 
-            # On HappyWan, filter out `ark_asset_id`-only cards (no live image URLs / source nodes).
+            # On non-Seedance providers, filter out `ark_asset_id`-only cards (no live image URLs / source nodes).
             if c_refs:
                 for ru in c_refs:
                     if ru not in seen_img_keys:
                         seen_img_keys.add(ru)
                         img_out.append(f"{cname}(角色卡)")
-            elif unresolved_sids and not (is_happywan and ark_id):
+            elif unresolved_sids and not (not is_seedance and ark_id):
                 for sid in unresolved_sids:
                     c_key = f"char_node:{sid}"
                     if c_key not in seen_img_keys:
@@ -1296,6 +1818,24 @@ def compute_node_input_ref_mapping(
             if k not in seen_aud_keys:
                 seen_aud_keys.add(k)
                 aud_out.append(lbl)
+
+        if is_non_omni_i2v_map and img_out:
+            return {
+                "images": [],
+                "videos": [],
+                "audios": aud_out[:max_auds] if is_wan22_s2v_map else [],
+                "first_frame": img_out[0],
+                "last_frame": (
+                    img_out[1]
+                    if (
+                        not is_wan22_s2v_map
+                        and not is_hailuo_23_map
+                        and len(img_out) > 1
+                    )
+                    else None
+                ),
+                "use_frame_roles": True,
+            }
 
         return {
             "images": img_out[:max_imgs],
@@ -1414,8 +1954,26 @@ def compute_node_input_ref_mapping(
         if explicit_voice:
             explicit_voice = VOICE_PRESET_MAP.get(explicit_voice, explicit_voice)
 
+        eff_aud_m_low = str(eff_model or "").strip().lower().replace("_", "-")
+        is_minimax_aud_map = eff_aud_m_low.startswith("minimax:") or eff_aud_m_low.startswith(
+            ("speech-2.8", "speech-02", "music-3")
+        )
+        is_deepseek_aud_map = (
+            eff_aud_m_low.startswith("deepseek:") or "deepseek-tts" in eff_aud_m_low
+        )
+        is_vc_aud_map = is_voice_clone_audio_model(eff_model)
+        is_volc_seed_audio_map = bool(
+            is_sa15
+            or (
+                not is_minimax_aud_map
+                and not is_deepseek_aud_map
+                and not is_vc_aud_map
+            )
+        )
+
         is_ti2a_image_connected = (
-            bool(img_out)
+            is_volc_seed_audio_map
+            and bool(img_out)
             and not aud_pairs
             and not vid_out
             and eff_audio_task not in ("separate", "dubbing")
@@ -1492,7 +2050,14 @@ def compute_node_input_ref_mapping(
             voice_id_val = None
             voice_id_label = None
 
-        max_auds = 6 if is_sa15 else 3
+        if is_minimax_aud_map or is_deepseek_aud_map:
+            max_auds = 0
+        elif is_vc_aud_map:
+            max_auds = 1
+        elif is_sa15:
+            max_auds = 6
+        else:
+            max_auds = 3
         if is_sa15:
             if voice_id_val:
                 ev_uri = format_seed_audio_1_5_voice_uri(voice_id_val)
@@ -1506,6 +2071,10 @@ def compute_node_input_ref_mapping(
             else:
                 aud_pairs = aud_pairs[:max_auds]
             aud_out = [lbl for _, lbl in aud_pairs]
+        elif max_auds == 0:
+            aud_out = []
+        elif is_vc_aud_map:
+            aud_out = [lbl for _, lbl in aud_pairs[:1]]
         else:
             aud_out = [lbl for _, lbl in aud_pairs]
             if not aud_out and voice_id_val:
@@ -1531,7 +2100,8 @@ def compute_node_input_ref_mapping(
                 "use_frame_roles": False,
             }
         is_ti2a_final = (
-            bool(img_out)
+            is_volc_seed_audio_map
+            and bool(img_out)
             and not aud_out
             and not vid_out
             and eff_audio_task not in ("separate", "dubbing")
@@ -3095,11 +3665,6 @@ class NodeLockLostError(RuntimeError):
     """Raised when a node's execution lock expired or was lost mid-generation."""
 
 
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
-
-
 _VOLC_PRESET_VOICE_VALUES = frozenset(VOICE_PRESET_MAP.values())
 
 
@@ -3401,64 +3966,218 @@ async def execute_node_directly(
     try:
         raw_model_spec = (model_spec or "").strip() if isinstance(model_spec, str) else ""
         cfg_model_spec = str((node.config or {}).get("model") or "").strip()
+        if raw_model_spec.lower() == "auto":
+            raw_model_spec = ""
+        if cfg_model_spec.lower() == "auto":
+            cfg_model_spec = ""
         model_spec = raw_model_spec or cfg_model_spec or None
-
-        if not allow_sandbox:
-            assert_registry_can_generate(models, modality=node.node_type, model_spec=model_spec)
-
-        # Restrict direct LLM provider to authorized user-key providers (never `.env` openai fallback)
-        if node.node_type == "text" and model_spec and not allow_sandbox:
-            prov_prefix = model_spec.split(":", 1)[0].strip().lower() if ":" in model_spec else ""
-            if prov_prefix and prov_prefix not in ("volcengine", "deepseek"):
-                raise ValueError(f"不支持的模型提供方: {prov_prefix}")
+        if model_spec:
+            norm_ms, norm_ms_err = normalize_node_model_spec(node.node_type, model_spec)
+            if norm_ms and norm_ms_err is None:
+                model_spec = norm_ms
 
         settings = models.settings
         has_volc_speech = bool(
             settings.volcengine_speech_api_key
             or (settings.volcengine_speech_app_id and settings.volcengine_speech_access_token)
         )
+        has_kling_creds = bool(
+            getattr(settings, "kling_api_key", None)
+            or (
+                getattr(settings, "kling_access_key", None)
+                and getattr(settings, "kling_secret_key", None)
+            )
+        )
+        has_ark_cred = bool(settings.volcengine_ark_api_key)
+        has_ds_key_cred = bool(settings.dashscope_api_key)
+        has_ds_full_cred = bool(has_ds_key_cred and settings.dashscope_base_url)
+        has_mm_cred = bool(getattr(settings, "minimax_api_key", None))
+        has_deepseek_cred = bool(settings.deepseek_api_key)
+
+        if model_spec is None:
+            needs_smart_vendor_fallback = (
+                (node.node_type == "image" and not has_ark_cred and has_ds_key_cred)
+                or (
+                    node.node_type == "video"
+                    and not has_ark_cred
+                    and (has_ds_key_cred or has_mm_cred or has_kling_creds)
+                )
+                or (
+                    node.node_type == "audio"
+                    and not has_volc_speech
+                    and not (has_deepseek_cred and not allow_sandbox)
+                    and (has_ark_cred or has_mm_cred or has_ds_key_cred)
+                )
+                or (
+                    node.node_type == "text"
+                    and not has_ark_cred
+                    and not has_deepseek_cred
+                    and (has_ds_key_cred or has_mm_cred)
+                )
+            )
+            if needs_smart_vendor_fallback:
+                ncfg_init = dict(node.config or {})
+                nparams_init = (
+                    dict(ncfg_init["params"])
+                    if isinstance(ncfg_init.get("params"), dict)
+                    else {}
+                )
+                cand_smart_spec = resolve_smart_default_node_model(
+                    node.node_type,
+                    title=str(node.title or ""),
+                    prompt=str(ncfg_init.get("prompt") or ""),
+                    params=nparams_init,
+                    dashscope_enabled=has_ds_full_cred,
+                    dashscope_audio_enabled=has_ds_key_cred,
+                    dashscope_key_enabled=has_ds_key_cred,
+                    ark_enabled=has_ark_cred,
+                    speech_enabled=has_volc_speech,
+                    volcengine_icl_enabled=bool(
+                        has_volc_speech and getattr(settings, "volcengine_icl_speaker_id", "")
+                    ),
+                    minimax_enabled=has_mm_cred,
+                    kling_enabled=has_kling_creds,
+                    deepseek_enabled=has_deepseek_cred,
+                )
+                if (
+                    node.node_type == "video"
+                    and cand_smart_spec.startswith("dashscope:happywan")
+                    and not has_ds_full_cred
+                    and has_ds_key_cred
+                ):
+                    cand_smart_spec = "dashscope:wan3.0-video"
+                elif node.node_type == "audio" and cand_smart_spec.startswith("volcengine:"):
+                    if is_seed_audio_1_5_model(cand_smart_spec) and not has_ark_cred:
+                        if has_mm_cred:
+                            cand_smart_spec = "minimax:speech-2.8-hd"
+                        elif has_ds_key_cred:
+                            cand_smart_spec = "dashscope:cosyvoice-v3-flash"
+                    elif not is_seed_audio_1_5_model(cand_smart_spec) and not has_volc_speech:
+                        if has_ark_cred:
+                            cand_smart_spec = "volcengine:doubao-seed-audio-1-5-261128"
+                        elif has_mm_cred:
+                            cand_smart_spec = "minimax:speech-2.8-hd"
+                        elif has_ds_key_cred:
+                            cand_smart_spec = "dashscope:cosyvoice-v3-flash"
+                model_spec = cand_smart_spec
+
+        if not allow_sandbox:
+            assert_registry_can_generate(models, modality=node.node_type, model_spec=model_spec)
+
+        # Restrict direct LLM provider to authorized user-key providers
+        if node.node_type == "text" and model_spec and not allow_sandbox:
+            prov_prefix = model_spec.split(":", 1)[0].strip().lower() if ":" in model_spec else ""
+            if prov_prefix and prov_prefix not in (
+                "volcengine",
+                "deepseek",
+                "dashscope",
+                "bailian",
+                "minimax",
+                "openai",
+            ):
+                raise ValueError(f"不支持的模型提供方: {prov_prefix}")
         explicit_ds_audio = bool(model_spec and model_spec.strip().lower().startswith("deepseek:"))
         eff_audio_spec_pre = (
             (model_spec or models.default_spec("audio") or "").strip()
             if node.node_type == "audio"
             else ""
         )
+        eff_audio_spec_low = eff_audio_spec_pre.lower()
         is_ark_audio_15 = node.node_type == "audio" and is_seed_audio_1_5_model(eff_audio_spec_pre)
         is_dashscope_audio = node.node_type == "audio" and is_dashscope_voice_clone_model(
             eff_audio_spec_pre
         )
         is_icl_2_0_audio = node.node_type == "audio" and is_seed_icl_2_0_model(eff_audio_spec_pre)
+        is_minimax_audio_pre = node.node_type == "audio" and (
+            eff_audio_spec_low.startswith("minimax:")
+            or eff_audio_spec_low.startswith(("speech-2", "speech-0", "music-"))
+        )
         eff_video_spec_pre = (
             (model_spec or models.default_spec("video") or "").strip().lower()
             if node.node_type == "video"
             else ""
         )
-        is_dashscope_video = node.node_type == "video" and (
-            eff_video_spec_pre.startswith(("dashscope:", "bailian:"))
-            or "happywan" in eff_video_spec_pre
-            or "happy-wan" in eff_video_spec_pre
+        vid_prov_pre = (
+            _infer_video_provider_name(eff_video_spec_pre) if node.node_type == "video" else ""
         )
-        is_volc_seedance_video = node.node_type == "video" and not is_dashscope_video
+        is_volc_seedance_video = node.node_type == "video" and vid_prov_pre == "volcengine"
         draft_task_id_param = (
             str(popped_draft_task_id or "").strip() or None
             if node.node_type == "video"
             else None
         )
-        has_real_key_for_node = (
-            bool(settings.volcengine_ark_api_key or settings.deepseek_api_key)
-            if node.node_type == "text"
-            else bool(settings.volcengine_ark_api_key)
-            if is_ark_audio_15
-            else bool(settings.dashscope_api_key)
-            if is_dashscope_audio
-            else bool(has_volc_speech)
-            if is_icl_2_0_audio
-            else bool(has_volc_speech or (settings.deepseek_api_key and (not allow_sandbox or explicit_ds_audio)))
-            if node.node_type == "audio"
-            else bool(settings.dashscope_api_key and settings.dashscope_base_url)
-            if is_dashscope_video
-            else bool(settings.volcengine_ark_api_key)
+        eff_image_spec_pre = (
+            (model_spec or models.default_spec("image") or "").strip().lower()
+            if node.node_type == "image"
+            else ""
         )
+        is_dashscope_image_pre = node.node_type == "image" and (
+            eff_image_spec_pre.startswith(("dashscope:", "bailian:"))
+            or any(
+                k in eff_image_spec_pre
+                for k in ("qwen-image", "wan2.7-image", "wan-2.7-image", "wanx", "z-image")
+            )
+        )
+        eff_text_spec_low = (model_spec or "").strip().lower() if node.node_type == "text" else ""
+        if node.node_type == "text":
+            if eff_text_spec_low.startswith(("dashscope:", "bailian:")) or eff_text_spec_low.startswith("qwen"):
+                has_real_key_for_node = bool(settings.dashscope_api_key)
+            elif eff_text_spec_low.startswith("minimax:") or "minimax" in eff_text_spec_low:
+                has_real_key_for_node = bool(getattr(settings, "minimax_api_key", None))
+            elif eff_text_spec_low.startswith(("volcengine:", "ark:")) or eff_text_spec_low.startswith(
+                ("doubao", "seed-")
+            ):
+                has_real_key_for_node = bool(settings.volcengine_ark_api_key)
+            elif eff_text_spec_low.startswith("deepseek:") or "deepseek" in eff_text_spec_low:
+                has_real_key_for_node = bool(settings.deepseek_api_key)
+            elif eff_text_spec_low.startswith("openai:"):
+                has_real_key_for_node = bool(settings.openai_api_key)
+            else:
+                has_real_key_for_node = bool(
+                    settings.volcengine_ark_api_key
+                    or settings.deepseek_api_key
+                    or settings.dashscope_api_key
+                    or getattr(settings, "minimax_api_key", None)
+                )
+        elif node.node_type == "audio":
+            if is_ark_audio_15:
+                has_real_key_for_node = bool(settings.volcengine_ark_api_key)
+            elif is_dashscope_audio:
+                has_real_key_for_node = bool(settings.dashscope_api_key)
+            elif is_icl_2_0_audio:
+                has_real_key_for_node = bool(has_volc_speech)
+            elif is_minimax_audio_pre:
+                has_real_key_for_node = bool(getattr(settings, "minimax_api_key", None))
+            elif explicit_ds_audio:
+                has_real_key_for_node = bool(settings.deepseek_api_key)
+            else:
+                has_real_key_for_node = bool(
+                    has_volc_speech
+                    or (settings.deepseek_api_key and (not allow_sandbox or explicit_ds_audio))
+                )
+        elif node.node_type == "video":
+            if vid_prov_pre == "kling":
+                has_real_key_for_node = has_kling_creds
+            elif vid_prov_pre == "minimax":
+                has_real_key_for_node = bool(getattr(settings, "minimax_api_key", None))
+            elif vid_prov_pre == "dashscope":
+                if _is_happywan_model(eff_video_spec_pre):
+                    has_real_key_for_node = bool(
+                        settings.dashscope_api_key and settings.dashscope_base_url
+                    )
+                else:
+                    has_real_key_for_node = bool(settings.dashscope_api_key)
+            else:
+                has_real_key_for_node = bool(settings.volcengine_ark_api_key)
+        elif node.node_type == "image":
+            if is_dashscope_image_pre:
+                has_real_key_for_node = bool(settings.dashscope_api_key)
+            elif eff_image_spec_pre.startswith("openai:"):
+                has_real_key_for_node = bool(settings.openai_api_key)
+            else:
+                has_real_key_for_node = bool(settings.volcengine_ark_api_key)
+        else:
+            has_real_key_for_node = bool(settings.volcengine_ark_api_key)
         use_sandbox = allow_sandbox and not has_real_key_for_node
 
         eff_audio_task_pre = "generate"
@@ -3558,11 +4277,26 @@ async def execute_node_directly(
             elif node.node_type in ("video", "image"):
                 inline_budget = _InlinePayloadBudget(MAX_TOTAL_INLINE_BYTES_SEEDANCE)
 
+        is_explicit_non_ds_text = bool(
+            eff_text_spec_low and not eff_text_spec_low.startswith("deepseek")
+        )
         is_deepseek_text_node = node.node_type == "text" and (
-            bool(model_spec and model_spec.lower().startswith("deepseek"))
-            or (not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
+            eff_text_spec_low.startswith("deepseek")
+            or (
+                not is_explicit_non_ds_text
+                and not settings.volcengine_ark_api_key
+                and bool(settings.deepseek_api_key)
+            )
+        )
+        is_minimax_m4_text_node = node.node_type == "text" and (
+            eff_text_spec_low.startswith("minimax") or "minimax-m4" in eff_text_spec_low
         )
 
+        disallow_vid_b64_pre = (
+            node.node_type == "video"
+            and vid_prov_pre in ("volcengine", "kling", "minimax")
+            and not use_sandbox
+        )
         await release_readonly_tx(db)
         slotted_ctx = (
             _SlottedUpstreamContext()
@@ -3573,7 +4307,7 @@ async def execute_node_directly(
                 node_id,
                 storage=storage,
                 requester_user_id=owner_user_id,
-                allow_video_base64=not is_ark_audio_15 and not (is_volc_seedance_video and not use_sandbox),
+                allow_video_base64=not is_ark_audio_15 and not disallow_vid_b64_pre,
                 allow_ark_asset=is_volc_seedance_video and not use_sandbox,
                 allow_video_tos_uri=is_ark_audio_15,
                 audio_max_inline_bytes=(
@@ -3589,7 +4323,7 @@ async def execute_node_directly(
                 ),
                 raise_on_image_too_large=(not use_sandbox and is_ark_audio_15),
                 inline_budget=inline_budget,
-                skip_av_encoding=is_deepseek_text_node,
+                skip_av_encoding=(is_deepseek_text_node or is_minimax_m4_text_node),
             )
         )
         # Strictly isolate `upstream_text` (text nodes ONLY) from non-text `media_caption`/`sn.summary`!
@@ -3625,6 +4359,7 @@ async def execute_node_directly(
         character_ref_entries_standard: list[tuple[str, str | None, str | None]] = []
         character_ref_entries_seedance: list[tuple[str, str | None, str | None]] = []
         char_aliases_by_name_low: dict[str, list[str]] = {}
+        ark_only_unusable_card_names: list[str] = []
 
         raw_mode_pre = str(
             params.get("omni_reference_task_type") or params.get("video_mode") or ""
@@ -3673,17 +4408,33 @@ async def execute_node_directly(
                 if need_live_urls:
                     live_card_urls = await resolve_character_card_live_urls(db, canvas_id, mc)
                     if live_card_urls:
-                        resolved_live_for_card = await _resolve_ref_tokens_to_provider_urls(
-                            [str(u) for u in live_card_urls if u],
-                            db=db,
-                            canvas_id=canvas_id,
-                            context_node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
-                            allow_ark_asset=False,
-                            allow_tos_uri=False,
-                            inline_budget=inline_budget,
-                        )
+                        resolved_live_for_card = [
+                            u
+                            for u in await _resolve_ref_tokens_to_provider_urls(
+                                [
+                                    str(u)
+                                    for u in live_card_urls
+                                    if u and not str(u).strip().startswith(("asset://", "asset-"))
+                                ],
+                                db=db,
+                                canvas_id=canvas_id,
+                                context_node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                                allow_ark_asset=False,
+                                allow_tos_uri=False,
+                                inline_budget=inline_budget,
+                            )
+                            if not u.startswith("asset://")
+                        ]
+                if (
+                    node.node_type == "video"
+                    and not is_volc_seedance_video
+                    and ark_id
+                    and not resolved_live_for_card
+                    and cname
+                ):
+                    ark_only_unusable_card_names.append(cname)
                 for ru in resolved_live_for_card:
                     if ru not in character_ref_images:
                         character_ref_images.append(ru)
@@ -3727,13 +4478,6 @@ async def execute_node_directly(
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
         bible_default_ratio = str((production_bible or {}).get("default_ratio") or "").strip()
         ratio = explicit_ratio or bible_default_ratio or "16:9"
-        if node.node_type == "video":
-            if is_dashscope_video and ratio.lower() == "adaptive":
-                ratio = "adaptive"
-            else:
-                ratio = _SEEDANCE_VIDEO_RATIO_FALLBACKS.get(ratio, ratio)
-                if ratio not in _SEEDANCE_SUPPORTED_VIDEO_RATIOS:
-                    ratio = "16:9"
         transparent_bg = bool(
             params.get("transparent_bg")
             or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
@@ -3771,32 +4515,78 @@ async def execute_node_directly(
                 False,
             )
         )
-        # Resolve video model & compute model-aware `eff_is_draft`, `eff_resolution`, and
-        # `video_output_format` BEFORE `if use_sandbox:` so sandbox and cloud paths stay in strict parity.
+        # Resolve video model & compute model-aware `vid_prov_name`, `eff_is_draft`, `eff_resolution`,
+        # `ratio`, and `video_output_format` BEFORE `if use_sandbox:` so sandbox and cloud stay in parity.
         vid_provider: Any = None
         vid_model_id: str = ""
-        is_happywan_provider = is_dashscope_video
-        is_seedance_provider = node.node_type == "video" and not is_happywan_provider
+        vid_prov_name = vid_prov_pre or "volcengine"
+        is_seedance_provider = node.node_type == "video" and vid_prov_name == "volcengine"
+        is_happywan_provider = False
+        is_wan3_video = False
+        is_wan22_s2v = False
+        is_minimax_h3 = False
+        is_minimax_hailuo_23 = False
+        is_kling_omni = False
+        is_kling_45 = False
+        is_kling_v3_std = False
         is_seedance_2_0 = False
         is_seedance_2_5_flash = False
+        is_seedance_2_6 = False
         is_seedance_2_5_any = False
         if node.node_type == "video":
             try:
                 vid_provider, vid_model_id = models.resolve_video(model_spec)
-                is_happywan_provider = getattr(vid_provider, "provider_name", "") == "dashscope"
+                vid_prov_name = (
+                    str(
+                        getattr(vid_provider, "provider_name", "")
+                        or _infer_video_provider_name(vid_model_id)
+                    )
+                    .strip()
+                    .lower()
+                )
             except Exception:
                 if not use_sandbox:
                     raise
                 vid_model_id = (model_spec or models.default_spec("video") or "").strip()
-                is_happywan_provider = is_dashscope_video
-            is_seedance_provider = not is_happywan_provider
-            is_seedance_2_0 = is_seedance_provider and _is_seedance_2_0_model(vid_model_id)
+                vid_prov_name = _infer_video_provider_name(vid_model_id)
+            vid_full_spec = f"{vid_prov_name}:{vid_model_id}" if vid_prov_name else vid_model_id
+            is_seedance_provider = vid_prov_name == "volcengine"
+            is_seedance_2_0 = is_seedance_provider and _is_seedance_2_0_model(vid_full_spec)
             is_seedance_2_5_flash = is_seedance_provider and _is_seedance_2_5_flash_model(
-                vid_model_id
+                vid_full_spec
             )
-            is_seedance_2_5_any = is_seedance_provider and not is_seedance_2_0
+            is_seedance_2_6 = is_seedance_provider and _is_seedance_2_6_model(vid_full_spec)
+            is_seedance_2_5_any = (
+                is_seedance_provider and not is_seedance_2_0 and not is_seedance_2_6
+            )
+            is_wan3_video = vid_prov_name == "dashscope" and _is_wan3_video_model(vid_full_spec)
+            is_wan22_s2v = vid_prov_name == "dashscope" and _is_wan22_s2v_model(vid_full_spec)
+            is_happywan_provider = (
+                vid_prov_name == "dashscope" and not is_wan3_video and not is_wan22_s2v
+            )
+            is_minimax_h3 = vid_prov_name == "minimax" and _is_minimax_h3_model(vid_full_spec)
+            is_minimax_hailuo_23 = vid_prov_name == "minimax" and not is_minimax_h3
+            is_kling_omni = vid_prov_name == "kling" and _is_kling_omni_model(vid_full_spec)
+            is_kling_45 = vid_prov_name == "kling" and _is_kling_45_model(vid_full_spec)
+            is_kling_v3_std = (
+                vid_prov_name == "kling" and not is_kling_omni and not is_kling_45
+            )
+
+            if is_seedance_provider:
+                ratio = _SEEDANCE_VIDEO_RATIO_FALLBACKS.get(ratio, ratio)
+                if ratio not in _SEEDANCE_SUPPORTED_VIDEO_RATIOS:
+                    ratio = "16:9"
+            elif vid_prov_name == "kling":
+                ratio = _KLING_VIDEO_RATIO_MAP.get(ratio.lower(), _KLING_VIDEO_RATIO_MAP.get(ratio, "16:9"))
+            elif vid_prov_name == "dashscope" and ratio.lower() == "adaptive":
+                ratio = "adaptive"
+            else:
+                ratio = _SEEDANCE_VIDEO_RATIO_FALLBACKS.get(ratio, ratio)
+                if ratio not in _SEEDANCE_SUPPORTED_VIDEO_RATIOS:
+                    ratio = "16:9"
 
         raw_param_res = str(params.get("resolution") or "720p").strip() or "720p"
+        raw_res_low = raw_param_res.lower()
         raw_out_fmt = str(params.get("output_format") or "mp4").strip().lower()
         eff_is_draft = False
         eff_resolution = raw_param_res
@@ -3817,11 +4607,41 @@ async def execute_node_directly(
                 if eff_resolution.lower() in ("1080p", "4k"):
                     eff_resolution = "720p"
                 video_output_format = "mov" if raw_out_fmt == "mov" else "mp4"
-            elif is_happywan_provider:
+            elif is_seedance_2_6:
+                # Seedance 2.6 has NO 480p and NO draft mode: clamp 480p -> 720p and force eff_is_draft = False!
+                eff_is_draft = False
+                eff_resolution = "720p" if raw_res_low == "480p" else raw_param_res
+                video_output_format = "mov" if raw_out_fmt == "mov" else "mp4"
+            elif is_wan22_s2v:
+                eff_is_draft = False
+                eff_resolution = "480p" if (is_draft or raw_res_low == "480p") else "720p"
+                video_output_format = "mp4"
+            elif vid_prov_name == "dashscope":
                 eff_is_draft = False
                 eff_resolution = "480p" if is_draft else raw_param_res
                 if eff_resolution.lower() == "4k":
                     eff_resolution = "1080p"
+                video_output_format = "mp4"
+            elif is_minimax_h3:
+                eff_is_draft = False
+                if is_draft or raw_res_low == "480p":
+                    eff_resolution = "480p"
+                elif raw_res_low in ("1080p", "2k", "4k"):
+                    eff_resolution = "2k"
+                else:
+                    eff_resolution = "768p"
+                video_output_format = "mp4"
+            elif is_minimax_hailuo_23:
+                eff_is_draft = False
+                eff_resolution = "1080p" if raw_res_low in ("1080p", "2k", "4k") else "768p"
+                video_output_format = "mp4"
+            elif is_kling_45:
+                eff_is_draft = False
+                eff_resolution = "480p" if (is_draft or raw_res_low == "480p") else "1080p"
+                video_output_format = "mp4"
+            elif vid_prov_name == "kling":
+                eff_is_draft = False
+                eff_resolution = "1080p" if raw_res_low in ("1080p", "2k", "4k") else "720p"
                 video_output_format = "mp4"
             else:
                 eff_is_draft = bool(is_draft and not draft_task_id_param)
@@ -4075,32 +4895,88 @@ async def execute_node_directly(
                 raise ValueError(f"Unsupported node_type: {node.node_type}")
         else:
             if node.node_type == "text":
-                use_deepseek_llm = (
-                    (model_spec and model_spec.lower().startswith("deepseek"))
-                    or (not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
+                spec_low_txt = (model_spec or "").strip().lower()
+                use_deepseek_llm = bool(
+                    spec_low_txt.startswith("deepseek")
+                    or (
+                        not spec_low_txt
+                        and not settings.volcengine_ark_api_key
+                        and bool(settings.deepseek_api_key)
+                    )
                 )
                 if use_deepseek_llm:
-                    provider, model_id = models.resolve_agent_llm(model_spec or "deepseek:deepseek-flash")
+                    provider, model_id = models.resolve_agent_llm(
+                        model_spec or "deepseek:deepseek-flash"
+                    )
                 else:
                     provider, model_id = models.resolve_llm(model_spec)
                 generated_provider_name = getattr(provider, "provider_name", None)
+                is_pure_text_minimax_llm = (
+                    str(generated_provider_name or "").strip().lower() == "minimax"
+                    or "minimax-m4" in model_id.lower()
+                )
                 thinking_effort = str(params.get("thinking_effort") or "fast")
-                thinking_enabled: bool | None = False if thinking_effort in ("off", "none") else True
+                thinking_enabled: bool | None = (
+                    False if thinking_effort in ("off", "none") else True
+                )
                 llm_extra_params: dict[str, Any] = {}
                 for allowed_key in ("temperature", "top_p", "max_output_tokens", "max_tokens"):
                     if params.get(allowed_key) is not None:
                         llm_extra_params[allowed_key] = params[allowed_key]
                 if use_deepseek_llm:
                     llm_extra_params["thinking_effort"] = thinking_effort
-                elif thinking_enabled and "doubao-seed-2" in model_id:
-                    llm_extra_params["reasoning"] = {
-                        "effort": "high" if thinking_effort in ("expert", "high", "max") else "low"
-                    }
+                elif (
+                    thinking_enabled
+                    and thinking_effort
+                    and thinking_effort.lower() != "auto"
+                    and ("doubao-seed-2" in model_id or "doubao-seed-evolving" in model_id)
+                ):
+                    llm_extra_params["reasoning_effort"] = thinking_effort
                 text_prompt_for_llm = effective_prompt
                 text_img_urls = list(all_ref_images)
                 text_vid_urls = list(upstream_videos)
                 text_aud_urls = list(upstream_audios)
-                if use_deepseek_llm and (
+                if is_pure_text_minimax_llm:
+                    mm_media_notes: list[str] = []
+                    for im_m in slotted_ctx.upstream_image_meta[:6]:
+                        im_t = str(im_m.get("title") or "图片").strip()
+                        im_c = str(im_m.get("caption") or im_m.get("summary") or "").strip()
+                        if im_c and im_c[:40] not in text_prompt_for_llm:
+                            mm_media_notes.append(f"[{im_t} 图片内容摘要]: {im_c[:600]}")
+                    for vn in slotted_ctx.upstream_video_nodes[:3]:
+                        vout_n = dict(vn.output or {})
+                        v_title = (vn.title or "视频").strip()
+                        cap_v = (
+                            str(vout_n["media_caption"]).strip()
+                            if _has_valid_media_caption(vout_n)
+                            else str(vn.summary or "").strip()
+                        )
+                        if cap_v and cap_v[:40] not in text_prompt_for_llm:
+                            mm_media_notes.append(f"[{v_title} 视频内容解析]: {cap_v[:700]}")
+                    for an in slotted_ctx.upstream_audio_nodes[:4]:
+                        aout_n = dict(an.output or {})
+                        a_title = (an.title or "音频").strip()
+                        cap_a = (
+                            str(aout_n["media_caption"]).strip()
+                            if _has_valid_media_caption(aout_n)
+                            else str(
+                                aout_n.get("transcript")
+                                or aout_n.get("text")
+                                or an.summary
+                                or ""
+                            ).strip()
+                        )
+                        if cap_a and cap_a[:40] not in text_prompt_for_llm:
+                            mm_media_notes.append(f"[{a_title} 音频内容/台词]: {cap_a[:600]}")
+                    if mm_media_notes:
+                        text_prompt_for_llm = (
+                            f"{text_prompt_for_llm}\n\n上游多媒体上下文摘要:\n"
+                            + "\n".join(mm_media_notes)
+                        )
+                    text_img_urls = []
+                    text_vid_urls = []
+                    text_aud_urls = []
+                elif use_deepseek_llm and (
                     slotted_ctx.upstream_video_nodes
                     or slotted_ctx.upstream_audio_nodes
                     or upstream_videos
@@ -4247,7 +5123,12 @@ async def execute_node_directly(
                     )
                 provider, model_id = models.resolve_image(model_spec)
                 generated_provider_name = getattr(provider, "provider_name", None)
+                img_prov_name = str(generated_provider_name or "").strip().lower()
                 layer_decomp = is_image_layer_decomp
+                if layer_decomp and img_prov_name != "volcengine":
+                    raise ValueError(
+                        "图层拆分仅火山方舟 Seedream 5.5 支持，请切换至 Seedream 5.5 后再开启图层拆分"
+                    )
                 raw_refs = params.get("reference_images")
                 explicit_ref_pairs: list[tuple[str, str | None]] = []
                 if isinstance(raw_refs, list) and raw_refs:
@@ -4267,6 +5148,7 @@ async def execute_node_directly(
                 resolved_mask: str | None = None
                 bbox_postprocess_pct: tuple[float, float, float, float] | None = None
                 inpaint_base_raw_url: str | None = None
+                inpaint_orig_bytes_cached: bytes | None = None
                 bbox_constraint_block: str | None = None
 
                 if layer_decomp:
@@ -4422,10 +5304,14 @@ async def execute_node_directly(
                         by1 = max(0, min(999, int(round((y0_f / 100.0) * 1000.0))))
                         bx2 = max(bx1, min(999, int(round((x1_f / 100.0) * 1000.0))))
                         by2 = max(by1, min(999, int(round((y1_f / 100.0) * 1000.0))))
-                        bbox_constraint_block = (
-                            f"图 1 <bbox>{bx1} {by1} {bx2} {by2}</bbox>\n"
+                        nl_bbox_block = (
                             f"[局部重绘选区约束：仅修改画面左起 {x0}%~{x1}%、上起 {y0}%~{y1}% 涂抹区域，"
                             "其余未涂抹背景与主体像素严格保持原图不变]"
+                        )
+                        bbox_constraint_block = (
+                            f"图 1 <bbox>{bx1} {by1} {bx2} {by2}</bbox>\n{nl_bbox_block}"
+                            if img_prov_name == "volcengine"
+                            else nl_bbox_block
                         )
                         bbox_postprocess_pct = (x0_f, y0_f, x1_f, y1_f)
 
@@ -4464,59 +5350,188 @@ async def execute_node_directly(
                                     *((u, lbl, None) for lbl, u in slotted_ctx.edge_image_entries),
                                     *character_ref_entries_standard,
                                 ]
+                            if not explicit_ratio:
+                                prev_out_url_s = str(prev_output.get("url") or "").strip()
+                                prev_out_ratio_s = (
+                                    str(prev_output.get("ratio") or "").strip().replace("：", ":")
+                                )
+                                same_as_prev_out = (
+                                    not prev_out_url_s or inpaint_base_raw_url == prev_out_url_s
+                                )
+                                inferred_inpaint_ratio: str | None = None
+                                if same_as_prev_out and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET:
+                                    inferred_inpaint_ratio = prev_out_ratio_s
+                                if inferred_inpaint_ratio is None:
+                                    inpaint_orig_bytes_cached = (
+                                        await _load_media_bytes_for_processing(
+                                            inpaint_base_raw_url,
+                                            db=db,
+                                            node=node,
+                                            storage=storage,
+                                            requester_user_id=owner_user_id,
+                                        )
+                                    )
+                                    await release_readonly_tx(db)
+                                    if inpaint_orig_bytes_cached:
+                                        orig_dims_pre = await asyncio.to_thread(
+                                            _probe_image_dimensions_sync,
+                                            inpaint_orig_bytes_cached,
+                                        )
+                                        if orig_dims_pre is not None:
+                                            inferred_inpaint_ratio = (
+                                                _closest_canonical_image_ratio(
+                                                    orig_dims_pre[0], orig_dims_pre[1]
+                                                )
+                                            )
+                                if (
+                                    inferred_inpaint_ratio is None
+                                    and same_as_prev_out
+                                    and prev_output.get("width")
+                                    and prev_output.get("height")
+                                ):
+                                    inferred_inpaint_ratio = _closest_canonical_image_ratio(
+                                        _safe_num(prev_output.get("width"), 0.0),
+                                        _safe_num(prev_output.get("height"), 0.0),
+                                    )
+                                if (
+                                    inferred_inpaint_ratio is None
+                                    and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET
+                                ):
+                                    inferred_inpaint_ratio = prev_out_ratio_s
+                                if inferred_inpaint_ratio:
+                                    ratio = inferred_inpaint_ratio
 
                     merged_img_entries = _dedup_labeled_urls(base_img_entries_ordered)
-                    final_img_entries_list = (
-                        merged_img_entries[:9] if resolved_mask else merged_img_entries[:10]
+                    max_img_refs = _image_model_max_refs(
+                        f"{img_prov_name}:{model_id}" if img_prov_name else model_id,
+                        has_mask=bool(resolved_mask),
                     )
+                    final_img_entries_list = merged_img_entries[:max_img_refs]
                     ref_imgs = [u for u, _, _ in final_img_entries_list]
 
                     img_char_first_idx: dict[str, int] = {}
                     img_token_map: dict[str, str] = {}
                     seen_img_tok_low: set[str] = set()
                     for idx_im, (_u, ntitles, cnames) in enumerate(final_img_entries_list, start=1):
+                        prompt_idx = idx_im if (not resolved_mask or idx_im == 1) else idx_im + 1
                         for nt in ntitles:
                             nt_low = nt.lower()
                             if nt_low not in seen_img_tok_low:
                                 seen_img_tok_low.add(nt_low)
-                                img_token_map[nt] = f"图{idx_im}"
+                                img_token_map[nt] = f"图{prompt_idx}"
                         for cn in cnames:
                             cn_low = cn.lower()
-                            img_char_first_idx.setdefault(cn_low, idx_im)
+                            img_char_first_idx.setdefault(cn_low, prompt_idx)
                             if cn_low not in seen_img_tok_low:
                                 seen_img_tok_low.add(cn_low)
-                                img_token_map[cn] = f"图{idx_im}"
+                                img_token_map[cn] = f"图{prompt_idx}"
                     for idx_im, (_u, _ntitles, cnames) in enumerate(final_img_entries_list, start=1):
+                        prompt_idx = idx_im if (not resolved_mask or idx_im == 1) else idx_im + 1
                         for cn in cnames:
                             for al in char_aliases_by_name_low.get(cn.lower(), ()):
                                 al_low = al.lower()
                                 if al_low not in seen_img_tok_low:
                                     seen_img_tok_low.add(al_low)
-                                    img_token_map[al] = f"图{idx_im}"
+                                    img_token_map[al] = f"图{prompt_idx}"
 
-                    if img_token_map and "@" in prompt:
-                        preserve_img_tokens = [
-                            *slotted_ctx.upstream_node_titles,
-                            *(
-                                str(c.get("name") or "").strip()
-                                for c in all_cards
-                                if isinstance(c, dict)
-                            ),
-                            *(
-                                al
-                                for c in all_cards
-                                if isinstance(c, dict)
-                                for al in _extract_card_clean_aliases(c)
-                            ),
-                        ]
+                    preserve_img_tokens = [
+                        *slotted_ctx.upstream_node_titles,
+                        *(
+                            str(c.get("name") or "").strip()
+                            for c in all_cards
+                            if isinstance(c, dict)
+                        ),
+                        *(
+                            al
+                            for c in all_cards
+                            if isinstance(c, dict)
+                            for al in _extract_card_clean_aliases(c)
+                        ),
+                    ]
+                    prompt_for_img = prompt
+                    if (
+                        resolved_mask
+                        and len(final_img_entries_list) >= 2
+                        and "参考图2白色区域" not in prompt_for_img
+                        and not re.search(r"图\s*2[^，。,\n]{0,12}蒙版", prompt_for_img)
+                    ):
+                        inp_prot_items: list[str] = []
+
+                        def _mask_inp_span(m_sp: re.Match[str]) -> str:
+                            ph = f"__INP_PROT_{len(inp_prot_items)}__"
+                            inp_prot_items.append(m_sp.group(0))
+                            return ph
+
+                        prompt_for_img = _SPATIAL_TAG_SPAN_RE.sub(_mask_inp_span, prompt_for_img)
+                        prompt_for_img = re.sub(
+                            r"""https?://[^\s，。；！？：、（）【】《》"“”'‘’<>)\]]+""",
+                            _mask_inp_span,
+                            prompt_for_img,
+                        )
+                        if "@" in prompt_for_img:
+                            known_non_mod_tokens = sorted(
+                                {
+                                    clean_tok
+                                    for raw_tok in (*img_token_map.keys(), *preserve_img_tokens)
+                                    for clean_tok in [(raw_tok or "").strip().lstrip("@").strip()]
+                                    if clean_tok
+                                    and not _CANONICAL_MODALITY_TOKEN_RE.match(clean_tok)
+                                    and not re.match(r"^(?:参考)?图片?\s*\d+$", clean_tok)
+                                },
+                                key=lambda s: (-len(s), s),
+                            )
+                            at_branches: list[str] = []
+                            if known_non_mod_tokens:
+                                at_branches.append(
+                                    r"@(?:"
+                                    + "|".join(re.escape(t) for t in known_non_mod_tokens)
+                                    + r")(?![0-9a-zA-Z_])"
+                                )
+                            at_branches.extend(
+                                (
+                                    r"@(?:参考)?图片?\s*\d+(?![0-9a-zA-Z_])",
+                                    r"""@[^\s,，。；;！!？?：:、（）()\[\]【】"“”'‘’@]*?图片?\s*\d+(?![0-9a-zA-Z_])""",
+                                    r"""@[^\s,，。；;！!？?：:、（）()\[\]【】"“”'‘’@]+""",
+                                )
+                            )
+                            at_scan_re = re.compile("|".join(at_branches), re.IGNORECASE)
+
+                            def _mask_non_mod_at(m_at: re.Match[str]) -> str:
+                                tok_s = m_at.group(0)
+                                if re.match(r"^@(?:参考)?图片?\s*\d+(?![0-9a-zA-Z_])$", tok_s):
+                                    return tok_s
+                                return _mask_inp_span(m_at)
+
+                            prompt_for_img = at_scan_re.sub(_mask_non_mod_at, prompt_for_img)
+
+                        max_shift_k = len(final_img_entries_list)
+
+                        def _shift_inpaint_img_ref(m_ref: re.Match[str]) -> str:
+                            k_val = int(m_ref.group(2))
+                            if 2 <= k_val <= max_shift_k:
+                                ref_prefix = m_ref.group(1) or ""
+                                return f"{ref_prefix}图{k_val + 1}"
+                            return m_ref.group(0)
+
+                        prompt_for_img = re.sub(
+                            r"@?(参考)?@?图片?\s*(\d+)(?![0-9a-zA-Z_]|\.\d)",
+                            _shift_inpaint_img_ref,
+                            prompt_for_img,
+                        )
+                        for prot_idx in range(len(inp_prot_items) - 1, -1, -1):
+                            prompt_for_img = prompt_for_img.replace(
+                                f"__INP_PROT_{prot_idx}__", inp_prot_items[prot_idx]
+                            )
+
+                    if img_token_map and "@" in prompt_for_img:
                         img_prompt_body = _substitute_at_tokens_in_place(
-                            prompt,
+                            prompt_for_img,
                             img_token_map,
                             preserve_tokens=preserve_img_tokens,
                             skip_spatial_tags=True,
                         )
                     else:
-                        img_prompt_body = prompt
+                        img_prompt_body = prompt_for_img
 
                     effective_prompt = (
                         f"{img_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
@@ -4571,7 +5586,7 @@ async def execute_node_directly(
                     if bbox_constraint_block:
                         effective_prompt = f"{effective_prompt}\n\n{bbox_constraint_block}"
 
-                    if point_tags:
+                    if point_tags and img_prov_name == "volcengine":
                         missing_pts = [pt for pt in point_tags if pt not in effective_prompt]
                         if missing_pts:
                             effective_prompt = (
@@ -4634,6 +5649,12 @@ async def execute_node_directly(
                     "optimize_prompt_options",
                     "sequential_image_generation",
                     "sequential_image_generation_options",
+                    "negative_prompt",
+                    "prompt_extend",
+                    "n",
+                    "image_count",
+                    "enable_sequential",
+                    "sequential_count",
                 ):
                     if params.get(allowed_key) is not None:
                         img_extra_params[allowed_key] = params[allowed_key]
@@ -4674,6 +5695,17 @@ async def execute_node_directly(
                         **img_extra_params,
                     },
                 )
+                gen_img_kwargs: dict[str, Any] = {"on_progress": _report_progress}
+                try:
+                    gi_params = inspect.signature(provider.generate_image).parameters
+                    gi_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in gi_params.values()
+                    )
+                    if gi_var_kw or "cancel_check" in gi_params:
+                        gen_img_kwargs["cancel_check"] = _is_execution_cancelled
+                except (TypeError, ValueError):
+                    pass
+
                 active_audit_handle = img_audit
                 vendor_dispatched = True
                 await release_readonly_tx(db)
@@ -4694,7 +5726,7 @@ async def execute_node_directly(
                                 layer_decomposition_options=layer_opts,
                                 params=img_extra_params,
                             ),
-                            on_progress=_report_progress,
+                            **gen_img_kwargs,
                         )
                 except BaseException as exc:
                     is_cancel = isinstance(exc, (ExecutionCancelledError, asyncio.CancelledError))
@@ -4725,12 +5757,16 @@ async def execute_node_directly(
                     persist_bytes: bytes | None = res.media_bytes
                     persist_mime: str = res.mime_type
                     if (resolved_mask or bbox_postprocess_pct is not None) and inpaint_base_raw_url:
-                        orig_b = await _load_media_bytes_for_processing(
-                            inpaint_base_raw_url,
-                            db=db,
-                            node=node,
-                            storage=storage,
-                            requester_user_id=owner_user_id,
+                        orig_b = (
+                            inpaint_orig_bytes_cached
+                            if inpaint_orig_bytes_cached is not None
+                            else await _load_media_bytes_for_processing(
+                                inpaint_base_raw_url,
+                                db=db,
+                                node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
                         )
                         gen_b = (
                             res.media_bytes
@@ -4919,7 +5955,13 @@ async def execute_node_directly(
                                     pending_assets=pending_assets,
                                 )
                                 l_entry["mime_type"] = layer_mime
-                                l_entry["model_id"] = model_id
+                                l_entry["model_id"] = (
+                                    f"{generated_provider_name}:{model_id}"
+                                    if (generated_provider_name and ":" not in str(model_id))
+                                    else model_id
+                                )
+                                if generated_provider_name:
+                                    l_entry["generation_provider"] = str(generated_provider_name)
                                 l_entry["ratio"] = ratio
                                 l_entry["resolution"] = img_size
                                 l_entry["watermark"] = watermark
@@ -5040,10 +6082,22 @@ async def execute_node_directly(
 
                         if layers_manifest:
                             result_entry["layers_manifest"] = layers_manifest
-                    elif res.extra_media_urls:
-                        for l_idx, extra_u in enumerate(res.extra_media_urls[:8], start=1):
-                            if not extra_u:
-                                continue
+                    else:
+                        raw_extra_img_urls = [
+                            str(u).strip()
+                            for u in list(res.extra_media_urls or [])
+                            if str(u or "").strip()
+                        ]
+                        if not raw_extra_img_urls and isinstance(
+                            img_meta.get("extra_image_urls"), list
+                        ):
+                            raw_extra_img_urls = [
+                                str(u).strip()
+                                for u in img_meta["extra_image_urls"]
+                                if str(u or "").strip()
+                            ]
+                        mirrored_extra_urls: list[str] = []
+                        for l_idx, extra_u in enumerate(raw_extra_img_urls[:8], start=1):
                             extra_bytes = await _load_media_bytes_for_processing(
                                 extra_u,
                                 db=db,
@@ -5066,17 +6120,35 @@ async def execute_node_directly(
                                 prompt=f"{prompt} (分镜 #{l_idx})",
                                 pending_assets=pending_assets,
                             )
-                            l_entry["model_id"] = model_id
+                            l_entry["model_id"] = (
+                                f"{generated_provider_name}:{model_id}"
+                                if (generated_provider_name and ":" not in str(model_id))
+                                else model_id
+                            )
+                            if generated_provider_name:
+                                l_entry["generation_provider"] = str(generated_provider_name)
                             l_entry["ratio"] = ratio
                             l_entry["resolution"] = img_size
                             l_entry["watermark"] = watermark
                             if extra_dims is not None:
                                 l_entry["width"], l_entry["height"] = extra_dims
                             extra_layer_entries.append(l_entry)
+                            if l_entry.get("url"):
+                                mirrored_extra_urls.append(str(l_entry["url"]))
+                        if mirrored_extra_urls:
+                            result_entry["extra_image_urls"] = mirrored_extra_urls
+                    extra_cnt_for_audit = len(
+                        list(getattr(res, "extra_media_urls", None) or [])
+                        or (
+                            img_meta["extra_image_urls"]
+                            if isinstance(img_meta.get("extra_image_urls"), list)
+                            else []
+                        )
+                    )
                     img_media_cnt = (
                         max(1, len(sorted_layers_meta))
                         if (layer_decomp and sorted_layers_meta)
-                        else (1 + len(list(getattr(res, "extra_media_urls", None) or [])))
+                        else (1 + extra_cnt_for_audit)
                     )
                     await img_audit.finish(
                         status="success",
@@ -5119,12 +6191,32 @@ async def execute_node_directly(
                     provider, model_id = vid_provider, vid_model_id
                 else:
                     provider, model_id = models.resolve_video(model_spec)
+                vid_prov_name = (
+                    str(
+                        getattr(provider, "provider_name", "")
+                        or vid_prov_name
+                        or _infer_video_provider_name(model_id)
+                    )
+                    .strip()
+                    .lower()
+                )
+                vid_full_spec_exec = f"{vid_prov_name}:{model_id}" if vid_prov_name else model_id
+                is_seedance_provider = vid_prov_name == "volcengine"
                 coerced_vid_seed = _coerce_seed_int(params.get("seed"))
 
                 if draft_task_id_param:
-                    if is_happywan_provider:
+                    if _is_happywan_model(vid_full_spec_exec):
                         raise ValueError(
                             "HappyWan 不支持 Seedance 2.5 两步法样片升清 (draft_task_id)，请使用 Seedance 2.5 旗舰版"
+                        )
+                    if not (
+                        is_seedance_provider
+                        and is_seedance_2_5_any
+                        and not is_seedance_2_5_flash
+                    ):
+                        raise ValueError(
+                            "两步法样片升清 (draft_task_id) 仅火山方舟 Seedance 2.5 旗舰版支持，"
+                            "请切换至 Seedance 2.5 旗舰版"
                         )
                     # Step 2 two-step draft upscale (`draft_task`): allow empty prompt, no extra refs/params!
                     first_frame: str | None = None
@@ -5145,8 +6237,50 @@ async def execute_node_directly(
                     video_extra_params: dict[str, Any] = {}
                     effective_prompt = (prompt or "").strip()
                 else:
-                    if is_seedance_provider and slotted_ctx.dropped_local_video_urls:
-                        raise ValueError(_SEEDANCE_LOCAL_VIDEO_ERROR)
+                    max_vid_imgs, max_vid_vids, max_vid_auds = _video_model_ref_limits(
+                        vid_full_spec_exec
+                    )
+                    disallow_vid_b64_exec = vid_prov_name in ("volcengine", "kling", "minimax")
+                    disallowed_vid_b64_err = (
+                        _SEEDANCE_LOCAL_VIDEO_ERROR
+                        if is_seedance_provider
+                        else (
+                            _KLING_LOCAL_VIDEO_ERROR
+                            if vid_prov_name == "kling"
+                            else (
+                                _MINIMAX_LOCAL_VIDEO_ERROR
+                                if vid_prov_name == "minimax"
+                                else None
+                            )
+                        )
+                    )
+                    if slotted_ctx.dropped_local_video_urls and max_vid_vids > 0:
+                        if is_seedance_provider:
+                            raise ValueError(_SEEDANCE_LOCAL_VIDEO_ERROR)
+                        if vid_prov_name == "kling":
+                            raise ValueError(_KLING_LOCAL_VIDEO_ERROR)
+                        if vid_prov_name == "minimax":
+                            raise ValueError(_MINIMAX_LOCAL_VIDEO_ERROR)
+                    if not is_seedance_provider:
+                        for raw_param_seq in (
+                            params.get("reference_images"),
+                            params.get("reference_videos"),
+                            params.get("reference_audios"),
+                            [
+                                params.get("first_frame_url"),
+                                params.get("first_frame"),
+                                params.get("last_frame_url"),
+                                params.get("last_frame"),
+                            ],
+                        ):
+                            if isinstance(raw_param_seq, (list, tuple)):
+                                for raw_ptok in raw_param_seq:
+                                    ptok_s = str(raw_ptok or "").strip()
+                                    if ptok_s.startswith(("asset://", "asset-")):
+                                        raise ValueError(
+                                            "asset:// 数字人资产仅火山方舟 Seedance 支持，"
+                                            "当前视频平台无法解析 asset://，请改传普通参考图片或切换至 Seedance 模型"
+                                        )
                     if slotted_ctx.dropped_media_refs:
                         bad_titles = "、".join(
                             dict.fromkeys(item[0] for item in slotted_ctx.dropped_media_refs[:3])
@@ -5160,6 +6294,19 @@ async def execute_node_directly(
                         "video_mode"
                     )
                     raw_mode = str(explicit_mode_val or "").strip().lower()
+                    if raw_mode in ("edit", "extend") and not (
+                        is_seedance_provider or is_wan3_video
+                    ):
+                        mode_cn = (
+                            "原生视频编辑（edit）"
+                            if raw_mode == "edit"
+                            else "原生视频延长（extend）"
+                        )
+                        raise ValueError(
+                            f"当前视频模型（{vid_full_spec_exec}）不支持{mode_cn}；"
+                            "请切换至火山方舟 Seedance（2.0 / 2.5 / 2.5 Flash / 2.6）"
+                            "或阿里云百炼万相 Wan 3.0（dashscope:wan3.0-video），或改用尾帧续接模式"
+                        )
                     raw_vref_imgs = params.get("reference_images")
                     explicit_vref_img_pairs = (
                         await _resolve_ref_tokens_with_labels(
@@ -5183,6 +6330,19 @@ async def execute_node_directly(
                     slotted_ref_images = slotted_ctx.slotted_ref_images
 
                     raw_vref_vids = params.get("reference_videos")
+                    has_nonempty_raw_vref_vids = isinstance(raw_vref_vids, list) and any(
+                        str(v or "").strip() for v in raw_vref_vids
+                    )
+                    if max_vid_vids == 0 and (
+                        bool(slotted_ctx.raw_upstream_video_urls) or has_nonempty_raw_vref_vids
+                    ):
+                        raise ValueError(
+                            f"当前视频模型（{vid_full_spec_exec}）不支持参考视频输入；"
+                            "请断开参考视频连线，或切换至支持参考视频的多模态模型"
+                            "（如 Seedance、Wan 3.0 / HappyWan、kling:kling-v3-omni 或 minimax:MiniMax-H3）"
+                        )
+                    if slotted_ctx.dropped_local_video_urls and disallowed_vid_b64_err:
+                        raise ValueError(disallowed_vid_b64_err)
                     explicit_vref_vid_pairs = (
                         await _resolve_ref_tokens_with_labels(
                             raw_vref_vids,
@@ -5191,12 +6351,10 @@ async def execute_node_directly(
                             context_node=node,
                             storage=storage,
                             requester_user_id=owner_user_id,
-                            allow_base64=not is_seedance_provider,
+                            allow_base64=not disallow_vid_b64_exec,
                             allow_ark_asset=is_seedance_provider,
                             allow_tos_uri=False,
-                            disallowed_base64_error=(
-                                _SEEDANCE_LOCAL_VIDEO_ERROR if is_seedance_provider else None
-                            ),
+                            disallowed_base64_error=disallowed_vid_b64_err,
                             inline_budget=inline_budget,
                         )
                         if isinstance(raw_vref_vids, list) and raw_vref_vids
@@ -5208,6 +6366,12 @@ async def execute_node_directly(
                             *((u, lbl, None) for lbl, u in slotted_ctx.edge_video_entries),
                         ]
                     )
+                    if max_vid_vids == 0 and merged_vref_vid_entries:
+                        raise ValueError(
+                            f"当前视频模型（{vid_full_spec_exec}）不支持参考视频输入；"
+                            "请断开参考视频连线，或切换至支持参考视频的多模态模型"
+                            "（如 Seedance、Wan 3.0 / HappyWan、kling:kling-v3-omni 或 minimax:MiniMax-H3）"
+                        )
                     merged_vref_vids = [u for u, _, _ in merged_vref_vid_entries]
 
                     raw_vref_auds = params.get("reference_audios")
@@ -5232,6 +6396,12 @@ async def execute_node_directly(
                             *((u, lbl, None) for lbl, u in slotted_ctx.edge_audio_entries),
                         ]
                     )
+                    if max_vid_auds == 0 and merged_vref_aud_entries:
+                        raise ValueError(
+                            f"当前视频模型（{vid_full_spec_exec}）不支持参考音频输入；"
+                            "请断开参考音频连线，或切换至支持音频驱动的视频模型"
+                            "（如 Seedance、Wan 3.0 / HappyWan、Wan 2.2 数字人口型或 minimax:MiniMax-H3）"
+                        )
                     merged_vref_auds = [u for u, _, _ in merged_vref_aud_entries]
 
                     # NEVER promote `asset://` URLs into `first_frame` or `last_frame`!
@@ -5271,6 +6441,34 @@ async def execute_node_directly(
                         and u not in slotted_ref_images
                         and (not slot_first_frame or u != slot_first_frame)
                     ]
+
+                    if is_minimax_hailuo_23:
+                        non_card_hailuo_imgs = list(
+                            dict.fromkeys(
+                                [
+                                    *([slot_first_frame] if slot_first_frame else []),
+                                    *safe_ff,
+                                    *explicit_vref_imgs,
+                                    *[
+                                        u
+                                        for u in slotted_ctx.all_edge_images
+                                        if not u.startswith("asset://")
+                                    ],
+                                ]
+                            )
+                        )
+                        has_any_hailuo_lf = bool(
+                            slot_last_frame
+                            or safe_lf
+                            or str(
+                                params.get("last_frame_url") or params.get("last_frame") or ""
+                            ).strip()
+                        )
+                        if has_any_hailuo_lf or len(non_card_hailuo_imgs) > 1:
+                            raise ValueError(
+                                "海螺 MiniMax-Hailuo-2.3 系列仅支持首帧图生视频，不支持尾帧约束；"
+                                "首尾帧过渡请切换至 minimax:MiniMax-H3"
+                            )
 
                     is_edit_or_extend = raw_mode in ("edit", "extend")
                     is_explicit_reference = raw_mode == "reference"
@@ -5360,25 +6558,107 @@ async def execute_node_directly(
                             *char_entries_for_vid,
                         ]
                     )
+                    if not is_seedance_provider:
+                        merged_omni_img_entries = [
+                            (u, nts, cns)
+                            for u, nts, cns in merged_omni_img_entries
+                            if not u.startswith("asset://")
+                        ]
+                        if (
+                            ark_only_unusable_card_names
+                            and not first_frame
+                            and not last_frame
+                            and not merged_omni_img_entries
+                        ):
+                            bad_ark_cards = "、".join(
+                                dict.fromkeys(ark_only_unusable_card_names)
+                            )
+                            raise ValueError(
+                                f"角色卡「{bad_ark_cards}」仅绑定了火山方舟专属资产（asset://），"
+                                "当前视频平台无法使用 asset://，"
+                                "请先为角色卡补充画布参考图片或切换至火山方舟 Seedance 模型"
+                            )
 
-                    # Model-aware reference caps (2.5: 30/10/10, 2.5-flash: 10/5/5, 2.0: 9/3/3, HappyWan: 50/10/10)
-                    max_vid_imgs, max_vid_vids, max_vid_auds = (
-                        (50, 10, 10)
-                        if is_happywan_provider
-                        else (9, 3, 3)
-                        if is_seedance_2_0
-                        else (10, 5, 5)
-                        if is_seedance_2_5_flash
-                        else (30, 10, 10)
+                    # Single-image I2V `@角色` / `reference` promotion on non-omni I2V models
+                    # (`kling-v3`, `kling-4.5-preview`, `MiniMax-Hailuo-2.3*`, `wan2.2-s2v`)!
+                    is_non_omni_single_i2v = (
+                        is_kling_v3_std
+                        or is_kling_45
+                        or is_minimax_hailuo_23
+                        or is_wan22_s2v
                     )
-                    final_img_entries = [] if use_frame_roles else merged_omni_img_entries[:max_vid_imgs]
-                    final_vid_entries = [] if use_frame_roles else merged_vref_vid_entries[:max_vid_vids]
-                    final_aud_entries = [] if use_frame_roles else merged_vref_aud_entries[:max_vid_auds]
+                    if is_wan22_s2v or is_minimax_hailuo_23:
+                        last_frame = None
+                    if is_non_omni_single_i2v and first_frame is None and merged_omni_img_entries:
+                        promo_imgs = [
+                            u
+                            for u, _, _ in merged_omni_img_entries
+                            if not u.startswith("asset://") and (not last_frame or u != last_frame)
+                        ]
+                        if promo_imgs:
+                            first_frame = promo_imgs[0]
+                            if (
+                                last_frame is None
+                                and not is_wan22_s2v
+                                and not is_minimax_hailuo_23
+                                and len(promo_imgs) > 1
+                            ):
+                                last_frame = promo_imgs[1]
+                            use_frame_roles = True
+                    if (is_kling_v3_std or is_kling_45) and last_frame and not first_frame:
+                        raise ValueError(
+                            "可灵 Kling 3.0 / 4.5 使用尾帧（last_frame）时必须同时绑定首帧画面（first_frame），"
+                            "请补充首帧或改连至首帧槽位"
+                        )
 
-                    # Seedance 2.5 `TaskTypeConstraint`: `first_frame`/`last_frame` CANNOT coexist with `reference_*`!
+                    # Model-aware reference caps across all 4 platforms
+                    final_img_entries = (
+                        [] if use_frame_roles else merged_omni_img_entries[:max_vid_imgs]
+                    )
+                    final_vid_entries = (
+                        [] if use_frame_roles else merged_vref_vid_entries[:max_vid_vids]
+                    )
+                    final_aud_entries = (
+                        merged_vref_aud_entries[:max_vid_auds]
+                        if (is_wan22_s2v or not use_frame_roles)
+                        else []
+                    )
+
                     ref_images = [u for u, _, _ in final_img_entries]
                     ref_videos = [u for u, _, _ in final_vid_entries]
                     ref_audios = [u for u, _, _ in final_aud_entries]
+                    if vid_prov_name == "minimax" and any(
+                        str(au or "").strip().lower().startswith("data:") for au in ref_audios
+                    ):
+                        raise ValueError(_MINIMAX_LOCAL_AUDIO_ERROR)
+
+                    # Wan 2.2 S2V preflight: MUST have 1 image + 1 audio, audio duration <= 20.0s!
+                    if is_wan22_s2v:
+                        has_s2v_img = bool(first_frame or ref_images)
+                        has_s2v_aud = bool(ref_audios)
+                        if not has_s2v_img or not has_s2v_aud:
+                            raise ValueError(
+                                "万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频"
+                            )
+                        s2v_aud_meta_by_url = {
+                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta
+                        }
+                        known_s2v_aud_dur = 0.0
+                        for ra_u in ref_audios:
+                            am_s2v = s2v_aud_meta_by_url.get(ra_u)
+                            if am_s2v and am_s2v.get("duration") is not None:
+                                ad_s2v = _safe_num(am_s2v.get("duration"), 0.0)
+                                if ad_s2v > 3600.0:
+                                    ad_s2v /= 1000.0
+                                known_s2v_aud_dur = max(known_s2v_aud_dur, ad_s2v)
+                        if known_s2v_aud_dur <= 0.0 and slotted_ctx.max_audio_drive_duration_sec > 0:
+                            known_s2v_aud_dur = float(slotted_ctx.max_audio_drive_duration_sec)
+                        if known_s2v_aud_dur > 20.2:
+                            raise ValueError(
+                                "万相 Wan 2.2 数字人口型单段驱动音频需 ≤ 20 秒，"
+                                "请先用音频剪辑切分或改用 Wan 3.0 / HappyWan"
+                            )
+
                     has_any_omni_refs = bool(ref_images or ref_videos or ref_audios)
                     if use_frame_roles:
                         omni_task_type = None
@@ -5395,19 +6675,39 @@ async def execute_node_directly(
                     else:
                         omni_task_type = None
 
-                    min_vid_dur, max_vid_dur = (
-                        (2, 45)
-                        if is_happywan_provider
-                        else (4, 15)
-                        if is_seedance_2_0
-                        else (4, 30)
-                    )
+                    if is_wan22_s2v:
+                        min_vid_dur, max_vid_dur = (1, 20)
+                    elif is_wan3_video:
+                        min_vid_dur, max_vid_dur = (2, 30)
+                    elif is_happywan_provider:
+                        min_vid_dur, max_vid_dur = (2, 45)
+                    elif is_minimax_h3:
+                        min_vid_dur, max_vid_dur = (4, 15)
+                    elif is_minimax_hailuo_23:
+                        min_vid_dur, max_vid_dur = (6, 10)
+                    elif is_kling_45:
+                        min_vid_dur, max_vid_dur = (3, 45)
+                    elif vid_prov_name == "kling":
+                        min_vid_dur, max_vid_dur = (3, 15)
+                    elif is_seedance_2_0:
+                        min_vid_dur, max_vid_dur = (4, 15)
+                    else:
+                        min_vid_dur, max_vid_dur = (4, 30)
+
                     has_explicit_duration = (
                         "duration" in params
                         and params.get("duration") is not None
                         and str(params.get("duration")).strip() != ""
                     )
-                    if (
+                    if is_wan22_s2v:
+                        if slotted_ctx.max_audio_drive_duration_sec > 0:
+                            duration_sec = max(
+                                1,
+                                min(20, int(math.ceil(slotted_ctx.max_audio_drive_duration_sec))),
+                            )
+                        else:
+                            duration_sec = 5
+                    elif (
                         not has_explicit_duration
                         and not use_frame_roles
                         and slotted_ctx.max_audio_drive_duration_sec > 0
@@ -5421,19 +6721,25 @@ async def execute_node_directly(
                         raw_dur_str = str(
                             raw_dur_val if raw_dur_val is not None else "5"
                         ).strip().lower()
-                        if raw_dur_str in ("-1", "-1s", "auto", "adaptive") or (
+                        is_auto_dur_req = raw_dur_str in ("-1", "-1s", "auto", "adaptive") or (
                             isinstance(raw_dur_val, (int, float))
                             and not isinstance(raw_dur_val, bool)
                             and int(raw_dur_val) == -1
-                        ):
-                            duration_sec = -1
+                        )
+                        if is_auto_dur_req:
+                            duration_sec = -1 if is_seedance_provider else 5
                         else:
                             dur_m = re.search(r"-?\d+", raw_dur_str)
                             parsed_d = int(dur_m.group(0)) if dur_m else 5
                             if parsed_d == -1:
-                                duration_sec = -1
+                                duration_sec = -1 if is_seedance_provider else 5
                             else:
                                 duration_sec = max(min_vid_dur, min(max_vid_dur, parsed_d))
+                    if is_minimax_hailuo_23:
+                        if eff_resolution.lower() == "1080p":
+                            duration_sec = 6
+                        else:
+                            duration_sec = 10 if duration_sec >= 8 else 6
 
                     gen_audio = _coerce_bool(
                         params.get("generate_audio")
@@ -5452,11 +6758,30 @@ async def execute_node_directly(
                     )
 
                     video_extra_params = {}
-                    if is_happywan_provider:
+                    if vid_prov_name == "dashscope":
                         if coerced_vid_seed is not None:
                             video_extra_params["seed"] = coerced_vid_seed
-                        if params.get("prompt_extend") is not None:
-                            video_extra_params["prompt_extend"] = params["prompt_extend"]
+                        for ds_vid_k in ("prompt_extend", "negative_prompt", "shot_type"):
+                            if params.get(ds_vid_k) is not None:
+                                video_extra_params[ds_vid_k] = params[ds_vid_k]
+                    elif vid_prov_name == "minimax":
+                        for mm_vid_k in ("prompt_optimizer", "fast_pretreatment"):
+                            if params.get(mm_vid_k) is not None:
+                                video_extra_params[mm_vid_k] = params[mm_vid_k]
+                    elif vid_prov_name == "kling":
+                        if params.get("kling_mode") is not None:
+                            video_extra_params["kling_mode"] = params["kling_mode"]
+                        raw_kmode = str(params.get("mode") or "").strip().lower()
+                        if raw_kmode in ("std", "pro"):
+                            video_extra_params["mode"] = raw_kmode
+                        for kl_vid_k in (
+                            "sound",
+                            "negative_prompt",
+                            "cfg_scale",
+                            "camera_control",
+                        ):
+                            if params.get(kl_vid_k) is not None:
+                                video_extra_params[kl_vid_k] = params[kl_vid_k]
                     else:
                         # Strip legacy/unsupported params (`camera_fixed`, `seed`, `frames`, `prompt_extend`,
                         # non-"default" `service_tier`) from Volcengine Seedance requests.
@@ -5468,6 +6793,35 @@ async def execute_node_directly(
                         [first_frame, last_frame, *ref_images, *ref_videos, *ref_audios],
                         limit_bytes=MAX_TOTAL_INLINE_BYTES_SEEDANCE,
                     )
+
+                    # Wan 3.0 reference video duration sum preflight (`sum <= 15s` and `sum + out_dur <= 30s`)
+                    if is_wan3_video and ref_videos:
+                        wan3_vmeta_by_url = {
+                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta
+                        }
+                        total_wan3_ref_vid_dur = 0.0
+                        for rv_u in ref_videos:
+                            vm_w3 = wan3_vmeta_by_url.get(rv_u)
+                            if not vm_w3 or vm_w3.get("duration") is None:
+                                continue
+                            vd_w3 = _safe_num(vm_w3.get("duration"), 0.0)
+                            if vd_w3 > 3600.0:
+                                vd_w3 /= 1000.0
+                            if vd_w3 > 0.0:
+                                total_wan3_ref_vid_dur += vd_w3
+                        if total_wan3_ref_vid_dur > 15.05:
+                            raise ValueError(
+                                f"万相 Wan 3.0 参考视频累计时长（{total_wan3_ref_vid_dur:.1f}s）超出 15 秒上限，"
+                                "请裁剪或减少参考视频后重试"
+                            )
+                        if (
+                            total_wan3_ref_vid_dur > 0.0
+                            and (total_wan3_ref_vid_dur + max(2, duration_sec)) > 30.05
+                        ):
+                            raise ValueError(
+                                f"万相 Wan 3.0 参考视频累计时长（{total_wan3_ref_vid_dur:.1f}s）与输出时长"
+                                f"（{duration_sec}s）之和超出 30 秒上限，请缩短生成时长或裁剪参考视频"
+                            )
 
                     # Seedance preflight duration validation for known upstream video/audio durations
                     if is_seedance_provider and not use_frame_roles:
@@ -5515,45 +6869,85 @@ async def execute_node_directly(
                                 f"（{int(max_ref_dur_cap)}s），请裁剪或减少参考音频后重试"
                             )
 
-                    # Deterministic non-corrupting in-place `@<title>` / `@<character>` / `@<alias>`
-                    # substitution (Seedance ONLY).
+                    # Cross-Vendor Video Prompt Dialect Compiler:
+                    # - Volcengine Seedance: `@图片1` / `@视频1` / `@音频1`
+                    # - Kling 3.0 Omni: `角色（<<<image_N>>>）` / `<<<image_N>>>` / `<<<video_N>>>`
+                    # - Bailian Wan 3.0 & HappyWan: `图N` / `视频N` / `音频N` (without `@`)
+                    # - Non-omni I2V & MiniMax-H3: clean character name + brief visual anchor (no `@图片1`)
+                    raw_vid_prompt = prompt or ""
+                    if not is_seedance_provider and raw_vid_prompt:
+                        raw_vid_prompt = _SEEDANCE_CONTROL_BOILERPLATE_RE.sub(
+                            "", raw_vid_prompt
+                        ).strip()
+
+                    is_dashscope_omni_dialect = (
+                        vid_prov_name == "dashscope"
+                        and not is_wan22_s2v
+                        and not use_frame_roles
+                    )
+                    is_kling_omni_dialect = is_kling_omni and not use_frame_roles
+
+                    def _fmt_vid_img_tag(idx_n: int) -> str:
+                        if is_kling_omni_dialect:
+                            return f"<<<image_{idx_n}>>>"
+                        if is_dashscope_omni_dialect:
+                            return f"图{idx_n}"
+                        return f"@图片{idx_n}"
+
+                    def _fmt_vid_vid_tag(idx_n: int) -> str:
+                        if is_kling_omni_dialect:
+                            return f"<<<video_{idx_n}>>>"
+                        if is_dashscope_omni_dialect:
+                            return f"视频{idx_n}"
+                        return f"@视频{idx_n}"
+
+                    def _fmt_vid_aud_tag(idx_n: int) -> str:
+                        if is_dashscope_omni_dialect:
+                            return f"音频{idx_n}"
+                        return f"@音频{idx_n}"
+
                     char_first_img_idx: dict[str, int] = {}
                     vid_token_map: dict[str, str] = {}
                     vid_char_tokens: set[str] = set()
                     seen_vid_keys_low: set[str] = set()
                     for idx_i, (_u, ntitles, cnames) in enumerate(final_img_entries, start=1):
+                        img_tag_i = _fmt_vid_img_tag(idx_i)
                         for nt in ntitles:
                             nt_low = nt.lower()
                             if nt_low not in seen_vid_keys_low:
                                 seen_vid_keys_low.add(nt_low)
-                                vid_token_map[nt] = f"@图片{idx_i}"
+                                vid_token_map[nt] = img_tag_i
                         for cn in cnames:
                             cn_low = cn.lower()
                             char_first_img_idx.setdefault(cn_low, idx_i)
                             vid_char_tokens.add(cn)
                             if cn_low not in seen_vid_keys_low:
                                 seen_vid_keys_low.add(cn_low)
-                                vid_token_map[cn] = f"@图片{idx_i}"
+                                vid_token_map[cn] = img_tag_i
                     for idx_v, (_u, ntitles, _cnames) in enumerate(final_vid_entries, start=1):
+                        vid_tag_v = _fmt_vid_vid_tag(idx_v)
                         for nt in ntitles:
                             nt_low = nt.lower()
                             if nt_low not in seen_vid_keys_low:
                                 seen_vid_keys_low.add(nt_low)
-                                vid_token_map[nt] = f"@视频{idx_v}"
-                    for idx_a, (_u, ntitles, _cnames) in enumerate(final_aud_entries, start=1):
-                        for nt in ntitles:
-                            nt_low = nt.lower()
-                            if nt_low not in seen_vid_keys_low:
-                                seen_vid_keys_low.add(nt_low)
-                                vid_token_map[nt] = f"@音频{idx_a}"
+                                vid_token_map[nt] = vid_tag_v
+                    if not is_kling_omni_dialect:
+                        for idx_a, (_u, ntitles, _cnames) in enumerate(final_aud_entries, start=1):
+                            aud_tag_a = _fmt_vid_aud_tag(idx_a)
+                            for nt in ntitles:
+                                nt_low = nt.lower()
+                                if nt_low not in seen_vid_keys_low:
+                                    seen_vid_keys_low.add(nt_low)
+                                    vid_token_map[nt] = aud_tag_a
                     # Register bound card aliases after primary names & node titles so primary names win
                     for idx_i, (_u, _ntitles, cnames) in enumerate(final_img_entries, start=1):
+                        img_tag_i = _fmt_vid_img_tag(idx_i)
                         for cn in cnames:
                             for al in char_aliases_by_name_low.get(cn.lower(), ()):
                                 al_low = al.lower()
                                 if al_low not in seen_vid_keys_low:
                                     seen_vid_keys_low.add(al_low)
-                                    vid_token_map[al] = f"@图片{idx_i}"
+                                    vid_token_map[al] = img_tag_i
                                     vid_char_tokens.add(al)
 
                     preserve_vid_tokens = [
@@ -5566,37 +6960,120 @@ async def execute_node_directly(
                             for al in _extract_card_clean_aliases(c)
                         ),
                     ]
-                    if is_seedance_provider and not use_frame_roles and vid_token_map:
-                        vid_prompt_body = _substitute_at_tokens_in_place(
-                            prompt,
-                            vid_token_map,
-                            preserve_tokens=preserve_vid_tokens,
-                            skip_quotes=True,
-                            character_tokens=vid_char_tokens,
-                            prevent_numeric_adhesion=True,
+                    if (
+                        is_seedance_provider or is_kling_omni_dialect or is_dashscope_omni_dialect
+                    ) and not use_frame_roles:
+                        vid_prompt_body = (
+                            _substitute_at_tokens_in_place(
+                                raw_vid_prompt,
+                                vid_token_map,
+                                preserve_tokens=preserve_vid_tokens,
+                                skip_quotes=True,
+                                character_tokens=vid_char_tokens,
+                                prevent_numeric_adhesion=not is_kling_omni_dialect,
+                            )
+                            if vid_token_map
+                            else raw_vid_prompt
                         )
+                        if is_kling_omni_dialect and vid_prompt_body:
+                            n_ref_imgs_kl = len(ref_images)
+                            n_ref_vids_kl = len(ref_videos)
+
+                            def _repl_kling_img(m: re.Match[str]) -> str:
+                                idx_val = int(m.group(1) or m.group(2) or m.group(3) or "0")
+                                return (
+                                    f"<<<image_{idx_val}>>>"
+                                    if 1 <= idx_val <= n_ref_imgs_kl
+                                    else ""
+                                )
+
+                            def _repl_kling_vid(m: re.Match[str]) -> str:
+                                idx_val = int(m.group(1) or m.group(2) or m.group(3) or "0")
+                                return (
+                                    f"<<<video_{idx_val}>>>"
+                                    if 1 <= idx_val <= n_ref_vids_kl
+                                    else ""
+                                )
+
+                            vid_prompt_body = re.sub(r"@音频\s*\d+", "", vid_prompt_body)
+                            vid_prompt_body = re.sub(
+                                r"<<<image_(\d+)>>>|@?图片\s*(\d+)|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和]))图\s*(\d+)",
+                                _repl_kling_img,
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = re.sub(
+                                r"<<<video_(\d+)>>>|@视频\s*(\d+)|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和]))视频\s*(\d+)",
+                                _repl_kling_vid,
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = re.sub(
+                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
+                            )
+                            vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
+                        elif is_dashscope_omni_dialect and vid_prompt_body:
+                            vid_prompt_body = re.sub(r"@图片\s*(\d+)", r"图\1", vid_prompt_body)
+                            vid_prompt_body = re.sub(r"@视频\s*(\d+)", r"视频\1", vid_prompt_body)
+                            vid_prompt_body = re.sub(r"@音频\s*(\d+)", r"音频\1", vid_prompt_body)
+                    elif not is_seedance_provider and raw_vid_prompt:
+                        # Non-Seedance single/first-last I2V & MiniMax-H3: rewrite `@角色` -> clean name (no `@图片1`)
+                        clean_name_map: dict[str, str] = {}
+                        for mc in matched_cards or ():
+                            if not isinstance(mc, dict):
+                                continue
+                            cn_clean = str(mc.get("name") or "").strip().lstrip("@").strip()
+                            if cn_clean:
+                                clean_name_map[cn_clean] = cn_clean
+                                for al in _extract_card_clean_aliases(mc):
+                                    clean_name_map.setdefault(al, cn_clean)
+                        for nt_up in slotted_ctx.upstream_node_titles:
+                            nt_c = str(nt_up or "").strip().lstrip("@").strip()
+                            if nt_c:
+                                clean_name_map.setdefault(nt_c, nt_c)
+                        vid_prompt_body = (
+                            _substitute_at_tokens_in_place(
+                                raw_vid_prompt,
+                                clean_name_map,
+                                preserve_tokens=preserve_vid_tokens,
+                                skip_quotes=True,
+                            )
+                            if clean_name_map
+                            else raw_vid_prompt
+                        )
+                        vid_prompt_body = re.sub(
+                            r"[（(]\s*@(?:图片|视频|音频)\s*\d+\s*[）)]",
+                            "",
+                            vid_prompt_body,
+                        )
+                        vid_prompt_body = re.sub(
+                            r"@(?:图片|视频|音频)\s*\d+",
+                            "",
+                            vid_prompt_body,
+                        )
+                        vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                     else:
-                        vid_prompt_body = prompt
+                        vid_prompt_body = raw_vid_prompt
 
                     is_seedance_edit_or_extend = is_seedance_provider and raw_mode in ("edit", "extend")
+                    suppress_extra_vid_anchors = is_wan22_s2v and not vid_prompt_body.strip()
                     effective_prompt = (
                         f"{vid_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
                         if (
                             inject_upstream_text
                             and capped_upstream_text
                             and not is_seedance_edit_or_extend
+                            and not suppress_extra_vid_anchors
                         )
                         else vid_prompt_body
                     )
-                    if matched_cards:
+                    if matched_cards and not suppress_extra_vid_anchors:
                         anchor_lines_vid: list[str] = []
-                        allow_char_img_hint = (
+                        allow_seedance_img_hint = (
                             is_seedance_provider
                             and not use_frame_roles
                             and raw_mode not in ("edit", "extend")
                         )
                         for mc in matched_cards:
-                            cname = str(mc.get("name") or "").strip()
+                            cname = str(mc.get("name") or "").strip().lstrip("@").strip()
                             cdesc = _RAW_ARK_ASSET_LEAK_RE.sub(
                                 "", str(mc.get("description") or "").strip()
                             ).strip()
@@ -5606,11 +7083,27 @@ async def execute_node_directly(
                             if not cname or not (cdesc or cneg):
                                 continue
                             c_idx = char_first_img_idx.get(cname.lower())
-                            already_explicit_img_ref = c_idx is not None and bool(
-                                re.search(rf"@?图片\s*{c_idx}(?!\d)", prompt)
-                            )
-                            if allow_char_img_hint and c_idx is not None and not already_explicit_img_ref:
-                                head = f"角色设定锚点 · {cname}，见@图片{c_idx}"
+                            if allow_seedance_img_hint and c_idx is not None:
+                                already_explicit_img_ref = bool(
+                                    re.search(rf"@?图片\s*{c_idx}(?!\d)", raw_vid_prompt)
+                                )
+                                head = (
+                                    f"角色设定锚点 · {cname}"
+                                    if already_explicit_img_ref
+                                    else f"角色设定锚点 · {cname}，见@图片{c_idx}"
+                                )
+                            elif is_kling_omni_dialect and c_idx is not None:
+                                head = (
+                                    f"角色设定锚点 · {cname}"
+                                    if f"<<<image_{c_idx}>>>" in effective_prompt
+                                    else f"角色设定锚点 · {cname}（<<<image_{c_idx}>>>）"
+                                )
+                            elif is_dashscope_omni_dialect and c_idx is not None:
+                                head = (
+                                    f"角色设定锚点 · {cname}"
+                                    if re.search(rf"图\s*{c_idx}(?!\d)", effective_prompt)
+                                    else f"角色设定锚点 · {cname}（见图{c_idx}）"
+                                )
                             else:
                                 head = f"角色设定锚点 · {cname}"
                             inner = f"{head}：{cdesc}" if cdesc else head
@@ -5621,7 +7114,11 @@ async def execute_node_directly(
                             effective_prompt = f"{effective_prompt}\n\n" + "\n".join(
                                 anchor_lines_vid
                             )
-                    if production_bible and not is_seedance_edit_or_extend:
+                    if (
+                        production_bible
+                        and not is_seedance_edit_or_extend
+                        and not suppress_extra_vid_anchors
+                    ):
                         bible_style = str(production_bible.get("visual_style") or "").strip()
                         if bible_style and bible_style[:80] not in effective_prompt:
                             effective_prompt = (
@@ -5774,6 +7271,7 @@ async def execute_node_directly(
                 vid_vtid = vid_vtid_pre
                 vid_dur_for_audit: float | None = None
                 for raw_d_pre in (
+                    (vid_usage_pre or {}).get("output_video_duration"),
                     vid_meta.get("duration"),
                     (vid_usage_pre or {}).get("video_duration"),
                     (vid_usage_pre or {}).get("duration"),
@@ -5788,71 +7286,109 @@ async def execute_node_directly(
                         except (TypeError, ValueError):
                             pass
                 try:
-                    result_entry = await _call_persist_media_result(
-                        db,
-                        node,
-                        storage,
-                        res.media_url,
-                        res.media_bytes,
-                        res.mime_type,
-                        owner_user_id=owner_user_id,
-                        prompt=prompt,
-                        pending_assets=pending_assets,
-                    )
-                    lf_vendor_url = vid_meta.get("last_frame_url")
-                    if isinstance(lf_vendor_url, str) and lf_vendor_url:
-                        last_lf_exc: Exception | None = None
-                        for _lf_attempt in range(2):
-                            try:
-                                if lf_vendor_url.startswith("data:"):
-                                    hdr_f, _, b64_f = lf_vendor_url.partition(",")
-                                    f_mime = "image/png"
-                                    if ";" in hdr_f and hdr_f.startswith("data:"):
-                                        parsed_fm = hdr_f[5:].split(";", 1)[0].strip()
-                                        if parsed_fm:
-                                            f_mime = parsed_fm
-                                    f_key = storage.build_object_key(
-                                        category=f"canvas/{node.canvas_id}/frames",
-                                        content_type=f_mime,
-                                    )
-                                    stored_frame = await storage.put_bytes(
-                                        await _b64decode_async(b64_f),
-                                        object_key=f_key,
-                                        content_type=f_mime,
-                                    )
-                                else:
-                                    stored_frame = await storage.mirror_from_url(
-                                        lf_vendor_url, category=f"canvas/{node.canvas_id}/frames"
-                                    )
-                                result_entry["thumbnail_url"] = stored_frame.public_url
-                                result_entry["last_frame_url"] = stored_frame.public_url
-                                _sync_pending_asset_thumbnail(
-                                    pending_assets,
-                                    result_entry.get("asset_id"),
-                                    stored_frame.public_url,
+                    with contextlib.ExitStack() as vid_mirror_stack:
+                        shared_local_video_path: Path | None = None
+                        if (
+                            res.media_url
+                            and not str(res.media_url).startswith("data:")
+                            and not res.media_bytes
+                            and not callable(getattr(storage, "_resolve_safe_path", None))
+                            and not vid_meta.get("last_frame_url")
+                        ):
+                            shared_td = vid_mirror_stack.enter_context(
+                                tempfile.TemporaryDirectory(
+                                    prefix="lumen_vid_mirror_", ignore_cleanup_errors=True
                                 )
-                                last_lf_exc = None
-                                break
-                            except Exception as lf_exc:
-                                last_lf_exc = lf_exc
-                                if _lf_attempt == 0 and not lf_vendor_url.startswith("data:"):
-                                    await asyncio.sleep(1.0)
-                        if last_lf_exc is not None:
-                            logger.warning(
-                                "Failed to mirror video last_frame_url for node %s after retry: %s",
-                                node_id,
-                                last_lf_exc,
                             )
-                    # Real Video Poster (FE-C-P0-4): extract a fast 1st-frame JPEG poster if no
-                    # real image `last_frame_url` / thumbnail exists so cards avoid loading `.mp4`!
-                    await _maybe_extract_video_poster(
-                        result_entry,
-                        storage=storage,
-                        canvas_id=node.canvas_id,
-                        node_id=node.id,
-                        video_bytes=res.media_bytes,
-                        pending_assets=pending_assets,
-                    )
+                            shared_local_video_path = Path(shared_td) / "mirrored_video.mp4"
+
+                        result_entry = await _call_persist_media_result(
+                            db,
+                            node,
+                            storage,
+                            res.media_url,
+                            res.media_bytes,
+                            res.mime_type,
+                            owner_user_id=owner_user_id,
+                            prompt=prompt,
+                            max_mirror_bytes=MAX_VIDEO_MIRROR_BYTES,
+                            pending_assets=pending_assets,
+                            local_copy_path=shared_local_video_path,
+                        )
+                        lf_vendor_url = vid_meta.get("last_frame_url")
+                        if isinstance(lf_vendor_url, str) and lf_vendor_url:
+                            last_lf_exc: Exception | None = None
+                            for _lf_attempt in range(2):
+                                try:
+                                    if lf_vendor_url.startswith("data:"):
+                                        hdr_f, _, b64_f = lf_vendor_url.partition(",")
+                                        f_mime = "image/png"
+                                        if ";" in hdr_f and hdr_f.startswith("data:"):
+                                            parsed_fm = hdr_f[5:].split(";", 1)[0].strip()
+                                            if parsed_fm:
+                                                f_mime = parsed_fm
+                                        f_key = storage.build_object_key(
+                                            category=f"canvas/{node.canvas_id}/frames",
+                                            content_type=f_mime,
+                                        )
+                                        stored_frame = await storage.put_bytes(
+                                            await _b64decode_async(b64_f),
+                                            object_key=f_key,
+                                            content_type=f_mime,
+                                        )
+                                    else:
+                                        stored_frame = await storage.mirror_from_url(
+                                            lf_vendor_url, category=f"canvas/{node.canvas_id}/frames"
+                                        )
+                                    result_entry["thumbnail_url"] = stored_frame.public_url
+                                    result_entry["last_frame_url"] = stored_frame.public_url
+                                    _sync_pending_asset_thumbnail(
+                                        pending_assets,
+                                        result_entry.get("asset_id"),
+                                        stored_frame.public_url,
+                                    )
+                                    last_lf_exc = None
+                                    break
+                                except Exception as lf_exc:
+                                    last_lf_exc = lf_exc
+                                    if _lf_attempt == 0 and not lf_vendor_url.startswith("data:"):
+                                        await asyncio.sleep(1.0)
+                            if last_lf_exc is not None:
+                                logger.warning(
+                                    "Failed to mirror video last_frame_url for node %s after retry: %s",
+                                    node_id,
+                                    last_lf_exc,
+                                )
+                        if (
+                            want_last_frame
+                            and not result_entry.get("last_frame_url")
+                            and not (use_sandbox and not res.media_bytes)
+                        ):
+                            await _maybe_extract_video_last_frame(
+                                result_entry,
+                                storage=storage,
+                                canvas_id=node.canvas_id,
+                                node_id=node.id,
+                                video_bytes=res.media_bytes,
+                                local_video_path=shared_local_video_path,
+                                cancel_check=_is_execution_cancelled,
+                                db=db,
+                                node=node,
+                                requester_user_id=owner_user_id,
+                                pending_assets=pending_assets,
+                            )
+                        # Real Video Poster (FE-C-P0-4): extract a fast 1st-frame JPEG poster if no
+                        # real image `last_frame_url` / thumbnail exists so cards avoid loading `.mp4`!
+                        await _maybe_extract_video_poster(
+                            result_entry,
+                            storage=storage,
+                            canvas_id=node.canvas_id,
+                            node_id=node.id,
+                            video_bytes=res.media_bytes,
+                            local_video_path=shared_local_video_path,
+                            cancel_check=_is_execution_cancelled,
+                            pending_assets=pending_assets,
+                        )
                     if vid_meta.get("seed") is not None:
                         meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
                         result_entry["seed"] = (
@@ -5899,7 +7435,8 @@ async def execute_node_directly(
                         except (TypeError, ValueError):
                             pass
                     reported_dur_raw = (
-                        usage_obj.get("video_duration")
+                        usage_obj.get("output_video_duration")
+                        or usage_obj.get("video_duration")
                         or usage_obj.get("duration")
                         or vid_meta.get("duration")
                     )
@@ -5916,6 +7453,7 @@ async def execute_node_directly(
                         draft_task_id_param
                         or eff_result_dur <= 0
                         or omni_task_type in ("edit", "auto")
+                        or is_wan22_s2v
                     ):
                         eff_result_dur = reported_dur_int
                     if eff_result_dur <= 0 and draft_task_id_param:
@@ -5931,9 +7469,11 @@ async def execute_node_directly(
                         eff_result_dur = 5
                     result_entry["duration"] = eff_result_dur
                     result_entry["is_draft"] = bool(eff_is_draft)
-                    result_entry["resolution"] = eff_resolution
+                    served_res_out = str(usage_obj.get("resolution") or "").strip().lower()
+                    result_entry["resolution"] = served_res_out or eff_resolution
                     result_entry["watermark"] = watermark
                     for raw_d_cand in (
+                        usage_obj.get("output_video_duration"),
                         vid_meta.get("duration"),
                         usage_obj.get("video_duration"),
                         usage_obj.get("duration"),
@@ -5991,17 +7531,22 @@ async def execute_node_directly(
                 if not has_real_key_for_node:
                     assert_registry_can_generate(models, modality="audio", model_spec=model_spec)
                     raise RuntimeError(
-                        "未配置可用的音频生成 API Key，请先在「个人设置 → 模型服务」中配置火山方舟或豆包语音 API Key"
+                        "未配置可用的音频生成 API Key，请先在「个人设置 → 模型服务」中配置"
+                        "火山方舟、豆包语音、阿里云百炼或 MiniMax API Key"
                     )
 
                 provider, model_id = models.resolve_audio(model_spec)
                 generated_provider_name = getattr(provider, "provider_name", None)
+                aud_prov_name = str(generated_provider_name or "").strip().lower()
+                is_minimax_audio = aud_prov_name == "minimax"
+                is_minimax_music = is_minimax_audio and "music" in model_id.lower()
+                is_minimax_speech = is_minimax_audio and not is_minimax_music
                 is_sa15 = is_seed_audio_1_5_model(model_id)
                 is_vc_dashscope = (
-                    provider.provider_name == "dashscope" and is_dashscope_voice_clone_model(model_id)
+                    aud_prov_name == "dashscope" and is_dashscope_voice_clone_model(model_id)
                 )
                 is_vc_icl2 = (
-                    provider.provider_name == "volcengine" and is_seed_icl_2_0_model(model_id)
+                    aud_prov_name == "volcengine" and is_seed_icl_2_0_model(model_id)
                 )
                 is_vc_model = (
                     is_vc_dashscope
@@ -6014,10 +7559,16 @@ async def execute_node_directly(
                 if not is_sa15:
                     audio_task_type = "generate"
 
+                default_aud_fmt = "mp3" if is_minimax_audio else "wav"
                 raw_fmt = str(
-                    params.get("format") or params.get("audio_format") or "wav"
+                    params.get("format") or params.get("audio_format") or default_aud_fmt
                 ).strip().lower()
-                audio_fmt: Any = raw_fmt if raw_fmt in ("wav", "mp3", "pcm", "ogg_opus") else "wav"
+                allowed_aud_fmts = (
+                    ("wav", "mp3", "flac", "pcm")
+                    if is_minimax_audio
+                    else ("wav", "mp3", "pcm", "ogg_opus")
+                )
+                audio_fmt: Any = raw_fmt if raw_fmt in allowed_aud_fmts else default_aud_fmt
                 sample_rate_val = int(round(_safe_num(params.get("sample_rate"), 44100.0)))
 
                 if params.get("speed_ratio") is not None or params.get("speed") is not None:
@@ -6194,9 +7745,23 @@ async def execute_node_directly(
                 is_pure_music_or_sfx_pre = (
                     raw_explicit_purpose in ("music", "sfx") and not has_quoted_dialogue_pre
                 )
+                aud_mid_low = str(model_id or "").strip().lower().replace("_", "-")
+                is_spoken_only_tts = (
+                    aud_prov_name == "deepseek"
+                    or "deepseek-tts" in aud_mid_low
+                    or is_minimax_speech
+                    or aud_mid_low.startswith("speech-2.8")
+                )
                 if is_vc_model and is_pure_music_or_sfx_pre:
                     raise ValueError(
-                        "当前声音复刻模型仅支持人声配音（voice），不支持生成纯音乐或音效，请切换为 Seed Audio 1.5 / 1.0"
+                        "当前声音复刻模型仅支持人声配音（voice），不支持生成纯音乐或音效，"
+                        "请切换为火山 Seed Audio 1.5 / 1.0 或 minimax:music-3.0"
+                    )
+                if is_spoken_only_tts and is_pure_music_or_sfx_pre:
+                    raise ValueError(
+                        f"当前语音合成模型（{aud_prov_name}:{model_id}）仅支持人声朗读配音，"
+                        "不支持纯音乐（BGM）或音效（SFX）生成（否则会把提示词当作台词朗读）；"
+                        "请切换至火山 Seed Audio 1.5 / 1.0 或 MiniMax Music 3.0（minimax:music-3.0）"
                     )
 
                 raw_voice = (
@@ -6212,10 +7777,15 @@ async def execute_node_directly(
                 explicit_voice_id = resolve_voice_preset(raw_voice)
                 if explicit_voice_id:
                     explicit_voice_id = VOICE_PRESET_MAP.get(explicit_voice_id, explicit_voice_id)
-                if explicit_voice_id and explicit_voice_id.strip().startswith("vcl_"):
+                if explicit_voice_id and explicit_voice_id.strip().lower().startswith("vcl_"):
                     explicit_voice_id = None
                 if is_vc_model and _is_volcengine_preset_voice(explicit_voice_id):
                     explicit_voice_id = None
+                explicit_voice_id = _filter_voice_id_for_audio_provider(
+                    explicit_voice_id,
+                    aud_prov_name,
+                    is_voice_clone_model=is_vc_model,
+                )
 
                 # TI2A guard: when an upstream/explicit image is connected and the user did NOT
                 # manually pick a `voice_id`, do NOT let auto-matched character cards clobber TI2A!
@@ -6317,7 +7887,13 @@ async def execute_node_directly(
                         cand_v = resolve_voice_preset(mc.get("voice_id"))
                         if not cand_v:
                             continue
-                        mapped_v = VOICE_PRESET_MAP.get(cand_v, cand_v)
+                        mapped_v = _filter_voice_id_for_audio_provider(
+                            VOICE_PRESET_MAP.get(cand_v, cand_v),
+                            aud_prov_name,
+                            is_voice_clone_model=is_vc_model,
+                        )
+                        if not mapped_v:
+                            continue
                         cname = str(mc.get("name") or "").strip().lstrip("@").strip()
                         c_aliases = _extract_card_clean_aliases(mc)
                         if cname and c_aliases:
@@ -6359,6 +7935,8 @@ async def execute_node_directly(
 
                 if audio_task_type in ("separate", "dubbing"):
                     voice_id_val = None
+                elif not is_vc_model and voice_id_val and voice_id_val.strip().lower().startswith("vcl_"):
+                    voice_id_val = None
 
                 deduped_audio_ref_entries = _dedup_labeled_urls(audio_ref_entries)
                 if is_sa15 and audio_task_type == "generate":
@@ -6386,7 +7964,13 @@ async def execute_node_directly(
                 merged_audio_refs = [u for u, _, _ in deduped_audio_ref_entries]
 
                 had_voice_before_clear = bool(voice_id_val)
-                if not is_sa15 and not is_vc_model and merged_audio_refs and voice_id_val:
+                if (
+                    not is_sa15
+                    and not is_vc_model
+                    and not is_minimax_speech
+                    and merged_audio_refs
+                    and voice_id_val
+                ):
                     voice_id_val = None
 
                 resolved_voice_clone_id = None
@@ -6830,6 +8414,19 @@ async def execute_node_directly(
                 raw_purpose_param = str(params.get("purpose") or "").strip().lower()
                 if is_vc_model:
                     purpose_val = "voice"
+                elif is_minimax_music:
+                    purpose_val = (
+                        raw_purpose_param
+                        if raw_purpose_param in ("music", "bgm", "song")
+                        else "music"
+                    )
+                elif is_minimax_speech:
+                    purpose_val = (
+                        raw_purpose_param
+                        if raw_purpose_param
+                        in ("voice", "tts", "speech", "narration", "dialogue")
+                        else "voice"
+                    )
                 elif raw_purpose_param:
                     purpose_val = raw_purpose_param
                 elif is_sa15:
@@ -6843,7 +8440,7 @@ async def execute_node_directly(
                             or merged_audio_refs
                             or enable_subtitle
                             or has_quoted_dialogue_pre
-                            or provider.provider_name == "deepseek"
+                            or aud_prov_name == "deepseek"
                         )
                         else "music"
                     )
@@ -6860,14 +8457,24 @@ async def execute_node_directly(
                 is_verbatim_voice_tts = is_vc_model or (
                     not is_sa15 and is_voice_purpose
                 )
+                has_explicit_lyrics = bool(str(params.get("lyrics") or "").strip())
+                is_explicit_vocal = params.get("is_instrumental") is False or (
+                    isinstance(params.get("is_instrumental"), str)
+                    and params["is_instrumental"].strip().lower() in ("false", "0", "no")
+                )
                 if is_verbatim_voice_tts:
-                    tts_text = sanitize_verbatim_tts_prompt(prompt) or prompt
+                    tts_text = _sanitize_verbatim_tts_for_engine(
+                        prompt,
+                        preserve_paralinguistic_tags=is_minimax_speech,
+                    )
                     if matched_cards:
                         tts_text = _strip_leading_verbatim_speaker_tag(tts_text, matched_cards)
                 elif (
                     not is_sa15
                     and not is_vc_model
-                    and provider.provider_name != "deepseek"
+                    and aud_prov_name not in ("deepseek", "minimax")
+                    and not has_explicit_lyrics
+                    and not is_explicit_vocal
                     and purpose_val == "music"
                     and not voice_id_val
                     and "音乐" not in prompt
@@ -7052,6 +8659,16 @@ async def execute_node_directly(
                 audio_req_params: dict[str, Any] = {"watermark": watermark_cfg}
                 if is_vc_model and params.get("language_type"):
                     audio_req_params["language_type"] = str(params.get("language_type")).strip()
+                for aud_extra_k in (
+                    "lyrics",
+                    "is_instrumental",
+                    "emotion",
+                    "language_boost",
+                    "bitrate",
+                    "instruction",
+                ):
+                    if params.get(aud_extra_k) is not None:
+                        audio_req_params[aud_extra_k] = params[aud_extra_k]
                 audio_req = AudioGenerationRequest(
                     model_id=model_id,
                     text=tts_text,
@@ -7187,6 +8804,7 @@ async def execute_node_directly(
                         res.mime_type,
                         owner_user_id=owner_user_id,
                         prompt=prompt,
+                        max_mirror_bytes=MAX_VIDEO_MIRROR_BYTES,
                         pending_assets=pending_assets,
                     )
                     vendor_transcript = str(res_meta.get("transcript") or "").strip()
@@ -7978,6 +9596,12 @@ async def execute_node_directly(
                     "created_at": layer_now_iso,
                     **l_entry,
                 }
+                raw_l_mid = str(l_entry.get("model_id") or "")
+                canonical_layer_model = (
+                    f"{generated_provider_name}:{raw_l_mid}"
+                    if (generated_provider_name and raw_l_mid and ":" not in raw_l_mid)
+                    else (l_entry.get("model_id") or None)
+                )
                 layer_nd = CanvasNode(
                     id=layer_id,
                     canvas_id=canvas_id,
@@ -7991,7 +9615,7 @@ async def execute_node_directly(
                     height=card_h,
                     config={
                         "prompt": layer_prompt[:500],
-                        "model": l_entry.get("model_id"),
+                        "model": canonical_layer_model,
                         "params": child_params,
                     },
                     output={
@@ -8009,6 +9633,7 @@ async def execute_node_directly(
                     canvas_id=canvas_id,
                     source_node_id=node_id,
                     target_node_id=layer_id,
+                    edge_meta={"relation": "derived"},
                 )
                 db.add(layer_nd)
                 db.add(layer_ed)
@@ -9301,6 +10926,7 @@ async def _persist_media_result(
     media_type_override: str | None = None,
     max_mirror_bytes: int | None = None,
     pending_assets: list[Asset] | None = None,
+    local_copy_path: Path | None = None,
 ) -> dict[str, Any]:
     """Always mirror vendor/generated media into our configured StorageProvider so URLs never expire."""
     if media_url and media_url.startswith("data:"):
@@ -9325,6 +10951,12 @@ async def _persist_media_result(
         }
         if max_mirror_bytes is not None:
             mirror_kwargs["max_bytes"] = max_mirror_bytes
+        if local_copy_path is not None:
+            mirror_sig = inspect.signature(storage.mirror_from_url).parameters
+            if "local_copy_path" in mirror_sig or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in mirror_sig.values()
+            ):
+                mirror_kwargs["local_copy_path"] = local_copy_path
         stored = await storage.mirror_from_url(media_url, **mirror_kwargs)
     elif media_bytes is not None:
         ext = ".svg" if mime_type == "image/svg+xml" else ".wav" if mime_type == "audio/wav" else None

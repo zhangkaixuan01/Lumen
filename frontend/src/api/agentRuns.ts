@@ -488,6 +488,7 @@ export async function deleteQueuedSteerApi(
 export async function compactThreadMemoryApi(
   canvasId: string,
   threadId: string,
+  model?: string,
 ): Promise<{
   thread_id: string;
   before_tokens: number;
@@ -504,9 +505,11 @@ export async function compactThreadMemoryApi(
   summary?: string;
   message_id?: string | null;
 }> {
+  const trimmedModel = typeof model === 'string' ? model.trim() : '';
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/threads/${threadId}/compact`, {
     method: 'POST',
-    headers: authHeaders(),
+    headers: authHeaders(trimmedModel ? { 'Content-Type': 'application/json' } : undefined),
+    ...(trimmedModel ? { body: JSON.stringify({ model: trimmedModel }) } : {}),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '压缩整理记忆失败'));
   return res.json();

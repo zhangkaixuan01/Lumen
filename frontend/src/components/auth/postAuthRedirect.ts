@@ -1,6 +1,11 @@
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/lib/api';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
+import { type AgentModelSpec, usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 export interface ContinueAfterAuthOptions {
@@ -50,17 +55,31 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         });
       };
 
-      let deepseekEnabled = true;
+      if (
+        intent.modelId === 'deepseek:deepseek-flash' ||
+        intent.modelId === 'deepseek:deepseek-v4-pro' ||
+        intent.modelId === 'volcengine:doubao-seed-evolving'
+      ) {
+        usePreferencesStore.getState().setAgentModel(intent.modelId as AgentModelSpec);
+      }
+      const targetAgentModel = intent.modelId || usePreferencesStore.getState().agentModel;
+      let effectiveAgentModel = targetAgentModel;
+
+      let agentProviderReady = true;
       try {
         const prov = await fetchProviderSettingsApi();
         const mapped = mapProviderSettingsToRuntimeStatus(prov);
-        deepseekEnabled = mapped.deepseekEnabled;
         useRuntimeStore.getState().setProviderStatus(mapped);
+        usePreferencesStore.getState().syncAgentModelForProviderStatus(mapped);
+        effectiveAgentModel = isAgentProviderConfigured(targetAgentModel, mapped)
+          ? targetAgentModel
+          : usePreferencesStore.getState().agentModel;
+        agentProviderReady = isAgentProviderConfigured(effectiveAgentModel, mapped);
       } catch {
-        deepseekEnabled = true;
+        agentProviderReady = true;
       }
 
-      if (!deepseekEnabled) {
+      if (!agentProviderReady) {
         useRuntimeStore.getState().setPendingByokAction(async () => {
           try {
             await runPromptContinuation();
@@ -74,6 +93,14 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           }
         });
         goHome();
+        useRuntimeStore
+          .getState()
+          .showToast(
+            isVolcengineAgentModel(effectiveAgentModel)
+              ? '请先在设置中配置火山方舟 API Key'
+              : '请先在设置中配置 DeepSeek API Key',
+            'info',
+          );
         useRuntimeStore.getState().openSettingsModal(true, 'providers');
       } else {
         await runPromptContinuation();

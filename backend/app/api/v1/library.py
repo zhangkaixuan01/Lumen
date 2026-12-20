@@ -10,6 +10,10 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.character_cards import (
+    scrub_cross_user_character_cards,
+    scrub_cross_user_private_bindings,
+)
 from app.api.v1.teams import get_user_accessible_team_ids, resolve_accessible_team
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -52,8 +56,54 @@ class BatchDeleteTemplatesRequest(BaseModel):
     template_ids: list[str] = Field(default_factory=list, max_length=240)
 
 
+def _scrub_template_character_cards(
+    raw_cards: Any,
+    *,
+    space_type: str | None = None,
+) -> list[dict[str, Any]]:
+    return scrub_cross_user_character_cards(
+        raw_cards,
+        sanitize=True,
+        strip_personal_voice_clone_urls=(space_type != "personal"),
+    )
+
+
+def _sanitize_template_graph_data(
+    raw_gdata: dict[str, Any] | None,
+    *,
+    space_type: str | None = None,
+) -> dict[str, Any]:
+    gdata = dict(raw_gdata or {})
+    if "character_cards" in gdata:
+        gdata["character_cards"] = _scrub_template_character_cards(
+            gdata.get("character_cards"),
+            space_type=space_type,
+        )
+    if isinstance(gdata.get("settings"), dict) and "character_cards" in gdata["settings"]:
+        s_copy = dict(gdata["settings"])
+        s_copy["character_cards"] = _scrub_template_character_cards(
+            s_copy.get("character_cards"),
+            space_type=space_type,
+        )
+        gdata["settings"] = s_copy
+    if isinstance(gdata.get("nodes"), list):
+        clean_nodes: list[Any] = []
+        for nd in gdata["nodes"]:
+            if not isinstance(nd, dict):
+                clean_nodes.append(nd)
+                continue
+            clean_nodes.append(
+                scrub_cross_user_private_bindings(
+                    nd,
+                    strip_personal_voice_clone_urls=(space_type != "personal"),
+                )
+            )
+        gdata["nodes"] = clean_nodes
+    return gdata
+
+
 def _serialize_template(t: WorkflowTemplate) -> dict[str, Any]:
-    gdata = dict(t.graph_data or {})
+    gdata = _sanitize_template_graph_data(dict(t.graph_data or {}), space_type=t.space_type)
     tags = normalize_template_tags(gdata.get("tags"))
     return {
         "id": t.id,
@@ -237,7 +287,10 @@ async def create_template(
     if not clean_name:
         raise HTTPException(status_code=400, detail="模板名称不能为空")
 
-    gdata = dict(payload.graph_data or {})
+    gdata = _sanitize_template_graph_data(
+        dict(payload.graph_data or {}),
+        space_type=payload.space_type,
+    )
     if payload.tags is not None:
         gdata["tags"] = normalize_template_tags(payload.tags)
     elif "tags" in gdata:
@@ -318,9 +371,10 @@ async def update_template(
         tpl.name = clean_name
     if payload.description is not None:
         tpl.description = payload.description.strip()
+    gdata = _sanitize_template_graph_data(dict(tpl.graph_data or {}), space_type=tpl.space_type)
     if payload.tags is not None:
-        gdata = dict(tpl.graph_data or {})
         gdata["tags"] = normalize_template_tags(payload.tags)
+    if payload.tags is not None or gdata != (tpl.graph_data or {}):
         tpl.graph_data = gdata
         flag_modified(tpl, "graph_data")
     await db.commit()

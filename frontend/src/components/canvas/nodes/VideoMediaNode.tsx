@@ -2,6 +2,7 @@ import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'reac
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
   ArrowLeftRight,
+  ArrowUp,
   AudioLines,
   Camera,
   Captions,
@@ -83,18 +84,31 @@ import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, Chip, SegmentedControl, Switch } from '@/components/ui';
 import {
   clampVideoDurationForModel,
+  clampVideoRatioForModel,
   clampVideoResolutionForModel,
   formatVideoRatioLabel,
+  getMissingProviderHintForNodeModel,
+  getShortNodeModelLabel,
+  getVideoDurationPresetsForModel,
   getVideoModelCapabilities,
   getVideoRatioSpec,
-  HAPPYWAN_VIDEO_DURATIONS,
   isHappyWanVideoModel,
+  isKeyframeOnlyVideoModel,
+  isKling45VideoModel,
+  isKlingOmniVideoModel,
+  isKlingVideoModel,
+  isMiniMaxH3Model,
+  isMiniMaxHailuo23FastModel,
+  isMiniMaxHailuo23Model,
+  isNodeModelProviderConfigured,
   isSeedance20Model,
   isSeedance25FlagshipModel,
   isSeedance25FlashModel,
+  isSeedanceFlagshipModel,
+  isSeedanceVideoModel,
+  isWan22S2vModel,
+  isWan30VideoModel,
   resolveCanonicalNodeModel,
-  SEEDANCE_20_VIDEO_DURATIONS,
-  SEEDANCE_25_VIDEO_DURATIONS,
   VIDEO_MODELS,
   VIDEO_RATIO_SPECS,
   type VideoMode,
@@ -107,6 +121,7 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { extractMediaUrlStrings } from '@/lib/mediaParams';
 import {
   captureVideoFrameToFile,
   getCachedVideoPosterSnapshot,
@@ -114,14 +129,16 @@ import {
   requestVideoPosterSnapshot,
   validateMediaUploadFile,
 } from '@/lib/mediaTools';
+import { hasMatchedCharacterCardImage } from '@/lib/templateSerializer';
 import {
   enqueueNodeMutation,
+  mergeActiveCharacterCards,
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
-  LumenEdge,
+  CharacterCardItem,
   LumenEdgeData,
   LumenMediaNode,
   MediaNodeData,
@@ -132,7 +149,18 @@ import type {
 
 export type { VideoMode, VideoRatio, VideoResolution };
 
-const EMPTY_VIDEO_INCOMING_EDGES: LumenEdge[] = [];
+const EMPTY_VIDEO_CHARACTER_CARDS: CharacterCardItem[] = [];
+
+function formatVideoResolutionDisplay(rawRes: string): string {
+  const lower = rawRes.trim().toLowerCase();
+  if (lower === '4k') return '4K';
+  if (lower === '2k') return '2K';
+  if (lower === '1080p') return '1080P';
+  if (lower === '768p') return '768P';
+  if (lower === '720p') return '720P';
+  if (lower === '480p') return '480P';
+  return rawRes.toUpperCase();
+}
 
 function deriveVideoResolutionLabel(width: number, height: number): string {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
@@ -140,10 +168,12 @@ function deriveVideoResolutionLabel(width: number, height: number): string {
   }
   const shortSide = Math.min(width, height);
   if (shortSide >= 2100) return '4K';
-  if (shortSide >= 1000) return '1080p';
-  if (shortSide >= 680) return '720p';
-  if (shortSide >= 460) return '480p';
-  return `${Math.round(shortSide)}p`;
+  if (shortSide >= 1400) return '2K';
+  if (shortSide >= 1000) return '1080P';
+  if (shortSide >= 750) return '768P';
+  if (shortSide >= 680) return '720P';
+  if (shortSide >= 460) return '480P';
+  return `${Math.round(shortSide)}P`;
 }
 
 function formatBusyElapsed(seconds: number): string {
@@ -209,7 +239,6 @@ function HoverPreviewVideo({
   );
 }
 
-const ALLOWED_VIDEO_REF_MODALITIES = VIDEO_LEFT_CONTEXT_ITEMS.map((it) => it.modality);
 const ALL_VIDEO_INDEX_BADGES: readonly NodeModality[] = ['image', 'video', 'audio'];
 const NO_INDEX_BADGES: readonly NodeModality[] = [];
 
@@ -255,21 +284,6 @@ function resolveVideoModeFromParams(
     (typeof params?.last_frame_url === 'string' && Boolean(params.last_frame_url));
   if (hasSlottedKeyframeEdge || hasParamFrameUrl) return 'first_last';
   return 'reference';
-}
-
-function extractMediaUrlStrings(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const urls: string[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      const s = item.trim();
-      if (s) urls.push(s);
-    } else if (item && typeof item === 'object' && 'url' in item) {
-      const s = String((item as Record<string, unknown>).url ?? '').trim();
-      if (s) urls.push(s);
-    }
-  }
-  return urls;
 }
 
 function stripFrontendOnlyEdgeMeta(data?: LumenEdgeData | Record<string, unknown>): Record<string, unknown> {
@@ -514,6 +528,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
 
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const persistNodeSize = useCanvasStore((s) => s.persistNodeSize);
@@ -614,39 +630,25 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     : extractedPosterUrl || (!isRealVideo ? previewSrc : '');
 
   const upstreamRefs = useUpstreamNodeRefs(id, true);
-  const incomingEdges = useCanvasStore(
-    (s) => s.incomingEdgesByTarget[id] ?? EMPTY_VIDEO_INCOMING_EDGES,
+  const folderCharacterCards = useCanvasStore((s) =>
+    isSingleSelected ? s.folderCharacterCards : EMPTY_VIDEO_CHARACTER_CARDS,
   );
-  const incomingGraphMetaVersion = useCanvasStore((s) =>
-    (s.incomingEdgesByTarget[id]?.length ?? 0) > 0 ? s.graphMetaVersion : -1,
+  const canvasCharacterCards = useCanvasStore((s) =>
+    isSingleSelected ? s.canvasCharacterCards : EMPTY_VIDEO_CHARACTER_CARDS,
   );
   const upstreamVideoFrameSig = useMemo(() => {
-    void incomingGraphMetaVersion;
-    if (incomingEdges.length === 0) return '';
-    let slottedEdges: LumenEdge[] | null = null;
-    for (let i = 0; i < incomingEdges.length; i += 1) {
-      const slot = incomingEdges[i].data?.slot;
-      if (slot === 'first_frame' || slot === 'last_frame') {
-        if (!slottedEdges) slottedEdges = [];
-        slottedEdges.push(incomingEdges[i]);
-      }
-    }
-    if (!slottedEdges) return '';
-    const nodes = useCanvasStore.getState().nodes;
     let sig = '';
-    for (let i = 0; i < slottedEdges.length; i += 1) {
-      const e = slottedEdges[i];
-      const slot = e.data?.slot;
-      for (let j = 0; j < nodes.length; j += 1) {
-        const n = nodes[j];
-        if (n.id === e.source && n.type === 'mediaNode' && n.data.modality === 'video') {
-          sig += `${e.id}:${slot}:${n.data.output?.last_frame_url ?? ''}:${n.data.output?.thumbnail_url ?? ''}:${n.data.output?.url ?? ''}|`;
-          break;
-        }
+    for (let i = 0; i < upstreamRefs.length; i += 1) {
+      const r = upstreamRefs[i];
+      if (
+        r.modality === 'video' &&
+        (r.slot === 'first_frame' || r.slot === 'last_frame')
+      ) {
+        sig += `${r.edgeId}:${r.slot}:${r.lastFrameUrl ?? ''}:${r.thumb}:${r.url}|`;
       }
     }
     return sig;
-  }, [incomingEdges, incomingGraphMetaVersion]);
+  }, [upstreamRefs]);
 
   const hasSlottedIncomingKeyframe = useMemo(
     () =>
@@ -661,23 +663,65 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [selectedModel, setSelectedModel] = useState(() =>
     resolveCanonicalNodeModel('video', data.model),
   );
-  const [videoMode, setVideoMode] = useState<VideoMode>(() =>
-    resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe),
+  const modelCaps = getVideoModelCapabilities(selectedModel);
+  const isAudioLipSyncMode =
+    isWan22S2vModel(selectedModel) || Boolean(modelCaps.isAudioDrivenLipSync);
+  const activeLeftContextItems = useMemo(() => {
+    if (isAudioLipSyncMode) {
+      return VIDEO_LEFT_CONTEXT_ITEMS.filter(
+        (it) => it.modality === 'image' || it.modality === 'audio',
+      );
+    }
+    if (isSeedance20Model(selectedModel)) {
+      return VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS;
+    }
+    return VIDEO_LEFT_CONTEXT_ITEMS.filter((it) => {
+      if (it.modality === 'text') return modelCaps.requiresPrompt !== false;
+      if (it.modality === 'image') return modelCaps.maxImages > 0;
+      if (it.modality === 'video') return modelCaps.maxVideos > 0;
+      if (it.modality === 'audio') return modelCaps.maxAudios > 0;
+      return true;
+    });
+  }, [
+    isAudioLipSyncMode,
+    selectedModel,
+    modelCaps.requiresPrompt,
+    modelCaps.maxImages,
+    modelCaps.maxVideos,
+    modelCaps.maxAudios,
+  ]);
+  const allowedVideoRefModalities = useMemo(
+    () => activeLeftContextItems.map((it) => it.modality),
+    [activeLeftContextItems],
   );
-  const [ratio, setRatio] = useState<VideoRatio>(
-    getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
+  const [videoMode, setVideoMode] = useState<VideoMode>(() => {
+    const canon = resolveCanonicalNodeModel('video', data.model);
+    if (isWan22S2vModel(canon)) return 'reference';
+    if (isKeyframeOnlyVideoModel(canon)) return 'first_last';
+    return resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe);
+  });
+  const [ratio, setRatio] = useState<VideoRatio>(() =>
+    clampVideoRatioForModel(
+      getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
+      resolveCanonicalNodeModel('video', data.model),
+    ),
   );
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(
     data.cardWidth && data.cardHeight && hasVideo
       ? { w: data.cardWidth, h: data.cardHeight }
       : null,
   );
-  const [resolution, setResolution] = useState<VideoResolution>(() =>
-    clampVideoResolutionForModel(data.params?.resolution, data.model, '480p'),
-  );
-  const [duration, setDuration] = useState<number>(() =>
-    clampVideoDurationForModel(data.params?.duration, data.model),
-  );
+  const [resolution, setResolution] = useState<VideoResolution>(() => {
+    const canon = resolveCanonicalNodeModel('video', data.model);
+    const defaultRes = getVideoModelCapabilities(canon).supportsDraft ? '480p' : '720p';
+    return clampVideoResolutionForModel(data.params?.resolution, canon, defaultRes);
+  });
+  const [duration, setDuration] = useState<number>(() => {
+    const canon = resolveCanonicalNodeModel('video', data.model);
+    const defaultRes = getVideoModelCapabilities(canon).supportsDraft ? '480p' : '720p';
+    const initRes = clampVideoResolutionForModel(data.params?.resolution, canon, defaultRes);
+    return clampVideoDurationForModel(data.params?.duration, canon, initRes);
+  });
   const [audioOn, setAudioOn] = useState<boolean>(
     data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
   );
@@ -873,7 +917,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     localPrompt,
     setLocalPrompt: setUserPrompt,
     promptInputRef,
-    allowedModalities: ALLOWED_VIDEO_REF_MODALITIES,
+    allowedModalities: allowedVideoRefModalities,
   });
 
   const { dictating, toggleDictation, stopDictation } = useNodeSpeechDictation({
@@ -883,10 +927,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   });
 
   useEffect(() => {
-    if (!canEditVideoDictation || isLowDetail) {
+    if (!canEditVideoDictation || isLowDetail || isAudioLipSyncMode) {
       stopDictation({ discardPending: true });
     }
-  }, [canEditVideoDictation, isLowDetail, stopDictation]);
+    if (isAudioLipSyncMode) {
+      setAtMatch(null);
+      setSettingsMenuOpen(false);
+    }
+  }, [canEditVideoDictation, isLowDetail, isAudioLipSyncMode, stopDictation, setAtMatch]);
 
   useEffect(() => {
     if (document.activeElement !== promptInputRef.current) {
@@ -902,10 +950,28 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.model]);
 
   useEffect(() => {
-    setVideoMode(resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe));
-    setRatio(getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio);
-    setResolution(clampVideoResolutionForModel(data.params?.resolution, data.model, '480p'));
-    setDuration(clampVideoDurationForModel(data.params?.duration, data.model));
+    const canon = resolveCanonicalNodeModel('video', data.model);
+    const caps = getVideoModelCapabilities(canon);
+    const nextRes = clampVideoResolutionForModel(
+      data.params?.resolution,
+      canon,
+      caps.supportsDraft ? '480p' : '720p',
+    );
+    setVideoMode(
+      isWan22S2vModel(canon) || caps.isAudioDrivenLipSync
+        ? 'reference'
+        : isKeyframeOnlyVideoModel(canon)
+          ? 'first_last'
+          : resolveVideoModeFromParams(data.params, hasSlottedIncomingKeyframe),
+    );
+    setRatio(
+      clampVideoRatioForModel(
+        getVideoRatioSpec(data.params?.ratio ?? data.output?.ratio).ratio,
+        canon,
+      ),
+    );
+    setResolution(nextRes);
+    setDuration(clampVideoDurationForModel(data.params?.duration, canon, nextRes));
     setAudioOn(
       data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
     );
@@ -944,13 +1010,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   useEffect(() => {
     if (
+      !isAudioLipSyncMode &&
       hasSlottedIncomingKeyframe &&
       !isExplicitNonKeyframeVideoMode(data.params?.video_mode) &&
       videoMode !== 'first_last'
     ) {
       setVideoMode('first_last');
     }
-  }, [hasSlottedIncomingKeyframe, data.params?.video_mode, videoMode]);
+  }, [isAudioLipSyncMode, hasSlottedIncomingKeyframe, data.params?.video_mode, videoMode]);
 
   useEffect(() => {
     if (!isSingleSelected || data.locked || lockedByAgent) {
@@ -1020,7 +1087,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       : { w: activeRatioSpec.cardW, h: activeRatioSpec.cardH };
   const activeModelMeta =
     VIDEO_MODELS.find((m) => m.id === selectedModel) ?? VIDEO_MODELS[0];
-  const modelCaps = getVideoModelCapabilities(selectedModel);
   const hasUpstreamVideo = useMemo(
     () =>
       upstreamRefs.some((r) => r.modality === 'video') ||
@@ -1032,7 +1098,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const hadUpstreamVideo = prevHasUpstreamVideoRef.current;
     prevHasUpstreamVideoRef.current = hasUpstreamVideo;
     if (hadUpstreamVideo && !hasUpstreamVideo && (videoMode === 'edit' || videoMode === 'extend')) {
-      setVideoMode('reference');
+      const fallbackMode: VideoMode = isKeyframeOnlyVideoModel(selectedModel)
+        ? 'first_last'
+        : 'reference';
+      setVideoMode(fallbackMode);
       if (canEditActiveCanvas && !data.locked && !lockedByAgent) {
         const curParams = data.params ?? {};
         if (
@@ -1042,7 +1111,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ) {
           const nextParams: Record<string, unknown> = {
             ...curParams,
-            video_mode: 'reference',
+            video_mode: fallbackMode,
           };
           delete nextParams.omni_reference_task_type;
           runWithoutTemporalHistory(() => {
@@ -1088,28 +1157,70 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   );
   const canUseWebSearch = modelCaps.supportsWebSearch && !hasAnyMediaRef;
   const isDraft480p = modelCaps.supportsDraft && resolution === '480p';
-  const isSeedance25 =
-    isSeedance25FlagshipModel(selectedModel) || isSeedance25FlashModel(selectedModel);
+  const isSeedanceModern =
+    isSeedanceFlagshipModel(selectedModel) || isSeedance25FlashModel(selectedModel);
   const hasBoundKeyframe = Boolean(
     firstFrame?.url ||
       lastFrame?.url ||
       (typeof data.params?.first_frame_url === 'string' && data.params.first_frame_url.trim()) ||
       (typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url.trim()),
   );
+  const hasAnyVisualRef = useMemo(
+    () =>
+      upstreamRefs.some((r) => r.modality === 'image' || r.modality === 'video') ||
+      hasBoundKeyframe ||
+      extractMediaUrlStrings(data.params?.reference_images).length > 0 ||
+      extractMediaUrlStrings(data.params?.reference_videos).length > 0,
+    [
+      upstreamRefs,
+      hasBoundKeyframe,
+      data.params?.reference_images,
+      data.params?.reference_videos,
+    ],
+  );
   const isRatioLockedByMode =
-    isSeedance25 &&
+    isSeedanceModern &&
     ((videoMode === 'first_last' && hasBoundKeyframe) ||
       videoMode === 'edit' ||
       videoMode === 'extend');
-  const isDurationLockedByMode = isSeedance25 && videoMode === 'edit';
-  const videoIndexBadgeModalities: readonly NodeModality[] = isHappyWanVideoModel(selectedModel)
-    ? NO_INDEX_BADGES
-    : ALL_VIDEO_INDEX_BADGES;
+  const isDurationLockedByMode = isSeedanceModern && videoMode === 'edit';
+  const isMultiRefOmniVideoModel =
+    isSeedanceVideoModel(selectedModel) ||
+    isWan30VideoModel(selectedModel) ||
+    isHappyWanVideoModel(selectedModel) ||
+    isKlingOmniVideoModel(selectedModel) ||
+    isMiniMaxH3Model(selectedModel);
+  const videoIndexBadgeModalities: readonly NodeModality[] = isMultiRefOmniVideoModel
+    ? ALL_VIDEO_INDEX_BADGES
+    : NO_INDEX_BADGES;
+  const videoImageIndexPrefix =
+    isWan30VideoModel(selectedModel) || isHappyWanVideoModel(selectedModel) ? '图' : undefined;
+  const isHailuo23 =
+    isMiniMaxHailuo23Model(selectedModel) || isMiniMaxHailuo23FastModel(selectedModel);
+  const isHailuo23Fast = isMiniMaxHailuo23FastModel(selectedModel);
+  const isHailuo23Locked1080p = isHailuo23 && resolution === '1080p';
+  const isKlingStdProModel =
+    isKlingVideoModel(selectedModel) && !isKling45VideoModel(selectedModel);
+  const displayedRatioSpecs = useMemo(() => {
+    const allowed = modelCaps.allowedRatios;
+    let filtered =
+      Array.isArray(allowed) && allowed.length > 0
+        ? VIDEO_RATIO_SPECS.filter((sp) => allowed.includes(sp.ratio))
+        : VIDEO_RATIO_SPECS;
+    if (isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef) {
+      filtered = filtered.filter((sp) => sp.ratio !== 'adaptive');
+    }
+    return filtered.length > 0 ? filtered : VIDEO_RATIO_SPECS;
+  }, [modelCaps.allowedRatios, selectedModel, hasAnyVisualRef]);
+  const effectiveDisplayRatio: VideoRatio =
+    isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef && ratio === 'adaptive' ? '16:9' : ratio;
   const videoModeOptions = useMemo<{ value: VideoMode; label: string }[]>(() => {
     const base: { value: VideoMode; label: string }[] = [
-      { value: 'first_last', label: '首尾帧' },
-      { value: 'reference', label: '多参考' },
+      { value: 'first_last', label: isHailuo23 ? '首帧' : '首尾帧' },
     ];
+    if (!isKeyframeOnlyVideoModel(selectedModel)) {
+      base.push({ value: 'reference', label: '多参考' });
+    }
     if (hasUpstreamVideo && modelCaps.supportsEditExtend) {
       base.push(
         { value: 'edit', label: '视频编辑' },
@@ -1117,23 +1228,29 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       );
     }
     return base;
-  }, [hasUpstreamVideo, modelCaps.supportsEditExtend]);
+  }, [hasUpstreamVideo, isHailuo23, modelCaps.supportsEditExtend, selectedModel]);
   const resolutionOptions = useMemo(
     () =>
       modelCaps.resolutions.map((resOpt) => ({
         value: resOpt,
-        label: resOpt === '4k' ? '4K' : resOpt,
+        label: formatVideoResolutionDisplay(resOpt),
       })),
     [modelCaps.resolutions],
   );
-  const durationPresets = isHappyWanVideoModel(selectedModel)
-    ? HAPPYWAN_VIDEO_DURATIONS
-    : isSeedance20Model(selectedModel)
-      ? SEEDANCE_20_VIDEO_DURATIONS
-      : SEEDANCE_25_VIDEO_DURATIONS;
+  const durationPresets = useMemo(
+    () => getVideoDurationPresetsForModel(selectedModel, resolution),
+    [selectedModel, resolution],
+  );
+  const hasDiscreteDurationsOnly =
+    (Array.isArray(modelCaps.discreteDurations) && modelCaps.discreteDurations.length > 0) ||
+    modelCaps.minDuration >= modelCaps.maxDuration;
+  const totalDurationChipCount =
+    (modelCaps.supportsAdaptiveDuration ? 1 : 0) + durationPresets.length;
   const activeModeLabel =
     videoMode === 'first_last'
-      ? '首尾帧'
+      ? isHailuo23
+        ? '首帧'
+        : '首尾帧'
       : videoMode === 'edit'
         ? '视频编辑'
         : videoMode === 'extend'
@@ -1160,6 +1277,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     hasVideo &&
     activeIsDraft &&
     Boolean(activeVendorTaskId) &&
+    modelCaps.supportsDraft &&
     isSeedance25FlagshipModel(selectedModel) &&
     isSeedance25FlagshipModel(activeOutputModel);
   const canTwoStepDraftUpscale = isDraftUpscaleEligibleBase && !isDraftUpscaleExpired;
@@ -1289,7 +1407,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
 
     // 2. Resolve 尾帧: explicit `slot === 'last_frame'` binds directly to lastFrame even if firstFrame is empty!
-    if (explicitLast) {
+    if (isHailuo23) {
+      nextLast = null;
+    } else if (explicitLast) {
       nextLast = {
         url: explicitLast.url,
         title: explicitLast.title,
@@ -1360,7 +1480,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         };
         usedNodeIds.add(img.nodeId);
         usedUrls.add(img.url);
-      } else if (!nextLast) {
+      } else if (!nextLast && !isHailuo23) {
         nextLast = {
           url: img.url,
           title: img.title,
@@ -1394,11 +1514,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       !wasFirstEdgeTracked
         ? curFirstUrl
         : rawNextFirstUrl;
-    const nextLastUrl =
-      connectedKeyframeRefs.length === 0 &&
-      rawNextLastUrl === null &&
-      curLastUrl &&
-      !wasLastEdgeTracked
+    const nextLastUrl = isHailuo23
+      ? null
+      : connectedKeyframeRefs.length === 0 &&
+          rawNextLastUrl === null &&
+          curLastUrl &&
+          !wasLastEdgeTracked
         ? curLastUrl
         : rawNextLastUrl;
 
@@ -1418,6 +1539,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [
     data.locked,
     videoMode,
+    isHailuo23,
     upstreamRefs,
     upstreamVideoFrameSig,
     firstFrame,
@@ -1441,40 +1563,74 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       last_frame_url: string | null;
     }>,
   ) => {
-    const nextMode = patch.video_mode ?? videoMode;
-    const nextRes = clampVideoResolutionForModel(patch.resolution ?? resolution, selectedModel, '480p');
+    const nextMode = isAudioLipSyncMode ? 'reference' : (patch.video_mode ?? videoMode);
+    const nextRes = clampVideoResolutionForModel(
+      patch.resolution ?? resolution,
+      selectedModel,
+      modelCaps.supportsDraft ? '480p' : '720p',
+    );
+    const nextDur = clampVideoDurationForModel(
+      patch.duration ?? duration,
+      selectedModel,
+      nextRes,
+    );
+    const rawNextRatio = clampVideoRatioForModel(patch.ratio ?? ratio, selectedModel);
+    const nextRatio: VideoRatio =
+      isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef && rawNextRatio === 'adaptive'
+        ? '16:9'
+        : rawNextRatio;
     const nextOutFmt = patch.output_format ?? outputFormat;
     const nextWebSearch = patch.web_search !== undefined ? patch.web_search : webSearchOn;
-    const nextFirst =
-      patch.first_frame_url !== undefined ? patch.first_frame_url : firstFrame?.url ?? null;
-    const nextLast =
-      patch.last_frame_url !== undefined ? patch.last_frame_url : lastFrame?.url ?? null;
+    const nextFirst = isAudioLipSyncMode
+      ? null
+      : patch.first_frame_url !== undefined
+        ? patch.first_frame_url
+        : (firstFrame?.url ?? null);
+    const nextLast = isAudioLipSyncMode
+      ? null
+      : patch.last_frame_url !== undefined
+        ? patch.last_frame_url
+        : (lastFrame?.url ?? null);
     prevParamsFirstUrlRef.current = nextFirst;
     prevParamsLastUrlRef.current = nextLast;
     const nextIsDraft = modelCaps.supportsDraft && nextRes === '480p';
     const nextParams: Record<string, unknown> = {
       ...(data.params ?? {}),
       video_mode: nextMode,
-      ratio: patch.ratio ?? ratio,
       resolution: nextRes,
       is_draft: nextIsDraft,
-      duration: patch.duration ?? duration,
-      generate_audio: patch.generate_audio ?? audioOn,
+      generate_audio: modelCaps.supportsAudioGenerate
+        ? (patch.generate_audio ?? audioOn)
+        : false,
       first_frame_url: nextFirst,
       last_frame_url: nextLast,
     };
+    if (isAudioLipSyncMode) {
+      delete nextParams.ratio;
+      delete nextParams.duration;
+      delete nextParams.first_frame_url;
+      delete nextParams.last_frame_url;
+    } else {
+      nextParams.ratio = nextRatio;
+      nextParams.duration = nextDur;
+    }
     delete nextParams.draft_task_id;
-    if (nextMode === 'edit' || nextMode === 'extend') {
+    if (isKlingStdProModel) {
+      nextParams.kling_mode = nextRes === '1080p' ? 'pro' : 'std';
+    } else {
+      delete nextParams.kling_mode;
+    }
+    if (!isAudioLipSyncMode && (nextMode === 'edit' || nextMode === 'extend')) {
       nextParams.omni_reference_task_type = nextMode;
     } else {
       delete nextParams.omni_reference_task_type;
     }
-    if (modelCaps.supportsMov) {
+    if (!isAudioLipSyncMode && modelCaps.supportsMov) {
       nextParams.output_format = nextIsDraft ? 'mp4' : nextOutFmt;
     } else {
       delete nextParams.output_format;
     }
-    if (modelCaps.supportsWebSearch && !hasAnyMediaRef && nextWebSearch) {
+    if (!isAudioLipSyncMode && modelCaps.supportsWebSearch && !hasAnyMediaRef && nextWebSearch) {
       nextParams.web_search = true;
     } else {
       delete nextParams.web_search;
@@ -1699,13 +1855,26 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handleSelectResolution = (nextRes: VideoResolution) => {
-    setResolution(nextRes);
-    syncVideoParams({ resolution: nextRes });
+    const clampedRes = clampVideoResolutionForModel(
+      nextRes,
+      selectedModel,
+      modelCaps.supportsDraft ? '480p' : '720p',
+    );
+    const clampedDur = clampVideoDurationForModel(duration, selectedModel, clampedRes);
+    setResolution(clampedRes);
+    if (clampedDur !== duration) {
+      setDuration(clampedDur);
+      if (isHailuo23 && clampedRes === '1080p') {
+        showToast('1080P 仅支持 6s，时长已自动调整为 6s', 'info');
+      }
+    }
+    syncVideoParams({ resolution: clampedRes, duration: clampedDur });
   };
 
   const handleSelectDuration = (nextDur: number) => {
-    setDuration(nextDur);
-    syncVideoParams({ duration: nextDur });
+    const clampedDur = clampVideoDurationForModel(nextDur, selectedModel, resolution);
+    setDuration(clampedDur);
+    syncVideoParams({ duration: clampedDur });
   };
 
   const handleSelectAudio = (next: boolean) => {
@@ -1732,7 +1901,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     let vidPendingCount = 0;
     let audPendingCount = 0;
 
-    const storeNodes = useCanvasStore.getState().nodes;
     for (const r of upstreamRefs) {
       const isKeyframeSlot = r.slot === 'first_frame' || r.slot === 'last_frame';
       if (r.modality === 'image') {
@@ -1741,12 +1909,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         else imgPendingCount += 1;
       } else if (r.modality === 'video') {
         if (isKeyframeSlot) {
-          const srcNode = storeNodes.find((n) => n.id === r.nodeId);
-          const lastFrameUrl =
-            srcNode && srcNode.type === 'mediaNode'
-              ? (srcNode.data.output?.last_frame_url || '').trim()
-              : '';
-          const u = (lastFrameUrl || r.thumb || r.url || '').trim();
+          const u = (r.lastFrameUrl || r.thumb || r.url || '').trim();
           if (u) imgUrls.add(u);
           else imgPendingCount += 1;
         } else {
@@ -1783,38 +1946,106 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       audUrls.add(u);
     }
 
+    let images = imgUrls.size + imgPendingCount;
+    if (images === 0 && videoMode !== 'edit' && videoMode !== 'extend') {
+      const storeSnap = useCanvasStore.getState();
+      const activeCards = mergeActiveCharacterCards(
+        isSingleSelected ? folderCharacterCards : storeSnap.folderCharacterCards,
+        isSingleSelected ? canvasCharacterCards : storeSnap.canvasCharacterCards,
+      );
+      const effPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
+      if (
+        hasMatchedCharacterCardImage({
+          prompt: effPrompt,
+          params: data.params,
+          activeCards,
+        })
+      ) {
+        images = 1;
+      }
+    }
+
     return {
-      images: imgUrls.size + imgPendingCount,
+      images,
       videos: vidUrls.size + vidPendingCount,
       audios: audUrls.size + audPendingCount,
     };
   };
 
+  const getVideoMenuSwitchBlockReason = (
+    canonicalNext: string,
+    refCounts: { images: number; videos: number; audios: number },
+  ): string | null => {
+    const refBlock = getVideoModelRefBlockReason(canonicalNext, refCounts);
+    if (refBlock) return refBlock;
+    const hasBoundLastFrame =
+      Boolean(lastFrame?.url) ||
+      Boolean(
+        typeof data.params?.last_frame_url === 'string' && data.params.last_frame_url.trim(),
+      ) ||
+      upstreamRefs.some((r) => r.slot === 'last_frame');
+    if (isMiniMaxHailuo23Model(canonicalNext) && hasBoundLastFrame) {
+      return `${getShortNodeModelLabel('video', canonicalNext)} 不支持尾帧 (last_frame)，首尾帧过渡请使用 MiniMax-H3`;
+    }
+    return null;
+  };
+
   const handleSelectModel = (modelId: string) => {
-    setModelMenuOpen(false);
+    const canonicalNext = resolveCanonicalNodeModel('video', modelId);
     const refCounts = getEffectiveVideoRefCounts();
-    const refBlock = getVideoModelRefBlockReason(modelId, refCounts);
-    if (refBlock) {
-      showToast(`无法切换模型：${refBlock}`, 'warning');
+    const switchBlock =
+      canonicalNext === selectedModel
+        ? null
+        : getVideoMenuSwitchBlockReason(canonicalNext, refCounts);
+    if (switchBlock) {
+      showToast(`无法切换模型：${switchBlock}`, 'warning');
       return;
     }
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('video', canonicalNext, curStatus)) {
+      setModelMenuOpen(false);
+      showToast(getMissingProviderHintForNodeModel('video', canonicalNext), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
+    setModelMenuOpen(false);
 
-    const nextCaps = getVideoModelCapabilities(modelId);
-    const clampedRes = clampVideoResolutionForModel(resolution, modelId, '720p');
-    const clampedDur = clampVideoDurationForModel(duration, modelId);
+    const nextCaps = getVideoModelCapabilities(canonicalNext);
+    const nextIsLipSync =
+      isWan22S2vModel(canonicalNext) || Boolean(nextCaps.isAudioDrivenLipSync);
+    const leavingLipSync = isAudioLipSyncMode && !nextIsLipSync;
+    const clampedRes = clampVideoResolutionForModel(
+      resolution,
+      canonicalNext,
+      nextCaps.supportsDraft ? '480p' : '720p',
+    );
+    const clampedDur = clampVideoDurationForModel(duration, canonicalNext, clampedRes);
+    const rawClampedRatio = clampVideoRatioForModel(ratio, canonicalNext);
+    const clampedRatio: VideoRatio =
+      isMiniMaxH3Model(canonicalNext) && !hasAnyVisualRef && rawClampedRatio === 'adaptive'
+        ? '16:9'
+        : rawClampedRatio;
     const nextIsDraft = nextCaps.supportsDraft && clampedRes === '480p';
     const nextOutFmt: 'mp4' | 'mov' = nextCaps.supportsMov && !nextIsDraft ? outputFormat : 'mp4';
     const nextWebSearch = nextCaps.supportsWebSearch && !hasAnyMediaRef ? webSearchOn : false;
-    const nextMode: VideoMode =
-      !nextCaps.supportsEditExtend && (videoMode === 'edit' || videoMode === 'extend')
-        ? 'reference'
-        : videoMode;
+    const nextMode: VideoMode = nextIsLipSync
+      ? 'reference'
+      : isKeyframeOnlyVideoModel(canonicalNext)
+        ? 'first_last'
+        : leavingLipSync
+          ? 'reference'
+          : !nextCaps.supportsEditExtend && (videoMode === 'edit' || videoMode === 'extend')
+            ? 'reference'
+            : videoMode;
 
     const notices: string[] = [];
     if (clampedRes !== resolution) {
-      notices.push(`清晰度已调整为 ${clampedRes === '4k' ? '4K' : clampedRes}`);
+      notices.push(`清晰度已调整为 ${formatVideoResolutionDisplay(clampedRes)}`);
     }
-    if (clampedDur !== duration) {
+    if (!nextIsLipSync && clampedRatio !== ratio) {
+      notices.push(`画幅已调整为 ${formatVideoRatioLabel(clampedRatio)}`);
+    }
+    if (!nextIsLipSync && clampedDur !== duration) {
       notices.push(`时长已调整为 ${clampedDur === -1 ? '自适应' : `${clampedDur}s`}`);
     }
     if (!nextCaps.supportsDraft && Boolean(data.params?.is_draft)) {
@@ -1823,13 +2054,105 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (nextOutFmt !== outputFormat) {
       notices.push('封装格式已切回 MP4');
     }
-    if (nextMode !== videoMode) {
-      notices.push('生成方式已切回多参考');
+    if (!nextIsLipSync && nextMode !== videoMode) {
+      notices.push(
+        nextMode === 'first_last'
+          ? isMiniMaxHailuo23Model(canonicalNext)
+            ? '生成方式已切为首帧'
+            : '生成方式已切为首尾帧'
+          : '生成方式已切回多参考',
+      );
     }
 
-    setSelectedModel(modelId);
+    if (nextIsLipSync && videoMode === 'first_last') {
+      const edgesToClear: { id: string; nextMeta: Record<string, unknown> }[] = [];
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          edges: s.edges.map((e) => {
+            if (e.target !== id) return e;
+            if (e.data?.slot !== 'first_frame' && e.data?.slot !== 'last_frame') {
+              return e;
+            }
+            const nextData: LumenEdgeData = { ...(e.data ?? {}) };
+            delete nextData.slot;
+            edgesToClear.push({
+              id: e.id,
+              nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: null },
+            });
+            return { ...e, data: nextData };
+          }),
+        }));
+      });
+      const { activeCanvasId, canEditActiveCanvas: canEdit } = useCanvasStore.getState();
+      if (activeCanvasId && canEdit && edgesToClear.length > 0) {
+        for (const item of edgesToClear) {
+          void enqueueNodeMutation(id, () =>
+            updateCanvasEdgeApi(activeCanvasId, item.id, {
+              edge_meta: item.nextMeta,
+            }),
+          );
+        }
+      }
+      trackedFirstEdgeKeyRef.current = null;
+      trackedLastEdgeKeyRef.current = null;
+      prevParamsFirstUrlRef.current = null;
+      prevParamsLastUrlRef.current = null;
+      setFirstFrame(null);
+      setLastFrame(null);
+    } else if (leavingLipSync && nextMode === 'reference') {
+      const edgesToReSlot: { id: string; nextMeta: Record<string, unknown> }[] = [];
+      const storeNodes = useCanvasStore.getState().nodes;
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          edges: s.edges.map((e) => {
+            if (e.target !== id) return e;
+            if (e.data?.slot !== 'first_frame' && e.data?.slot !== 'last_frame') {
+              return e;
+            }
+            const srcNode = storeNodes.find((n) => n.id === e.source);
+            if (srcNode && srcNode.type === 'mediaNode' && srcNode.data.modality !== 'image') {
+              return e;
+            }
+            const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'reference' };
+            edgesToReSlot.push({
+              id: e.id,
+              nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: 'reference' },
+            });
+            return { ...e, data: nextData };
+          }),
+        }));
+      });
+      const { activeCanvasId, canEditActiveCanvas: canEdit } = useCanvasStore.getState();
+      if (activeCanvasId && canEdit && edgesToReSlot.length > 0) {
+        for (const item of edgesToReSlot) {
+          void enqueueNodeMutation(id, () =>
+            updateCanvasEdgeApi(activeCanvasId, item.id, {
+              edge_meta: item.nextMeta,
+            }),
+          );
+        }
+      }
+      trackedFirstEdgeKeyRef.current = null;
+      trackedLastEdgeKeyRef.current = null;
+      prevParamsFirstUrlRef.current = null;
+      prevParamsLastUrlRef.current = null;
+      setFirstFrame(null);
+      setLastFrame(null);
+    } else if (isMiniMaxHailuo23Model(canonicalNext)) {
+      trackedLastEdgeKeyRef.current = null;
+      prevParamsLastUrlRef.current = null;
+      setLastFrame(null);
+    }
+
+    setSelectedModel(canonicalNext);
     if (clampedRes !== resolution) setResolution(clampedRes);
-    if (clampedDur !== duration) setDuration(clampedDur);
+    if (!nextIsLipSync && clampedDur !== duration) setDuration(clampedDur);
+    if (!nextIsLipSync && clampedRatio !== ratio) {
+      setRatio(clampedRatio);
+      setNaturalSize(null);
+      const spec = getVideoRatioSpec(clampedRatio);
+      persistNodeSize(id, spec.cardW, spec.cardH);
+    }
     if (nextOutFmt !== outputFormat) setOutputFormat(nextOutFmt);
     if (nextWebSearch !== webSearchOn) setWebSearchOn(nextWebSearch);
     if (nextMode !== videoMode) setVideoMode(nextMode);
@@ -1839,34 +2162,54 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       video_mode: nextMode,
       resolution: clampedRes,
       is_draft: nextIsDraft,
-      duration: clampedDur,
+      generate_audio: nextCaps.supportsAudioGenerate ? audioOn : false,
     };
+    if (nextIsLipSync) {
+      delete nextParams.ratio;
+      delete nextParams.duration;
+      delete nextParams.first_frame_url;
+      delete nextParams.last_frame_url;
+    } else {
+      nextParams.ratio = clampedRatio;
+      nextParams.duration = clampedDur;
+      if (leavingLipSync && nextMode === 'reference') {
+        delete nextParams.first_frame_url;
+        delete nextParams.last_frame_url;
+      } else if (isMiniMaxHailuo23Model(canonicalNext)) {
+        delete nextParams.last_frame_url;
+      }
+    }
+    if (isKlingVideoModel(canonicalNext) && !isKling45VideoModel(canonicalNext)) {
+      nextParams.kling_mode = clampedRes === '1080p' ? 'pro' : 'std';
+    } else {
+      delete nextParams.kling_mode;
+    }
     if (!nextCaps.supportsDraft) {
       delete nextParams.draft_task_id;
     }
-    if (nextCaps.supportsMov) {
+    if (!nextIsLipSync && nextCaps.supportsMov) {
       nextParams.output_format = nextOutFmt;
     } else {
       delete nextParams.output_format;
     }
-    if (nextWebSearch) {
+    if (!nextIsLipSync && nextWebSearch) {
       nextParams.web_search = true;
     } else {
       delete nextParams.web_search;
     }
-    if (nextMode === 'edit' || nextMode === 'extend') {
+    if (!nextIsLipSync && (nextMode === 'edit' || nextMode === 'extend')) {
       nextParams.omni_reference_task_type = nextMode;
     } else {
       delete nextParams.omni_reference_task_type;
     }
 
     updateNodeData(id, {
-      model: modelId,
+      model: canonicalNext,
       params: nextParams,
     });
     if (notices.length > 0) {
-      const targetMeta = VIDEO_MODELS.find((m) => m.id === modelId);
-      showToast(`已切换至 ${targetMeta?.label ?? modelId}：${notices.join('，')}`, 'info');
+      const targetMeta = VIDEO_MODELS.find((m) => m.id === canonicalNext);
+      showToast(`已切换至 ${targetMeta?.label ?? canonicalNext}：${notices.join('，')}`, 'info');
     }
   };
 
@@ -2112,6 +2455,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleDraftUpscale = async (targetRes: '1080p' | '4k' = '1080p') => {
     if (!canTwoStepDraftUpscale || !activeVendorTaskId) return;
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     stopDictation({ discardPending: true });
     const targetLabel = targetRes === '4k' ? '4K' : '1080p';
     const trimmedPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
@@ -2167,6 +2516,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handlePromoteDraftTo1080p = () => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     stopDictation({ discardPending: true });
     const prompt = localPrompt.trim() || data.prompt || data.title;
     const newId = branchDownstreamNode(id, 'video');
@@ -2221,12 +2576,33 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handleRunGenerate = async (overrideResolution?: VideoResolution) => {
-    if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
+    if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
     stopDictation({ discardPending: true });
-    const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
-    if (!promptToRun || isBusy) return;
+    const requiresPrompt = modelCaps.requiresPrompt !== false && !isAudioLipSyncMode;
+    const promptToRun = isAudioLipSyncMode
+      ? ''
+      : localPrompt.trim() || (data.prompt ?? '').trim();
+    if (requiresPrompt && !promptToRun) return;
+
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
 
     const refCounts = getEffectiveVideoRefCounts();
+    if (isAudioLipSyncMode && (refCounts.images < 1 || refCounts.audios < 1)) {
+      showToast('万相 Wan 2.2 数字人口型需连入 1 张人像图 + 1 段人声音频（≤20s）', 'warning');
+      return;
+    }
+    if (isMiniMaxHailuo23FastModel(selectedModel) && refCounts.images < 1) {
+      showToast(
+        'Hailuo 2.3 Fast 仅支持首帧图生视频，请先连入 1 张首帧图片（纯文生视频请使用 Hailuo 2.3 标准版或 MiniMax-H3）',
+        'warning',
+      );
+      return;
+    }
     const refBlock = getVideoModelRefBlockReason(selectedModel, refCounts);
     if (refBlock) {
       showToast(refBlock, 'warning');
@@ -2236,43 +2612,64 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const effectiveRes = clampVideoResolutionForModel(
       overrideResolution ?? resolution,
       selectedModel,
-      '720p',
+      modelCaps.supportsDraft ? '480p' : '720p',
     );
     const effectiveIsDraft = modelCaps.supportsDraft && effectiveRes === '480p';
-    const effectiveDur = clampVideoDurationForModel(duration, selectedModel);
+    const effectiveDur = clampVideoDurationForModel(duration, selectedModel, effectiveRes);
+    const rawClampedRatio = clampVideoRatioForModel(ratio, selectedModel);
+    const effectiveRatio: VideoRatio =
+      isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef && rawClampedRatio === 'adaptive'
+        ? '16:9'
+        : rawClampedRatio;
     const cleanParams: Record<string, unknown> = {
       ...(data.params ?? {}),
-      video_mode: videoMode,
-      ratio,
+      video_mode: isAudioLipSyncMode ? 'reference' : videoMode,
       resolution: effectiveRes,
       is_draft: effectiveIsDraft,
-      duration: effectiveDur,
-      generate_audio: audioOn,
+      generate_audio: modelCaps.supportsAudioGenerate ? audioOn : false,
       is_uploaded: false,
     };
-    if (videoMode === 'first_last') {
-      if (firstFrame?.url) cleanParams.first_frame_url = firstFrame.url;
-      else delete cleanParams.first_frame_url;
-      if (lastFrame?.url) cleanParams.last_frame_url = lastFrame.url;
-      else delete cleanParams.last_frame_url;
-    } else {
+    if (isAudioLipSyncMode) {
+      delete cleanParams.ratio;
+      delete cleanParams.duration;
       delete cleanParams.first_frame_url;
       delete cleanParams.last_frame_url;
-    }
-    if (videoMode === 'edit' || videoMode === 'extend') {
-      cleanParams.omni_reference_task_type = videoMode;
-    } else {
       delete cleanParams.omni_reference_task_type;
-    }
-    if (modelCaps.supportsMov) {
-      cleanParams.output_format = effectiveIsDraft ? 'mp4' : outputFormat;
-    } else {
       delete cleanParams.output_format;
-    }
-    if (canUseWebSearch && webSearchOn) {
-      cleanParams.web_search = true;
-    } else {
       delete cleanParams.web_search;
+      delete cleanParams.kling_mode;
+    } else {
+      cleanParams.ratio = effectiveRatio;
+      cleanParams.duration = effectiveDur;
+      if (isKlingStdProModel) {
+        cleanParams.kling_mode = effectiveRes === '1080p' ? 'pro' : 'std';
+      } else {
+        delete cleanParams.kling_mode;
+      }
+      if (videoMode === 'first_last') {
+        if (firstFrame?.url) cleanParams.first_frame_url = firstFrame.url;
+        else delete cleanParams.first_frame_url;
+        if (!isHailuo23 && lastFrame?.url) cleanParams.last_frame_url = lastFrame.url;
+        else delete cleanParams.last_frame_url;
+      } else {
+        delete cleanParams.first_frame_url;
+        delete cleanParams.last_frame_url;
+      }
+      if (videoMode === 'edit' || videoMode === 'extend') {
+        cleanParams.omni_reference_task_type = videoMode;
+      } else {
+        delete cleanParams.omni_reference_task_type;
+      }
+      if (modelCaps.supportsMov) {
+        cleanParams.output_format = effectiveIsDraft ? 'mp4' : outputFormat;
+      } else {
+        delete cleanParams.output_format;
+      }
+      if (canUseWebSearch && webSearchOn) {
+        cleanParams.web_search = true;
+      } else {
+        delete cleanParams.web_search;
+      }
     }
     delete cleanParams.draft_task_id;
     lastRunWasDraftUpscaleRef.current = null;
@@ -2286,7 +2683,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       promptDirtyRef.current = false;
       await updateNodeData(id, {
         executionMode: 'manual',
-        prompt: promptToRun,
+        ...(isAudioLipSyncMode ? {} : { prompt: promptToRun }),
         model: selectedModel,
         params: cleanParams,
       });
@@ -2303,8 +2700,15 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handlePolishPrompt = async () => {
+    if (isAudioLipSyncMode || modelCaps.requiresPrompt === false) return;
     const raw = localPrompt.trim() || (data.prompt ?? '').trim();
     if (!raw || isBusy || polishing || !canMutateNode) return;
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     setPolishing(true);
     try {
       const res = await polishNodePromptApi(
@@ -2645,8 +3049,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         : realOutputResolution
           ? `本地视频 · ${realOutputResolution}`
           : '本地视频'
-    : `${realOutputResolution || resolution} · ${
-        realDurationLabel || (duration === -1 ? '自适应' : `${Math.max(1, Math.round(duration))}s`)
+    : `${realOutputResolution ? formatVideoResolutionDisplay(realOutputResolution) : formatVideoResolutionDisplay(resolution)} · ${
+        realDurationLabel ||
+        (isAudioLipSyncMode
+          ? '口型直驱'
+          : duration === -1
+            ? '自适应'
+            : `${Math.max(1, Math.round(duration))}s`)
       }`;
 
   const rawStageText = String(runtimeMeta?.stage || activeTaskMeta?.stage || '').toLowerCase();
@@ -2869,7 +3278,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }
         renderVersionContent={(v) => (
           <span className="truncate">
-            v{v.version} · {v.resolution || '720p'}
+            v{v.version} · {formatVideoResolutionDisplay(v.resolution || '720p')}
           </span>
         )}
       />
@@ -2881,11 +3290,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         setLeftBranchOpen={setLeftBranchOpen}
         rightBranchOpen={rightBranchOpen}
         setRightBranchOpen={setRightBranchOpen}
-        leftItems={
-          isSeedance20Model(selectedModel)
-            ? VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS
-            : VIDEO_LEFT_CONTEXT_ITEMS
-        }
+        leftItems={activeLeftContextItems}
         rightItems={VIDEO_RIGHT_GENERATE_ITEMS}
         hideLeftBranch={isUploadedVideo}
       />
@@ -3308,271 +3713,291 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
           }`}
         >
-          <div>
-            {videoMode === 'first_last' ? (
-              <div className="mb-2.5 flex items-center">
-                <div className="inline-flex items-center gap-1.5 rounded-[8px] border border-line bg-control/70 p-1">
-                  <KeyframeSlotPill
-                    slotLabel="首帧"
-                    frame={firstFrame}
-                    onPick={() => handleStartFramePick('first')}
-                    onClear={() => handleSetFrame('first', null)}
-                  />
+          {(() => {
+            const liveVideoRefs =
+              isAudioLipSyncMode || isHailuo23Fast
+                ? getEffectiveVideoRefCounts()
+                : { images: 0, videos: 0, audios: 0 };
+            const liveLipSyncRefs = liveVideoRefs;
+            const canGenerateLipSync =
+              liveLipSyncRefs.images === 1 &&
+              liveLipSyncRefs.audios === 1 &&
+              liveLipSyncRefs.videos === 0;
+            const hailuoFastMissingFirstFrame = isHailuo23Fast && liveVideoRefs.images < 1;
+            return (
+              <>
+                <div>
+                  {!isAudioLipSyncMode && videoMode === 'first_last' ? (
+                    <div className="mb-2.5 flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5 rounded-[8px] border border-line bg-control/70 p-1">
+                        <KeyframeSlotPill
+                          slotLabel="首帧"
+                          frame={firstFrame}
+                          onPick={() => handleStartFramePick('first')}
+                          onClear={() => handleSetFrame('first', null)}
+                        />
 
-                  <button
-                    type="button"
-                    onClick={handleSwapFrames}
-                    disabled={!firstFrame && !lastFrame}
-                    title="互换首帧与尾帧"
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-muted transition-colors hover:bg-panel hover:text-fg disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
-                  >
-                    <ArrowLeftRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </button>
+                        {!isHailuo23 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleSwapFrames}
+                              disabled={!firstFrame && !lastFrame}
+                              title="互换首帧与尾帧"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-muted transition-colors hover:bg-panel hover:text-fg disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                            >
+                              <ArrowLeftRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
 
-                  <KeyframeSlotPill
-                    slotLabel="尾帧"
-                    frame={lastFrame}
-                    onPick={() => handleStartFramePick('last')}
-                    onClear={() => handleSetFrame('last', null)}
-                  />
-                </div>
-              </div>
-            ) : (
-              <NodeUpstreamRefStrip
-                upstreamRefs={upstreamRefs}
-                allowVideoThumb
-                indexBadgeModalities={videoIndexBadgeModalities}
-                onAddRefClick={() => {
-                  setModelMenuOpen(false);
-                  setSettingsMenuOpen(false);
-                  startRefPickSession({
-                    targetNodeId: id,
-                    targetTitle: data.title || 'Video',
-                    allowedModalities: ALLOWED_VIDEO_REF_MODALITIES,
-                    initialSelectedIds: upstreamRefs
-                      .filter((u) => ALLOWED_VIDEO_REF_MODALITIES.includes(u.modality))
-                      .map((u) => u.nodeId),
-                  });
-                }}
-                addButtonTitle="在画布中多选文本/图片/视频/音频节点作为参考"
-                countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
-              />
-            )}
-
-            <div className="relative mb-2">
-              <textarea
-                ref={promptInputRef}
-                value={localPrompt}
-                onChange={handlePromptChange}
-                onClick={handlePromptClick}
-                onKeyUp={handlePromptKeyUp}
-                onFocus={() => setLocalEditingNodeId(id)}
-                onBlur={() => {
-                  if (useRuntimeStore.getState().localEditingNodeId === id) {
-                    setLocalEditingNodeId(null);
-                  }
-                  promptDirtyRef.current = false;
-                  if (localPrompt !== (data.prompt ?? '')) {
-                    void updateNodeData(id, { prompt: localPrompt });
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (handleMentionKeyDown(e)) return;
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void handleRunGenerate();
-                  }
-                }}
-                rows={3}
-                placeholder="输入运镜与动作描述，输入 @ 引用角色或节点"
-                className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
-              />
-
-              {atMatch && mentionCandidates.length > 0 && (
-                <div
-                  data-lumen-popover="at-ref"
-                  style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                  className="absolute bottom-full left-0 mb-1.5"
-                >
-                  <AtMentionMenu
-                    candidates={mentionCandidates}
-                    query={atMatch.query}
-                    activeIndex={atActiveIdx}
-                    onHoverIndex={setAtActiveIdx}
-                    onSelect={insertMentionCandidate}
-                    onDismiss={() => setAtMatch(null)}
-                  />
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div data-lumen-popover="model" className="relative">
-                <Chip
-                  active={modelMenuOpen}
-                  onClick={() => {
-                    setModelMenuOpen((v) => !v);
-                    setSettingsMenuOpen(false);
-                  }}
-                >
-                  <VideoModelIcon accent={activeModelMeta.accent} />
-                  <span>{activeModelMeta.label}</span>
-                  <ChevronDown className="h-3 w-3 opacity-70" strokeWidth={1.75} />
-                </Chip>
-
-                {modelMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[276px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
-                  >
-                    {VIDEO_MODELS.map((m) => {
-                      const isSel = m.id === selectedModel;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => handleSelectModel(m.id)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSel ? 'bg-control' : 'hover:bg-hover'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
-                              <VideoModelIcon accent={m.accent} />
-                              <span className="truncate">{m.label}</span>
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-1">
-                              {m.tags.map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint"
-                                >
-                                  {tag}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                          {isSel && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div data-lumen-popover="settings" className="relative">
-                <Chip
-                  active={settingsMenuOpen}
-                  title="配置生成方式、比例、清晰度、时长与音频"
-                  onClick={() => {
-                    setSettingsMenuOpen((v) => !v);
-                    setModelMenuOpen(false);
-                  }}
-                >
-                  <span className="tabular-nums">
-                    {activeModeLabel} ·{' '}
-                    {isRatioLockedByMode ? '自动对齐输入' : formatVideoRatioLabel(ratio)} ·{' '}
-                    {resolution === '4k' ? '4K' : resolution} ·{' '}
-                    {isDurationLockedByMode
-                      ? '自动对齐'
-                      : duration === -1
-                        ? '自适应'
-                        : `${duration}s`}
-                  </span>
-                  {audioOn ? (
-                    <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  ) : (
-                    <VolumeX className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-                  )}
-                </Chip>
-
-                {settingsMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 max-h-[min(420px,calc(var(--lumen-stage-h,100vh)-180px))] w-[356px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 text-fg shadow-lm-lg"
-                  >
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
-                        <span>生成方式</span>
-                        <span
-                          title="多参考模式支持同时引用上游图片、视频、音频和文本（左侧接入视频节点即可显示视频编辑/延长）"
-                          className="inline-flex items-center gap-1 text-fg-faint"
-                        >
-                          <Info className="h-3 w-3" strokeWidth={1.75} />
-                          <span>{hasUpstreamVideo ? '支持编辑/延长' : '多模态参考'}</span>
-                        </span>
-                      </div>
-                      <SegmentedControl
-                        size="sm"
-                        fullWidth
-                        value={
-                          videoModeOptions.some((o) => o.value === videoMode)
-                            ? videoMode
-                            : 'reference'
-                        }
-                        onChange={handleSelectMode}
-                        options={videoModeOptions}
-                      />
-                    </div>
-
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-fg-muted">
-                        <span>画面比例</span>
-                        {isRatioLockedByMode && (
-                          <Badge tone="accent" className="text-[10px]">
-                            自动对齐输入
-                          </Badge>
+                            <KeyframeSlotPill
+                              slotLabel="尾帧"
+                              frame={lastFrame}
+                              onPick={() => handleStartFramePick('last')}
+                              onClear={() => handleSetFrame('last', null)}
+                            />
+                          </>
                         )}
                       </div>
-                      <div
-                        className={`grid grid-cols-7 gap-1 ${
-                          isRatioLockedByMode ? 'opacity-50' : ''
-                        }`}
+                      {isHailuo23 && (
+                        <span className="text-[11px] text-fg-faint">
+                          仅支持单张首帧（首尾帧过渡请用 MiniMax H3）
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <NodeUpstreamRefStrip
+                      upstreamRefs={upstreamRefs}
+                      allowVideoThumb={!isAudioLipSyncMode}
+                      indexBadgeModalities={videoIndexBadgeModalities}
+                      imageIndexPrefix={videoImageIndexPrefix}
+                      onAddRefClick={() => {
+                        setModelMenuOpen(false);
+                        setSettingsMenuOpen(false);
+                        startRefPickSession({
+                          targetNodeId: id,
+                          targetTitle: data.title || 'Video',
+                          allowedModalities: allowedVideoRefModalities,
+                          initialSelectedIds: upstreamRefs
+                            .filter((u) => allowedVideoRefModalities.includes(u.modality))
+                            .map((u) => u.nodeId),
+                        });
+                      }}
+                      addButtonTitle={
+                        isAudioLipSyncMode
+                          ? '在画布中选择 1 张人像图 + 1 段人声音频（≤20s）'
+                          : '在画布中多选参考节点'
+                      }
+                      countLabel={upstreamRefs.length > 0 ? `参考 ${upstreamRefs.length} 项` : null}
+                    />
+                  )}
+
+                  {!isAudioLipSyncMode && hailuoFastMissingFirstFrame && (
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
+                      <span>
+                        Hailuo 2.3 Fast 仅支持首帧图生视频，请先连入 1 张首帧图片（纯文生视频请使用标准版或 MiniMax H3）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectModel('minimax:MiniMax-Hailuo-2.3')}
+                        className="shrink-0 font-medium text-accent hover:underline cursor-pointer"
                       >
-                        {VIDEO_RATIO_SPECS.map((sp) => {
-                          const isAct = isRatioLockedByMode
-                            ? sp.ratio === 'adaptive'
-                            : ratio === sp.ratio;
-                          return (
-                            <button
-                              key={sp.ratio}
-                              type="button"
-                              disabled={isRatioLockedByMode}
-                              title={
-                                isRatioLockedByMode
-                                  ? 'Seedance 2.5 首尾帧 / 编辑 / 延长模式自动沿用输入画幅'
-                                  : undefined
-                              }
-                              onClick={() => handleSelectRatio(sp.ratio)}
-                              className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors ${
-                                isRatioLockedByMode
-                                  ? 'cursor-not-allowed'
-                                  : 'cursor-pointer'
-                              } ${
-                                isAct
-                                  ? 'border-accent/40 bg-accent-soft text-accent'
-                                  : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                              }`}
-                            >
-                              <MiniRatioFrame iconW={sp.iconW} iconH={sp.iconH} active={isAct} />
-                              <span className="text-[10px] font-medium tabular-nums">
-                                {sp.label}
-                              </span>
-                            </button>
-                          );
-                        })}
+                        切为 Hailuo 2.3 标准版
+                      </button>
+                    </div>
+                  )}
+
+                  {isAudioLipSyncMode ? (
+                    <div className="mb-2.5 rounded-[9px] border border-line bg-panel/80 px-3 py-2.5 text-[12px]">
+                      <div className="font-medium text-fg">
+                        人像口型直驱：连入 1 张人像图 + 1 段人声音频（≤20s），无需填写提示词
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-[5px] border px-1.5 py-0.5 font-medium ${
+                            liveLipSyncRefs.images === 1
+                              ? 'border-ok/30 bg-ok/10 text-ok'
+                              : liveLipSyncRefs.images > 1
+                                ? 'border-warn/35 bg-warn/10 text-warn'
+                                : 'border-line bg-control text-fg-faint'
+                          }`}
+                        >
+                          {liveLipSyncRefs.images === 1
+                            ? '✓ 人像图已就绪'
+                            : liveLipSyncRefs.images > 1
+                              ? `人像图已连 ${liveLipSyncRefs.images} 张（限 1 张）`
+                              : '人像图待连入'}
+                        </span>
+                        <span className="text-fg-faint">·</span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-[5px] border px-1.5 py-0.5 font-medium ${
+                            liveLipSyncRefs.audios === 1
+                              ? 'border-ok/30 bg-ok/10 text-ok'
+                              : liveLipSyncRefs.audios > 1
+                                ? 'border-warn/35 bg-warn/10 text-warn'
+                                : 'border-line bg-control text-fg-faint'
+                          }`}
+                        >
+                          {liveLipSyncRefs.audios === 1
+                            ? '✓ 人声音频已就绪'
+                            : liveLipSyncRefs.audios > 1
+                              ? `人声音频已连 ${liveLipSyncRefs.audios} 段（限 1 段）`
+                              : '人声音频待连入'}
+                        </span>
                       </div>
                     </div>
+                  ) : (
+                    <div className="relative mb-2">
+                      <textarea
+                        ref={promptInputRef}
+                        value={localPrompt}
+                        onChange={handlePromptChange}
+                        onClick={handlePromptClick}
+                        onKeyUp={handlePromptKeyUp}
+                        onFocus={() => setLocalEditingNodeId(id)}
+                        onBlur={() => {
+                          if (useRuntimeStore.getState().localEditingNodeId === id) {
+                            setLocalEditingNodeId(null);
+                          }
+                          promptDirtyRef.current = false;
+                          if (localPrompt !== (data.prompt ?? '')) {
+                            void updateNodeData(id, { prompt: localPrompt });
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (handleMentionKeyDown(e)) return;
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            void handleRunGenerate();
+                          }
+                        }}
+                        rows={3}
+                        placeholder={
+                          isKlingOmniVideoModel(selectedModel)
+                            ? '输入运镜与动作描述，可用 <<<image_1>>> / <<<video_1>>> 或 @角色 引用参考素材'
+                            : isWan30VideoModel(selectedModel)
+                              ? '输入运镜与动作描述，可用 图1 / 视频1 / 音频1 或 @角色 引用参考素材'
+                              : '输入运镜与动作描述，输入 @ 引用角色或节点'
+                        }
+                        className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
+                      />
 
-                    <div>
-                      <div className="mb-1.5 text-[11px] font-medium text-fg-muted">清晰度</div>
+                      {atMatch && mentionCandidates.length > 0 && (
+                        <div
+                          data-lumen-popover="at-ref"
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="absolute bottom-full left-0 mb-1.5"
+                        >
+                          <AtMentionMenu
+                            candidates={mentionCandidates}
+                            query={atMatch.query}
+                            activeIndex={atActiveIdx}
+                            onHoverIndex={setAtActiveIdx}
+                            onSelect={insertMentionCandidate}
+                            onDismiss={() => setAtMatch(null)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div data-lumen-popover="model" className="relative">
+                      <Chip
+                        active={modelMenuOpen}
+                        onClick={() => {
+                          setModelMenuOpen((v) => !v);
+                          setSettingsMenuOpen(false);
+                        }}
+                      >
+                        <VideoModelIcon accent={activeModelMeta.accent} />
+                        <span>{activeModelMeta.label}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70" strokeWidth={1.75} />
+                      </Chip>
+
+                      {modelMenuOpen && (
+                        <div
+                          style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                          className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                        >
+                          {(() => {
+                            const menuRefCounts = getEffectiveVideoRefCounts();
+                            return VIDEO_MODELS.map((m) => {
+                              const isSel = m.id === selectedModel;
+                              const switchBlockReason = isSel
+                                ? null
+                                : getVideoMenuSwitchBlockReason(m.id, menuRefCounts);
+                              const isProviderReady =
+                                !providerStatus.loaded ||
+                                isNodeModelProviderConfigured('video', m.id, providerStatus);
+                              const missingHint = !isProviderReady
+                                ? getMissingProviderHintForNodeModel('video', m.id)
+                                : '';
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  disabled={Boolean(switchBlockReason)}
+                                  aria-disabled={
+                                    !switchBlockReason && !isProviderReady ? true : undefined
+                                  }
+                                  title={switchBlockReason || missingHint || undefined}
+                                  onClick={() => handleSelectModel(m.id)}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors ${
+                                    switchBlockReason
+                                      ? 'opacity-45 cursor-not-allowed'
+                                      : !isProviderReady
+                                        ? 'opacity-50 hover:bg-hover/60 cursor-pointer'
+                                        : isSel
+                                          ? 'bg-control cursor-pointer'
+                                          : 'hover:bg-hover cursor-pointer'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+                                      <VideoModelIcon accent={m.accent} />
+                                      <span className="truncate">{m.label}</span>
+                                    </div>
+                                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                                      {m.tags.map((tag) => (
+                                        <span
+                                          key={tag}
+                                          className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 text-[11px] text-fg-faint"
+                                        >
+                                          {tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                    {switchBlockReason ? (
+                                      <div className="mt-1 text-[11px] text-fg-faint">
+                                        {switchBlockReason}
+                                      </div>
+                                    ) : (
+                                      missingHint && (
+                                        <div className="mt-1 text-[11px] text-warn">
+                                          {missingHint}
+                                        </div>
+                                      )
+                                    )}
+                                  </div>
+                                  {isSel && (
+                                    <Check
+                                      className="h-3.5 w-3.5 shrink-0 text-accent"
+                                      strokeWidth={2}
+                                    />
+                                  )}
+                                </button>
+                              );
+                            });
+                          })()}
+                        </div>
+                      )}
+                    </div>
+
+                    {isAudioLipSyncMode ? (
                       <SegmentedControl
                         size="sm"
-                        fullWidth
                         value={
                           resolutionOptions.some((o) => o.value === resolution)
                             ? resolution
@@ -3581,188 +4006,375 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         onChange={handleSelectResolution}
                         options={resolutionOptions}
                       />
-                    </div>
-
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
-                        <span>
-                          生成时长
-                          <span className="ml-1 text-[10px] text-fg-faint">
-                            （{modelCaps.minDuration} ~ {modelCaps.maxDuration}s）
-                          </span>
-                        </span>
-                        {isDurationLockedByMode ? (
-                          <Badge tone="accent" className="text-[10px]">
-                            自动对齐输入
-                          </Badge>
-                        ) : (
-                          <span className="tabular-nums text-fg">
-                            {duration === -1 ? '自适应' : `${duration}s`}
-                          </span>
-                        )}
-                      </div>
-                      <div className={`space-y-2 ${isDurationLockedByMode ? 'opacity-50' : ''}`}>
-                        <div
-                          className={`grid gap-0.5 rounded-[8px] border border-line bg-control p-0.5 ${
-                            durationPresets.length === 7 ? 'grid-cols-8' : 'grid-cols-9'
-                          }`}
+                    ) : (
+                      <div data-lumen-popover="settings" className="relative">
+                        <Chip
+                          active={settingsMenuOpen}
+                          title="配置生成方式、比例、清晰度、时长与音频"
+                          onClick={() => {
+                            setSettingsMenuOpen((v) => !v);
+                            setModelMenuOpen(false);
+                          }}
                         >
-                          <button
-                            type="button"
-                            disabled={isDurationLockedByMode}
-                            onClick={() => handleSelectDuration(-1)}
-                            title={
-                              isDurationLockedByMode
-                                ? 'Seedance 2.5 视频编辑模式自动保持与原视频一致的时长'
-                                : '由模型根据脚本与参考素材自动决定时长'
-                            }
-                            className={`h-6 rounded-[6px] text-[10px] font-medium transition-colors ${
-                              isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
-                            } ${
-                              isDurationLockedByMode || duration === -1
-                                ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
-                                : 'text-fg-muted hover:text-fg'
-                            }`}
-                          >
-                            自适应
-                          </button>
-                          {durationPresets.map((sec) => {
-                            const isAct = !isDurationLockedByMode && duration === sec;
-                            return (
-                              <button
-                                key={sec}
-                                type="button"
-                                disabled={isDurationLockedByMode}
-                                onClick={() => handleSelectDuration(sec)}
-                                className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors ${
-                                  isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
-                                } ${
-                                  isAct
-                                    ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
-                                    : 'text-fg-muted hover:text-fg'
-                                }`}
-                              >
-                                {sec}s
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <input
-                          type="range"
-                          min={modelCaps.minDuration}
-                          max={modelCaps.maxDuration}
-                          step={1}
-                          disabled={isDurationLockedByMode}
-                          value={
-                            duration === -1
-                              ? Math.min(modelCaps.maxDuration, Math.max(modelCaps.minDuration, 5))
-                              : clampVideoDurationForModel(duration, selectedModel)
-                          }
-                          onChange={(e) => handleSelectDuration(Number(e.target.value))}
-                          aria-label="视频生成时长"
-                          className={`h-1.5 w-full accent-[var(--lm-cta)] ${
-                            isDurationLockedByMode ? 'cursor-not-allowed' : 'cursor-pointer'
-                          }`}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
-                      <span className="text-[12px] font-medium text-fg">同步生成音频</span>
-                      <Switch
-                        size="sm"
-                        checked={audioOn}
-                        onChange={handleSelectAudio}
-                        ariaLabel="同步生成音频"
-                      />
-                    </div>
-
-                    {(modelCaps.supportsMov || modelCaps.supportsWebSearch) && (
-                      <div className="rounded-[8px] border border-line bg-control/40">
-                        <button
-                          type="button"
-                          onClick={() => setAdvancedOpen((v) => !v)}
-                          className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
-                        >
-                          <span className="inline-flex items-center gap-1">
-                            {advancedOpen ? (
-                              <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+                          <span className="tabular-nums">
+                            {activeModeLabel} ·{' '}
+                            {isRatioLockedByMode
+                              ? '自动对齐输入'
+                              : formatVideoRatioLabel(effectiveDisplayRatio)}{' '}
+                            · {formatVideoResolutionDisplay(resolution)} ·{' '}
+                            {isDurationLockedByMode
+                              ? '自动对齐'
+                              : duration === -1
+                                ? '自适应'
+                                : `${duration}s`}
+                          </span>
+                          {modelCaps.supportsAudioGenerate &&
+                            (audioOn ? (
+                              <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                             ) : (
-                              <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
-                            )}
-                            <span>高级选项</span>
-                          </span>
-                          <span className="text-[10px] text-fg-faint">
-                            {[
-                              modelCaps.supportsMov && !isDraft480p && outputFormat === 'mov'
-                                ? 'MOV'
-                                : '',
-                              canUseWebSearch && webSearchOn ? '联网参考' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ') || '封装 / 联网'}
-                          </span>
-                        </button>
+                              <VolumeX
+                                className="h-3.5 w-3.5 shrink-0 opacity-60"
+                                strokeWidth={1.75}
+                              />
+                            ))}
+                        </Chip>
 
-                        {advancedOpen && (
-                          <div className="space-y-2.5 border-t border-line px-2.5 py-2.5">
-                            {modelCaps.supportsMov && (
-                              <div>
-                                <div className="mb-1 text-[11px] font-medium text-fg-muted">
-                                  输出封装
-                                </div>
-                                <SegmentedControl
-                                  size="sm"
-                                  fullWidth
-                                  value={isDraft480p ? 'mp4' : outputFormat}
-                                  onChange={(v) => handleSelectOutputFormat(v as 'mp4' | 'mov')}
-                                  options={VIDEO_OUTPUT_FORMAT_OPTIONS.map((opt) =>
-                                    opt.value === 'mov' && isDraft480p
-                                      ? {
-                                          ...opt,
-                                          disabled: true,
-                                          title: '480p 样片固定输出 MP4',
-                                        }
-                                      : opt,
-                                  )}
-                                />
-                                {!isDraft480p && outputFormat === 'mov' && (
-                                  <p className="mt-1 text-[10px] leading-snug text-warn">
-                                    MOV 面向专业剪辑软件，浏览器可能无法直接预览，建议下载后查看。
-                                  </p>
+                        {settingsMenuOpen && (
+                          <div
+                            style={{ zIndex: LAYERS.INLINE_POPOVER }}
+                            className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 max-h-[min(420px,calc(var(--lumen-stage-h,100vh)-180px))] w-[356px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 text-fg shadow-lm-lg"
+                          >
+                            <div>
+                              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                                <span>生成方式</span>
+                                <span
+                                  title="多参考模式支持同时引用上游图片、视频、音频和文本（左侧接入视频节点即可显示视频编辑/延长）"
+                                  className="inline-flex items-center gap-1 text-fg-faint"
+                                >
+                                  <Info className="h-3 w-3" strokeWidth={1.75} />
+                                  <span>
+                                    {hasUpstreamVideo && modelCaps.supportsEditExtend
+                                      ? '支持编辑/延长'
+                                      : '多模态参考'}
+                                  </span>
+                                </span>
+                              </div>
+                              <SegmentedControl
+                                size="sm"
+                                fullWidth
+                                value={
+                                  videoModeOptions.some((o) => o.value === videoMode)
+                                    ? videoMode
+                                    : (videoModeOptions[0]?.value ?? 'first_last')
+                                }
+                                onChange={handleSelectMode}
+                                options={videoModeOptions}
+                              />
+                            </div>
+
+                            <div>
+                              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-fg-muted">
+                                <span>画面比例</span>
+                                {isRatioLockedByMode && (
+                                  <Badge tone="accent" className="text-[10px]">
+                                    自动对齐输入
+                                  </Badge>
                                 )}
+                              </div>
+                              <div
+                                className={`grid gap-1 ${
+                                  displayedRatioSpecs.length <= 3
+                                    ? 'grid-cols-3'
+                                    : displayedRatioSpecs.length <= 4
+                                      ? 'grid-cols-4'
+                                      : displayedRatioSpecs.length <= 6
+                                        ? 'grid-cols-6'
+                                        : 'grid-cols-7'
+                                } ${isRatioLockedByMode ? 'opacity-50' : ''}`}
+                              >
+                                {displayedRatioSpecs.map((sp) => {
+                                  const isAct = isRatioLockedByMode
+                                    ? sp.ratio === 'adaptive'
+                                    : effectiveDisplayRatio === sp.ratio;
+                                  return (
+                                    <button
+                                      key={sp.ratio}
+                                      type="button"
+                                      disabled={isRatioLockedByMode}
+                                      title={
+                                        isRatioLockedByMode
+                                          ? 'Seedance 旗舰模型首尾帧 / 编辑 / 延长模式自动沿用输入画幅'
+                                          : undefined
+                                      }
+                                      onClick={() => handleSelectRatio(sp.ratio)}
+                                      className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors ${
+                                        isRatioLockedByMode
+                                          ? 'cursor-not-allowed'
+                                          : 'cursor-pointer'
+                                      } ${
+                                        isAct
+                                          ? 'border-accent/40 bg-accent-soft text-accent'
+                                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                                      }`}
+                                    >
+                                      <MiniRatioFrame
+                                        iconW={sp.iconW}
+                                        iconH={sp.iconH}
+                                        active={isAct}
+                                      />
+                                      <span className="text-[10px] font-medium tabular-nums">
+                                        {sp.label}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                                <span>清晰度</span>
+                                {isKlingStdProModel && (
+                                  <span className="text-[10px] text-fg-faint">
+                                    {resolution === '1080p' ? '高品质 pro' : '标准版 std'}
+                                  </span>
+                                )}
+                              </div>
+                              <SegmentedControl
+                                size="sm"
+                                fullWidth
+                                value={
+                                  resolutionOptions.some((o) => o.value === resolution)
+                                    ? resolution
+                                    : resolutionOptions[resolutionOptions.length - 1].value
+                                }
+                                onChange={handleSelectResolution}
+                                options={resolutionOptions}
+                              />
+                            </div>
+
+                            <div>
+                              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span>
+                                    生成时长
+                                    <span className="ml-1 text-[10px] text-fg-faint">
+                                      {hasDiscreteDurationsOnly
+                                        ? `（${durationPresets.map((d) => `${d}s`).join(' / ')}）`
+                                        : `（${modelCaps.minDuration} ~ ${modelCaps.maxDuration}s）`}
+                                    </span>
+                                  </span>
+                                  {isHailuo23Locked1080p && (
+                                    <span className="rounded-[4px] bg-warn/14 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                                      1080P 仅支持 6s
+                                    </span>
+                                  )}
+                                </span>
+                                {isDurationLockedByMode ? (
+                                  <Badge tone="accent" className="text-[10px]">
+                                    自动对齐输入
+                                  </Badge>
+                                ) : (
+                                  <span className="tabular-nums text-fg">
+                                    {duration === -1 ? '自适应' : `${duration}s`}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`space-y-2 ${isDurationLockedByMode ? 'opacity-50' : ''}`}
+                              >
+                                <div
+                                  style={{
+                                    gridTemplateColumns: `repeat(${Math.max(1, Math.min(9, totalDurationChipCount))}, minmax(0, 1fr))`,
+                                  }}
+                                  className="grid gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
+                                >
+                                  {modelCaps.supportsAdaptiveDuration && (
+                                    <button
+                                      type="button"
+                                      disabled={isDurationLockedByMode}
+                                      onClick={() => handleSelectDuration(-1)}
+                                      title={
+                                        isDurationLockedByMode
+                                          ? 'Seedance 旗舰模型视频编辑模式自动保持与原视频一致的时长'
+                                          : '由模型根据脚本与参考素材自动决定时长'
+                                      }
+                                      className={`h-6 rounded-[6px] text-[10px] font-medium transition-colors ${
+                                        isDurationLockedByMode
+                                          ? 'cursor-not-allowed'
+                                          : 'cursor-pointer'
+                                      } ${
+                                        isDurationLockedByMode || duration === -1
+                                          ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
+                                          : 'text-fg-muted hover:text-fg'
+                                      }`}
+                                    >
+                                      自适应
+                                    </button>
+                                  )}
+                                  {durationPresets.map((sec) => {
+                                    const isAct = !isDurationLockedByMode && duration === sec;
+                                    return (
+                                      <button
+                                        key={sec}
+                                        type="button"
+                                        disabled={isDurationLockedByMode}
+                                        onClick={() => handleSelectDuration(sec)}
+                                        className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors ${
+                                          isDurationLockedByMode
+                                            ? 'cursor-not-allowed'
+                                            : 'cursor-pointer'
+                                        } ${
+                                          isAct
+                                            ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
+                                            : 'text-fg-muted hover:text-fg'
+                                        }`}
+                                      >
+                                        {sec}s
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {!hasDiscreteDurationsOnly && (
+                                  <input
+                                    type="range"
+                                    min={modelCaps.minDuration}
+                                    max={modelCaps.maxDuration}
+                                    step={1}
+                                    disabled={isDurationLockedByMode}
+                                    value={
+                                      duration === -1
+                                        ? Math.min(
+                                            modelCaps.maxDuration,
+                                            Math.max(modelCaps.minDuration, 5),
+                                          )
+                                        : clampVideoDurationForModel(
+                                            duration,
+                                            selectedModel,
+                                            resolution,
+                                          )
+                                    }
+                                    onChange={(e) => handleSelectDuration(Number(e.target.value))}
+                                    aria-label="视频生成时长"
+                                    className={`h-1.5 w-full accent-[var(--lm-cta)] ${
+                                      isDurationLockedByMode
+                                        ? 'cursor-not-allowed'
+                                        : 'cursor-pointer'
+                                    }`}
+                                  />
+                                )}
+                              </div>
+                            </div>
+
+                            {modelCaps.supportsAudioGenerate && (
+                              <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">
+                                <span className="text-[12px] font-medium text-fg">同步生成音频</span>
+                                <Switch
+                                  size="sm"
+                                  checked={audioOn}
+                                  onChange={handleSelectAudio}
+                                  ariaLabel="同步生成音频"
+                                />
                               </div>
                             )}
 
-                            {modelCaps.supportsWebSearch && (
-                              <div
-                                title={
-                                  canUseWebSearch
-                                    ? '纯文生视频时可检索真实世界地标/新品/天气'
-                                    : '仅纯文生视频（无图/视/音参考）时可用'
-                                }
-                                className={`flex items-center justify-between gap-2.5 ${
-                                  !canUseWebSearch ? 'opacity-55' : ''
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1 text-[11px] font-medium text-fg">
-                                    <Globe className="h-3 w-3 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                                    <span>联网参考</span>
+                            {(modelCaps.supportsMov || modelCaps.supportsWebSearch) && (
+                              <div className="rounded-[8px] border border-line bg-control/40">
+                                <button
+                                  type="button"
+                                  onClick={() => setAdvancedOpen((v) => !v)}
+                                  className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
+                                >
+                                  <span className="inline-flex items-center gap-1">
+                                    {advancedOpen ? (
+                                      <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+                                    ) : (
+                                      <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
+                                    )}
+                                    <span>高级选项</span>
+                                  </span>
+                                  <span className="text-[10px] text-fg-faint">
+                                    {[
+                                      modelCaps.supportsMov &&
+                                      !isDraft480p &&
+                                      outputFormat === 'mov'
+                                        ? 'MOV'
+                                        : '',
+                                      canUseWebSearch && webSearchOn ? '联网参考' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ') || '封装 / 联网'}
+                                  </span>
+                                </button>
+
+                                {advancedOpen && (
+                                  <div className="space-y-2.5 border-t border-line px-2.5 py-2.5">
+                                    {modelCaps.supportsMov && (
+                                      <div>
+                                        <div className="mb-1 text-[11px] font-medium text-fg-muted">
+                                          输出封装
+                                        </div>
+                                        <SegmentedControl
+                                          size="sm"
+                                          fullWidth
+                                          value={isDraft480p ? 'mp4' : outputFormat}
+                                          onChange={(v) =>
+                                            handleSelectOutputFormat(v as 'mp4' | 'mov')
+                                          }
+                                          options={VIDEO_OUTPUT_FORMAT_OPTIONS.map((opt) =>
+                                            opt.value === 'mov' && isDraft480p
+                                              ? {
+                                                  ...opt,
+                                                  disabled: true,
+                                                  title: '480p 样片固定输出 MP4',
+                                                }
+                                              : opt,
+                                          )}
+                                        />
+                                        {!isDraft480p && outputFormat === 'mov' && (
+                                          <p className="mt-1 text-[10px] leading-snug text-warn">
+                                            MOV 面向专业剪辑软件，浏览器可能无法直接预览，建议下载后查看。
+                                          </p>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    {modelCaps.supportsWebSearch && (
+                                      <div
+                                        title={
+                                          canUseWebSearch
+                                            ? '纯文生视频时可检索真实世界地标/新品/天气'
+                                            : '仅纯文生视频（无图/视/音参考）时可用'
+                                        }
+                                        className={`flex items-center justify-between gap-2.5 ${
+                                          !canUseWebSearch ? 'opacity-55' : ''
+                                        }`}
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="flex items-center gap-1 text-[11px] font-medium text-fg">
+                                            <Globe
+                                              className="h-3 w-3 shrink-0 text-fg-muted"
+                                              strokeWidth={1.75}
+                                            />
+                                            <span>联网参考</span>
+                                          </div>
+                                          {!canUseWebSearch && (
+                                            <div className="text-[10px] leading-snug text-fg-faint">
+                                              仅纯文生视频可用
+                                            </div>
+                                          )}
+                                        </div>
+                                        <Switch
+                                          size="sm"
+                                          disabled={!canUseWebSearch}
+                                          checked={canUseWebSearch && webSearchOn}
+                                          onChange={handleSelectWebSearch}
+                                          ariaLabel="联网参考"
+                                        />
+                                      </div>
+                                    )}
                                   </div>
-                                  {!canUseWebSearch && (
-                                    <div className="text-[10px] leading-snug text-fg-faint">
-                                      仅纯文生视频可用
-                                    </div>
-                                  )}
-                                </div>
-                                <Switch
-                                  size="sm"
-                                  disabled={!canUseWebSearch}
-                                  checked={canUseWebSearch && webSearchOn}
-                                  onChange={handleSelectWebSearch}
-                                  ariaLabel="联网参考"
-                                />
+                                )}
                               </div>
                             )}
                           </div>
@@ -3770,23 +4382,54 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       </div>
                     )}
                   </div>
-                )}
-              </div>
-            </div>
 
-            <NodeComposerVoiceSendControls
-              dictating={dictating}
-              onToggleDictation={toggleDictation}
-              isBusy={isBusy}
-              hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
-              sendTitle="生成视频 (Enter)"
-              onSend={() => void handleRunGenerate()}
-              polishing={polishing}
-              onPolish={() => void handlePolishPrompt()}
-              canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
-              onUndoPolish={handleUndoPolish}
-            />
-          </div>
+                  {isAudioLipSyncMode ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={(!canGenerateLipSync && !isBusy) || isBusy}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleRunGenerate()}
+                        title={
+                          canGenerateLipSync
+                            ? '生成数字人口型视频'
+                            : '请先连入 1 张人像图 + 1 段人声音频（≤20s）'
+                        }
+                        aria-label="生成数字人口型视频"
+                        className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                      >
+                        {isBusy ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <NodeComposerVoiceSendControls
+                      dictating={dictating}
+                      onToggleDictation={toggleDictation}
+                      isBusy={isBusy}
+                      hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+                      sendDisabled={
+                        isMiniMaxHailuo23FastModel(selectedModel) && liveVideoRefs.images === 0
+                      }
+                      sendTitle={
+                        hailuoFastMissingFirstFrame
+                          ? 'Hailuo 2.3 Fast 需先连入 1 张首帧图片'
+                          : '生成视频 (Enter)'
+                      }
+                      onSend={() => void handleRunGenerate()}
+                      polishing={polishing}
+                      onPolish={() => void handlePolishPrompt()}
+                      canUndoPolish={prePolishPrompt !== null && localPrompt !== prePolishPrompt}
+                      onUndoPolish={handleUndoPolish}
+                    />
+                  )}
+                </div>
+              </>
+            );
+          })()}
         </div>
       </NodeToolbar>
       )}

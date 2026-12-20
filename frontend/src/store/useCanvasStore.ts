@@ -8,8 +8,11 @@ import {
 } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import {
+  getAudioModelCapabilities,
+  isSeedAudio15Model,
   NODE_MODEL_LISTS,
   resolveDefaultModelForTier,
+  resolveSmartDefaultNodeModel,
   tryNormalizeNodeModel,
 } from '@/config/models';
 import {
@@ -50,6 +53,10 @@ import {
 } from '@/lib/connectionValidator';
 import { abortAllWavesForCanvas, abortGroupWave } from '@/lib/groupWaveManager';
 import { preloadCanvasStudioChunks } from '@/lib/preloadStudio';
+import {
+  sanitizeTemplateCharacterCard,
+  sanitizeTemplateNodeParams,
+} from '@/lib/templateSerializer';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { addEdge, applyEdgeChanges, applyNodeChanges } from '@/lib/xyflowChanges';
 import { registerCanvasStoreAccessor } from '@/store/canvasStoreRegistry';
@@ -245,28 +252,31 @@ function buildNewMediaNode(
       rawOutput?.source === 'upload' ||
       rawOutput?.is_uploaded,
   );
-  let defaultTierModel: string | undefined = isUploadedAsset
-    ? initialPatch?.model
-      ? tryNormalizeNodeModel(modality, initialPatch.model)
-      : undefined
-    : (initialPatch?.model
-        ? tryNormalizeNodeModel(modality, initialPatch.model)
-        : undefined) ??
-      resolveDefaultModelForTier(
-        modality,
-        usePreferencesStore.getState().mediaQualityTier,
-      );
+  const pStatus = useRuntimeStore.getState().providerStatus;
+  const mediaTier = usePreferencesStore.getState().mediaQualityTier;
+  const explicitNormalizedModel = initialPatch?.model
+    ? tryNormalizeNodeModel(modality, initialPatch.model)
+    : undefined;
+  const defaultTierModel: string | undefined = isUploadedAsset
+    ? explicitNormalizedModel
+    : explicitNormalizedModel ??
+      (pStatus?.loaded
+        ? resolveSmartDefaultNodeModel(modality, pStatus, mediaTier)
+        : resolveDefaultModelForTier(modality, mediaTier));
   const resolvedParams: Record<string, unknown> = {
     ...(initialPatch?.params ?? {}),
     ...(isUploadedAsset ? { is_uploaded: true, source: 'upload' } : {}),
   };
-  if (!isUploadedAsset && modality === 'audio' && !initialPatch?.model) {
-    const pStatus = useRuntimeStore.getState().providerStatus;
-    if (pStatus?.arkEnabled && !pStatus?.speechEnabled) {
-      defaultTierModel = SEED_AUDIO_1_5_MODEL_ID;
-      if (!resolvedParams.purpose && !resolvedParams.audio_task_type) {
-        resolvedParams.purpose = 'voice';
-      }
+  if (!isUploadedAsset && modality === 'audio' && !explicitNormalizedModel && defaultTierModel) {
+    const audCaps = getAudioModelCapabilities(defaultTierModel);
+    if (!audCaps.supportsMusic) {
+      resolvedParams.purpose = 'voice';
+    } else if (
+      isSeedAudio15Model(defaultTierModel) &&
+      !resolvedParams.purpose &&
+      !resolvedParams.audio_task_type
+    ) {
+      resolvedParams.purpose = 'voice';
     }
   }
   const clonedTimelineSpec =
@@ -4014,22 +4024,92 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             },
           };
         } else if (modality === 'audio' && src && src.type === 'mediaNode') {
+          const pStatus = useRuntimeStore.getState().providerStatus;
+          const mediaTier = usePreferencesStore.getState().mediaQualityTier;
+          const hasDashKey = Boolean(
+            pStatus?.dashscopeKeyEnabled ??
+              pStatus?.dashscopeAudioEnabled ??
+              pStatus?.dashscopeEnabled,
+          );
+          if (pStatus?.loaded) {
+            if (src.data.modality === 'video' && !pStatus.arkEnabled) {
+              useRuntimeStore
+                .getState()
+                .showToast('参考视频配音与视频翻配需先在设置中配置火山方舟 API Key', 'info');
+              return '';
+            }
+            if (src.data.modality === 'image' && !pStatus.arkEnabled && !pStatus.speechEnabled) {
+              useRuntimeStore
+                .getState()
+                .showToast('看图配乐需先在设置中配置火山方舟或豆包语音服务 API Key', 'info');
+              return '';
+            }
+            if (src.data.modality === 'audio') {
+              const reqTask = String(
+                extraPatch?.params?.audio_task_type ?? extraPatch?.params?.purpose ?? '',
+              )
+                .trim()
+                .toLowerCase();
+              if (reqTask === 'separate' && !pStatus.arkEnabled) {
+                useRuntimeStore
+                  .getState()
+                  .showToast('音频分轨需先在设置中配置火山方舟 API Key', 'info');
+                return '';
+              }
+              if (
+                reqTask !== 'separate' &&
+                !pStatus.arkEnabled &&
+                !pStatus.speechEnabled &&
+                !hasDashKey &&
+                !pStatus.volcengineIclEnabled
+              ) {
+                useRuntimeStore
+                  .getState()
+                  .showToast(
+                    '参考音频音色克隆需先在设置中配置火山方舟、豆包语音或阿里云百炼 API Key',
+                    'info',
+                  );
+                return '';
+              }
+            }
+          }
           if (src.data.modality === 'video') {
+            const targetAudioModel =
+              !pStatus?.loaded || pStatus.arkEnabled
+                ? SEED_AUDIO_1_5_MODEL_ID
+                : resolveSmartDefaultNodeModel('audio', pStatus, mediaTier);
             const extraPurpose = String(
               extraPatch?.params?.purpose ?? extraPatch?.params?.audio_task_type ?? '',
             )
               .trim()
               .toLowerCase();
             initialPatch = {
-              model: SEED_AUDIO_1_5_MODEL_ID,
+              model: targetAudioModel,
               params: {
                 purpose: 'voice',
                 audio_task_type: 'generate',
-                include_video: extraPurpose === 'dubbing',
+                ...(isSeedAudio15Model(targetAudioModel)
+                  ? { include_video: extraPurpose === 'dubbing' }
+                  : {}),
               },
             };
           } else if (src.data.modality === 'audio') {
-            initialPatch = { params: { purpose: 'voice' } };
+            const cloneCapableModel =
+              pStatus?.loaded && !pStatus.speechEnabled && !pStatus.arkEnabled && hasDashKey
+                ? mediaTier === 'quality'
+                  ? 'dashscope:cosyvoice-v3-plus'
+                  : 'dashscope:cosyvoice-v3-flash'
+                : pStatus?.loaded &&
+                    !pStatus.speechEnabled &&
+                    !pStatus.arkEnabled &&
+                    !hasDashKey &&
+                    pStatus.volcengineIclEnabled
+                  ? 'volcengine:seed-icl-2.0'
+                  : undefined;
+            initialPatch = {
+              ...(cloneCapableModel ? { model: cloneCapableModel } : {}),
+              params: { purpose: 'voice' },
+            };
           } else if (src.data.modality === 'image') {
             initialPatch = { params: { purpose: 'music' } };
           }
@@ -5769,6 +5849,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           });
         }
 
+        const effectiveTemplateSpace: 'personal' | 'team' =
+          template.space_type === 'team' || get().activeSpaceType === 'team' ? 'team' : 'personal';
         const titlePool: LumenNode[] = [...get().nodes];
         const pendingMediaNodes: {
           node: LumenMediaNode;
@@ -5807,15 +5889,20 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           }
 
           const pos = { x: centerPos.x + normDx, y: centerPos.y + normDy };
-          const clonedParams: Record<string, unknown> = {
+          const rawMergedParams: Record<string, unknown> = {
             ...(spCfg.params && typeof spCfg.params === 'object'
               ? (spCfg.params as Record<string, unknown>)
               : {}),
             ...(sp.params ?? {}),
           };
           for (const ek of EPHEMERAL_PARAM_KEYS) {
-            delete clonedParams[ek];
+            delete rawMergedParams[ek];
           }
+          const clonedParams = sanitizeTemplateNodeParams(rawMergedParams, {
+            keepMediaUrls: true,
+            stripEphemeralFrames: true,
+            spaceType: effectiveTemplateSpace,
+          });
 
           // Strip media output URLs on non-text template nodes; preserve text output on text nodes
           const rawOut =
@@ -6117,13 +6204,16 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             const lower = nm.toLowerCase();
             if (existingNames.has(lower)) continue;
             existingNames.add(lower);
+            const sanitizedCard = sanitizeTemplateCharacterCard(rawCard, {
+              spaceType: effectiveTemplateSpace,
+            });
             missingCards.push({
-              ...rawCard,
-              id: rawCard.id || makeId('chr'),
+              ...sanitizedCard,
+              id: sanitizedCard.id || makeId('chr'),
               name: nm,
-              description: rawCard.description ?? '',
-              reference_image_urls: Array.isArray(rawCard.reference_image_urls)
-                ? [...rawCard.reference_image_urls]
+              description: sanitizedCard.description ?? '',
+              reference_image_urls: Array.isArray(sanitizedCard.reference_image_urls)
+                ? [...sanitizedCard.reference_image_urls]
                 : [],
               source_node_ids: Array.isArray(rawCard.source_node_ids)
                 ? rawCard.source_node_ids

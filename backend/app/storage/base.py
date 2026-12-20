@@ -11,6 +11,7 @@ import contextlib
 import ipaddress
 import mimetypes
 import re
+import shutil
 import socket
 import tempfile
 import uuid
@@ -891,6 +892,7 @@ class StorageProvider(ABC):
         timeout_seconds: float = 120.0,
         max_bytes: int = 150 * 1024 * 1024,
         fallback_content_type: str | None = None,
+        local_copy_path: Path | None = None,
     ) -> StoredObject:
         """Download temporary vendor media (e.g. 24h Ark URL) via SpooledTemporaryFile and persist permanently."""
         current_url = (source_url or "").strip()
@@ -961,7 +963,16 @@ class StorageProvider(ABC):
                 if not completed:
                     raise ValueError("Mirrored media failed to resolve after redirects.")
 
-            if getattr(spool, "_rolled", True):
+            if local_copy_path is not None:
+                def _copy_spool_to_local() -> None:
+                    local_copy_path.parent.mkdir(parents=True, exist_ok=True)
+                    spool.seek(0)
+                    with local_copy_path.open("wb") as dst:
+                        shutil.copyfileobj(spool, dst, length=1024 * 1024)
+                    spool.seek(0)
+
+                await asyncio.to_thread(_copy_spool_to_local)
+            elif getattr(spool, "_rolled", True):
                 await asyncio.to_thread(spool.seek, 0)
             else:
                 spool.seek(0)

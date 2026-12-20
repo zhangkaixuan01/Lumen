@@ -275,6 +275,9 @@ def resolve_compact_spec(
         or "deepseek-flash" in raw
         or "deepseek-v4" in raw
         or raw.startswith("deepseek:")
+        or "doubao-seed-evolving" in raw
+        or "seed-evolving" in raw
+        or "minimax-m4" in raw
     ):
         context_window = 1_048_576
     elif raw.startswith("volcengine:"):
@@ -824,19 +827,18 @@ async def _llm_compact_messages(
             )
         comp_prov = comp_prov.strip().lower()
         if override_model is None:
-            has_comp_key = (
-                bool(eff_models.settings.deepseek_api_key)
-                if comp_prov == "deepseek"
-                else (
-                    bool(eff_models.settings.volcengine_ark_api_key)
-                    if comp_prov == "volcengine"
-                    else (
-                        bool(eff_models.settings.openai_api_key)
-                        if comp_prov == "openai"
-                        else False
-                    )
-                )
-            )
+            if comp_prov == "deepseek":
+                has_comp_key = bool(eff_models.settings.deepseek_api_key)
+            elif comp_prov == "volcengine":
+                has_comp_key = bool(eff_models.settings.volcengine_ark_api_key)
+            elif comp_prov == "dashscope":
+                has_comp_key = bool(eff_models.settings.dashscope_api_key)
+            elif comp_prov == "minimax":
+                has_comp_key = bool(eff_models.settings.minimax_api_key)
+            elif comp_prov == "openai":
+                has_comp_key = bool(eff_models.settings.openai_api_key)
+            else:
+                has_comp_key = False
             if not has_comp_key:
                 return _deterministic_compact(prev_summary, msgs)
         summarizer = build_unified_canvas_agent(
@@ -857,6 +859,10 @@ async def _llm_compact_messages(
             comp_settings["openai_reasoning_effort"] = "none"
             if user_cache_key:
                 comp_settings["openai_user"] = user_cache_key[:128]
+        elif comp_prov == "volcengine":
+            comp_settings["extra_body"] = {"thinking": {"type": "disabled"}}
+        elif comp_prov == "dashscope":
+            comp_settings["extra_body"] = {"enable_thinking": False}
         dummy_deps = AgentDeps(
             canvas_id="",
             db=None,  # type: ignore[arg-type]
@@ -895,19 +901,24 @@ async def _llm_compact_messages(
                 if hasattr(raw_comp_usage, "input_tokens")
                 else (raw_comp_usage() if callable(raw_comp_usage) else raw_comp_usage)
             )
+            comp_u_det = getattr(comp_usage_obj, "details", None)
             raw_comp_reason = getattr(comp_usage_obj, "output_reasoning_tokens", None)
-            if not raw_comp_reason:
-                comp_u_det = getattr(comp_usage_obj, "details", None)
-                if isinstance(comp_u_det, dict):
-                    raw_comp_reason = comp_u_det.get("reasoning_tokens")
+            if not raw_comp_reason and isinstance(comp_u_det, dict):
+                raw_comp_reason = comp_u_det.get("reasoning_tokens")
             comp_reason_tok = int(raw_comp_reason or 0)
             comp_usage = {
                 "input_tokens": int(getattr(comp_usage_obj, "input_tokens", 0) or 0),
                 "cache_read_tokens": int(getattr(comp_usage_obj, "cache_read_tokens", 0) or 0),
                 "output_tokens": int(getattr(comp_usage_obj, "output_tokens", 0) or 0),
+                "input_audio_tokens": int(getattr(comp_usage_obj, "input_audio_tokens", 0) or 0),
+                "cache_audio_read_tokens": int(
+                    getattr(comp_usage_obj, "cache_audio_read_tokens", 0) or 0
+                ),
             }
             if comp_reason_tok > 0:
                 comp_usage["reasoning_tokens"] = comp_reason_tok
+            if isinstance(comp_u_det, dict) and comp_u_det:
+                comp_usage["details"] = dict(comp_u_det)
             for nm in res.new_messages():
                 if isinstance(nm, ModelResponse):
                     if getattr(nm, "provider_response_id", None):

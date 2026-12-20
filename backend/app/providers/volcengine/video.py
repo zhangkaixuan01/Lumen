@@ -6,15 +6,19 @@ and enforces documented parameter constraints upfront to avoid async task reject
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.core.config import Settings
+from app.providers._async_utils import (
+    _close_client_safely,
+    _parse_bool,
+    _raise_if_cancelled,
+    _safe_progress,
+    _sleep_with_cancel,
+)
 from app.providers.base import (
     MediaGenerationResult,
     ProgressCallback,
@@ -35,49 +39,6 @@ _MAX_CONSECUTIVE_POLL_ERRORS = 10
 _NON_RETRYABLE_POLL_STATUSES = frozenset({400, 401, 402, 403, 404, 412, 413, 422})
 
 
-async def _raise_if_cancelled(cancel_check: Callable[[], Awaitable[bool]] | None) -> None:
-    if cancel_check is not None and await cancel_check():
-        from app.orchestration.direct_runner import ExecutionCancelledError
-
-        raise ExecutionCancelledError("任务已手动停止，中止视频生成轮询")
-
-
-async def _safe_progress(
-    on_progress: ProgressCallback | None,
-    progress: int,
-    message: str,
-) -> None:
-    if on_progress is None:
-        return
-    try:
-        await on_progress(progress, message)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        if any(cls.__name__ == "ExecutionCancelledError" for cls in type(exc).__mro__):
-            raise
-        logger.debug("on_progress callback failed (%s%% %s): %s", progress, message, exc)
-
-
-async def _sleep_with_cancel(
-    delay_seconds: float,
-    cancel_check: Callable[[], Awaitable[bool]] | None,
-) -> None:
-    if delay_seconds <= 0:
-        await _raise_if_cancelled(cancel_check)
-        return
-    if cancel_check is None or delay_seconds <= 1.0:
-        await asyncio.sleep(delay_seconds)
-        await _raise_if_cancelled(cancel_check)
-        return
-    remaining = delay_seconds
-    while remaining > 0:
-        step = min(1.0, remaining)
-        await asyncio.sleep(step)
-        remaining -= step
-        await _raise_if_cancelled(cancel_check)
-
-
 def _is_non_retryable_poll_error(exc: Exception) -> bool:
     status_code = getattr(exc, "status_code", None)
     if status_code is None:
@@ -86,6 +47,12 @@ def _is_non_retryable_poll_error(exc: Exception) -> bool:
     return isinstance(status_code, int) and status_code in _NON_RETRYABLE_POLL_STATUSES
 
 _ARK_VIDEO_WIRE_MODEL_ALIASES: dict[str, str] = {
+    "doubao-seedance-2-6": "doubao-seedance-2-6-261215",
+    "doubao-seedance-2.6": "doubao-seedance-2-6-261215",
+    "seedance-2-6": "doubao-seedance-2-6-261215",
+    "seedance-2.6": "doubao-seedance-2-6-261215",
+    "seedance2-6": "doubao-seedance-2-6-261215",
+    "seedance2.6": "doubao-seedance-2-6-261215",
     "doubao-seedance-2-5-flash": "doubao-seedance-2-5-flash-261115",
     "doubao-seedance-2-0": "doubao-seedance-2-0-260128",
 }
@@ -150,26 +117,24 @@ def _is_seedance_2_5_flash(model_id: str) -> bool:
     return not _is_seedance_2_0(low) and "flash" in low
 
 
+def _is_seedance_2_6(model_id: str) -> bool:
+    low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
+    return (
+        "seedance-2-6" in low
+        or "seedance-2.6" in low
+        or "seedance2.6" in low
+        or "seedance2-6" in low
+    )
+
+
+is_seedance_2_6 = _is_seedance_2_6
+
+
 def _clamp_seedance_duration(raw_duration: int, *, max_sec: int) -> int:
     iv = int(raw_duration)
     if iv == -1:
         return -1
     return max(4, min(max_sec, iv))
-
-
-def _parse_bool(val: Any, default: bool = False) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("false", "0", "no", "off", "none", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-        return bool(s)
-    return bool(val)
 
 
 def _sanitize_extra_body(
@@ -178,6 +143,7 @@ def _sanitize_extra_body(
     is_2_0: bool,
     is_2_5_flash: bool,
     is_draft_upscale: bool,
+    is_2_6: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(raw_extra, dict):
         return {}
@@ -189,7 +155,7 @@ def _sanitize_extra_body(
             continue
         if is_2_0 and k in ("omni_reference_task_type", "output_format", "draft"):
             continue
-        if is_2_5_flash and k == "draft":
+        if (is_2_5_flash or is_2_6) and k == "draft":
             continue
         if is_draft_upscale and k in (
             "omni_reference_task_type",
@@ -298,31 +264,22 @@ class VolcengineVideoProvider(VideoGenProvider):
         ark_http = self._ark_http_client
         self._ark = None
         self._ark_http_client = None
-        for cli in (ark, ark_http):
-            if cli is None:
-                continue
-            for mname in ("aclose", "close"):
-                fn = getattr(cli, mname, None)
-                if callable(fn):
-                    with contextlib.suppress(Exception):
-                        res = fn()
-                        if inspect.isawaitable(res):
-                            await res
-                    break
+        await _close_client_safely(ark, ark_http)
 
     def build_create_kwargs(self, req: VideoGenerationRequest) -> dict[str, Any]:
         """Build `AsyncArk.content_generation.tasks.create` kwargs with per-model protocol isolation."""
         wire_model_id = _resolve_ark_video_model_id(req.model_id)
         is_2_0 = _is_seedance_2_0(wire_model_id)
         is_2_5_flash = _is_seedance_2_5_flash(wire_model_id)
+        is_2_6 = _is_seedance_2_6(wire_model_id)
 
         # --- Two-Step Draft Upscale (Step 2: `draft_task`, Seedance 2.5 flagship ONLY) ---
         draft_tid = str(req.draft_task_id or "").strip()
         if draft_tid:
-            if is_2_0 or is_2_5_flash:
+            if is_2_0 or is_2_5_flash or is_2_6:
                 raise ValueError(
                     "Seedance 样片升清（draft_task）仅支持 Seedance 2.5 旗舰版，"
-                    "Seedance 2.5 Flash 与 Seedance 2.0 不支持样片模式。"
+                    "Seedance 2.6、Seedance 2.5 Flash 与 Seedance 2.0 不支持样片模式。"
                 )
             raw_res = str(req.resolution or "").strip().lower()
             upscale_res = raw_res if raw_res in ("1080p", "4k") else "1080p"
@@ -434,9 +391,20 @@ class VolcengineVideoProvider(VideoGenProvider):
             if _is_seedance_2_0_fast_or_mini(wire_model_id) and res_norm in ("1080p", "4k"):
                 res_norm = "720p"
         else:
-            # Seedance 2.5 flagship & Seedance 2.5 Flash
+            # Seedance 2.6 flagship, Seedance 2.5 flagship & Seedance 2.5 Flash
             duration = _clamp_seedance_duration(req.duration_seconds, max_sec=30)
-            if is_2_5_flash:
+            if is_2_6:
+                # Seedance 2.6 starts at 720p (720p/1080p/4k) and has no 480p draft tier.
+                if req.draft:
+                    logger.info(
+                        "Seedance 2.6 (%s) does not support 480p draft mode; ignoring draft=True and clamping to 720p.",
+                        wire_model_id,
+                    )
+                    if not res_norm or res_norm == "480p":
+                        res_norm = "720p"
+                elif res_norm == "480p":
+                    res_norm = "720p"
+            elif is_2_5_flash:
                 # Flash does NOT support `draft` or `1080p`/`4k`
                 if req.draft:
                     res_norm = "480p"
@@ -473,6 +441,7 @@ class VolcengineVideoProvider(VideoGenProvider):
             is_2_0=is_2_0,
             is_2_5_flash=is_2_5_flash,
             is_draft_upscale=False,
+            is_2_6=is_2_6,
         )
         if not is_2_0:
             if task_type is not None:
@@ -543,10 +512,12 @@ class VolcengineVideoProvider(VideoGenProvider):
 
         await _raise_if_cancelled(cancel_check)
 
-        wire_model_id = _resolve_ark_video_model_id(req.model_id)
+        requested_wire_model_id = _resolve_ark_video_model_id(req.model_id)
+        wire_model_id = requested_wire_model_id
         create_kwargs = self.build_create_kwargs(req)
         clean_resume_id = (resume_task_id or "").strip()
         created_req_id: str | None = None
+        fallback_from_model: str | None = None
         if clean_resume_id:
             task_id = clean_resume_id
             await _safe_progress(on_progress, 12, f"正在恢复轮询已有火山方舟视频任务 ({task_id})...")
@@ -566,10 +537,43 @@ class VolcengineVideoProvider(VideoGenProvider):
             try:
                 created = await self._get_ark().content_generation.tasks.create(**create_kwargs)
             except Exception as exc:
-                friendly = translate_volcengine_error(exc, model_id=wire_model_id)
-                if friendly is not None:
-                    raise friendly from exc
-                raise
+                resp_text = str(getattr(getattr(exc, "response", None), "text", "") or "")
+                err_body = str(getattr(exc, "body", "") or "")
+                err_low = f"{exc} {err_body} {resp_text}".lower()
+                if _is_seedance_2_6(wire_model_id) and any(
+                    kw in err_low
+                    for kw in (
+                        "modelnotopen",
+                        "has not activated the model",
+                        "operationdenied.servicenotopen",
+                    )
+                ):
+                    fallback_from_model = wire_model_id
+                    wire_model_id = "doubao-seedance-2-5-260628"
+                    fb_kwargs = dict(create_kwargs)
+                    fb_kwargs["model"] = wire_model_id
+                    logger.warning(
+                        "Seedance 2.6 (%s) is ModelNotOpen on this Ark account; falling back to %s",
+                        fallback_from_model,
+                        wire_model_id,
+                    )
+                    await _safe_progress(
+                        on_progress,
+                        9,
+                        "当前方舟账号尚未开通 Seedance 2.6，已自动降级至旗舰 Seedance 2.5 提交...",
+                    )
+                    try:
+                        created = await self._get_ark().content_generation.tasks.create(**fb_kwargs)
+                    except Exception as fb_exc:
+                        friendly_fb = translate_volcengine_error(fb_exc, model_id=wire_model_id)
+                        if friendly_fb is not None:
+                            raise friendly_fb from fb_exc
+                        raise
+                else:
+                    friendly = translate_volcengine_error(exc, model_id=wire_model_id)
+                    if friendly is not None:
+                        raise friendly from exc
+                    raise
             task_id = str(created.id)
             created_req_id = _extract_request_id(created)
             try:
@@ -715,6 +719,28 @@ class VolcengineVideoProvider(VideoGenProvider):
                     raw_meta["last_frame_url"] = last_frame_url
                 if eff_req_id and not raw_meta.get("request_id"):
                     raw_meta["request_id"] = eff_req_id
+                served_model_out: str | None = None
+                if not clean_resume_id and fallback_from_model:
+                    served_model_out = wire_model_id
+                    raw_meta["served_model"] = served_model_out
+                    raw_meta["fallback_from"] = fallback_from_model
+                elif clean_resume_id:
+                    task_model = str(
+                        getattr(task, "model", "") or raw_meta.get("model") or ""
+                    ).strip()
+                    if (
+                        task_model
+                        and _resolve_ark_video_model_id(task_model).lower()
+                        != requested_wire_model_id.lower()
+                    ):
+                        served_model_out = task_model
+                        raw_meta["served_model"] = served_model_out
+                        raw_meta.setdefault("fallback_from", requested_wire_model_id)
+                if served_model_out:
+                    if isinstance(raw_meta.get("usage"), dict):
+                        raw_meta["usage"]["served_model"] = served_model_out
+                    else:
+                        raw_meta["usage"] = {"served_model": served_model_out}
                 return MediaGenerationResult(
                     provider=self.provider_name,
                     model_id=req.model_id,

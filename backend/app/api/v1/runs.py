@@ -15,16 +15,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import execute_confirmed_delete, revert_run_changeset
-from app.agents.character_cards import normalize_ark_asset_id
+from app.agents.character_cards import (
+    match_character_cards_in_prompt,
+    merge_character_cards,
+    normalize_ark_asset_id,
+)
 from app.agents.context import compact_thread_history
 from app.agents.deps import RunCostTracker, normalize_generation_mode
 from app.agents.ops.serializers import (
+    _as_str_list,
     _is_derived_provenance_edge,
     can_downgrade_audio_model,
     can_downgrade_image_model,
     can_downgrade_video_model,
+    clamp_video_params_for_model,
+    format_node_model_label,
+    is_voice_clone_audio_model,
     normalize_edge_slot,
     normalize_node_model_spec,
+    vcl_row_matches_target_audio_model,
 )
 from app.agents.title_generator import (
     is_untitled_canvas_name,
@@ -38,6 +47,7 @@ from app.api.deps import (
     get_editable_canvas,
 )
 from app.core.client_ip import get_current_client_ip
+from app.core.config import get_settings
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
 from app.core.redis import (
@@ -50,16 +60,19 @@ from app.core.redis import (
 )
 from app.core.security import get_current_user
 from app.core.user_credentials import (
+    read_user_credentials,
     registry_for_user,
     require_user_credentials_for_generation,
 )
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.collaboration import EditPermissionGrant
 from app.models.evals import AgentSpecVersion
+from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
 from app.models.user import User
+from app.models.voice_clone import UserVoiceClone
 from app.orchestration.agent_runner import (
     TERMINAL_RUN_STATUSES,
     _recompute_task_costs_ssot,
@@ -69,7 +82,11 @@ from app.orchestration.agent_runner import (
 from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     _rollback_rejected_auto_edges,
+    allows_empty_generation_prompt,
     select_approval_scoped_tasks,
+)
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
 )
 from app.orchestration.task_executor import (
     _cascade_cancel_dependents_and_sync_cost,
@@ -107,6 +124,46 @@ _FORBIDDEN_ATTACHMENT_MIMES = frozenset(
     }
 )
 _FORBIDDEN_ATTACHMENT_SCHEMES = ("javascript:", "vbscript:", "data:", "file:", "blob:")
+
+
+_AGENT_MODEL_SPEC_ALIASES: dict[str, str] = {
+    "deepseek-flash": "deepseek:deepseek-flash",
+    "deepseek:deepseek-flash": "deepseek:deepseek-flash",
+    "deepseek-v4-pro": "deepseek:deepseek-v4-pro",
+    "deepseek:deepseek-v4-pro": "deepseek:deepseek-v4-pro",
+    "doubao-seed-evolving": "volcengine:doubao-seed-evolving",
+    "seed-evolving": "volcengine:doubao-seed-evolving",
+    "volcengine:doubao-seed-evolving": "volcengine:doubao-seed-evolving",
+    "ark:doubao-seed-evolving": "volcengine:doubao-seed-evolving",
+}
+
+
+def _resolve_effective_user_agent_model(
+    user: User,
+    requested_model: str | None,
+) -> str:
+    """Resolve user's effective Agent model, auto-falling back to `volcengine:doubao-seed-evolving`
+    when default `deepseek-flash` (or empty) is requested by an Ark-only user without `deepseek_api_key`."""
+    reg = registry_for_user(user)
+    m_set = getattr(reg, "settings", None)
+    has_ds = bool((getattr(m_set, "deepseek_api_key", "") or "").strip())
+    has_ark = bool((getattr(m_set, "volcengine_ark_api_key", "") or "").strip())
+
+    raw = str(requested_model or "").strip()
+    norm = _AGENT_MODEL_SPEC_ALIASES.get(raw.lower(), raw) if raw else ""
+    if norm in ("", "deepseek:deepseek-flash", "deepseek-flash") and not has_ds and has_ark:
+        return "volcengine:doubao-seed-evolving"
+    if norm:
+        return norm
+    def_m = str(get_settings().default_agent_model or "deepseek:deepseek-flash").strip()
+    norm_def = _AGENT_MODEL_SPEC_ALIASES.get(def_m.lower(), def_m)
+    if norm_def in ("deepseek:deepseek-flash", "deepseek-flash") and not has_ds and has_ark:
+        return "volcengine:doubao-seed-evolving"
+    return norm_def or "deepseek:deepseek-flash"
+
+
+class ThreadCompactRequest(BaseModel):
+    model: str | None = Field(default=None, max_length=120)
 
 
 async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
@@ -548,11 +605,6 @@ async def _validate_request_attachments(
     return validated
 
 
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
-
-
 async def _check_run_lease_fail_closed(run_id: str) -> bool:
     try:
         return await is_run_lease_held(run_id, default_on_error=True)
@@ -633,7 +685,15 @@ async def start_reception_run(
     canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
-    require_user_credentials_for_generation(current_user, requires_agent=True)
+    eff_start_agent_model = _resolve_effective_user_agent_model(
+        current_user,
+        payload.model or (current_user.preferences or {}).get("agent_model"),
+    )
+    require_user_credentials_for_generation(
+        current_user,
+        requires_agent=True,
+        model_spec=str(eff_start_agent_model),
+    )
     client_ip = get_current_client_ip()
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -796,7 +856,7 @@ async def start_reception_run(
             "selected_group_ids": selected_group_ids,
             "character_ids": clean_character_ids,
             "comment_ids": clean_comment_ids,
-            "model": payload.model,
+            "model": eff_start_agent_model if (payload.model or "").strip() else None,
             "thinking_effort": payload.thinking_effort,
             "web_search": payload.web_search,
             **({"mcp_connector_ids": clean_mcp_ids} if clean_mcp_ids is not None else {}),
@@ -905,8 +965,12 @@ async def start_reception_run(
             rcfg = dict(st.get("run_config") or {})
             rcfg["requester_user_id"] = current_user.id
             rcfg["trigger_message_id"] = user_msg.id
-            if payload.model:
-                rcfg["model"] = payload.model
+            if (payload.model or "").strip():
+                rcfg["model"] = eff_start_agent_model
+            elif rcfg.get("model"):
+                rcfg["model"] = _resolve_effective_user_agent_model(
+                    current_user, str(rcfg.get("model"))
+                )
             if payload.thinking_effort:
                 rcfg["thinking_effort"] = payload.thinking_effort
             if payload.web_search is not None:
@@ -1116,6 +1180,17 @@ async def start_reception_run(
             }
         )
         now_wg = datetime.now(UTC)
+        rcfg_wg = dict(st_wg.get("run_config") or {})
+        if (payload.model or "").strip():
+            rcfg_wg["model"] = eff_start_agent_model
+            st_wg["run_config"] = rcfg_wg
+        elif rcfg_wg.get("model"):
+            resolved_wg_m = _resolve_effective_user_agent_model(
+                current_user, str(rcfg_wg.get("model"))
+            )
+            if resolved_wg_m != rcfg_wg.get("model"):
+                rcfg_wg["model"] = resolved_wg_m
+                st_wg["run_config"] = rcfg_wg
         st_wg["queued_steers"] = steers_wg
         st_wg["pending_wake_reason"] = "user_steer"
         st_wg["heartbeat_at"] = now_wg.isoformat()
@@ -1206,6 +1281,17 @@ async def start_reception_run(
                 "created_at": datetime.now(UTC).isoformat(),
             }
         )
+        rcfg_st = dict(st.get("run_config") or {})
+        if (payload.model or "").strip():
+            rcfg_st["model"] = eff_start_agent_model
+            st["run_config"] = rcfg_st
+        elif rcfg_st.get("model"):
+            resolved_st_m = _resolve_effective_user_agent_model(
+                current_user, str(rcfg_st.get("model"))
+            )
+            if resolved_st_m != rcfg_st.get("model"):
+                rcfg_st["model"] = resolved_st_m
+                st["run_config"] = rcfg_st
         st["queued_steers"] = steers
         if client_ip:
             st["client_ip"] = client_ip
@@ -1256,7 +1342,7 @@ async def start_reception_run(
                 "requester_user_id": current_user.id,
                 "trigger_message_id": user_msg.id,
                 "client_id": payload.client_id,
-                "model": payload.model or user_prefs.get("agent_model") or "deepseek-flash",
+                "model": eff_start_agent_model,
                 "thinking_effort": payload.thinking_effort or user_prefs.get("agent_thinking_effort") or "auto",
                 "web_search": (
                     bool(payload.web_search)
@@ -1820,7 +1906,7 @@ async def approve_reception_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await get_editable_canvas(
+    approve_canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, not_found_detail="Canvas not found"
     )
 
@@ -1828,7 +1914,23 @@ async def approve_reception_run(
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
     _require_run_requester(run, current_user)
-    require_user_credentials_for_generation(current_user, requires_agent=True)
+    run_state_dict = run.state if isinstance(run.state, dict) else {}
+    run_cfg_dict = (
+        run_state_dict.get("run_config")
+        if isinstance(run_state_dict.get("run_config"), dict)
+        else {}
+    )
+    eff_approve_agent_model = _resolve_effective_user_agent_model(
+        current_user,
+        run_state_dict.get("model")
+        or run_cfg_dict.get("model")
+        or (current_user.preferences or {}).get("agent_model"),
+    )
+    require_user_credentials_for_generation(
+        current_user,
+        requires_agent=True,
+        model_spec=str(eff_approve_agent_model),
+    )
 
     # Guard video model overrides in `task_models` against hard per-model limits
     # (e.g. Flash 10/5/5 + no 1080p/4K/draft; Seedance 2.0 9/3/3 + <=15s + no mov/draft/pure-audio)
@@ -1841,10 +1943,10 @@ async def approve_reception_run(
         if payload is not None and payload.task_models
         else {}
     )
-    if clean_task_models and run.status == "waiting_approval":
+    if run.status == "waiting_approval":
         explicit_skip_set = {
             str(tid).strip()
-            for tid in (payload.skipped_task_ids or [])
+            for tid in ((payload.skipped_task_ids if payload is not None else None) or [])
             if str(tid or "").strip()
         }
         explicit_approve_set = (
@@ -1852,31 +1954,66 @@ async def approve_reception_run(
             if payload is not None and payload.approved_task_ids is not None
             else None
         )
-        candidate_tasks = list(
+        all_run_tasks = list(
             (
                 await db.scalars(
-                    select(TaskItem).where(
+                    select(TaskItem)
+                    .where(
                         TaskItem.run_id == run.id,
-                        TaskItem.id.in_(list(clean_task_models.keys())),
-                        TaskItem.status == "pending",
+                        TaskItem.status.in_(("pending", "ready", "failed", "cancelled")),
                     )
+                    .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
                 )
             ).all()
         )
-        media_checks: list[tuple[TaskItem, CanvasNode | None, str, str, dict[str, Any]]] = []
+        all_pending_ov = [t for t in all_run_tasks if t.status in ("pending", "ready")]
+        upstream_bad_ov = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
+        cand_target_nids = list(
+            dict.fromkeys(str(pt.target_node_id) for pt in all_pending_ov if pt.target_node_id)
+        )
+        cand_nodes_by_id: dict[str, CanvasNode] = {}
+        if cand_target_nids:
+            cand_node_rows = (
+                await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cand_target_nids)))
+            ).all()
+            cand_nodes_by_id = {n.id: n for n in cand_node_rows}
+
+        skipped_set: set[str] = set()
+        for pt_s in all_pending_ov:
+            nd_s = cand_nodes_by_id.get(pt_s.target_node_id or "")
+            if nd_s is not None and bool((nd_s.config or {}).get("locked")):
+                skipped_set.add(pt_s.id)
+            elif pt_s.id in explicit_skip_set or (
+                explicit_approve_set is not None
+                and bool((pt_s.result_payload or {}).get("awaiting_approval"))
+                and pt_s.id not in explicit_approve_set
+            ):
+                skipped_set.add(pt_s.id)
+        bad_dep_ov = set(skipped_set) | upstream_bad_ov
+        dep_changed = True
+        while dep_changed:
+            dep_changed = False
+            for pt_s in all_pending_ov:
+                if pt_s.id not in skipped_set and any(
+                    dep in bad_dep_ov for dep in list(pt_s.depends_on or [])
+                ):
+                    skipped_set.add(pt_s.id)
+                    bad_dep_ov.add(pt_s.id)
+                    dep_changed = True
+
+        candidate_tasks = [
+            pt
+            for pt in all_pending_ov
+            if pt.status == "pending"
+            and pt.id not in skipped_set
+            and bool((pt.result_payload or {}).get("awaiting_approval"))
+        ]
+
+        media_checks: list[tuple[TaskItem, CanvasNode | None, str, str, dict[str, Any], bool]] = []
         target_node_ids: list[str] = []
         for pt in candidate_tasks:
             pl_ov = dict(pt.result_payload or {})
-            if not bool(pl_ov.get("awaiting_approval")):
-                continue
-            if pt.id in explicit_skip_set or (
-                explicit_approve_set is not None and pt.id not in explicit_approve_set
-            ):
-                continue
-            override_raw = clean_task_models.get(pt.id)
-            if not override_raw:
-                continue
-            nd_ov = await db.get(CanvasNode, pt.target_node_id) if pt.target_node_id else None
+            nd_ov = cand_nodes_by_id.get(pt.target_node_id) if pt.target_node_id else None
             eff_mod = (
                 nd_ov.node_type
                 if nd_ov is not None
@@ -1884,18 +2021,57 @@ async def approve_reception_run(
             )
             if eff_mod not in ("image", "video", "audio"):
                 continue
-            norm_m, m_err = normalize_node_model_spec(eff_mod, override_raw)
-            if m_err is not None or not norm_m:
-                raise HTTPException(status_code=400, detail=m_err or f"无效的模型规格: {override_raw}")
+            explicit_override_raw = clean_task_models.get(pt.id)
+            canvas_node_model_raw = (
+                (nd_ov.config or {}).get("model") if nd_ov is not None else None
+            )
+            norm_canvas_m, _ = (
+                normalize_node_model_spec(eff_mod, canvas_node_model_raw)
+                if canvas_node_model_raw
+                else (None, None)
+            )
+            raw_orig_task_m = str(pl_ov.get("model_spec") or "").strip()
+            orig_task_m = (
+                (normalize_node_model_spec(eff_mod, raw_orig_task_m)[0] or raw_orig_task_m)
+                if raw_orig_task_m
+                else ""
+            )
+
+            validate_full_override = False
+            if explicit_override_raw:
+                norm_m, m_err = normalize_node_model_spec(eff_mod, explicit_override_raw)
+                if m_err is not None or not norm_m:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=m_err or f"无效的模型规格: {explicit_override_raw}",
+                    )
+                require_user_credentials_for_generation(
+                    current_user, modality=eff_mod, model_spec=norm_m
+                )
+                validate_full_override = True
+            elif norm_canvas_m and norm_canvas_m != orig_task_m:
+                norm_m = norm_canvas_m
+                require_user_credentials_for_generation(
+                    current_user, modality=eff_mod, model_spec=norm_m
+                )
+                validate_full_override = True
+            else:
+                eff_m = norm_canvas_m or orig_task_m
+                if eff_mod == "video" and eff_m in ("kling:kling-v3", "kling:kling-4.5-preview"):
+                    norm_m = eff_m
+                    validate_full_override = False
+                else:
+                    continue
+
             ncfg_ov = dict(nd_ov.config or {}) if nd_ov is not None else {}
             merged_p = {**dict(pl_ov.get("params") or {}), **dict(ncfg_ov.get("params") or {})}
-            media_checks.append((pt, nd_ov, eff_mod, norm_m, merged_p))
+            media_checks.append((pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override))
             if nd_ov is not None:
                 target_node_ids.append(nd_ov.id)
 
         if media_checks:
             edges_rows: list[CanvasEdge] = []
-            src_by_id: dict[str, CanvasNode] = {}
+            src_by_id: dict[str, CanvasNode] = dict(cand_nodes_by_id)
             if target_node_ids:
                 edges_rows = list(
                     (
@@ -1907,28 +2083,169 @@ async def approve_reception_run(
                         )
                     ).all()
                 )
-                src_ids = list({e.source_node_id for e in edges_rows if e.source_node_id})
-                if src_ids:
+                missing_src_ids = list(
+                    {
+                        e.source_node_id
+                        for e in edges_rows
+                        if e.source_node_id and e.source_node_id not in src_by_id
+                    }
+                )
+                if missing_src_ids:
                     src_nodes = list(
                         (
                             await db.scalars(
                                 select(CanvasNode).where(
                                     CanvasNode.canvas_id == canvas_id,
-                                    CanvasNode.id.in_(src_ids),
+                                    CanvasNode.id.in_(missing_src_ids),
                                 )
                             )
                         ).all()
                     )
-                    src_by_id = {n.id: n for n in src_nodes}
+                    for sn_r in src_nodes:
+                        src_by_id[sn_r.id] = sn_r
 
-            for pt, nd_ov, eff_mod, norm_m, merged_p in media_checks:
+            has_audio_media_check = any(
+                eff_m_chk == "audio" and v_full
+                for _, _, eff_m_chk, _, _, v_full in media_checks
+            )
+            u_creds_ov: dict[str, str] = (
+                read_user_credentials(current_user) if has_audio_media_check else {}
+            )
+            eff_set_ov = (
+                (getattr(registry_for_user(current_user), "settings", None) or get_settings())
+                if has_audio_media_check
+                else None
+            )
+            has_volc_speech_ov = bool(
+                has_audio_media_check
+                and (
+                    str(
+                        u_creds_ov.get("volcengine_speech_api_key")
+                        or getattr(eff_set_ov, "volcengine_speech_api_key", "")
+                        or ""
+                    ).strip()
+                    or (
+                        str(
+                            u_creds_ov.get("volcengine_speech_app_id")
+                            or getattr(eff_set_ov, "volcengine_speech_app_id", "")
+                            or ""
+                        ).strip()
+                        and str(
+                            u_creds_ov.get("volcengine_speech_access_token")
+                            or getattr(eff_set_ov, "volcengine_speech_access_token", "")
+                            or ""
+                        ).strip()
+                    )
+                )
+            )
+            volc_icl_slot_ov = (
+                str(
+                    u_creds_ov.get("volcengine_icl_speaker_id")
+                    or getattr(eff_set_ov, "volcengine_icl_speaker_id", "")
+                    or ""
+                ).strip()
+                if has_audio_media_check
+                else ""
+            )
+
+            approve_char_cards_loaded = False
+            approve_char_cards: list[dict[str, Any]] = []
+
+            async def _get_approve_char_cards() -> list[dict[str, Any]]:
+                nonlocal approve_char_cards_loaded, approve_char_cards
+                if not approve_char_cards_loaded:
+                    approve_char_cards_loaded = True
+                    fld_cards_ov: list[dict[str, Any]] = []
+                    if approve_canvas.folder_id:
+                        fld_ov = await db.get(CanvasFolder, approve_canvas.folder_id)
+                        if fld_ov is not None:
+                            fld_cards_ov = [
+                                dict(c)
+                                for c in list((fld_ov.settings or {}).get("character_cards") or [])
+                                if isinstance(c, dict)
+                            ]
+                    cvs_cards_ov = [
+                        dict(c)
+                        for c in list((approve_canvas.settings or {}).get("character_cards") or [])
+                        if isinstance(c, dict)
+                    ]
+                    approve_char_cards = merge_character_cards(fld_cards_ov, cvs_cards_ov)
+                return approve_char_cards
+
+            vcl_rows_by_id_ov: dict[str, UserVoiceClone | None] = {}
+            if has_audio_media_check:
+                candidate_vcl_ids_ov: set[str] = set()
+                needs_card_vcl_preload = False
+                for _, _, eff_m_chk, norm_m_chk, mp_chk, v_full_chk in media_checks:
+                    if eff_m_chk != "audio" or not v_full_chk:
+                        continue
+                    has_direct_vc_chk = False
+                    for vk_chk in ("voice_clone_id", "voice_id", "speaker_id"):
+                        vtok_chk = str(mp_chk.get(vk_chk) or "").strip()
+                        if vtok_chk.lower().startswith("vcl_"):
+                            candidate_vcl_ids_ov.add(vtok_chk)
+                            has_direct_vc_chk = True
+                        elif vk_chk in ("voice_clone_id", "speaker_id") and vtok_chk:
+                            has_direct_vc_chk = True
+                        elif vk_chk == "voice_id" and vtok_chk.startswith(
+                            ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_")
+                        ):
+                            has_direct_vc_chk = True
+                    if str(mp_chk.get("voice_reference_audio_url") or "").strip():
+                        has_direct_vc_chk = True
+                    if is_voice_clone_audio_model(norm_m_chk) and not has_direct_vc_chk:
+                        needs_card_vcl_preload = True
+                if needs_card_vcl_preload:
+                    for cc_ov in await _get_approve_char_cards():
+                        for cc_vk in ("voice_clone_id", "voice_id"):
+                            cc_vtok = str(cc_ov.get(cc_vk) or "").strip()
+                            if cc_vtok.lower().startswith("vcl_"):
+                                candidate_vcl_ids_ov.add(cc_vtok)
+                if candidate_vcl_ids_ov:
+                    vcl_fetched_ov = (
+                        await db.scalars(
+                            select(UserVoiceClone).where(
+                                UserVoiceClone.id.in_(list(candidate_vcl_ids_ov)),
+                                UserVoiceClone.user_id == current_user.id,
+                                UserVoiceClone.status == "ready",
+                            )
+                        )
+                    ).all()
+                    for r_vcl in vcl_fetched_ov:
+                        vcl_rows_by_id_ov[r_vcl.id] = r_vcl
+                    for miss_vid in candidate_vcl_ids_ov:
+                        vcl_rows_by_id_ov.setdefault(miss_vid, None)
+
+            pending_video_clamps: list[tuple[TaskItem, CanvasNode | None, str]] = []
+            for pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override in media_checks:
+                nd_label = (
+                    (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
+                ).strip()
+                eff_prompt_ov = str(pt.instruction or "").strip() or str(
+                    ((nd_ov.config or {}).get("prompt") if nd_ov is not None else "") or ""
+                ).strip()
+                if validate_full_override and not eff_prompt_ov:
+                    if not allows_empty_generation_prompt(eff_mod, norm_m, merged_p):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"节点「{nd_label}」当前提示词为空，无法切换至需要文本提示词的模型"
+                                f"（{format_node_model_label(norm_m) or norm_m}），请先补充提示词后再切换。"
+                            ),
+                        )
+
                 img_keys: set[str] = set()
                 vid_keys: set[str] = set()
                 aud_keys: set[str] = set()
                 img_aliases: dict[str, str] = {}
                 vid_aliases: dict[str, str] = {}
                 aud_aliases: dict[str, str] = {}
-                has_frame_edge = False
+                frame_edge_canon_keys: set[str] = set()
+                frame_edge_img_aliases: dict[str, str] = {}
+                has_first_frame_edge = False
+                has_last_frame_edge = False
+                last_frame_edge_tokens: set[str] = set()
+                frame_edge_count = 0
                 if nd_ov is not None:
                     for e in edges_rows:
                         if e.target_node_id != nd_ov.id or _is_derived_provenance_edge(e):
@@ -1936,8 +2253,37 @@ async def approve_reception_run(
                         slot_norm, _ = normalize_edge_slot((e.edge_meta or {}).get("slot"))
                         sn = src_by_id.get(e.source_node_id)
                         s_type = str(sn.node_type or "").strip().lower() if sn is not None else ""
-                        if eff_mod == "video" and slot_norm in ("first_frame", "last_frame"):
-                            has_frame_edge = True
+                        if (
+                            eff_mod == "video"
+                            and slot_norm in ("first_frame", "last_frame")
+                            and sn is not None
+                            and s_type in ("image", "video")
+                        ):
+                            frame_edge_count += 1
+                            if slot_norm == "first_frame":
+                                has_first_frame_edge = True
+                            elif slot_norm == "last_frame":
+                                has_last_frame_edge = True
+                                last_frame_edge_tokens.update({sn.id, f"node://{sn.id}"})
+                                sn_out_lf = dict(sn.output or {})
+                                for lf_uk in ("url", "last_frame_url"):
+                                    lf_uv = str(sn_out_lf.get(lf_uk) or "").strip()
+                                    if lf_uv:
+                                        last_frame_edge_tokens.add(lf_uv)
+                                if (sn.title or "").strip():
+                                    last_frame_edge_tokens.add((sn.title or "").strip())
+                            if s_type == "image":
+                                sn_url_f = str((sn.output or {}).get("url") or "").strip()
+                                canon_key_f = sn_url_f or sn.id
+                                sn_title_f = (sn.title or "").strip()
+                                frame_edge_canon_keys.add(canon_key_f)
+                                frame_edge_img_aliases[sn.id] = canon_key_f
+                                frame_edge_img_aliases[f"node://{sn.id}"] = canon_key_f
+                                if sn_url_f:
+                                    frame_edge_img_aliases[sn_url_f] = canon_key_f
+                                if sn_title_f:
+                                    frame_edge_img_aliases[sn_title_f] = canon_key_f
+                                    frame_edge_img_aliases[sn_title_f.lower()] = canon_key_f
                             continue
                         if sn is None:
                             continue
@@ -2003,6 +2349,21 @@ async def approve_reception_run(
                                 if norm_ark:
                                     mod_keys.add(norm_ark)
                                 continue
+                            if mod_keys is img_keys and frame_edge_canon_keys:
+                                clean_ftok = tok.lstrip("@").strip("[]「」【】").strip()
+                                if clean_ftok.startswith("node://"):
+                                    clean_ftok = clean_ftok[7:].strip()
+                                f_mapped = (
+                                    frame_edge_img_aliases.get(tok)
+                                    or frame_edge_img_aliases.get(clean_ftok)
+                                    or frame_edge_img_aliases.get(clean_ftok.lower())
+                                )
+                                if (
+                                    f_mapped is not None
+                                    or tok in frame_edge_canon_keys
+                                    or clean_ftok in frame_edge_canon_keys
+                                ):
+                                    continue
                             mapped = mod_aliases.get(tok)
                             if mapped is None:
                                 clean_tok = tok.lstrip("@").strip("[]「」【】").strip()
@@ -2077,16 +2438,207 @@ async def approve_reception_run(
                         params=check_params,
                     )
                 elif eff_mod == "video":
-                    if has_frame_edge and not check_params.get("first_frame_url"):
+                    if norm_m in ("kling:kling-v3", "kling:kling-4.5-preview"):
+                        raw_vmode_kl = str(
+                            check_params.get("omni_reference_task_type")
+                            or check_params.get("video_mode")
+                            or ""
+                        ).strip().lower()
+                        raw_ff_kl = (
+                            str(
+                                merged_p.get("first_frame_url")
+                                or merged_p.get("first_frame")
+                                or ""
+                            ).strip()
+                            if raw_vmode_kl not in ("edit", "extend")
+                            else ""
+                        )
+                        raw_lf_kl = (
+                            str(
+                                merged_p.get("last_frame_url") or merged_p.get("last_frame") or ""
+                            ).strip()
+                            if raw_vmode_kl not in ("edit", "extend")
+                            else ""
+                        )
+                        if has_last_frame_edge or raw_lf_kl:
+                            lf_all_toks = set(last_frame_edge_tokens)
+                            if raw_lf_kl:
+                                lf_all_toks.add(raw_lf_kl)
+                            valid_ff_param_kl = bool(
+                                raw_ff_kl
+                                and not raw_ff_kl.lower().startswith(("asset://", "asset-"))
+                                and raw_ff_kl not in lf_all_toks
+                            )
+                            has_any_ff_kl = bool(
+                                has_first_frame_edge
+                                or valid_ff_param_kl
+                                or any(
+                                    k not in lf_all_toks
+                                    and not k.lower().startswith(("asset://", "asset-"))
+                                    for k in img_keys
+                                )
+                            )
+                            if not has_any_ff_kl:
+                                cards_kl = await _get_approve_char_cards()
+                                if cards_kl:
+                                    pl_kl_d = dict(pt.result_payload or {})
+                                    exp_cids_kl = list(
+                                        dict.fromkeys(
+                                            _as_str_list(pl_kl_d.get("explicit_character_ids"))
+                                            + _as_str_list(check_params.get("character_ids"))
+                                            + _as_str_list(
+                                                check_params.get("_explicit_character_ids")
+                                            )
+                                        )
+                                    )
+                                    matched_kl_cards = match_character_cards_in_prompt(
+                                        eff_prompt_ov,
+                                        cards_kl,
+                                        explicit_ids=exp_cids_kl or None,
+                                    )
+                                    for mc_kl in matched_kl_cards:
+                                        if not isinstance(mc_kl, dict):
+                                            continue
+                                        if any(
+                                            str(u or "").strip()
+                                            and not str(u)
+                                            .strip()
+                                            .lower()
+                                            .startswith(("asset://", "asset-"))
+                                            and str(u).strip() not in lf_all_toks
+                                            for u in list(mc_kl.get("reference_image_urls") or [])
+                                        ) or any(
+                                            str(sid or "").strip()
+                                            and (nd_ov is None or str(sid).strip() != nd_ov.id)
+                                            and str(sid).strip() not in lf_all_toks
+                                            for sid in list(mc_kl.get("source_node_ids") or [])
+                                        ):
+                                            has_any_ff_kl = True
+                                            break
+                            if not has_any_ff_kl:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        "可灵 Kling 3.0 / 4.5 使用尾帧（last_frame）时必须同时绑定首帧画面"
+                                        "（first_frame），请补充首帧或改连至首帧槽位"
+                                    ),
+                                )
+                    if not validate_full_override:
+                        continue
+                    if has_first_frame_edge and not check_params.get("first_frame_url"):
                         check_params["first_frame_url"] = "__connected_frame__"
+                    if has_last_frame_edge and not check_params.get("last_frame_url"):
+                        check_params["last_frame_url"] = "__connected_last_frame__"
                     ok_down, down_reason = can_downgrade_video_model(
                         norm_m,
-                        ref_image_count=len(img_keys),
+                        ref_image_count=len(img_keys) + frame_edge_count,
                         ref_video_count=len(vid_keys),
                         ref_audio_count=len(aud_keys),
                         params=check_params,
                     )
+                    if ok_down:
+                        pending_video_clamps.append((pt, nd_ov, norm_m))
                 else:
+                    if has_volc_speech_ov and volc_icl_slot_ov.startswith("S_"):
+                        check_params["_has_default_volc_icl_slot"] = True
+
+                    if len(aud_keys) == 0 and is_voice_clone_audio_model(norm_m):
+                        has_direct_vc_param = bool(
+                            str(check_params.get("voice_reference_audio_url") or "").strip()
+                            or str(check_params.get("voice_clone_id") or "").strip()
+                            or str(check_params.get("speaker_id") or "").strip()
+                            or str(check_params.get("voice_id") or "")
+                            .strip()
+                            .startswith(
+                                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_")
+                            )
+                        )
+                        if not has_direct_vc_param:
+                            cards_ov = await _get_approve_char_cards()
+                            if cards_ov:
+                                pl_ov_d = dict(pt.result_payload or {})
+                                exp_cids_ov = list(
+                                    dict.fromkeys(
+                                        _as_str_list(pl_ov_d.get("explicit_character_ids"))
+                                        + _as_str_list(check_params.get("character_ids"))
+                                        + _as_str_list(check_params.get("_explicit_character_ids"))
+                                    )
+                                )
+                                matched_ov_cards = match_character_cards_in_prompt(
+                                    eff_prompt_ov,
+                                    cards_ov,
+                                    explicit_ids=exp_cids_ov or None,
+                                )
+                                for mc_ov in matched_ov_cards:
+                                    if not isinstance(mc_ov, dict):
+                                        continue
+                                    mc_vref = str(
+                                        mc_ov.get("voice_reference_audio_url") or ""
+                                    ).strip()
+                                    mc_vcl = str(mc_ov.get("voice_clone_id") or "").strip()
+                                    mc_vid = str(mc_ov.get("voice_id") or "").strip()
+                                    if mc_vref and not check_params.get(
+                                        "voice_reference_audio_url"
+                                    ):
+                                        check_params["voice_reference_audio_url"] = mc_vref
+                                    if mc_vcl and not check_params.get("voice_clone_id"):
+                                        check_params["voice_clone_id"] = mc_vcl
+                                    if mc_vid.startswith(
+                                        (
+                                            "vcl_",
+                                            "cosyvoice-",
+                                            "qwen-tts-vc-",
+                                            "qwen3-tts-vc-",
+                                            "S_",
+                                        )
+                                    ) and (
+                                        not str(check_params.get("voice_id") or "").strip()
+                                        or str(check_params.get("voice_id") or "")
+                                        .strip()
+                                        .lower()
+                                        == "auto"
+                                    ):
+                                        check_params["voice_id"] = mc_vid
+                                    if (
+                                        check_params.get("voice_reference_audio_url")
+                                        or check_params.get("voice_clone_id")
+                                        or str(check_params.get("voice_id") or "").startswith(
+                                            (
+                                                "vcl_",
+                                                "cosyvoice-",
+                                                "qwen-tts-vc-",
+                                                "qwen3-tts-vc-",
+                                                "S_",
+                                            )
+                                        )
+                                    ):
+                                        break
+
+                    raw_vcl_ov = next(
+                        (
+                            tok
+                            for tok in (
+                                str(check_params.get("voice_clone_id") or "").strip(),
+                                str(check_params.get("voice_id") or "").strip(),
+                                str(check_params.get("speaker_id") or "").strip(),
+                            )
+                            if tok.lower().startswith("vcl_")
+                        ),
+                        "",
+                    )
+                    if raw_vcl_ov:
+                        if raw_vcl_ov not in vcl_rows_by_id_ov:
+                            vcl_rows_by_id_ov[raw_vcl_ov] = await db.scalar(
+                                select(UserVoiceClone).where(
+                                    UserVoiceClone.id == raw_vcl_ov,
+                                    UserVoiceClone.user_id == current_user.id,
+                                    UserVoiceClone.status == "ready",
+                                )
+                            )
+                        row_vcl_ov = vcl_rows_by_id_ov[raw_vcl_ov]
+                        check_params["_vcl_db_compatible"] = vcl_row_matches_target_audio_model(
+                            row_vcl_ov, norm_m
+                        )
                     ok_down, down_reason = can_downgrade_audio_model(
                         norm_m,
                         ref_image_count=len(img_keys),
@@ -2095,13 +2647,26 @@ async def approve_reception_run(
                         params=check_params,
                     )
                 if not ok_down:
-                    nd_label = (
-                        (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
-                    ).strip()
                     raise HTTPException(
                         status_code=400,
                         detail=f"节点「{nd_label}」无法切换至所选模型：{down_reason}",
                     )
+
+            for pt_cl, nd_cl, norm_vid_m in pending_video_clamps:
+                pl_cl = dict(pt_cl.result_payload or {})
+                if isinstance(pl_cl.get("params"), dict):
+                    pl_p_cl = dict(pl_cl["params"])
+                    clamp_video_params_for_model(norm_vid_m, pl_p_cl)
+                    pl_cl["params"] = pl_p_cl
+                    pt_cl.result_payload = pl_cl
+                    flag_modified(pt_cl, "result_payload")
+                if nd_cl is not None and isinstance((nd_cl.config or {}).get("params"), dict):
+                    ncfg_cl = dict(nd_cl.config or {})
+                    np_cl = dict(ncfg_cl.get("params") or {})
+                    clamp_video_params_for_model(norm_vid_m, np_cl)
+                    ncfg_cl["params"] = np_cl
+                    nd_cl.config = ncfg_cl
+                    flag_modified(nd_cl, "config")
 
     try:
         approved_ids = await approve_run_pending_generations(
@@ -2265,6 +2830,7 @@ async def delete_queued_steer(
 async def compact_canvas_thread(
     canvas_id: str,
     thread_id: str,
+    payload: ThreadCompactRequest | None = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ThreadCompactResponse:
@@ -2292,6 +2858,10 @@ async def compact_canvas_thread(
         if isinstance(current_user.provider_credentials, dict)
         else None
     )
+    eff_compact_model = _resolve_effective_user_agent_model(
+        current_user,
+        (payload.model if payload is not None else None) or user_prefs.get("agent_model"),
+    )
     with audit_scope(
         user_id=current_user.id,
         canvas_id=canvas_id,
@@ -2305,7 +2875,7 @@ async def compact_canvas_thread(
             thread_id=thread_id,
             models=models,
             force=True,
-            model_spec=str(user_prefs.get("agent_model") or "deepseek-flash"),
+            model_spec=eff_compact_model,
             user_cache_key=f"lumen_{current_user.id}_{thread_id}",
         )
     return ThreadCompactResponse.model_validate(res)

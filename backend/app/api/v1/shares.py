@@ -12,6 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.character_cards import (
+    is_ark_asset_uri,
+    is_personal_voice_clone_storage_url,
+    is_private_voice_clone_id,
+    scrub_cross_user_character_cards,
+    scrub_cross_user_output,
+    scrub_cross_user_params,
+    scrub_cross_user_private_bindings,
+    strip_dangling_voice_clone_model_spec,
+)
 from app.api.deps import (
     can_manage_canvas,
     get_accessible_canvas,
@@ -20,11 +30,13 @@ from app.api.deps import (
 )
 from app.core.database import get_db, release_readonly_tx
 from app.core.security import get_current_user
+from app.core.user_credentials import read_user_credentials
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.thread import Thread
 from app.models.user import User
+from app.models.voice_clone import UserVoiceClone
 from app.schemas.canvas import CanvasRead, EdgeRead, NodeRead, ThreadRead
 from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
@@ -76,6 +88,7 @@ async def get_shared_canvas_readonly(
     for nd in out.nodes:
         if isinstance(nd.output, dict):
             nd.output = strip_timeline_snapshots(nd.output)
+        scrub_cross_user_private_bindings(nd, strip_personal_voice_clone_urls=True)
     out.owner_id = canvas.user_id
     if canvas.user_id:
         owner = await db.get(User, canvas.user_id)
@@ -84,12 +97,17 @@ async def get_shared_canvas_readonly(
     out.access_role = "viewer"
     out.pending_request_id = None
     out.threads = []
-    # Strip private conversation summaries, memories & internal comments from public shared view
+    # Strip private conversation summaries, memories, internal comments & user-bound asset/clone IDs
     safe_settings = {
         k: v
         for k, v in dict(out.settings or {}).items()
         if k not in ("thread_summaries", "memories", "comments")
     }
+    if isinstance(safe_settings.get("character_cards"), list):
+        safe_settings["character_cards"] = scrub_cross_user_character_cards(
+            safe_settings["character_cards"],
+            strip_personal_voice_clone_urls=True,
+        )
     out.settings = safe_settings
     return out
 
@@ -136,14 +154,44 @@ async def clone_canvas_to_personal(
     src_nodes = list(src.nodes)
     src_edges = list(src.edges)
 
+    is_cross_user_clone = src_user_id != current_user.id
+
     _PARAM_URL_KEYS = (
         "first_frame_url",
         "last_frame_url",
         "reference_image_url",
         "reference_audio_url",
+        "voice_reference_audio_url",
         "reference_video_url",
+        "annotated_ref_url",
+        "crop_url",
         "mask_url",
     )
+    _CROSS_USER_EPHEMERAL_URL_KEYS = frozenset({"annotated_ref_url", "crop_url", "mask_url"})
+    _PARAM_URL_LIST_KEYS = (
+        "reference_images",
+        "reference_image_urls",
+        "reference_videos",
+        "reference_video_urls",
+        "reference_audios",
+        "reference_audio_urls",
+    )
+
+    def _is_internal_storage_ref(
+        raw_url: str | None,
+        *,
+        object_key: str | None = None,
+    ) -> bool:
+        url_str = str(raw_url or "").strip()
+        raw_ok = str(object_key or "").strip()
+        if url_str and is_internal_storage_url(url_str, storage=storage):
+            return True
+        if raw_ok and (
+            is_internal_storage_url(raw_ok, storage=storage)
+            or not raw_ok.lower().startswith(("http://", "https://", "data:"))
+        ):
+            return True
+        return False
 
     def _resolve_internal_src_key(
         raw_url: str | None,
@@ -174,6 +222,27 @@ async def clone_canvas_to_personal(
             return None
         return url_key or ok_key
 
+    def _extract_internal_storage_key(
+        raw_u: str | None,
+        *,
+        object_key: str | None = None,
+    ) -> str | None:
+        return _resolve_internal_src_key(raw_u, object_key=object_key)
+
+    def _should_strip_uncloned_internal_ref(
+        raw_u: str | None,
+        *,
+        object_key: str | None = None,
+    ) -> bool:
+        if not _is_internal_storage_ref(raw_u, object_key=object_key):
+            return False
+        if is_cross_user_clone:
+            return True
+        if src_space_type == "team":
+            k = _extract_internal_storage_key(raw_u, object_key=object_key)
+            return not bool(k and k.lower().startswith(f"users/{current_user.id.lower()}/"))
+        return False
+
     # Collect all deduplicated candidate internal media copy specs: src_key -> (media_type, mime_hint, title)
     candidate_media: dict[str, tuple[str, str | None, str]] = {}
 
@@ -196,13 +265,28 @@ async def clone_canvas_to_personal(
         for card in cloned_settings["character_cards"]:
             if not isinstance(card, dict):
                 continue
+            card_title = str(card.get("name") or "角色参考图")
+            raw_card_avatar = str(card.get("avatar_url") or "").strip()
+            if raw_card_avatar:
+                _register_candidate(
+                    raw_card_avatar,
+                    media_type="image",
+                    title=f"{card_title} 头像",
+                )
+            raw_card_vref = str(card.get("voice_reference_audio_url") or "").strip()
+            if raw_card_vref:
+                _register_candidate(
+                    raw_card_vref,
+                    media_type="audio",
+                    title=f"{card_title} 参考音色",
+                )
             if isinstance(card.get("reference_image_urls"), list):
                 for ref_u in card["reference_image_urls"]:
                     if isinstance(ref_u, str) and ref_u.strip():
                         _register_candidate(
                             ref_u,
                             media_type="image",
-                            title=str(card.get("name") or "角色参考图"),
+                            title=card_title,
                         )
 
     for sn in src_nodes:
@@ -228,9 +312,27 @@ async def clone_canvas_to_personal(
 
         if isinstance(cfg.get("params"), dict):
             for pkey in _PARAM_URL_KEYS:
+                if is_cross_user_clone and pkey in _CROSS_USER_EPHEMERAL_URL_KEYS:
+                    continue
                 pval = cfg["params"].get(pkey)
                 if isinstance(pval, str) and pval.strip():
-                    _register_candidate(pval, media_type="image", title=sn.title or pkey)
+                    p_mtype = (
+                        "audio"
+                        if "audio" in pkey
+                        else ("video" if "video" in pkey else "image")
+                    )
+                    _register_candidate(pval, media_type=p_mtype, title=sn.title or pkey)
+            for plkey in _PARAM_URL_LIST_KEYS:
+                plval = cfg["params"].get(plkey)
+                if isinstance(plval, list):
+                    pl_mtype = (
+                        "audio"
+                        if "audio" in plkey
+                        else ("video" if "video" in plkey else "image")
+                    )
+                    for item_u in plval:
+                        if isinstance(item_u, str) and item_u.strip():
+                            _register_candidate(item_u, media_type=pl_mtype, title=sn.title or plkey)
 
         out_src = sn.output if isinstance(sn.output, dict) else {}
         raw_out_url = str(out_src.get("url") or "").strip()
@@ -251,6 +353,17 @@ async def clone_canvas_to_personal(
                 media_type="image",
                 title=f"{sn.title or sn.node_type} 缩略图",
             )
+        raw_lf_url = str(out_src.get("last_frame_url") or "").strip()
+        if raw_lf_url and raw_lf_url != raw_out_url:
+            _register_candidate(
+                raw_lf_url,
+                media_type="image",
+                title=f"{sn.title or sn.node_type} 尾帧",
+            )
+        if isinstance(out_src.get("extra_image_urls"), list):
+            for ex_u in out_src["extra_image_urls"]:
+                if isinstance(ex_u, str) and ex_u.strip():
+                    _register_candidate(ex_u, media_type="image", title=sn.title or "组图")
         if isinstance(out_src.get("versions"), list):
             for ver in out_src["versions"]:
                 if not isinstance(ver, dict):
@@ -273,11 +386,26 @@ async def clone_canvas_to_personal(
                         media_type="image",
                         title=f"{sn.title or sn.node_type} 缩略图",
                     )
+                v_lf = str(ver.get("last_frame_url") or "").strip()
+                if v_lf and v_lf != v_url:
+                    _register_candidate(
+                        v_lf,
+                        media_type="image",
+                        title=f"{sn.title or sn.node_type} 尾帧",
+                    )
+                if isinstance(ver.get("extra_image_urls"), list):
+                    for vex_u in ver["extra_image_urls"]:
+                        if isinstance(vex_u, str) and vex_u.strip():
+                            _register_candidate(
+                                vex_u, media_type="image", title=sn.title or "组图"
+                            )
 
     # ── Pass 1 (Read / Authorize): authorize every unique source key before releasing DB tx ──
     asset_canvas_cache: dict[str, Canvas | None] = {}
 
     async def _can_clone_storage_key(src_key: str) -> bool:
+        if is_cross_user_clone and is_personal_voice_clone_storage_url(src_key):
+            return False
         # 1. Caller themselves is authorized to read this storage key
         if await is_storage_object_key_authorized(
             src_key,
@@ -344,6 +472,61 @@ async def clone_canvas_to_personal(
     for src_key in candidate_media:
         key_auth_map[src_key] = await _can_clone_storage_key(src_key)
 
+    is_same_owner_team_clone = bool(src_space_type == "team" and not is_cross_user_clone)
+    owned_vcl_ids: set[str] = set()
+    owned_vendor_voice_ids: set[str] = set()
+    own_icl_slot = ""
+    if is_same_owner_team_clone:
+        own_icl_slot = str(
+            read_user_credentials(current_user).get("volcengine_icl_speaker_id") or ""
+        ).strip()
+        vcl_rows = (
+            await db.scalars(
+                select(UserVoiceClone).where(
+                    UserVoiceClone.user_id == current_user.id,
+                    UserVoiceClone.status.in_(["ready", "enrolling"]),
+                )
+            )
+        ).all()
+        for vr in vcl_rows:
+            if vr.id:
+                owned_vcl_ids.add(str(vr.id).strip())
+            v_vid = str(vr.vendor_voice_id or "").strip()
+            if v_vid:
+                owned_vendor_voice_ids.add(v_vid)
+    allowed_private_voice_ids: set[str] = owned_vendor_voice_ids | (
+        {own_icl_slot} if own_icl_slot else set()
+    )
+
+    def _is_unowned_private_voice_token(raw_tok: Any) -> bool:
+        tok = str(raw_tok or "").strip()
+        if not tok or not is_private_voice_clone_id(tok):
+            return False
+        if tok.lower().startswith("vcl_"):
+            return tok not in owned_vcl_ids
+        return tok not in allowed_private_voice_ids
+
+    def _scrub_same_owner_team_output_dict(d: dict[str, Any]) -> dict[str, Any]:
+        out_d = dict(d)
+        for priv_ok in ("ark_asset_id", "vendor_task_id", "draft_task_id"):
+            out_d.pop(priv_ok, None)
+        if is_ark_asset_uri(out_d.get("url")):
+            out_d["url"] = ""
+        for uk in ("thumbnail_url", "last_frame_url"):
+            if is_ark_asset_uri(out_d.get(uk)):
+                out_d.pop(uk, None)
+        if isinstance(out_d.get("extra_image_urls"), list):
+            out_d["extra_image_urls"] = [
+                u for u in out_d["extra_image_urls"] if not is_ark_asset_uri(u)
+            ]
+        raw_ovcl = str(out_d.get("voice_clone_id") or "").strip()
+        if raw_ovcl and raw_ovcl not in owned_vcl_ids:
+            out_d.pop("voice_clone_id", None)
+        for vk in ("speaker_id", "voice_id"):
+            if vk in out_d and _is_unowned_private_voice_token(out_d.get(vk)):
+                out_d.pop(vk, None)
+        return out_d
+
     # Release idle read-only DB transaction BEFORE any multi-file storage I/O (P1-11).
     await release_readonly_tx(db)
 
@@ -400,47 +583,113 @@ async def clone_canvas_to_personal(
             cloned_cover = _lookup_cloned(new_cover_url)
             if cloned_cover is not None:
                 new_cover_url = cloned_cover[0].public_url
-
-        if isinstance(cloned_settings.get("character_cards"), list):
-            remapped_cards = []
-            for card in cloned_settings["character_cards"]:
-                if not isinstance(card, dict):
-                    remapped_cards.append(card)
-                    continue
-                card_copy = dict(card)
-                if isinstance(card_copy.get("reference_image_urls"), list):
-                    new_ref_urls: list[str] = []
-                    for ref_u in card_copy["reference_image_urls"]:
-                        if isinstance(ref_u, str) and ref_u.strip():
-                            cl_ref = _lookup_cloned(ref_u)
-                            new_ref_urls.append(cl_ref[0].public_url if cl_ref is not None else ref_u)
-                    card_copy["reference_image_urls"] = new_ref_urls
-                remapped_cards.append(card_copy)
-            cloned_settings["character_cards"] = remapped_cards
+            elif _should_strip_uncloned_internal_ref(new_cover_url) or (
+                is_same_owner_team_clone and is_ark_asset_uri(new_cover_url)
+            ):
+                new_cover_url = None
 
         id_map: dict[str, str] = {}
         for sn in src_nodes:
             prefix = "nod_grp" if (sn.config or {}).get("is_group") else "nod"
             id_map[sn.id] = generate_id(prefix)
 
+        if isinstance(cloned_settings.get("character_cards"), list):
+            source_cards = (
+                scrub_cross_user_character_cards(
+                    cloned_settings["character_cards"],
+                    strip_personal_voice_clone_urls=True,
+                )
+                if is_cross_user_clone
+                else cloned_settings["character_cards"]
+            )
+            remapped_cards = []
+            for card in source_cards:
+                if not isinstance(card, dict):
+                    remapped_cards.append(card)
+                    continue
+                card_copy = dict(card)
+                if is_same_owner_team_clone:
+                    for priv_ck in ("ark_asset_id", "vendor_task_id", "draft_task_id"):
+                        card_copy.pop(priv_ck, None)
+                    raw_cvcl = str(card_copy.get("voice_clone_id") or "").strip()
+                    if raw_cvcl and raw_cvcl not in owned_vcl_ids:
+                        card_copy.pop("voice_clone_id", None)
+                    for cvk in ("speaker_id", "voice_id"):
+                        if cvk in card_copy and _is_unowned_private_voice_token(
+                            card_copy.get(cvk)
+                        ):
+                            card_copy.pop(cvk, None)
+                    if is_ark_asset_uri(card_copy.get("voice_reference_audio_url")):
+                        card_copy.pop("voice_reference_audio_url", None)
+                if isinstance(card_copy.get("source_node_ids"), list):
+                    remapped_sids: list[str] = []
+                    for raw_sid in card_copy["source_node_ids"]:
+                        sid_str = str(raw_sid or "").strip()
+                        if sid_str and sid_str in id_map:
+                            remapped_sids.append(id_map[sid_str])
+                    card_copy["source_node_ids"] = remapped_sids
+                if isinstance(card_copy.get("reference_image_urls"), list):
+                    new_ref_urls: list[str] = []
+                    for ref_u in card_copy["reference_image_urls"]:
+                        if isinstance(ref_u, str) and ref_u.strip():
+                            if is_same_owner_team_clone and is_ark_asset_uri(ref_u):
+                                continue
+                            cl_ref = _lookup_cloned(ref_u)
+                            if cl_ref is not None:
+                                new_ref_urls.append(cl_ref[0].public_url)
+                            elif not _should_strip_uncloned_internal_ref(ref_u):
+                                new_ref_urls.append(ref_u)
+                    card_copy["reference_image_urls"] = new_ref_urls
+                raw_av = str(card_copy.get("avatar_url") or "").strip()
+                if raw_av:
+                    if is_same_owner_team_clone and is_ark_asset_uri(raw_av):
+                        refs_av = card_copy.get("reference_image_urls")
+                        card_copy["avatar_url"] = (
+                            refs_av[0] if isinstance(refs_av, list) and refs_av else None
+                        )
+                    else:
+                        cl_av = _lookup_cloned(raw_av)
+                        if cl_av is not None:
+                            card_copy["avatar_url"] = cl_av[0].public_url
+                        elif _should_strip_uncloned_internal_ref(raw_av):
+                            refs_av = card_copy.get("reference_image_urls")
+                            card_copy["avatar_url"] = (
+                                refs_av[0] if isinstance(refs_av, list) and refs_av else None
+                            )
+                raw_vref = str(card_copy.get("voice_reference_audio_url") or "").strip()
+                if raw_vref:
+                    cl_vref = _lookup_cloned(raw_vref)
+                    if cl_vref is not None:
+                        card_copy["voice_reference_audio_url"] = cl_vref[0].public_url
+                    elif _should_strip_uncloned_internal_ref(raw_vref):
+                        card_copy.pop("voice_reference_audio_url", None)
+                strip_dangling_voice_clone_model_spec(card_copy)
+                remapped_cards.append(card_copy)
+            cloned_settings["character_cards"] = remapped_cards
+
         new_nodes: list[CanvasNode] = []
         for sn in src_nodes:
             cfg = dict(sn.config or {})
+            if is_cross_user_clone or is_same_owner_team_clone:
+                cfg.pop("ark_asset_id", None)
             if isinstance(cfg.get("member_node_ids"), list):
                 cfg["member_node_ids"] = [
                     id_map[str(x)] for x in cfg["member_node_ids"] if str(x) in id_map
                 ]
             if isinstance(cfg.get("stacked_node_ids"), list):
                 cfg["stacked_node_ids"] = [
-                    id_map.get(str(x), str(x)) for x in cfg["stacked_node_ids"]
+                    id_map[str(x)] for x in cfg["stacked_node_ids"] if str(x) in id_map
                 ]
             if isinstance(cfg.get("playlist_clips"), list):
                 remapped_clips = []
                 for clip in cfg["playlist_clips"]:
                     if isinstance(clip, dict):
                         c_copy = dict(clip)
-                        if c_copy.get("source_node_id") in id_map:
-                            c_copy["source_node_id"] = id_map[c_copy["source_node_id"]]
+                        raw_clip_snid = str(c_copy.get("source_node_id") or "").strip()
+                        if raw_clip_snid in id_map:
+                            c_copy["source_node_id"] = id_map[raw_clip_snid]
+                        else:
+                            c_copy.pop("source_node_id", None)
                         orig_clip_url = str(clip.get("url") or "").strip()
                         orig_clip_thumb = str(clip.get("thumbnail_url") or "").strip()
                         if orig_clip_url:
@@ -451,27 +700,103 @@ async def clone_canvas_to_personal(
                                     c_copy["thumbnail_url"] = (
                                         cl_clip[0].thumbnail_url or cl_clip[0].public_url
                                     )
+                            elif _should_strip_uncloned_internal_ref(orig_clip_url) or (
+                                is_same_owner_team_clone and is_ark_asset_uri(orig_clip_url)
+                            ):
+                                c_copy["url"] = ""
+                                if orig_clip_thumb == orig_clip_url:
+                                    c_copy["thumbnail_url"] = ""
                         if orig_clip_thumb and orig_clip_thumb != orig_clip_url:
                             cl_cthumb = _lookup_cloned(orig_clip_thumb)
                             if cl_cthumb is not None:
                                 c_copy["thumbnail_url"] = cl_cthumb[0].public_url
+                            elif _should_strip_uncloned_internal_ref(orig_clip_thumb) or (
+                                is_same_owner_team_clone and is_ark_asset_uri(orig_clip_thumb)
+                            ):
+                                c_copy["thumbnail_url"] = ""
                         remapped_clips.append(c_copy)
                 cfg["playlist_clips"] = remapped_clips
 
             if isinstance(cfg.get("params"), dict):
-                params_copy = dict(cfg["params"])
+                params_copy = (
+                    scrub_cross_user_params(
+                        cfg["params"],
+                        strip_personal_voice_clone_urls=True,
+                    )
+                    if is_cross_user_clone
+                    else dict(cfg["params"])
+                )
+                if is_same_owner_team_clone:
+                    for priv_pk in ("ark_asset_id", "vendor_task_id", "draft_task_id"):
+                        params_copy.pop(priv_pk, None)
+                    if isinstance(params_copy.get("character_refs"), list):
+                        params_copy["character_refs"] = [
+                            cr
+                            for cr in params_copy["character_refs"]
+                            if not is_ark_asset_uri(cr)
+                        ]
+                    raw_pvcl = str(params_copy.get("voice_clone_id") or "").strip()
+                    if raw_pvcl and raw_pvcl not in owned_vcl_ids:
+                        params_copy.pop("voice_clone_id", None)
+                    if "speaker_id" in params_copy and _is_unowned_private_voice_token(
+                        params_copy.get("speaker_id")
+                    ):
+                        params_copy.pop("speaker_id", None)
+                    if "voice_id" in params_copy and _is_unowned_private_voice_token(
+                        params_copy.get("voice_id")
+                    ):
+                        params_copy["voice_id"] = "auto"
+                    for alt_vk in ("voice_type", "speaker", "voice"):
+                        if alt_vk in params_copy and _is_unowned_private_voice_token(
+                            params_copy.get(alt_vk)
+                        ):
+                            params_copy.pop(alt_vk, None)
+                    for ark_sk in ("first_frame", "last_frame"):
+                        if ark_sk in params_copy and is_ark_asset_uri(params_copy.get(ark_sk)):
+                            params_copy.pop(ark_sk, None)
                 for pkey in _PARAM_URL_KEYS:
                     pval = params_copy.get(pkey)
                     if isinstance(pval, str) and pval.strip():
+                        if is_same_owner_team_clone and is_ark_asset_uri(pval):
+                            params_copy.pop(pkey, None)
+                            continue
                         cl_p = _lookup_cloned(pval)
                         if cl_p is not None:
                             params_copy[pkey] = cl_p[0].public_url
+                        elif _should_strip_uncloned_internal_ref(pval):
+                            params_copy.pop(pkey, None)
+                for plkey in _PARAM_URL_LIST_KEYS:
+                    plval = params_copy.get(plkey)
+                    if isinstance(plval, list):
+                        new_pl_items: list[Any] = []
+                        for item_u in plval:
+                            if is_same_owner_team_clone and is_ark_asset_uri(item_u):
+                                continue
+                            if isinstance(item_u, str) and item_u.strip():
+                                cl_item = _lookup_cloned(item_u)
+                                if cl_item is not None:
+                                    new_pl_items.append(cl_item[0].public_url)
+                                elif not _should_strip_uncloned_internal_ref(item_u):
+                                    new_pl_items.append(item_u)
+                            elif not isinstance(item_u, str):
+                                new_pl_items.append(item_u)
+                        params_copy[plkey] = new_pl_items
                 cfg["params"] = params_copy
 
             if isinstance(cfg.get("timeline_spec"), dict):
                 cfg["timeline_spec"] = remap_timeline_node_ids(cfg["timeline_spec"], id_map)
 
-            out_copy = dict(sn.output or {})
+            out_copy = (
+                scrub_cross_user_output(sn.output if isinstance(sn.output, dict) else {})
+                if is_cross_user_clone
+                else (
+                    _scrub_same_owner_team_output_dict(
+                        sn.output if isinstance(sn.output, dict) else {}
+                    )
+                    if is_same_owner_team_clone
+                    else dict(sn.output or {})
+                )
+            )
             raw_out_url = str(out_copy.get("url") or "").strip()
             raw_out_key = str(out_copy.get("object_key") or "").strip() or None
             if raw_out_url or raw_out_key:
@@ -490,11 +815,40 @@ async def clone_canvas_to_personal(
                         out_copy["thumbnail_url"] = (
                             stored_main.thumbnail_url or stored_main.public_url
                         )
+                elif _should_strip_uncloned_internal_ref(
+                    raw_out_url, object_key=raw_out_key
+                ):
+                    out_copy["url"] = ""
+                    out_copy.pop("object_key", None)
+                    out_copy.pop("asset_id", None)
+                    if out_copy.get("thumbnail_url") == raw_out_url:
+                        out_copy.pop("thumbnail_url", None)
+                    if out_copy.get("last_frame_url") == raw_out_url:
+                        out_copy.pop("last_frame_url", None)
             raw_thumb_url = str(out_copy.get("thumbnail_url") or "").strip()
             if raw_thumb_url and raw_thumb_url != out_copy.get("url"):
                 cl_thumb = _lookup_cloned(raw_thumb_url)
                 if cl_thumb is not None:
                     out_copy["thumbnail_url"] = cl_thumb[0].public_url
+                elif _should_strip_uncloned_internal_ref(raw_thumb_url):
+                    out_copy.pop("thumbnail_url", None)
+            raw_lf_out = str(out_copy.get("last_frame_url") or "").strip()
+            if raw_lf_out and raw_lf_out != out_copy.get("url"):
+                cl_lf = _lookup_cloned(raw_lf_out)
+                if cl_lf is not None:
+                    out_copy["last_frame_url"] = cl_lf[0].public_url
+                elif _should_strip_uncloned_internal_ref(raw_lf_out):
+                    out_copy.pop("last_frame_url", None)
+            if isinstance(out_copy.get("extra_image_urls"), list):
+                new_ex_urls: list[str] = []
+                for ex_u in out_copy["extra_image_urls"]:
+                    if isinstance(ex_u, str) and ex_u.strip():
+                        cl_ex = _lookup_cloned(ex_u)
+                        if cl_ex is not None:
+                            new_ex_urls.append(cl_ex[0].public_url)
+                        elif not _should_strip_uncloned_internal_ref(ex_u):
+                            new_ex_urls.append(ex_u)
+                out_copy["extra_image_urls"] = new_ex_urls
 
             if isinstance(out_copy.get("versions"), list):
                 new_versions = []
@@ -502,7 +856,11 @@ async def clone_canvas_to_personal(
                     if not isinstance(ver, dict):
                         new_versions.append(ver)
                         continue
-                    v_copy = dict(ver)
+                    v_copy = (
+                        _scrub_same_owner_team_output_dict(ver)
+                        if is_same_owner_team_clone
+                        else dict(ver)
+                    )
                     v_url = str(v_copy.get("url") or "").strip()
                     v_key = str(v_copy.get("object_key") or "").strip() or None
                     if v_url or v_key:
@@ -520,11 +878,40 @@ async def clone_canvas_to_personal(
                                 v_copy["thumbnail_url"] = (
                                     v_stored.thumbnail_url or v_stored.public_url
                                 )
+                        elif _should_strip_uncloned_internal_ref(
+                            v_url, object_key=v_key
+                        ):
+                            v_copy["url"] = ""
+                            v_copy.pop("object_key", None)
+                            v_copy.pop("asset_id", None)
+                            if v_copy.get("thumbnail_url") == v_url:
+                                v_copy.pop("thumbnail_url", None)
+                            if v_copy.get("last_frame_url") == v_url:
+                                v_copy.pop("last_frame_url", None)
                     v_thumb = str(v_copy.get("thumbnail_url") or "").strip()
                     if v_thumb and v_thumb != v_copy.get("url"):
                         cl_vt = _lookup_cloned(v_thumb)
                         if cl_vt is not None:
                             v_copy["thumbnail_url"] = cl_vt[0].public_url
+                        elif _should_strip_uncloned_internal_ref(v_thumb):
+                            v_copy.pop("thumbnail_url", None)
+                    v_lf_out = str(v_copy.get("last_frame_url") or "").strip()
+                    if v_lf_out and v_lf_out != v_copy.get("url"):
+                        cl_vlf = _lookup_cloned(v_lf_out)
+                        if cl_vlf is not None:
+                            v_copy["last_frame_url"] = cl_vlf[0].public_url
+                        elif _should_strip_uncloned_internal_ref(v_lf_out):
+                            v_copy.pop("last_frame_url", None)
+                    if isinstance(v_copy.get("extra_image_urls"), list):
+                        new_vex_urls: list[str] = []
+                        for vex_u in v_copy["extra_image_urls"]:
+                            if isinstance(vex_u, str) and vex_u.strip():
+                                cl_vex = _lookup_cloned(vex_u)
+                                if cl_vex is not None:
+                                    new_vex_urls.append(cl_vex[0].public_url)
+                                elif not _should_strip_uncloned_internal_ref(vex_u):
+                                    new_vex_urls.append(vex_u)
+                        v_copy["extra_image_urls"] = new_vex_urls
                     if isinstance(v_copy.get("timeline_spec"), dict):
                         v_copy["timeline_spec"] = remap_timeline_node_ids(
                             v_copy["timeline_spec"], id_map
@@ -532,12 +919,17 @@ async def clone_canvas_to_personal(
                     new_versions.append(v_copy)
                 out_copy["versions"] = new_versions
 
+            has_valid_done_out = bool(
+                str(out_copy.get("url") or "").strip()
+                or str(out_copy.get("text") or "").strip()
+                or bool((cfg or {}).get("is_group"))
+            )
             nn = CanvasNode(
                 id=id_map[sn.id],
                 canvas_id=new_canvas_id,
                 node_type=sn.node_type,
                 title=sn.title,
-                status=sn.status if sn.status == "done" else "idle",
+                status="done" if (sn.status == "done" and has_valid_done_out) else "idle",
                 execution_mode=sn.execution_mode,
                 position_x=sn.position_x,
                 position_y=sn.position_y,

@@ -3,6 +3,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -64,6 +65,12 @@ import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useCla
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
+import {
+  getMissingProviderHintForNodeModel,
+  isNodeModelProviderConfigured,
   type LlmModelMeta,
   resolveCanonicalNodeModel,
   TEXT_LLM_MODELS,
@@ -73,9 +80,11 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
+import { getTextModelSwitchBlockReason } from '@/lib/connectionValidator';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
+import { extractMediaUrlStrings } from '@/lib/mediaParams';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -188,6 +197,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const showToast = useRuntimeStore((s) => s.showToast);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const startRefPickSession = useRuntimeStore((s) => s.startRefPickSession);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
+  const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
 
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const persistNodeSize = useCanvasStore((s) => s.persistNodeSize);
@@ -406,6 +417,25 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     TEXT_THINKING_OPTIONS.find((opt) => opt.id === thinkingEffort) ?? TEXT_THINKING_OPTIONS[1];
 
   const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected);
+  const textMediaRefs = useMemo(
+    () => ({
+      hasImageRef:
+        upstreamRefs.some((r) => r.modality === 'image') ||
+        extractMediaUrlStrings(data.params?.reference_images).length > 0 ||
+        extractMediaUrlStrings(data.params?.reference_image_url).length > 0 ||
+        extractMediaUrlStrings(data.params?.image_url).length > 0,
+      hasVideoRef:
+        upstreamRefs.some((r) => r.modality === 'video') ||
+        extractMediaUrlStrings(data.params?.reference_videos).length > 0 ||
+        extractMediaUrlStrings(data.params?.reference_video_url).length > 0,
+      hasAudioRef:
+        upstreamRefs.some((r) => r.modality === 'audio') ||
+        extractMediaUrlStrings(data.params?.reference_audios).length > 0 ||
+        extractMediaUrlStrings(data.params?.reference_audio_urls).length > 0 ||
+        extractMediaUrlStrings(data.params?.reference_audio_url).length > 0,
+    }),
+    [upstreamRefs, data.params],
+  );
 
   // Bottom-right curved arc resize drag
   const handleResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -494,6 +524,21 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   };
 
   const handleSelectModel = (modelId: string) => {
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const blockReason =
+      modelId === selectedModel
+        ? null
+        : getTextModelSwitchBlockReason(modelId, textMediaRefs, curStatus);
+    if (blockReason) {
+      showToast(`无法切换模型：${blockReason}`, 'warning');
+      return;
+    }
+    if (curStatus.loaded && !isNodeModelProviderConfigured('text', modelId, curStatus)) {
+      setModelMenuOpen(false);
+      showToast(getMissingProviderHintForNodeModel('text', modelId), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     setSelectedModel(modelId);
     setModelMenuOpen(false);
     updateNodeData(id, { model: modelId });
@@ -512,6 +557,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if (!promptToRun || isBusy) return;
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (curStatus.loaded && !isNodeModelProviderConfigured('text', selectedModel, curStatus)) {
+      showToast(getMissingProviderHintForNodeModel('text', selectedModel), 'info');
+      openSettingsModal(true, 'providers');
+      return;
+    }
     const cleanParams: Record<string, unknown> = {
       thinking_effort: thinkingEffort,
     };
@@ -617,8 +668,17 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       showToast('当前画布为只读浏览模式', 'warning');
       return;
     }
-    if (runtime.providerStatus.loaded && !runtime.providerStatus.deepseekEnabled) {
-      showToast('请先配置 DeepSeek API Key 后再拆解分镜工作流', 'info');
+    const { agentModel } = usePreferencesStore.getState();
+    if (
+      runtime.providerStatus.loaded &&
+      !isAgentProviderConfigured(agentModel, runtime.providerStatus)
+    ) {
+      showToast(
+        isVolcengineAgentModel(agentModel)
+          ? '请先在设置中配置火山方舟 API Key'
+          : '请先在设置中配置 DeepSeek API Key',
+        'info',
+      );
       runtime.openSettingsModal(true, 'providers');
       return;
     }
@@ -1341,16 +1401,36 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 </button>
 
                 {modelMenuOpen && (
-                  <div className="lumen-anim-popover-up-left absolute bottom-full left-0 z-50 mb-1.5 w-[276px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg">
+                  <div className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 z-50 mb-1.5 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg">
                     {TEXT_MODELS.map((m) => {
                       const isSel = m.id === selectedModel;
+                      const switchBlockReason = isSel
+                        ? null
+                        : getTextModelSwitchBlockReason(m.id, textMediaRefs, providerStatus);
+                      const isProviderReady =
+                        !providerStatus.loaded ||
+                        isNodeModelProviderConfigured('text', m.id, providerStatus);
+                      const missingHint = !isProviderReady
+                        ? getMissingProviderHintForNodeModel('text', m.id)
+                        : '';
                       return (
                         <button
                           key={m.id}
                           type="button"
+                          disabled={Boolean(switchBlockReason)}
+                          aria-disabled={
+                            !switchBlockReason && !isProviderReady ? true : undefined
+                          }
+                          title={switchBlockReason || missingHint || undefined}
                           onClick={() => handleSelectModel(m.id)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                            isSel ? 'bg-control' : 'hover:bg-hover'
+                          className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors ${
+                            switchBlockReason
+                              ? 'opacity-45 cursor-not-allowed'
+                              : !isProviderReady
+                                ? 'opacity-50 hover:bg-hover/60 cursor-pointer'
+                                : isSel
+                                  ? 'bg-control cursor-pointer'
+                                  : 'hover:bg-hover cursor-pointer'
                           }`}
                         >
                           <div className="min-w-0 flex-1">
@@ -1368,6 +1448,15 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                                 </span>
                               ))}
                             </div>
+                            {switchBlockReason ? (
+                              <div className="mt-1 text-[11px] text-fg-faint">
+                                {switchBlockReason}
+                              </div>
+                            ) : (
+                              missingHint && (
+                                <div className="mt-1 text-[11px] text-warn">{missingHint}</div>
+                              )
+                            )}
                           </div>
                           {isSel && (
                             <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
@@ -1452,10 +1541,25 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
               onPolish={() => {
                 const raw = localPrompt.trim() || (data.prompt ?? '').trim();
                 if (!raw || isBusy || polishing || !canMutateNode) return;
+                const curStatus = useRuntimeStore.getState().providerStatus;
+                if (
+                  curStatus.loaded &&
+                  !isNodeModelProviderConfigured('text', selectedModel, curStatus)
+                ) {
+                  showToast(getMissingProviderHintForNodeModel('text', selectedModel), 'info');
+                  openSettingsModal(true, 'providers');
+                  return;
+                }
                 setPolishing(true);
-                void polishNodePromptApi(id, raw, 'text', {
-                  thinking_effort: thinkingEffort,
-                })
+                void polishNodePromptApi(
+                  id,
+                  raw,
+                  'text',
+                  {
+                    thinking_effort: thinkingEffort,
+                  },
+                  { model: selectedModel },
+                )
                   .then((res) => {
                     if (res.polished_prompt?.trim()) {
                       const polished = res.polished_prompt.trim();

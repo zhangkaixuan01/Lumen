@@ -388,6 +388,17 @@ def resolve_key_source(
         return "byok" if user_credentials.get("volcengine_ark_api_key") else "platform"
     if prov in ("dashscope", "bailian"):
         return "byok" if user_credentials.get("dashscope_api_key") else "platform"
+    if prov == "minimax":
+        return "byok" if user_credentials.get("minimax_api_key") else "platform"
+    if prov == "kling":
+        has_user_kling = bool(
+            user_credentials.get("kling_api_key")
+            or (
+                user_credentials.get("kling_access_key")
+                and user_credentials.get("kling_secret_key")
+            )
+        )
+        return "byok" if has_user_kling else "platform"
     if prov == "openai":
         return "byok" if user_credentials.get("openai_api_key") else "platform"
     return "platform"
@@ -566,11 +577,23 @@ def _split_model_spec(provider: str | None, model_id: str | None) -> tuple[str, 
         if not raw_p:
             raw_p = p2.strip().lower()
         raw_m = m2.strip()
+    if raw_p == "bailian":
+        raw_p = "dashscope"
+    elif raw_p in ("ark", "doubao"):
+        raw_p = "volcengine"
     if not raw_p:
         low_m = raw_m.lower()
         if "deepseek" in low_m:
             raw_p = "deepseek"
-        elif any(
+        elif low_m.startswith("kling") or "kling-" in low_m:
+            raw_p = "kling"
+        elif low_m.startswith(
+            ("minimax", "hailuo", "speech-2", "speech-0", "music-")
+        ) or any(k in low_m for k in ("minimax", "hailuo")):
+            raw_p = "minimax"
+        elif low_m.startswith(
+            ("happywan", "happy-wan", "wan", "wanx", "qwen", "cosyvoice", "z-image")
+        ) or any(
             k in low_m
             for k in (
                 "happywan",

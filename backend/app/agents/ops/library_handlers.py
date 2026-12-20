@@ -18,8 +18,10 @@ from app.agents.aliases import is_group_node
 from app.agents.character_cards import (
     MAX_CARD_REF_IMAGES,
     MAX_CHARACTER_CARDS,
+    is_private_voice_clone_id,
     resolve_character_card_live_urls,
     sanitize_character_cards,
+    strip_dangling_voice_clone_model_spec,
 )
 from app.agents.deps import AgentDeps
 from app.agents.ops.serializers import (
@@ -2413,10 +2415,13 @@ async def handle_upsert_character_card(
                 copied_base["voice_reference_audio_url"] = raw_copied_vref
             else:
                 copied_base.pop("voice_reference_audio_url", None)
+                strip_dangling_voice_clone_model_spec(copied_base)
 
         # Strip personal Volcengine Ark Asset ID whenever copying from a different owner!
         if not uid or not src_owner_id or str(src_owner_id) != uid:
             copied_base["ark_asset_id"] = None
+            if is_private_voice_clone_id(copied_base.get("voice_id")):
+                copied_base.pop("voice_id", None)
 
         # Verify `uid` strictly owns `copied_base["voice_clone_id"]` (`status == "ready"`), otherwise strip it
         raw_copied_vcl = str(copied_base.get("voice_clone_id") or "").strip()
@@ -2434,9 +2439,10 @@ async def handle_upsert_character_card(
             )
             if owned_copied_vcl is None:
                 copied_base.pop("voice_clone_id", None)
-                copied_base.pop("voice_model_spec", None)
+                strip_dangling_voice_clone_model_spec(copied_base)
             else:
                 copied_base["voice_clone_id"] = owned_copied_vcl.id
+        strip_dangling_voice_clone_model_spec(copied_base)
 
     # 2) Load current canvas cards & optional folder (locked in canonical PG order after Canvas)
     canvas_cards = copy.deepcopy(

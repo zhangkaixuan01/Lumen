@@ -30,7 +30,16 @@ if TYPE_CHECKING:
 
 MAX_WALL_CLOCK_SECONDS = 600.0  # 10 minutes (excluding waiting_generation)
 USER_CONCURRENCY_LIMITS: dict[str, int] = {"video": 2, "image": 4, "audio": 4, "text": 6}
+PROVIDER_USER_CONCURRENCY_LIMITS: dict[str, int] = {"kling": 2}
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def resolve_user_concurrency_limit(node_type: str, provider_key: str = "default") -> int:
+    """Resolve effective per-user concurrency cap by modality and vendor (`kling` -> 2)."""
+    pk = str(provider_key or "").strip().lower()
+    if pk in PROVIDER_USER_CONCURRENCY_LIMITS:
+        return PROVIDER_USER_CONCURRENCY_LIMITS[pk]
+    return USER_CONCURRENCY_LIMITS.get(str(node_type or "").strip().lower(), 4)
 
 logger = logging.getLogger(__name__)
 

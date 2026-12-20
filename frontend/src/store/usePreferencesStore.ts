@@ -4,6 +4,7 @@ import {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
   type AgentModelSpec,
+  type BasicAgentProviderStatus,
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
@@ -12,10 +13,14 @@ import {
   type DeepSeekThinkingEffort,
   GENERATION_MODE_OPTIONS,
   type GenerationModeSpec,
+  getRegisteredAgentProviderStatus,
+  isVolcengineAgentModel,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
   normalizeGenerationMode,
   normalizeMediaQualityTier,
+  registerAgentProviderStatusGetter,
+  resolvePreferredDefaultAgentModel,
 } from '@/config/agentPreferences';
 import {
   safeStorageGet,
@@ -28,6 +33,7 @@ export {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
   type AgentModelSpec,
+  type BasicAgentProviderStatus,
   DEFAULT_AGENT_MODEL,
   DEFAULT_AGENT_THINKING,
   DEFAULT_AGENT_WEB_SEARCH,
@@ -36,8 +42,11 @@ export {
   type DeepSeekThinkingEffort,
   GENERATION_MODE_OPTIONS,
   type GenerationModeSpec,
+  getRegisteredAgentProviderStatus,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
+  registerAgentProviderStatusGetter,
+  resolvePreferredDefaultAgentModel,
 };
 
 export type LocaleCode = 'zh-CN' | 'zh-TW' | 'en';
@@ -130,6 +139,7 @@ interface PreferencesState {
   hydrateUserMediaTier: (rawTier: unknown) => void;
   setGenerationMode: (mode: GenerationModeSpec) => void;
   hydrateUserGenerationMode: (rawMode: unknown) => void;
+  syncAgentModelForProviderStatus: (status: BasicAgentProviderStatus) => void;
   resetAgentComposerDefaults: () => void;
   resetUserSessionPreferences: () => void;
 }
@@ -140,7 +150,7 @@ export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
       locale: initialLocale,
       themeMode: initialThemeMode,
       resolvedTheme: initialResolvedTheme,
-      agentModel: DEFAULT_AGENT_MODEL,
+      agentModel: resolvePreferredDefaultAgentModel(getRegisteredAgentProviderStatus()),
       agentThinkingEffort: DEFAULT_AGENT_THINKING,
       agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
       mediaQualityTier: readInitialMediaTier(),
@@ -191,9 +201,20 @@ export const usePreferencesStore: UseBoundStore<StoreApi<PreferencesState>> =
         set({ generationMode: normalized });
       },
 
+      syncAgentModelForProviderStatus: (status) => {
+        if (!status?.loaded) return;
+        const cur = get().agentModel;
+        const curIsVolcengine = isVolcengineAgentModel(cur);
+        if (!curIsVolcengine && !status.deepseekEnabled && status.arkEnabled) {
+          set({ agentModel: 'volcengine:doubao-seed-evolving' });
+        } else if (curIsVolcengine && !status.arkEnabled && status.deepseekEnabled) {
+          set({ agentModel: DEFAULT_AGENT_MODEL });
+        }
+      },
+
       resetAgentComposerDefaults: () =>
         set({
-          agentModel: DEFAULT_AGENT_MODEL,
+          agentModel: resolvePreferredDefaultAgentModel(getRegisteredAgentProviderStatus()),
           agentThinkingEffort: DEFAULT_AGENT_THINKING,
           agentWebSearch: DEFAULT_AGENT_WEB_SEARCH,
         }),

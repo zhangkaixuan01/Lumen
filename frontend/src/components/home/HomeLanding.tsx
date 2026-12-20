@@ -35,6 +35,10 @@ import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import { TopNavBar } from '@/components/common/TopNavBar';
 import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
 import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
@@ -151,6 +155,7 @@ export function HomeLanding() {
 
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
+  const providerStatus = useRuntimeStore((s) => s.providerStatus);
 
   // Recent canvases strip (strictly canvases, never folders, shown when logged in)
   const [recentCanvases, setRecentCanvases] = useState<CanvasSummary[]>(() =>
@@ -180,6 +185,7 @@ export function HomeLanding() {
 
   // Reset composer defaults on mount while preserving user's saved default thinking effort
   useEffect(() => {
+    if (useRuntimeStore.getState().pendingByokAction) return;
     usePreferencesStore.getState().resetAgentComposerDefaults();
     const savedEffort = useAuthStore.getState().user?.preferences?.agent_thinking_effort;
     if (
@@ -532,8 +538,24 @@ export function HomeLanding() {
 
     if (hasPayload) {
       const curProvider = useRuntimeStore.getState().providerStatus;
-      if (!bypassByok && curProvider.loaded && !curProvider.deepseekEnabled) {
+      if (
+        !bypassByok &&
+        curProvider.loaded &&
+        !isAgentProviderConfigured(agentModel, curProvider)
+      ) {
         setPendingByokAction(() => executeHomeSubmitRef.current(true));
+        const missingMsg = isVolcengineAgentModel(agentModel)
+          ? locale === 'en'
+            ? 'Please configure your Volcengine Ark API Key in Settings first'
+            : locale === 'zh-TW'
+              ? '請先在設定中配置火山方舟 API Key'
+              : '请先在设置中配置火山方舟 API Key'
+          : locale === 'en'
+            ? 'Please configure your DeepSeek API Key in Settings first'
+            : locale === 'zh-TW'
+              ? '請先在設定中配置 DeepSeek API Key'
+              : '请先在设置中配置 DeepSeek API Key';
+        useRuntimeStore.getState().showToast(missingMsg, 'info');
         openSettingsModal(true, 'providers');
         return;
       }
@@ -1050,12 +1072,22 @@ export function HomeLanding() {
                       >
                         {AGENT_MODEL_OPTIONS.map((opt) => {
                           const isSelected = opt.id === agentModel;
+                          const optConfigured =
+                            !isAuthenticated ||
+                            !providerStatus.loaded ||
+                            isAgentProviderConfigured(opt.id, providerStatus);
                           const descText =
                             locale === 'en'
                               ? opt.descEn
                               : locale === 'zh-TW'
                                 ? opt.descTw
                                 : opt.desc;
+                          const unconfiguredBadgeText =
+                            locale === 'en'
+                              ? 'Key required'
+                              : locale === 'zh-TW'
+                                ? '需配 Key'
+                                : '需配 Key';
                           return (
                             <button
                               key={opt.id}
@@ -1067,7 +1099,7 @@ export function HomeLanding() {
                                 setAgentModel(opt.id);
                                 setModelOpen(false);
                               }}
-                              className={`flex w-full items-center justify-between gap-3 rounded-[6px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-2.5 rounded-[6px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                                 isSelected ? 'bg-control' : 'hover:bg-hover'
                               }`}
                             >
@@ -1078,13 +1110,20 @@ export function HomeLanding() {
                               >
                                 {opt.label}
                               </span>
-                              {isSelected && (
-                                <Check
-                                  className="h-3.5 w-3.5 shrink-0 text-accent"
-                                  strokeWidth={1.75}
-                                  aria-hidden="true"
-                                />
-                              )}
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                {!optConfigured && (
+                                  <span className="rounded-[4px] border border-warn/30 bg-warn/10 px-1 py-0.2 text-[10px] font-medium text-warn">
+                                    {unconfiguredBadgeText}
+                                  </span>
+                                )}
+                                {isSelected && (
+                                  <Check
+                                    className="h-3.5 w-3.5 shrink-0 text-accent"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </span>
                             </button>
                           );
                         })}

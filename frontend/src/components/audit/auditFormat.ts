@@ -129,8 +129,10 @@ export function getCostBasisMeta(basis: string): {
 export function getProviderLabel(provider: string): string {
   const p = (provider || '').trim().toLowerCase();
   if (p === 'deepseek') return 'DeepSeek';
-  if (p === 'volcengine') return '火山引擎';
+  if (p === 'volcengine' || p === 'ark' || p === 'doubao') return '火山引擎';
   if (p === 'dashscope' || p === 'bailian') return '阿里云百炼';
+  if (p === 'minimax' || p === 'hailuo') return 'MiniMax';
+  if (p === 'kling' || p === 'klingai') return '可灵 Kling';
   if (p === 'openai') return 'OpenAI';
   if (p === 'mcp') return '外部 MCP';
   return provider || '—';
@@ -330,6 +332,14 @@ export function buildUsageSummaryPills(item: AuditLogItem): string[] {
     if (params.is_draft || params.draft) {
       pills.push('样片');
     }
+    const klingMode = String(params.kling_mode || params.mode || '')
+      .trim()
+      .toLowerCase();
+    if (klingMode === 'pro') {
+      pills.push('高品质 pro');
+    } else if (klingMode === 'std') {
+      pills.push('标准 std');
+    }
     if (item.billing_tokens > 0) {
       pills.push(`${formatCompactNumber(item.billing_tokens)} vid-tok`);
     }
@@ -362,6 +372,9 @@ export function buildUsageSummaryPills(item: AuditLogItem): string[] {
       const map: Record<string, string> = {
         voice: '人声',
         tts: '配音',
+        speech: '配音',
+        music: '音乐',
+        song: '歌曲',
         bgm: '配乐',
         sfx: '音效',
         dubbing: '翻配',
@@ -372,6 +385,9 @@ export function buildUsageSummaryPills(item: AuditLogItem): string[] {
         stems: '分轨',
       };
       pills.push(map[taskType] || taskType);
+    }
+    if (params.is_instrumental) {
+      pills.push('纯音乐');
     }
     if (item.media_count > 1) {
       pills.push(`${item.media_count} 轨`);
@@ -582,31 +598,63 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
       value: `${formatInt(out)} tok × ¥${pd.output_rate_per_1m ?? '—'}/M`,
     });
   } else if (meter.endsWith('_tokens') && meter !== 'seedance_completion_tokens') {
-    const uncached = Number(pd.uncached_input_tokens ?? Math.max(0, detail.input_tokens - detail.cache_read_tokens));
+    const modelLabel = pd.served_model || pd.model_tier;
+    if (modelLabel) {
+      rows.push({ label: '计费模型档位', value: String(modelLabel) });
+    }
+    const audioIn = Number(pd.audio_input_tokens ?? 0);
+    const totalUncached = Number(
+      pd.uncached_input_tokens ?? Math.max(0, detail.input_tokens - detail.cache_read_tokens),
+    );
+    const textUncached = Number(
+      pd.text_input_tokens ??
+        pd.non_audio_input_tokens ??
+        (audioIn > 0 ? Math.max(0, totalUncached - audioIn) : totalUncached),
+    );
     const cached = Number(pd.cache_read_tokens ?? detail.cache_read_tokens);
     const out = Number(pd.output_tokens ?? detail.output_tokens);
+    const textRate = pd.input_rate_per_1m ?? pd.text_input_rate_per_1m ?? pd.cache_miss_rate_per_1m;
     rows.push({
-      label: '未命中输入 Token',
-      value: `${formatInt(uncached)} tok${pd.input_rate_per_1m ? ` × ¥${pd.input_rate_per_1m}/M` : ''}`,
+      label: audioIn > 0 ? '文本/视觉未命中输入 Token' : '未命中输入 Token',
+      value: `${formatInt(textUncached)} tok${textRate !== undefined ? ` × ¥${textRate}/M` : ''}`,
     });
+    if (audioIn > 0) {
+      rows.push({
+        label: '音频输入 Token',
+        value: `${formatInt(audioIn)} tok${pd.audio_input_rate_per_1m !== undefined ? ` × ¥${pd.audio_input_rate_per_1m}/M` : ''}`,
+      });
+    }
     if (cached > 0) {
       rows.push({
         label: '缓存命中 Token',
-        value: `${formatInt(cached)} tok${pd.cache_hit_rate_per_1m ? ` × ¥${pd.cache_hit_rate_per_1m}/M` : ''}`,
+        value: `${formatInt(cached)} tok${pd.cache_hit_rate_per_1m !== undefined ? ` × ¥${pd.cache_hit_rate_per_1m}/M` : ''}`,
       });
     }
     rows.push({
       label: '输出 Token',
-      value: `${formatInt(out)} tok${pd.output_rate_per_1m ? ` × ¥${pd.output_rate_per_1m}/M` : ''}`,
+      value: `${formatInt(out)} tok${pd.output_rate_per_1m !== undefined ? ` × ¥${pd.output_rate_per_1m}/M` : ''}`,
     });
-  } else if (meter === 'generated_images' || meter === 'media_count') {
+  } else if (
+    meter === 'generated_images' ||
+    meter === 'media_count' ||
+    meter === 'dashscope_images' ||
+    meter === 'bailian_images'
+  ) {
     rows.push({
       label: '结算方式',
-      value: meter === 'generated_images' ? '按厂商实际生成张数' : '按输出张数估算',
+      value:
+        meter === 'generated_images' || meter === 'dashscope_images' || meter === 'bailian_images'
+          ? '按厂商实际生成张数'
+          : '按输出张数估算',
     });
+    const resDesc = pd.size
+      ? String(pd.size)
+      : pd.resolution_4k
+        ? '4K'
+        : '标准 (≤2K)';
     rows.push({
       label: '档位 & 分辨率',
-      value: `${pd.model_tier || 'standard'} · ${pd.resolution_4k ? '4K' : '标准 (≤2K)'}`,
+      value: `${pd.model_tier || detail.model_id || 'standard'} · ${resDesc}`,
     });
     rows.push({
       label: '张数 × 单价',
@@ -624,19 +672,142 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
     if (Number(pd.web_search_calls ?? 0) > 0) {
       rows.push({ label: '附带联网搜索', value: `${pd.web_search_calls} 次` });
     }
-  } else if (meter === 'happywan_seconds' || meter === 'happywan_caller_duration') {
+  } else if (
+    meter === 'happywan_seconds' ||
+    meter === 'happywan_caller_duration' ||
+    meter === 'wan_video_seconds' ||
+    meter === 'wan30_seconds' ||
+    meter === 'wan22_s2v_seconds' ||
+    meter === 'wan22_s2v_caller_duration' ||
+    meter === 'dashscope_video_seconds' ||
+    meter === 'bailian_video_seconds'
+  ) {
+    const midLow = String(pd.served_model || pd.model_tier || detail.model_id || '').toLowerCase();
+    const familyLabel =
+      midLow.includes('wan2.2-s2v') || meter.includes('s2v')
+        ? '万相 Wan 2.2 S2V 数字人'
+        : midLow.includes('wan3.0') || meter.includes('wan30') || meter === 'wan_video_seconds'
+          ? `万相 Wan 3.0${pd.tier === 'prime' || midLow.includes('prime') ? ' Prime' : ''}`
+          : `HappyWan ${pd.tier === 'prime' ? 'Prime' : 'Standard'}`;
     rows.push({
       label: '计费档位',
-      value: `HappyWan ${pd.tier === 'prime' ? 'Prime' : 'Standard'} · ${String(pd.resolution || '').toUpperCase()}`,
+      value: `${familyLabel}${pd.resolution ? ` · ${String(pd.resolution).toUpperCase()}` : ''}`,
     });
+    if (pd.served_model) {
+      rows.push({
+        label: '实际服务模型',
+        value: `${pd.served_model}${pd.downgraded_from_prime ? '（Prime 自动降级标准版计费）' : ''}`,
+      });
+    }
     rows.push({
       label: '时长 × 单价',
       value: `${pd.duration_sec ?? detail.duration_sec ?? 0}s × ¥${pd.rate_cny_per_sec ?? '—'}/秒${Number(pd.video_count ?? 1) > 1 ? ` × ${pd.video_count} 条` : ''}`,
     });
   } else if (
+    meter === 'minimax_video_seconds' ||
+    meter === 'minimax_video_clip' ||
+    meter === 'minimax_video' ||
+    meter === 'hailuo_video_clip' ||
+    meter === 'hailuo_video_seconds'
+  ) {
+    const resLabel = pd.resolution ? ` · ${String(pd.resolution).toUpperCase()}` : '';
+    rows.push({
+      label: '计费模型 & 分辨率',
+      value: `${pd.model_tier || detail.model_id || 'MiniMax Hailuo'}${resLabel}`,
+    });
+    if (pd.unit_cny_per_clip !== undefined || pd.clip_cost_cny !== undefined) {
+      const clipUnit = pd.unit_cny_per_clip ?? pd.clip_cost_cny;
+      const vCnt = Number(pd.video_count ?? (detail.media_count || 1));
+      rows.push({
+        label: '片段规格 × 单价',
+        value: `${pd.duration_sec ?? detail.duration_sec ?? 6}s · ¥${clipUnit}/条${vCnt > 1 ? ` × ${vCnt} 条` : ''}`,
+      });
+    } else {
+      rows.push({
+        label: '时长 × 单价',
+        value: `${pd.duration_sec ?? detail.duration_sec ?? 0}s × ¥${pd.rate_cny_per_sec ?? '—'}/秒`,
+      });
+    }
+    if (pd.generate_audio !== undefined) {
+      rows.push({ label: '原生音轨', value: pd.generate_audio ? '开启' : '关闭' });
+    }
+  } else if (
+    meter === 'kling_video_seconds' ||
+    meter === 'kling_video' ||
+    meter === 'kling_seconds'
+  ) {
+    const rawMode = String(pd.kling_mode ?? pd.mode ?? '').trim().toLowerCase();
+    const modeLabel =
+      rawMode === 'pro'
+        ? '高品质 Pro (1080p)'
+        : rawMode === 'std'
+          ? '标准 Std (720p)'
+          : pd.resolution
+            ? String(pd.resolution).toUpperCase()
+            : '';
+    const hasSound =
+      pd.sound !== undefined
+        ? String(pd.sound).toLowerCase() === 'on' || pd.sound === true
+        : pd.generate_audio !== undefined
+          ? Boolean(pd.generate_audio)
+          : undefined;
+    const soundLabel =
+      hasSound === undefined ? '' : hasSound ? '原生音效开启' : '静音';
+    rows.push({
+      label: '计费规格',
+      value: [pd.model_tier || detail.model_id || 'Kling', modeLabel, soundLabel]
+        .filter(Boolean)
+        .join(' · '),
+    });
+    rows.push({
+      label: '时长 × 单价',
+      value: `${pd.duration_sec ?? detail.duration_sec ?? 0}s × ¥${pd.rate_cny_per_sec ?? '—'}/秒`,
+    });
+  } else if (
+    meter === 'minimax_speech_characters' ||
+    meter === 'minimax_tts_characters' ||
+    meter === 'tts_characters' ||
+    meter === 'voice_clone_characters'
+  ) {
+    rows.push({
+      label: '计费模型',
+      value: String(pd.model_tier || detail.model_id || 'TTS'),
+    });
+    const chars = Number(pd.characters ?? pd.character_count ?? detail.billing_tokens ?? 0);
+    if (pd.rate_cny_per_1k_chars !== undefined) {
+      rows.push({
+        label: '计费字数 × 单价',
+        value: `${formatInt(chars)} 字 × ¥${pd.rate_cny_per_1k_chars}/千字`,
+      });
+    } else {
+      rows.push({
+        label: '计费字数 × 单价',
+        value: `${formatInt(chars)} 字 × ¥${pd.rate_cny_per_10k_chars ?? '—'}/万字`,
+      });
+    }
+  } else if (
+    meter === 'minimax_music_songs' ||
+    meter === 'minimax_music' ||
+    meter === 'music_per_song' ||
+    meter === 'per_song'
+  ) {
+    rows.push({
+      label: '计费模型',
+      value: String(pd.model_tier || detail.model_id || 'MiniMax Music 3.0'),
+    });
+    const songs = Number(pd.songs ?? pd.count ?? Math.max(1, detail.media_count || 1));
+    rows.push({
+      label: '曲目数 × 单价',
+      value: `${formatInt(songs)} 首 × ¥${pd.unit_cny_per_song ?? pd.unit_cny ?? '0.80'}/首`,
+    });
+    if (pd.is_instrumental !== undefined) {
+      rows.push({ label: '曲目类型', value: pd.is_instrumental ? '纯音乐配乐' : '含人声歌曲' });
+    }
+  } else if (
     meter === 'audio_duration_ms' ||
     meter === 'audio_duration_sec' ||
-    meter === 'audio_caller_duration'
+    meter === 'audio_caller_duration' ||
+    meter === 'voice_clone_duration'
   ) {
     rows.push({
       label: '音频时长 × 单价',
@@ -664,8 +835,16 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
   ) {
     const estimateLabelMap: Record<string, string> = {
       text_estimate: '文本模型参数估算（厂商未返回精确 Token 用量）',
-      happywan_estimate: 'HappyWan 视频参数估算（厂商未返回精确时长）',
+      happywan_estimate: '阿里百炼视频参数估算（厂商未返回精确时长）',
+      wan_video_estimate: '万相 Wan 3.0 视频参数估算（厂商未返回精确时长）',
+      wan22_s2v_estimate: '万相 Wan 2.2 S2V 数字人参数估算（厂商未返回精确时长）',
       seedance_estimate: 'Seedance 视频参数估算（厂商未返回精确计费 Token）',
+      minimax_video_estimate: 'MiniMax 海螺视频参数估算（厂商未返回精确用量）',
+      kling_video_estimate: '可灵 Kling 视频参数估算（厂商未返回精确时长）',
+      minimax_speech_estimate: 'MiniMax Speech 配音参数估算（按文本字数估算）',
+      minimax_music_estimate: 'MiniMax Music 3.0 歌曲参数估算（按曲目数估算）',
+      voice_clone_estimate: '声音复刻配音参数估算（厂商未返回精确字数/时长）',
+      dashscope_image_estimate: '阿里百炼生图参数估算（按请求张数估算）',
       audio_estimate: '音频生成参数估算（厂商未返回精确时长）',
     };
     rows.push({

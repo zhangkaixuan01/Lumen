@@ -40,6 +40,9 @@ from app.models.task import AgentRun, TaskItem
 from app.models.team import Team
 from app.models.thread import Message
 from app.models.user import User
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
 from app.services.library_ops import (
     _sqlite_json_text_match_clause,
     can_modify_template,
@@ -68,10 +71,6 @@ def ensure_changeset_entry_id(entry: dict[str, Any]) -> dict[str, Any]:
         entry["entry_id"] = new_changeset_entry_id()
     return entry
 
-
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 _CANVAS_LOCK_KINDS = frozenset(
     {

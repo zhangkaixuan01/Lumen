@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
+from urllib.parse import unquote
 
 from sqlalchemy import or_, select
 
@@ -260,17 +261,30 @@ def sanitize_character_cards(
         raw_voice = str(item.get("voice_id") or "").strip()[:128] if item.get("voice_id") else ""
         voice_id: str | None = raw_voice or None
 
+        prev_vcl = str(prev.get("voice_clone_id") or "").strip()[:64] if prev else ""
+        prev_vid = str(prev.get("voice_id") or "").strip()[:128] if prev else ""
+        explicit_new_preset_without_clone = bool(
+            voice_id
+            and "voice_clone_id" not in item
+            and voice_id != prev_vcl
+            and (voice_id != prev_vid or prev_vcl)
+        )
+
         if "voice_clone_id" in item:
             raw_vcl = str(item.get("voice_clone_id") or "").strip()[:64] if item.get("voice_clone_id") else ""
             voice_clone_id: str | None = raw_vcl or None
-        elif prev and prev.get("voice_clone_id"):
-            voice_clone_id = str(prev.get("voice_clone_id") or "").strip()[:64] or None
+        elif explicit_new_preset_without_clone:
+            voice_clone_id = None
+        elif prev_vcl:
+            voice_clone_id = prev_vcl
         else:
             voice_clone_id = None
 
         if "voice_model_spec" in item:
             raw_vms = str(item.get("voice_model_spec") or "").strip()[:128] if item.get("voice_model_spec") else ""
             voice_model_spec: str | None = raw_vms or None
+        elif explicit_new_preset_without_clone:
+            voice_model_spec = None
         elif prev and prev.get("voice_model_spec"):
             voice_model_spec = str(prev.get("voice_model_spec") or "").strip()[:128] or None
         else:
@@ -817,3 +831,279 @@ def render_character_cards_blackboard(
         added += 1
 
     return "\n".join(lines) if added > 0 else ""
+
+
+CROSS_USER_PRIVATE_PARAM_KEYS: tuple[str, ...] = (
+    "voice_clone_id",
+    "speaker_id",
+    "ark_asset_id",
+    "draft_task_id",
+    "vendor_task_id",
+    "character_refs",
+    "annotated_ref_url",
+    "crop_url",
+    "mask_url",
+    "mask_bbox_pct",
+    "_ephemeral_inpaint",
+    "_explicit_character_ids",
+)
+CROSS_USER_PRIVATE_OUTPUT_KEYS: tuple[str, ...] = (
+    "voice_clone_id",
+    "speaker_id",
+    "ark_asset_id",
+    "draft_task_id",
+    "vendor_task_id",
+)
+_CROSS_USER_REF_LIST_PARAM_KEYS: tuple[str, ...] = (
+    "reference_image_urls",
+    "reference_images",
+    "reference_videos",
+    "reference_video_urls",
+    "reference_audios",
+    "reference_audio_urls",
+)
+_CROSS_USER_SCALAR_ASSET_URL_KEYS: tuple[str, ...] = (
+    "first_frame_url",
+    "last_frame_url",
+    "first_frame",
+    "last_frame",
+    "reference_image_url",
+    "reference_video_url",
+    "reference_audio_url",
+    "voice_reference_audio_url",
+)
+
+
+def is_private_voice_clone_id(raw_voice_id: Any) -> bool:
+    """Return True if `raw_voice_id` starts with a user-enrolled private clone prefix."""
+    s = str(raw_voice_id or "").strip()
+    if not s:
+        return False
+    if s.startswith("S_"):
+        return True
+    s_low = s.lower()
+    return s_low.startswith(
+        (
+            "vcl_",
+            "cosyvoice-",
+            "qwen-tts-vc-",
+            "qwen3-tts-vc-",
+            "speaker://",
+            "file://",
+        )
+    )
+
+
+def is_ark_asset_uri(raw_val: Any) -> bool:
+    """Return True if `raw_val` is a Volcengine Ark private asset URI (`asset://...` or `asset-...`)."""
+    if isinstance(raw_val, dict):
+        for k in ("url", "image_url", "video_url", "audio_url", "ark_asset_id"):
+            if is_ark_asset_uri(raw_val.get(k)):
+                return True
+        return False
+    s = str(raw_val or "").strip().lower()
+    return s.startswith("asset://") or s.startswith("asset-")
+
+
+def is_personal_voice_clone_storage_url(raw: Any) -> bool:
+    """Return True if `raw` points to a user's personal `users/<uid>/voice_clones/` internal path."""
+    if isinstance(raw, dict):
+        for k in (
+            "url",
+            "image_url",
+            "video_url",
+            "audio_url",
+            "voice_reference_audio_url",
+            "object_key",
+        ):
+            if is_personal_voice_clone_storage_url(raw.get(k)):
+                return True
+        return False
+    s = unquote(str(raw or "").strip())
+    if not s:
+        return False
+    return bool(re.search(r"(?:^|/)users/[^/]+/voice_clones/", s, re.IGNORECASE))
+
+
+def scrub_cross_user_params(
+    raw_params: dict[str, Any] | None,
+    *,
+    strip_personal_voice_clone_urls: bool = False,
+) -> dict[str, Any]:
+    """Deep-scrub user-private voice clone IDs, Ark `asset://` refs & ephemeral edit fields from node `params`."""
+    if not isinstance(raw_params, dict):
+        return {}
+    p = dict(raw_params)
+    for priv_k in CROSS_USER_PRIVATE_PARAM_KEYS:
+        p.pop(priv_k, None)
+
+    if "voice_id" in p and is_private_voice_clone_id(p.get("voice_id")):
+        p["voice_id"] = "auto"
+    for alt_vk in ("voice_type", "speaker", "voice"):
+        if alt_vk in p and is_private_voice_clone_id(p.get(alt_vk)):
+            p.pop(alt_vk, None)
+
+    def _should_strip_ref(val: Any) -> bool:
+        if is_ark_asset_uri(val):
+            return True
+        return bool(
+            strip_personal_voice_clone_urls and is_personal_voice_clone_storage_url(val)
+        )
+
+    for list_k in _CROSS_USER_REF_LIST_PARAM_KEYS:
+        raw_list = p.get(list_k)
+        if isinstance(raw_list, list):
+            p[list_k] = [item for item in raw_list if not _should_strip_ref(item)]
+        elif isinstance(raw_list, (str, dict)) and _should_strip_ref(raw_list):
+            p.pop(list_k, None)
+
+    for scalar_k in _CROSS_USER_SCALAR_ASSET_URL_KEYS:
+        if scalar_k in p and _should_strip_ref(p.get(scalar_k)):
+            p.pop(scalar_k, None)
+
+    return p
+
+
+def scrub_cross_user_output(raw_output: dict[str, Any] | None) -> dict[str, Any]:
+    """Deep-scrub private voice clone / Ark asset / vendor task IDs from `output` and `output['versions'][*]`."""
+    if not isinstance(raw_output, dict):
+        return {}
+    out = dict(raw_output)
+    for ok in CROSS_USER_PRIVATE_OUTPUT_KEYS:
+        out.pop(ok, None)
+    if isinstance(out.get("versions"), list):
+        clean_versions: list[Any] = []
+        for ver in out["versions"]:
+            if isinstance(ver, dict):
+                v_copy = dict(ver)
+                for ok in CROSS_USER_PRIVATE_OUTPUT_KEYS:
+                    v_copy.pop(ok, None)
+                clean_versions.append(v_copy)
+            else:
+                clean_versions.append(ver)
+        out["versions"] = clean_versions
+    return out
+
+
+def scrub_cross_user_private_bindings(
+    node_dict_or_params: Any,
+    *,
+    is_params_only: bool = False,
+    strip_personal_voice_clone_urls: bool = False,
+) -> Any:
+    """Deep-sanitize a node (`dict` or Pydantic/ORM node) or a `params` dict for public share / clone / templates."""
+    if is_params_only:
+        return scrub_cross_user_params(
+            node_dict_or_params if isinstance(node_dict_or_params, dict) else None,
+            strip_personal_voice_clone_urls=strip_personal_voice_clone_urls,
+        )
+    if isinstance(node_dict_or_params, dict):
+        is_node_shape = any(
+            k in node_dict_or_params
+            for k in ("config", "output", "node_type", "modality", "dx", "position_x")
+        )
+        if not is_node_shape:
+            return scrub_cross_user_params(
+                node_dict_or_params,
+                strip_personal_voice_clone_urls=strip_personal_voice_clone_urls,
+            )
+        nd_copy = dict(node_dict_or_params)
+        if isinstance(nd_copy.get("config"), dict):
+            cfg_copy = dict(nd_copy["config"])
+            cfg_copy.pop("ark_asset_id", None)
+            if isinstance(cfg_copy.get("params"), dict):
+                cfg_copy["params"] = scrub_cross_user_params(
+                    cfg_copy["params"],
+                    strip_personal_voice_clone_urls=strip_personal_voice_clone_urls,
+                )
+            nd_copy["config"] = cfg_copy
+        if isinstance(nd_copy.get("params"), dict):
+            nd_copy["params"] = scrub_cross_user_params(
+                nd_copy["params"],
+                strip_personal_voice_clone_urls=strip_personal_voice_clone_urls,
+            )
+        if isinstance(nd_copy.get("output"), dict):
+            nd_copy["output"] = scrub_cross_user_output(nd_copy["output"])
+        return nd_copy
+
+    if hasattr(node_dict_or_params, "config") or hasattr(node_dict_or_params, "output"):
+        raw_cfg = getattr(node_dict_or_params, "config", None)
+        if isinstance(raw_cfg, dict):
+            cfg_copy = dict(raw_cfg)
+            cfg_copy.pop("ark_asset_id", None)
+            if isinstance(cfg_copy.get("params"), dict):
+                cfg_copy["params"] = scrub_cross_user_params(
+                    cfg_copy["params"],
+                    strip_personal_voice_clone_urls=strip_personal_voice_clone_urls,
+                )
+            node_dict_or_params.config = cfg_copy
+        raw_out = getattr(node_dict_or_params, "output", None)
+        if isinstance(raw_out, dict):
+            node_dict_or_params.output = scrub_cross_user_output(raw_out)
+    return node_dict_or_params
+
+
+def strip_dangling_voice_clone_model_spec(card_dict: dict[str, Any]) -> dict[str, Any]:
+    """Pop `voice_model_spec` when it names a voice-clone engine with no remaining clone/ref binding."""
+    if not isinstance(card_dict, dict):
+        return card_dict
+    if (
+        not str(card_dict.get("voice_clone_id") or "").strip()
+        and not str(card_dict.get("voice_reference_audio_url") or "").strip()
+        and not is_private_voice_clone_id(card_dict.get("voice_id"))
+    ):
+        raw_vms = str(card_dict.get("voice_model_spec") or "").strip()
+        raw_vms_low = raw_vms.lower()
+        if raw_vms_low and (
+            "cosyvoice" in raw_vms_low
+            or "qwen3-tts-vc" in raw_vms_low
+            or "qwen-tts-vc" in raw_vms_low
+            or "seed-icl" in raw_vms_low
+            or "icl-2" in raw_vms_low
+        ):
+            card_dict.pop("voice_model_spec", None)
+    return card_dict
+
+
+def scrub_cross_user_character_cards(
+    raw_cards: Any,
+    *,
+    sanitize: bool = False,
+    strip_personal_voice_clone_urls: bool = False,
+) -> list[Any]:
+    """Deep-scrub private voice clone IDs, `S_`/`cosyvoice-` `voice_id`, and `asset://` URLs from character cards."""
+    source_list: list[Any]
+    if sanitize:
+        source_list = sanitize_character_cards(raw_cards)
+    elif isinstance(raw_cards, list):
+        source_list = raw_cards
+    else:
+        return []
+
+    cleaned: list[Any] = []
+    for raw_card in source_list:
+        if not isinstance(raw_card, dict):
+            cleaned.append(raw_card)
+            continue
+        c_copy = dict(raw_card)
+        for priv_ck in CROSS_USER_PRIVATE_OUTPUT_KEYS:
+            c_copy.pop(priv_ck, None)
+        if is_private_voice_clone_id(c_copy.get("voice_id")):
+            c_copy.pop("voice_id", None)
+        if isinstance(c_copy.get("reference_image_urls"), list):
+            c_copy["reference_image_urls"] = [
+                u for u in c_copy["reference_image_urls"] if not is_ark_asset_uri(u)
+            ]
+        if is_ark_asset_uri(c_copy.get("avatar_url")):
+            refs_after = c_copy.get("reference_image_urls")
+            c_copy["avatar_url"] = (
+                refs_after[0] if isinstance(refs_after, list) and refs_after else None
+            )
+        if is_ark_asset_uri(c_copy.get("voice_reference_audio_url")) or (
+            strip_personal_voice_clone_urls
+            and is_personal_voice_clone_storage_url(c_copy.get("voice_reference_audio_url"))
+        ):
+            c_copy.pop("voice_reference_audio_url", None)
+        strip_dangling_voice_clone_model_spec(c_copy)
+        cleaned.append(c_copy)
+    return cleaned

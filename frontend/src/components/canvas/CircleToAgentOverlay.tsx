@@ -14,6 +14,10 @@ import {
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
 import { buildMentionRightGuard } from '@/components/common/AtMentionMenu';
 import { Badge, Button, IconButton, Kbd, SegmentedControl, Tooltip } from '@/components/ui';
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import {
   stopReceptionRunApi,
@@ -861,9 +865,19 @@ export function CircleToAgentOverlay({
 
       const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
         useRuntimeStore.getState();
-      if (!opts?.bypassByok && providerStatus.loaded && !providerStatus.deepseekEnabled) {
+      const curAgentModel = usePreferencesStore.getState().agentModel;
+      if (
+        !opts?.bypassByok &&
+        providerStatus.loaded &&
+        !isAgentProviderConfigured(curAgentModel, providerStatus)
+      ) {
         setPendingByokAction(() => handleSendAllRef.current({ bypassByok: true }));
-        showToast('请先配置 DeepSeek API Key，保存后将自动发送画布批注', 'info');
+        showToast(
+          isVolcengineAgentModel(curAgentModel)
+            ? '请先在设置中配置火山方舟 API Key，保存后将自动发送画布批注'
+            : '请先在设置中配置 DeepSeek API Key，保存后将自动发送画布批注',
+          'info',
+        );
         openSettingsModal(true, 'providers');
         return;
       }

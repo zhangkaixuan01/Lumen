@@ -33,6 +33,9 @@ from app.core.crypto import decrypt_secret_checked, encrypt_secret, is_masked_se
 from app.core.database import release_readonly_tx
 from app.models.evals import EvalSettings
 from app.providers.dashscope import probe_dashscope_connection, resolve_dashscope_base_url
+from app.providers.dashscope.audio import probe_dashscope_audio_connection
+from app.providers.minimax.audio import probe_minimax_connection
+from app.providers.registry import _is_non_llm_media_model_id
 from app.providers.volcengine.client import classify_ark_probe_response
 
 EVAL_SETTINGS_ROW_ID = "default"
@@ -43,6 +46,10 @@ EVAL_SECRET_KEYS: tuple[str, ...] = (
     "eval_volcengine_ark_api_key",
     "eval_volcengine_speech_api_key",
     "eval_dashscope_api_key",
+    "eval_minimax_api_key",
+    "eval_kling_api_key",
+    "eval_kling_access_key",
+    "eval_kling_secret_key",
     "eval_openai_api_key",
 )
 
@@ -64,7 +71,9 @@ EVAL_SCALAR_KEYS: tuple[str, ...] = (
 EvalSettingSource = Literal["admin_db", "env", "unconfigured", "decryption_error"]
 
 _DEV_ENVS: frozenset[str] = frozenset({"development", "dev", "test", "local"})
-_EVAL_LLM_PROVIDERS: frozenset[str] = frozenset({"deepseek", "volcengine", "openai"})
+_EVAL_LLM_PROVIDERS: frozenset[str] = frozenset(
+    {"deepseek", "volcengine", "dashscope", "minimax", "openai"}
+)
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
 
@@ -318,8 +327,16 @@ def parse_eval_model_spec(model_spec: str | None) -> tuple[str, str]:
         return "deepseek", raw
     if low == "volcengine" or low.startswith(("doubao-", "seed-", "seedream-", "seedance-", "ep-")):
         return "volcengine", raw
-    if low in ("dashscope", "bailian") or low.startswith(("happywan", "happy-wan", "wan")):
+    if low in ("dashscope", "bailian") or low.startswith(
+        ("happywan", "happy-wan", "wan", "qwen", "cosyvoice")
+    ):
         return "dashscope", raw
+    if (
+        low == "minimax"
+        or low == "minimax-m4"
+        or low.startswith(("minimax-", "hailuo", "speech-", "music-"))
+    ):
+        return "minimax", ("MiniMax-M4" if low == "minimax-m4" else raw)
     if low.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-", "claude-", "gemini-")):
         return "openai", raw
     return "", raw
@@ -328,8 +345,8 @@ def parse_eval_model_spec(model_spec: str | None) -> tuple[str, str]:
 def normalize_eval_llm_model_spec(raw: str, *, field_name: str = "model_spec") -> str:
     """Validate and canonicalize an eval LLM model spec to `<provider>:<model_id>`.
 
-    Requires an eval LLM provider (`deepseek`, `volcengine`, or `openai`), rejecting non-LLM
-    providers such as `dashscope` and rejecting unrecognized bare model strings.
+    Requires an eval LLM provider (`deepseek`, `volcengine`, `dashscope`, `minimax`, or `openai`),
+    rejecting non-LLM media model IDs and rejecting unrecognized bare model strings.
     """
     if not isinstance(raw, str):
         raise ValueError(f"{field_name} 必须为字符串")
@@ -346,6 +363,8 @@ def normalize_eval_llm_model_spec(raw: str, *, field_name: str = "model_spec") -
         if provider == "bailian":
             provider = "dashscope"
         model_id = raw_mid.strip()
+        if provider == "minimax" and model_id.lower() == "minimax-m4":
+            model_id = "MiniMax-M4"
         if not provider or not model_id:
             raise ValueError(
                 f"{field_name} 缺少有效的 provider 或 model_id，请使用 '<provider>:<model_id>' 格式"
@@ -354,6 +373,8 @@ def normalize_eval_llm_model_spec(raw: str, *, field_name: str = "model_spec") -
             raise ValueError(f"{field_name} 不能包含空白字符")
         if provider not in _EVAL_LLM_PROVIDERS:
             raise ValueError(f"{field_name} 仅支持 LLM 提供商 ({allowed})，不支持 {provider!r}")
+        if _is_non_llm_media_model_id(model_id):
+            raise ValueError(f"{field_name} 不支持非文本媒体生成模型: {clean!r}")
     else:
         if any(ch.isspace() for ch in clean):
             raise ValueError(f"{field_name} 不能包含空白字符")
@@ -362,20 +383,25 @@ def normalize_eval_llm_model_spec(raw: str, *, field_name: str = "model_spec") -
             raise ValueError(
                 f"{field_name} 缺少模型 ID，请使用 '<provider>:<model_id>' 格式（如 'deepseek:deepseek-flash'）"
             )
+        if _is_non_llm_media_model_id(clean):
+            raise ValueError(f"{field_name} 不支持非文本媒体生成模型: {clean!r}")
         provider = ""
         model_id = clean
         if low.startswith("deepseek-") and not low.endswith("-"):
             provider = "deepseek"
         elif low.startswith(("doubao-", "ep-")) and not low.endswith("-"):
             provider = "volcengine"
+        elif low.startswith("qwen") and not low.endswith("-"):
+            provider = "dashscope"
+        elif low == "minimax-m4":
+            provider = "minimax"
+            model_id = "MiniMax-M4"
         elif (
             (low.startswith(("gpt-", "chatgpt-")) and not low.endswith("-"))
             or low in ("o1", "o3", "o4")
             or (low.startswith(("o1-", "o3-", "o4-")) and not low.endswith("-"))
         ):
             provider = "openai"
-        elif low.startswith(("happywan", "happy-wan", "wan")):
-            raise ValueError(f"{field_name} 仅支持 LLM 提供商 ({allowed})，不支持 'dashscope'")
 
         if not provider:
             raise ValueError(
@@ -414,8 +440,13 @@ def _provider_has_credentials(
     if provider == "openai":
         return bool(secrets.get("eval_openai_api_key"))
     if provider == "dashscope":
+        return bool(secrets.get("eval_dashscope_api_key"))
+    if provider == "minimax":
+        return bool(secrets.get("eval_minimax_api_key"))
+    if provider == "kling":
         return bool(
-            secrets.get("eval_dashscope_api_key") and endpoints.get("eval_dashscope_endpoint")
+            secrets.get("eval_kling_api_key")
+            or (secrets.get("eval_kling_access_key") and secrets.get("eval_kling_secret_key"))
         )
     return False
 
@@ -457,6 +488,22 @@ class ResolvedEvalSettings:
     @property
     def eval_dashscope_api_key(self) -> str:
         return self.secrets.get("eval_dashscope_api_key", "")
+
+    @property
+    def eval_minimax_api_key(self) -> str:
+        return self.secrets.get("eval_minimax_api_key", "")
+
+    @property
+    def eval_kling_api_key(self) -> str:
+        return self.secrets.get("eval_kling_api_key", "")
+
+    @property
+    def eval_kling_access_key(self) -> str:
+        return self.secrets.get("eval_kling_access_key", "")
+
+    @property
+    def eval_kling_secret_key(self) -> str:
+        return self.secrets.get("eval_kling_secret_key", "")
 
     @property
     def eval_openai_api_key(self) -> str:
@@ -502,8 +549,13 @@ def _compose_eval_runtime_settings(
             "volcengine_speech_api_key": resolved.eval_volcengine_speech_api_key,
             "volcengine_speech_app_id": "",
             "volcengine_speech_access_token": "",
+            "volcengine_icl_speaker_id": "",
             "dashscope_api_key": resolved.eval_dashscope_api_key,
             "dashscope_base_url": dashscope_base_url,
+            "minimax_api_key": resolved.eval_minimax_api_key,
+            "kling_api_key": resolved.eval_kling_api_key,
+            "kling_access_key": resolved.eval_kling_access_key,
+            "kling_secret_key": resolved.eval_kling_secret_key,
             "openai_api_key": resolved.eval_openai_api_key,
             "openai_base_url": openai_base_url,
         }
@@ -690,11 +742,13 @@ async def resolve_effective_eval_settings(
     agent_ready = (
         cand_provider in _EVAL_LLM_PROVIDERS
         and bool(cand_mid)
+        and not _is_non_llm_media_model_id(cand_mid)
         and _provider_has_credentials(cand_provider, secrets, endpoints)
     )
     judge_ready = (
         judge_provider in _EVAL_LLM_PROVIDERS
         and bool(judge_mid)
+        and not _is_non_llm_media_model_id(judge_mid)
         and _provider_has_credentials(judge_provider, secrets, endpoints)
     )
 
@@ -1152,9 +1206,9 @@ async def _probe_provider_model(
                 timeout=10.0, trust_env=False, follow_redirects=False
             ) as client:
                 resp = await client.post(
-                    f"{base_url}/tokenization",
+                    f"{base_url}/chat/completions",
                     headers=headers,
-                    json={"model": model_id, "text": ["ok"]},
+                    json={"model": model_id, "messages": []},
                 )
             latency_ms = int((time.perf_counter() - t0) * 1000)
         except httpx.TimeoutException:
@@ -1290,26 +1344,48 @@ async def _probe_provider_model(
 
     if provider == "dashscope":
         api_key = secrets.get("eval_dashscope_api_key", "").strip()
+        if not api_key:
+            return _result(False, 0, "未配置评测专用阿里云百炼 API Key")
         endpoint = endpoints.get("eval_dashscope_endpoint", "").strip()
-        if not api_key or not endpoint:
-            return _result(False, 0, "未配置评测专用阿里云百炼 API Key 或业务空间端点")
-        cached_ep = (
-            prevalidated_endpoints.get(f"dashscope:{endpoint}")
-            if prevalidated_endpoints
-            else None
-        )
-        if cached_ep is not None:
-            validated_ep = cached_ep[0]
-        else:
-            validated_ep, _ = await _validate_eval_dashscope_endpoint_async(
-                endpoint, app_env=app_settings.app_env
+        if endpoint:
+            cached_ep = (
+                prevalidated_endpoints.get(f"dashscope:{endpoint}")
+                if prevalidated_endpoints
+                else None
+            )
+            if cached_ep is not None:
+                validated_ep = cached_ep[0]
+            else:
+                validated_ep, _ = await _validate_eval_dashscope_endpoint_async(
+                    endpoint, app_env=app_settings.app_env
+                )
+            t0 = time.perf_counter()
+            res = await probe_dashscope_connection(api_key, validated_ep)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if res.get("ok"):
+                return _result(True, latency_ms, None)
+            return _result(
+                False, latency_ms, str(res.get("detail") or "阿里云百炼连通性检测失败")
             )
         t0 = time.perf_counter()
-        res = await probe_dashscope_connection(api_key, validated_ep)
+        ok_audio, detail_audio = await probe_dashscope_audio_connection(api_key)
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        if res.get("ok"):
+        if ok_audio:
             return _result(True, latency_ms, None)
-        return _result(False, latency_ms, str(res.get("detail") or "阿里云百炼连通性检测失败"))
+        return _result(False, latency_ms, detail_audio or "阿里云百炼连通性检测失败")
+
+    if provider == "minimax":
+        api_key = secrets.get("eval_minimax_api_key", "").strip()
+        if not api_key:
+            return _result(False, 0, "未配置评测专用 MiniMax API Key")
+        t0 = time.perf_counter()
+        res_mm = await probe_minimax_connection(api_key=api_key)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if res_mm.get("ok"):
+            return _result(True, latency_ms, None)
+        return _result(
+            False, latency_ms, str(res_mm.get("detail") or "MiniMax 连通性检测失败")
+        )
 
     return _result(False, 0, f"暂不支持对提供商 {provider!r} 执行评测连通性检测")
 

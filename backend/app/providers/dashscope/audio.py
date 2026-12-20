@@ -39,6 +39,23 @@ import httpx
 import websockets
 
 from app.core.config import Settings
+from app.providers._async_utils import (
+    _close_client_safely,
+    _current_loop_id,
+    retire_replaced_client,
+)
+from app.providers._async_utils import (
+    _parse_bool as _parse_bool,
+)
+from app.providers._async_utils import (
+    _raise_if_cancelled as _raise_if_cancelled,
+)
+from app.providers._async_utils import (
+    _safe_progress as _safe_progress,
+)
+from app.providers._async_utils import (
+    _sleep_with_cancel as _sleep_with_cancel,
+)
 from app.providers.base import (
     ASRTranscriptChunk,
     AudioGenerationRequest,
@@ -525,12 +542,7 @@ class DashScopeAudioProvider(AudioProvider):
         self._download_client: httpx.AsyncClient | None = None
         self._download_client_loop_id: int | None = None
 
-    @staticmethod
-    def _current_loop_id() -> int | None:
-        try:
-            return id(asyncio.get_running_loop())
-        except RuntimeError:
-            return None
+    _current_loop_id = staticmethod(_current_loop_id)
 
     @contextlib.asynccontextmanager
     async def _borrow_http_client(
@@ -542,7 +554,7 @@ class DashScopeAudioProvider(AudioProvider):
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as temp_client:
                 yield temp_client
             return
-        loop_id = self._current_loop_id()
+        loop_id = _current_loop_id()
         if (
             self._http_client is None
             or self._http_client.is_closed
@@ -552,6 +564,7 @@ class DashScopeAudioProvider(AudioProvider):
                 and self._http_client_loop_id != loop_id
             )
         ):
+            old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
                 timeout=httpx.Timeout(120.0, connect=20.0),
                 trust_env=False,
@@ -563,6 +576,7 @@ class DashScopeAudioProvider(AudioProvider):
                 ),
             )
             self._http_client_loop_id = loop_id
+            retire_replaced_client(old_cli, owner_loop_id=old_loop_id)
         yield self._http_client
 
     @contextlib.asynccontextmanager
@@ -575,7 +589,7 @@ class DashScopeAudioProvider(AudioProvider):
             ) as temp_client:
                 yield temp_client
             return
-        loop_id = self._current_loop_id()
+        loop_id = _current_loop_id()
         if (
             self._download_client is None
             or self._download_client.is_closed
@@ -585,6 +599,7 @@ class DashScopeAudioProvider(AudioProvider):
                 and self._download_client_loop_id != loop_id
             )
         ):
+            old_dl, old_dl_loop_id = self._download_client, self._download_client_loop_id
             self._download_client = create_ssrf_safe_async_client(
                 timeout=60.0,
                 follow_redirects=False,
@@ -596,6 +611,7 @@ class DashScopeAudioProvider(AudioProvider):
                 ),
             )
             self._download_client_loop_id = loop_id
+            retire_replaced_client(old_dl, owner_loop_id=old_dl_loop_id)
         yield self._download_client
 
     async def aclose(self) -> None:
@@ -604,10 +620,7 @@ class DashScopeAudioProvider(AudioProvider):
         self._http_client_loop_id = None
         self._download_client = None
         self._download_client_loop_id = None
-        for cli in (main_cli, dl_cli):
-            if cli is not None and not cli.is_closed:
-                with contextlib.suppress(Exception):
-                    await cli.aclose()
+        await _close_client_safely(main_cli, dl_cli)
 
     def _resolve_credentials(self) -> tuple[str, str]:
         api_key = (self.settings.dashscope_api_key or "").strip()

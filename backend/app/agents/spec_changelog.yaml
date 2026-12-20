@@ -34,10 +34,19 @@ entries:
       - **意图分类与保密边界（`turn_intent.py`）**：将 `mcp_call` 纳入内部工具名探测拦截，并将连接器/飞书/Notion/Figma/Firecrawl/抓取等协同指令纳入创作路由信号。
 
   - tag: "v0004-intent-portrait-ux-and-dag-layout"
-    match_latest_if_unmatched: true
+    match_latest_if_unmatched: false
     title: "意图纠偏对齐、写实人像合规分流、DAG 拓扑排版与待确认即时交互版"
     changelog_md: |
       ### 本版核心能力与变更记录
       - **意图理解与外部写实人像风控智能分流（`prompt.py` + `skills.py` + `session_runner.py`）**：严禁在用户要求保样貌时丢弃参考图盲抽纯零图 T2I；精准对齐「样貌变了 = 补连 reference 原地重绘」纠偏意图；Zone 4 明确标注未配置凭证不可直接执行的媒体引擎并在 `smart` 确认模式下前置拦截显式无 Key 厂商模型；重构 `PrivacyInformation` 止损红线与 `ask_specs` 单列可落地路线选择。
       - **角色卡显式参考补线与三层 DAG 空间坐标引擎（`generation_tools.py` + `spatial.py` + `batch_executor.py`）**：角色卡生图自动补齐画布可见且支持原子回滚的 `reference` 连线；新增同批次 `connect` 拓扑预扫同列对齐、横排多选原图下方剧本/右侧关键帧分区，以及 `connect` 对 Agent 新建 `idle` 末端节点的左右防倒挂自动归位。
       - **生成前确认摘要与对话收尾净化（`generate` + `runs.py` + 前端聊天栏）**：`generate` 支持 `plan_note` 一句话准备摘要随 `waiting_approval` 下发展示；修复待确认态发消息改派的即时流式切换与保序分隔留痕；清理单列选择卡重复胶囊与完成后常驻的任务进度历史面板。
+
+  - tag: "v0005-domestic-models-4p-18s-and-multibrain"
+    match_latest_if_unmatched: true
+    title: "四大国产厂商 18 款多模态模型扩展、多主脑 Agent 协同、三层自愈审片与方言润色版"
+    changelog_md: |
+      ### 本版核心能力与变更记录
+      - **四大国产厂商 18 款模型矩阵与 Partial-BYOK 智能路由（`serializers.py` + `connection_validator.py` + `batch_executor.py` + `generation_tools.py`）**：全量接入火山方舟（`Seedance 2.6` + `Doubao Seed Evolving`）、阿里云百炼（`Qwen-Image 3.0 Pro`、`Wan 2.7 Image Pro`、`Wan 3.0 / Prime`、`Wan 2.2 S2V` 数字人口型直驱、`Qwen 3.8 Omni Flash`）、海螺 MiniMax（`MiniMax-H3`、`Hailuo 2.3 / Fast`、`Speech 2.8 HD/Turbo`、`Music 3.0`、`MiniMax-M4`）与快手可灵（`Kling 3.0 / Omni / 4.5 Preview`）；实现按已配置密钥自动级联选模、严格同厂 `economy` 降档保护及 1:1 前后端连线槽位校验对齐。
+      - **多主脑 Agent 1M 上下文与无 DeepSeek 自愈回退（`canvas_agent.py` + `context.py` + `turn_intent.py` + `title_generator.py` + `search_tools.py`）**：支持 `volcengine:doubao-seed-evolving`（1M 上下文 + 原生视觉直读 + 5 档推理力度映射）作为可选 Agent 主脑（`minimax:MiniMax-M4` 定位为 1M 上下文画布文本推理节点模型而非 Agent 基础主脑），闲聊降档严格锁定在 `deepseek:*` 同厂内；无 DeepSeek Key 时会话自动命名、上下文压缩与方舟原生 `web_search` 无缝回退。
+      - **三层自愈多模态审片、副语言 TTS 净化与跨厂提示词方言隔离（`perception.py` + `canvas_tools.py` + `video_breakdown.py` + `audio_clip.py` + `tts_prompt_sanitizer.py` + `nodes.py` + `skills.py`）**：补齐 `DeepSeek Flash -> Volcengine Ark VLM -> DashScope Qwen 3.8 Omni Flash` 三层图片/音视频审片、拉片与字幕转写链路；`polish-prompt` 与 3 大生成 Skill 严格隔离 Seedance 四通道符号、可灵 Omni `<<<image_1>>>`、百炼 `图1/视频1` 及 MiniMax Speech 2.8 `(laughs)/<#0.5#>` 方言；强化公开分享、跨用户克隆与模板保存的私有 `ark_asset_id`/`voice_clone_id` 脱敏。

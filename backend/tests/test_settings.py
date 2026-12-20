@@ -97,6 +97,10 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
                 "volcengine_icl_speaker_id",
                 "dashscope_api_key",
                 "dashscope_endpoint",
+                "minimax_api_key",
+                "kling_api_key",
+                "kling_access_key",
+                "kling_secret_key",
             }
             assert (
                 data["deepseek_enabled"] is True
@@ -331,7 +335,8 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
             assert bob_bal.status_code == 400
             assert "DeepSeek API Key" in bob_bal.json()["detail"]
 
-            # Empty string removes Alice's Ark key -> Alice can no longer generate images either!
+            # Empty string removes Alice's Ark key -> explicit Ark image model is blocked immediately,
+            # and once her Bailian key is also cleared, unpinned image generation is blocked too.
             cleared = await client.put(
                 "/api/v1/settings/providers",
                 json={"volcengine_ark_api_key": ""},
@@ -340,10 +345,28 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
             assert cleared.json()["ark_enabled"] is False
             assert cleared.json()["speech_enabled"] is True
 
+            alice_ark_blocked = await client.post(
+                "/api/v1/nodes/nod_team_img/execute-direct",
+                headers=alice,
+                json={
+                    "prompt": "删除方舟key后显式调用方舟生图",
+                    "model": "volcengine:doubao-seedream-5-5-261028",
+                },
+            )
+            assert alice_ark_blocked.status_code == 400
+            assert "火山方舟 API Key" in alice_ark_blocked.json()["detail"]
+
+            cleared_all_img = await client.put(
+                "/api/v1/settings/providers",
+                json={"dashscope_api_key": ""},
+                headers=alice,
+            )
+            assert cleared_all_img.json()["dashscope_key_enabled"] is False
+
             alice_blocked = await client.post(
                 "/api/v1/nodes/nod_team_img/execute-direct",
                 headers=alice,
-                json={"prompt": "删除key后尝试生成"},
+                json={"prompt": "删除全部生图key后尝试生成"},
             )
             assert alice_blocked.status_code == 400
             assert "火山方舟 API Key" in alice_blocked.json()["detail"]

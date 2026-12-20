@@ -44,6 +44,9 @@ from app.orchestration.lease import (
     cleanup_run_messages_checkpoints,
     pop_run_messages_checkpoint_meta,
 )
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
 from app.orchestration.task_executor import (
     _cascade_cancel_dependents_and_sync_cost,
     _try_wake_run_if_ready,
@@ -57,11 +60,6 @@ logger = logging.getLogger(__name__)
 _ORIG_IS_NODE_LOCKED = is_node_locked
 _ORIG_IS_RUN_LEASE_HELD = is_run_lease_held
 _ORIG_IS_RUN_CANCELLED = is_run_cancelled
-
-
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
 
 
 async def _safe_set_task_cancelled(task_id: str) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -25,6 +26,8 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -84,7 +87,11 @@ from app.agents.turn_intent import (
 from app.core.client_ip import get_current_client_ip
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
-from app.core.pricing import calculate_actual_cost_cny, estimate_tokens_from_text
+from app.core.pricing import (
+    HIGH_COST_APPROVAL_THRESHOLD_CNY,
+    calculate_actual_cost_cny,
+    estimate_tokens_from_text,
+)
 from app.core.redis import get_arq_pool, load_run_messages_checkpoint, set_task_cancelled
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.base import generate_id
@@ -95,6 +102,7 @@ from app.models.thread import Message, Thread
 from app.models.user import User
 from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
+    requires_high_cost_approval,
     select_approval_scoped_tasks,
 )
 from app.orchestration.lease import (
@@ -118,6 +126,7 @@ from app.orchestration.task_executor import _try_wake_run_if_ready
 from app.providers import ModelRegistry
 from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
 from app.providers.deepseek.search import extract_deepseek_response_telemetry
+from app.providers.volcengine.client import translate_volcengine_error
 from app.services.usage_audit import AuditHandle, audit_scope, begin_audit
 from app.storage import StorageProvider
 
@@ -597,8 +606,18 @@ def _build_model_override_wake_notice(tr_pl: dict[str, Any] | None) -> str:
     )
 
 
+def _has_kling_creds(m_set_entry: Any) -> bool:
+    return bool(
+        getattr(m_set_entry, "kling_api_key", None)
+        or (
+            getattr(m_set_entry, "kling_access_key", None)
+            and getattr(m_set_entry, "kling_secret_key", None)
+        )
+    )
+
+
 def _build_configured_media_engines_line(m_set_entry: Any) -> str:
-    """Render blackboard media engine availability with full Bailian/Volcengine voice-clone visibility."""
+    """Render blackboard media engine availability across Volcengine, Bailian, MiniMax, and Kling."""
     has_ark_eng = bool(getattr(m_set_entry, "volcengine_ark_api_key", ""))
     has_ds_audio_eng = bool(getattr(m_set_entry, "dashscope_api_key", None))
     has_ds_eng = bool(has_ds_audio_eng and getattr(m_set_entry, "dashscope_base_url", ""))
@@ -612,17 +631,26 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
     has_volc_icl_eng = bool(
         has_sp_eng and getattr(m_set_entry, "volcengine_icl_speaker_id", None)
     )
+    has_mm_eng = bool(getattr(m_set_entry, "minimax_api_key", None))
+    has_kl_eng = _has_kling_creds(m_set_entry)
+
     eng_bits: list[str] = []
     if has_ark_eng:
-        eng_bits.append("火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)")
+        eng_bits.append(
+            "火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)"
+            "[含 Seedance 2.6 / Seed Evolving]"
+        )
     if has_ds_eng:
         eng_bits.append(
             "阿里云百炼(HappyWan/HappyWan Prime 2~45s视频；"
             "高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
+            "[含 Wan 3.0 / Wan 2.2 数字人口型 / Qwen-Image 3.0 Pro / Wan 2.7 Image Pro / Qwen 3.8 Omni]"
         )
     elif has_ds_audio_eng:
         eng_bits.append(
             "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
+            "[仅凭百炼Key亦可用 Wan 3.0 / Wan 3.0 Prime 2~30s视频、"
+            "Qwen-Image 3.0 Pro / Wan 2.7 Image Pro 生图、Wan 2.2 数字人口型、Qwen 3.8 Omni]"
         )
     if has_sp_eng:
         eng_bits.append(
@@ -630,6 +658,11 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
             if has_volc_icl_eng
             else "火山语音(Seed Audio 1.0；ICL 2.0复刻需配 S_ 槽位)"
         )
+    if has_mm_eng:
+        eng_bits.append("MiniMax(Speech 2.8 / Music 3.0 / 海螺视频 / M4)")
+    if has_kl_eng:
+        eng_bits.append("可灵Kling(Kling 3.0 / Omni / 4.5)")
+
     unavail_bits: list[str] = []
     if eng_bits:
         if not has_ds_eng and not has_ds_audio_eng:
@@ -639,8 +672,8 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
             )
         elif has_ds_audio_eng and not has_ds_eng:
             unavail_bits.append(
-                "阿里云百炼视频(dashscope:happywan / happywan-prime 未配业务空间域名，"
-                "不可生视频；但百炼声音复刻 CosyVoice v3 Flash 可直接执行)"
+                "阿里云百炼视频(仅 dashscope:happywan / happywan-prime 需配业务空间域名；"
+                "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)"
             )
         if not has_ark_eng:
             unavail_bits.append(
@@ -658,6 +691,188 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
         if eng_bits
         else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
     )
+
+
+def _infer_thinking_part_origin_provider(resp: ModelResponse, part: ThinkingPart) -> str:
+    """Infer canonical provider (`deepseek`, `volcengine`, `dashscope`, `minimax`, `unknown`) of a `ThinkingPart`."""
+    p_prov = str(getattr(part, "provider_name", None) or "").strip().lower()
+    r_prov = str(getattr(resp, "provider_name", None) or "").strip().lower()
+    r_url = str(getattr(resp, "provider_url", None) or "").strip().lower()
+    r_model = str(getattr(resp, "model_name", None) or "").strip().lower()
+    if "volc" in p_prov or "volc" in r_prov or "volces.com" in r_url:
+        return "volcengine"
+    if (
+        "deepseek" in p_prov
+        or "deepseek" in r_prov
+        or "deepseek.com" in r_url
+        or "deepseek" in r_url
+    ):
+        return "deepseek"
+    if (
+        "dashscope" in p_prov
+        or "dashscope" in r_prov
+        or "dashscope" in r_url
+        or "aliyuncs.com" in r_url
+    ):
+        return "dashscope"
+    if (
+        "minimax" in p_prov
+        or "minimax" in r_prov
+        or "minimax" in r_url
+        or "minimaxi" in r_url
+    ):
+        return "minimax"
+    if r_model.startswith(("volcengine:", "ark:")) or any(
+        k in r_model for k in ("doubao", "seed-", "ep-")
+    ):
+        return "volcengine"
+    if "deepseek" in r_model:
+        return "deepseek"
+    if "qwen" in r_model or r_model.startswith(("dashscope:", "bailian:")):
+        return "dashscope"
+    if "minimax" in r_model:
+        return "minimax"
+    return "unknown"
+
+
+def _strip_foreign_thinking_parts(
+    messages: list[ModelMessage],
+    turn_provider: str | None,
+) -> list[ModelMessage]:
+    """Strip foreign-brain `ThinkingPart`s so switching `deepseek <-> volcengine` never leaks raw `<think>` tags."""
+    clean_tp = str(turn_provider or "").strip().lower()
+    if not clean_tp or not messages:
+        return messages
+    cleaned_msgs: list[ModelMessage] = []
+    changed_any = False
+    for msg in messages:
+        if not isinstance(msg, ModelResponse) or not any(
+            isinstance(p, ThinkingPart) for p in msg.parts
+        ):
+            cleaned_msgs.append(msg)
+            continue
+        kept_parts = []
+        dropped = False
+        for part in msg.parts:
+            if isinstance(part, ThinkingPart):
+                origin = _infer_thinking_part_origin_provider(msg, part)
+                if origin != clean_tp:
+                    dropped = True
+                    continue
+            kept_parts.append(part)
+        if not dropped:
+            cleaned_msgs.append(msg)
+            continue
+        changed_any = True
+        if not kept_parts:
+            kept_parts = [TextPart(content="")]
+        cleaned_msgs.append(dataclasses.replace(msg, parts=kept_parts))
+    return cleaned_msgs if changed_any else messages
+
+
+def _build_dynamic_cross_vendor_recovery_note(
+    m_settings: Any,
+    *,
+    modality: str,
+    failed_model: str,
+    err_low: str,
+    reason_kind: str,
+) -> str:
+    """Recommend ONLY the user's actually configured alternate engines on vendor failure."""
+    if m_settings is None:
+        return ""
+    has_ark = bool(getattr(m_settings, "volcengine_ark_api_key", ""))
+    has_ds_key = bool(getattr(m_settings, "dashscope_api_key", None))
+    has_ds_full = bool(has_ds_key and getattr(m_settings, "dashscope_base_url", ""))
+    has_mm = bool(getattr(m_settings, "minimax_api_key", None))
+    has_kl = _has_kling_creds(m_settings)
+    has_sp = bool(
+        getattr(m_settings, "volcengine_speech_api_key", "")
+        or (
+            getattr(m_settings, "volcengine_speech_app_id", "")
+            and getattr(m_settings, "volcengine_speech_access_token", "")
+        )
+    )
+
+    fm_low = str(failed_model or "").strip().lower()
+    failed_prov = ""
+    if ":" in fm_low:
+        failed_prov = fm_low.split(":", 1)[0].strip()
+    elif any(k in fm_low or k in err_low for k in ("kling", "可灵")):
+        failed_prov = "kling"
+    elif any(k in fm_low or k in err_low for k in ("minimax", "hailuo", "海螺", "speech-2", "music-3")):
+        failed_prov = "minimax"
+    elif any(
+        k in fm_low or k in err_low
+        for k in ("dashscope", "happywan", "wan3", "wan2", "qwen", "cosyvoice", "百炼")
+    ):
+        failed_prov = "dashscope"
+    elif any(k in fm_low or k in err_low for k in ("seedance", "seedream", "doubao", "seed-audio", "方舟", "volc")):
+        failed_prov = "volcengine"
+
+    mod_low = str(modality or "video").strip().lower()
+    alts: list[str] = []
+    if mod_low == "video":
+        if has_ark and failed_prov != "volcengine":
+            alts.append("火山方舟 volcengine:doubao-seedance-2-6-261215 / doubao-seedance-2-5-flash")
+        is_failed_happywan = "happywan" in fm_low or "happy-wan" in fm_low
+        if has_ds_full and failed_prov != "dashscope":
+            alts.append("百炼视频 dashscope:wan3.0-video / dashscope:happywan")
+        elif has_ds_key and (
+            (not has_ds_full and (failed_prov != "dashscope" or is_failed_happywan))
+            or (has_ds_full and is_failed_happywan)
+        ):
+            alts.append("百炼视频 dashscope:wan3.0-video / dashscope:wan3.0-video-prime")
+        if has_ds_key and (failed_prov != "dashscope" or "wan2.2-s2v" not in fm_low):
+            alts.append("百炼数字人口型 dashscope:wan2.2-s2v（1图+≤20s语音直出说话视频）")
+        if has_kl and failed_prov != "kling":
+            alts.append("可灵 kling:kling-v3 / kling:kling-v3-omni / kling:kling-4.5-preview")
+        if has_mm and failed_prov != "minimax":
+            alts.append("海螺 minimax:MiniMax-Hailuo-2.3 / minimax:MiniMax-H3")
+    elif mod_low == "image":
+        if has_ark and failed_prov != "volcengine":
+            alts.append("火山方舟 volcengine:doubao-seedream-5-5-261028 / doubao-seedream-5-0-flash")
+        if has_ds_key and failed_prov != "dashscope":
+            alts.append("百炼生图 dashscope:wan2.7-image-pro / dashscope:qwen-image-3.0-pro")
+    elif mod_low == "audio":
+        if has_ark and failed_prov != "volcengine":
+            alts.append("火山方舟 volcengine:doubao-seed-audio-1-5-261128")
+        if has_mm and failed_prov != "minimax":
+            alts.append("MiniMax minimax:speech-2.8-hd（配音） / minimax:music-3.0（歌曲配乐）")
+        if has_ds_key and failed_prov != "dashscope":
+            alts.append("百炼声音复刻 dashscope:cosyvoice-v3-flash")
+        if has_sp and failed_prov != "volcengine":
+            alts.append("火山语音 volcengine:seed-audio-1.0")
+
+    if reason_kind == "portrait_privacy":
+        if alts:
+            return (
+                "；④ 当前账号已配置可直接落地的跨平台替代引擎："
+                + "、".join(alts)
+                + "，可保留原真人参考图用 suggest_replies 询问或切换至上述已配置模型出片！"
+            )
+        return (
+            "（若当前账号未配百炼/可灵/海螺凭证，仅可补充提示配置后可用 HappyWan / Wan 3.0 / 可灵 / 海螺，"
+            "严禁直接建无 Key 模型节点）"
+        )
+    if not alts:
+        return ""
+    if reason_kind == "task_type_mismatch":
+        return (
+            "（输入素材槽位组合不被当前模型支持 TaskTypeMismatch：严禁同参数原样重试；"
+            f"当前账号已配置可切换引擎：{'、'.join(alts)}）"
+        )
+    if reason_kind == "quota_or_balance":
+        return (
+            "（当前厂商账户额度或余额不足：严禁继续重试同一厂商；"
+            f"当前账号已配置可切换的跨平台引擎：{'、'.join(alts)}，请建议或切换至已配置引擎继续）"
+        )
+    if reason_kind == "timeout_or_congestion":
+        return (
+            "（当前厂商队列拥堵或轮询超时：若无需死等同一模型，"
+            f"当前账号已配置可切换的备选引擎：{'、'.join(alts)}）"
+        )
+    return ""
 
 
 def _build_generation_critique_question(
@@ -1276,13 +1491,106 @@ def _format_queued_steers_notes(
     return lines, steer_focus_ids, steer_transient_nodes
 
 
-def _classify_llm_error(exc: Exception) -> tuple[str | None, str]:
+_NON_RETRYABLE_LLM_ERR_TOKENS: tuple[str, ...] = (
+    "401",
+    "402",
+    "unauthorized",
+    "invalid_api_key",
+    "invalidapikey",
+    "invalidaccountstatus",
+    "insufficient",
+    "setlimitexceeded",
+    "accountquotaexceeded",
+    "agentplanquotaexceeded",
+    "modelaccounttpdratelimitexceeded",
+    "doubaosearchfreequotaexceeded",
+    "freetrialquota",
+    "free trial quota",
+    "accountoverdue",
+    "serviceoverdue",
+    "balancenotenough",
+    "insufficientquota",
+    "arrearage",
+    "modelnotopen",
+    "servicenotopen",
+)
+
+
+def _classify_llm_error(
+    exc: Exception,
+    *,
+    turn_provider: str | None = None,
+    turn_model_id: str | None = None,
+) -> tuple[str | None, str]:
     msg = str(exc)
     low = msg.lower()
+    tp = str(turn_provider or "").strip().lower()
+    if tp == "volcengine" or (
+        not tp and any(k in low for k in ("volcengine", "volces.com", "火山方舟", "doubao"))
+    ):
+        vendor_label = "火山方舟"
+    elif tp in ("dashscope", "bailian") or (
+        not tp and any(k in low for k in ("dashscope", "阿里云百炼"))
+    ):
+        vendor_label = "阿里云百炼"
+    elif tp == "minimax" or (not tp and "minimax" in low):
+        vendor_label = "MiniMax"
+    else:
+        vendor_label = "DeepSeek"
+
+    if vendor_label == "火山方舟":
+        eff_mid = str(turn_model_id or getattr(exc, "model_name", "") or "").strip()
+        translated = translate_volcengine_error(exc, model_id=eff_mid)
+        if translated is not None:
+            if any(
+                k in low
+                for k in (
+                    "401",
+                    "unauthorized",
+                    "authenticationerror",
+                    "invalid_api_key",
+                    "invalidapikey",
+                    "invalidaccountstatus",
+                )
+            ):
+                mapped_code = "invalid_api_key"
+            elif (
+                any(
+                    k in low
+                    for k in (
+                        "402",
+                        "setlimitexceeded",
+                        "accountquotaexceeded",
+                        "agentplanquotaexceeded",
+                        "doubaosearchfreequotaexceeded",
+                        "freetrialquota",
+                        "free trial quota",
+                        "accountoverdue",
+                        "serviceoverdue",
+                        "balancenotenough",
+                        "insufficientquota",
+                        "insufficient",
+                        "arrearage",
+                        "balance",
+                    )
+                )
+                or (
+                    "quotaexceeded" in low
+                    and "the request has exceeded the quota" not in low
+                )
+            ):
+                mapped_code = "insufficient_balance"
+            else:
+                mapped_code = "agent_runtime_error"
+            return mapped_code, str(translated)
+
     if "401" in low or "unauthorized" in low or "invalid_api_key" in low or "authentication" in low:
-        return "invalid_api_key", "DeepSeek API Key 无效或已失效，请前往「个人设置」检查更新。"
-    if "402" in low or "insufficient" in low or "balance" in low:
-        return "insufficient_balance", "DeepSeek 账号余额不足，请充值后重试。"
+        return (
+            "invalid_api_key",
+            f"{vendor_label} API Key 无效或已失效，请前往「个人设置」检查更新。",
+        )
+    if "402" in low or "insufficient" in low or "balance" in low or "arrearage" in low:
+        return "insufficient_balance", f"{vendor_label} 账号余额不足，请充值后重试。"
     if "failed to download image" in low:
         return "media_download_error", "参考图片外链无法被云端模型拉取，请重新上传本地图片到画布后重试。"
     return "agent_runtime_error", f"执行遇到异常：{msg[:300]}"
@@ -1290,7 +1598,7 @@ def _classify_llm_error(exc: Exception) -> tuple[str | None, str]:
 
 def _is_retryable_llm_error(exc: Exception) -> bool:
     low = str(exc).lower()
-    if any(k in low for k in ("401", "402", "unauthorized", "invalid_api_key", "insufficient")):
+    if any(k in low for k in _NON_RETRYABLE_LLM_ERR_TOKENS):
         return False
     return any(
         k in low for k in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection")
@@ -1898,6 +2206,10 @@ async def run_canvas_agent_session(
     audit_total_cache = 0
     audit_total_out = 0
     audit_total_reasoning = 0
+    audit_total_audio_in = 0
+    audit_total_audio_cache = 0
+    audit_total_video_in = 0
+    audit_total_video_cache = 0
     audit_vendor_req_ids: list[str] = []
     audit_called_tools: list[str] = []
     audit_step_count = 0
@@ -1959,17 +2271,49 @@ async def run_canvas_agent_session(
         elif state.get("resume_prompt") and resume_reason is None:
             resume_reason = "approval_rejected"
 
+        user = (
+            await db.scalar(
+                select(User).where(User.id == req_uid).execution_options(populate_existing=True)
+            )
+            if req_uid
+            else None
+        )
+        user_prefs = dict(user.preferences or {}) if user else {}
+        trigger_msg_id = run_cfg.get("trigger_message_id")
+        latest_user_msg = None
+        if trigger_msg_id:
+            latest_user_msg = await db.get(Message, str(trigger_msg_id))
+        elif run.thread_id:
+            latest_user_msg = await db.scalar(
+                select(Message)
+                .where(Message.thread_id == run.thread_id, Message.sender_role == "user")
+                .order_by(Message.created_at.desc())
+            )
+        msg_meta = dict(latest_user_msg.metadata_json or {}) if latest_user_msg else {}
+
         configured_agent_model = str(run_cfg.get("model") or "").strip() or (
             (str(models.default_spec("agent") or "").strip() or None)
             if getattr(models, "allow_unrestricted_agent_models", False)
             else None
+        )
+        effective_preflight_agent_model = (
+            (
+                str(run_cfg.get("model") or "").strip()
+                if resume_reason in ("user_steer", "approval_replaced")
+                and str(run_cfg.get("model") or "").strip()
+                else str(msg_meta.get("model") or "").strip()
+            )
+            or str(run_cfg.get("model") or "").strip()
+            or str(user_prefs.get("agent_model") or "").strip()
+            or configured_agent_model
+            or (str(models.default_spec("agent") or "").strip() or None)
         )
         if not allow_sandbox and override_model is None:
             try:
                 assert_registry_can_generate(
                     models,
                     requires_agent=True,
-                    model_spec=configured_agent_model,
+                    model_spec=effective_preflight_agent_model,
                 )
             except Exception as exc:
                 collector = _get_eval_trace_collector()
@@ -1977,7 +2321,7 @@ async def run_canvas_agent_session(
                     try:
                         collector.record_turn(
                             resume_reason=resume_reason,
-                            routed_model=configured_agent_model,
+                            routed_model=effective_preflight_agent_model,
                             raw_reply=str(exc),
                             final_reply=str(exc),
                             latency_ms=max(0, int((time.perf_counter() - wall_t0) * 1000)),
@@ -2013,7 +2357,11 @@ async def run_canvas_agent_session(
                     run_id=run_id,
                     thread_id=locked_thread_id,
                     requester_user_id=req_uid,
-                    agent_model=configured_agent_model or str(run_cfg.get("model") or "") or "deepseek-flash",
+                    agent_model=(
+                        effective_preflight_agent_model
+                        or str(run_cfg.get("model") or "")
+                        or "deepseek-flash"
+                    ),
                     goal=locked_goal,
                     latest_user_text=str(state.get("latest_user_text") or locked_goal or ""),
                     selected_node_ids=list(state.get("selected_node_ids") or []),
@@ -2089,13 +2437,6 @@ async def run_canvas_agent_session(
         canvas = await db.scalar(
             select(Canvas).where(Canvas.id == run.canvas_id).execution_options(populate_existing=True)
         )
-        user = (
-            await db.scalar(
-                select(User).where(User.id == req_uid).execution_options(populate_existing=True)
-            )
-            if req_uid
-            else None
-        )
         user_creds = (
             user.provider_credentials
             if (user is not None and isinstance(user.provider_credentials, dict))
@@ -2106,7 +2447,6 @@ async def run_canvas_agent_session(
             or (run.state or {}).get("client_ip")
             or get_current_client_ip()
         )
-        user_prefs = dict(user.preferences or {}) if user else {}
         canvas_settings = dict(canvas.settings or {}) if canvas else {}
         folder: CanvasFolder | None = None
         if canvas is not None and canvas.folder_id:
@@ -2137,25 +2477,7 @@ async def run_canvas_agent_session(
         learn_from_generations = bool(user_prefs.get("learn_from_generations", True))
         custom_instructions = str(user_prefs.get("custom_instructions") or "")
 
-        trigger_msg_id = run_cfg.get("trigger_message_id")
-        latest_user_msg = None
-        if trigger_msg_id:
-            latest_user_msg = await db.get(Message, str(trigger_msg_id))
-        elif run.thread_id:
-            latest_user_msg = await db.scalar(
-                select(Message)
-                .where(Message.thread_id == run.thread_id, Message.sender_role == "user")
-                .order_by(Message.created_at.desc())
-            )
-        msg_meta = dict(latest_user_msg.metadata_json or {}) if latest_user_msg else {}
-
-        agent_model = (
-            str(run_cfg.get("model") or "").strip()
-            or str(msg_meta.get("model") or "").strip()
-            or str(user_prefs.get("agent_model") or "").strip()
-            or configured_agent_model
-            or "deepseek-flash"
-        )
+        agent_model = effective_preflight_agent_model or "deepseek-flash"
         thinking_effort = str(
             run_cfg.get("thinking_effort")
             or msg_meta.get("thinking_effort")
@@ -2473,14 +2795,50 @@ async def run_canvas_agent_session(
                 )
             return {"status": restore_status, "run_id": run_id}
 
-        tier_note_map = {
-            "economy": "省钱优先（未指定模型时默认用 Seedream 5.0 Flash / Seedance 2.5 Flash）",
-            "quality": "画质优先（未指定模型时默认用旗舰 Seedream 5.5 / Seedance 2.5）",
-            "auto": (
-                "智能分层（批量分镜/草稿/首次试动态优先用 Flash 省钱，"
-                "角色卡/多参精修/全能参考成片用旗舰 5.5/2.5；省略 model 时自动按阶段路由）"
-            ),
-        }
+        m_cfg_tier = getattr(models, "settings", None)
+        has_ark_tier = (
+            allow_sandbox
+            or m_cfg_tier is None
+            or bool(getattr(m_cfg_tier, "volcengine_ark_api_key", ""))
+        )
+        if has_ark_tier:
+            tier_note_map = {
+                "economy": "省钱优先（未指定模型时默认用 Seedream 5.0 Flash / Seedance 2.5 Flash）",
+                "quality": "画质优先（未指定模型时默认用旗舰 Seedream 5.5 / Seedance 2.6 & 2.5）",
+                "auto": (
+                    "智能分层（批量分镜/草稿/首次试动态优先用 Flash 省钱，"
+                    "角色卡/多参精修/全能参考成片用旗舰 5.5/2.6/2.5；省略 model 时自动按阶段路由）"
+                ),
+            }
+        else:
+            has_ds_k_t = bool(getattr(m_cfg_tier, "dashscope_api_key", None))
+            has_ds_v_t = bool(has_ds_k_t and getattr(m_cfg_tier, "dashscope_base_url", ""))
+            has_mm_t = bool(getattr(m_cfg_tier, "minimax_api_key", None))
+            has_kl_t = _has_kling_creds(m_cfg_tier)
+            econ_bits: list[str] = []
+            qual_bits: list[str] = []
+            if has_ds_k_t:
+                econ_bits.append("Wan 2.7 Image Pro 生图 / Wan 3.0 视频")
+                qual_bits.append("Qwen-Image 3.0 Pro / Wan 2.7 Image Pro 生图 / Wan 3.0 Prime 视频")
+            if has_mm_t:
+                econ_bits.append("Hailuo 2.3 Fast 视频 / Speech 2.8 Turbo")
+                qual_bits.append("MiniMax-H3 / Hailuo 2.3 视频 / Speech 2.8 HD")
+            if has_ds_v_t:
+                econ_bits.append("HappyWan 视频")
+                qual_bits.append("HappyWan Prime 视频")
+            if has_kl_t:
+                econ_bits.append("Kling 3.0 标准视频")
+                qual_bits.append("Kling 3.0 Omni / 4.5 Preview 旗舰视频")
+            econ_lbl = " / ".join(econ_bits) or "已配置经济档引擎"
+            qual_lbl = " / ".join(qual_bits) or "已配置旗舰档引擎"
+            tier_note_map = {
+                "economy": f"省钱优先（火山方舟未配置，按已配置平台优先选用 {econ_lbl}）",
+                "quality": f"画质优先（火山方舟未配置，按已配置平台优先选用 {qual_lbl}）",
+                "auto": (
+                    f"智能分层（火山方舟未配置；草稿/试动态优先用 {econ_lbl}，"
+                    f"角色锚定/多参成片用 {qual_lbl}）"
+                ),
+            }
         norm_tier_key = (
             "economy"
             if media_tier.strip().lower() in ("economy", "flash", "fast", "省钱")
@@ -2765,15 +3123,29 @@ async def run_canvas_agent_session(
                         )
                     ).all()
                 )
+                wake_nodes_by_id: dict[str, CanvasNode] = {n.id: n for n in existing_nodes}
+                missing_wake_nids = list(
+                    dict.fromkeys(
+                        str(tr.target_node_id)
+                        for tr in t_rows
+                        if tr.target_node_id and str(tr.target_node_id) not in wake_nodes_by_id
+                    )
+                )
+                if missing_wake_nids:
+                    missing_wake_rows = (
+                        await db.scalars(
+                            select(CanvasNode)
+                            .where(CanvasNode.id.in_(missing_wake_nids))
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                    for m_nd in missing_wake_rows:
+                        wake_nodes_by_id[m_nd.id] = m_nd
                 done_nodes: list[CanvasNode] = []
                 rep_lines: list[str] = []
                 for tr in t_rows:
                     nd = (
-                        await db.scalar(
-                            select(CanvasNode)
-                            .where(CanvasNode.id == tr.target_node_id)
-                            .execution_options(populate_existing=True)
-                        )
+                        wake_nodes_by_id.get(str(tr.target_node_id))
                         if tr.target_node_id
                         else None
                     )
@@ -2829,7 +3201,66 @@ async def run_canvas_agent_session(
                                 "moderation",
                             )
                         )
+                        failed_mod_hint = (
+                            nd.node_type
+                            if nd is not None
+                            else str(tr_pl.get("modality") or "video")
+                        )
+                        failed_model_hint = str(
+                            ((nd.config or {}).get("model") if nd is not None else "")
+                            or tr_pl.get("model_spec")
+                            or ""
+                        )
+                        m_set_fail = getattr(deps.models, "settings", None)
+                        is_task_type_mismatch = (not is_input_portrait_privacy) and any(
+                            k in err_low
+                            for k in ("tasktypemismatch", "tasktypeconstraint")
+                        )
+                        is_quota_or_balance = (
+                            not is_input_portrait_privacy and not is_task_type_mismatch
+                        ) and any(
+                            k in err_low
+                            for k in (
+                                "insufficient",
+                                "arrearage",
+                                "余额不足",
+                                "资源包不足",
+                                "免费额度已用尽",
+                                "额度不足",
+                                "accountquotaexceeded",
+                                "setlimitexceeded",
+                                "(1008)",
+                                "(1100)",
+                                "(1101)",
+                                "(1102)",
+                            )
+                        )
+                        is_timeout_or_congestion = (
+                            not is_input_portrait_privacy
+                            and not is_task_type_mismatch
+                            and not is_quota_or_balance
+                        ) and any(
+                            k in err_low
+                            for k in (
+                                "轮询超时",
+                                "vendorpollingtimeout",
+                                "timed out",
+                                "timeout",
+                                "排队中任务数",
+                                "admissionqueuefull",
+                                "(1302)",
+                                "(1303)",
+                                "rate limit (1002)",
+                            )
+                        )
                         if is_input_portrait_privacy:
+                            dyn_alt_note = _build_dynamic_cross_vendor_recovery_note(
+                                m_set_fail,
+                                modality=failed_mod_hint,
+                                failed_model=failed_model_hint,
+                                err_low=err_low,
+                                reason_kind="portrait_privacy",
+                            )
                             policy_note = (
                                 "（输入素材触发火山方舟真人肖像/隐私白名单拒审 PrivacyInformation："
                                 "不论外部实拍还是外部人脸派生的 Seedream I2I 图均会被拦，"
@@ -2837,14 +3268,29 @@ async def run_canvas_agent_session(
                                 "止损红线：① 严禁删除已成功生成的高还原图片节点；"
                                 "② 若用户要求保留原参考人物样貌，严禁擅自断线盲抽陌生人纯零图 T2I"
                                 "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
-                                "③ 请立即停止重试，向用户清晰说明方舟仅放行同账号 30 天内"
+                                "③ 请立即停止同模型重试，向用户清晰说明方舟仅放行同账号 30 天内"
                                 "纯零图 T2I 原图或已认证 asset:// 资产，"
                                 "并用 suggest_replies 提供当前账号立即可落地的替代方案："
                                 "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
                                 "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
                                 "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
-                                "（若当前账号未配百炼凭证，仅可补充提示配置后可用 HappyWan，"
-                                "严禁直接建无 Key 模型节点））"
+                                f"{dyn_alt_note}）"
+                            )
+                        elif is_task_type_mismatch:
+                            policy_note = _build_dynamic_cross_vendor_recovery_note(
+                                m_set_fail,
+                                modality=failed_mod_hint,
+                                failed_model=failed_model_hint,
+                                err_low=err_low,
+                                reason_kind="task_type_mismatch",
+                            )
+                        elif is_quota_or_balance:
+                            policy_note = _build_dynamic_cross_vendor_recovery_note(
+                                m_set_fail,
+                                modality=failed_mod_hint,
+                                failed_model=failed_model_hint,
+                                err_low=err_low,
+                                reason_kind="quota_or_balance",
                             )
                         elif is_output_safety:
                             policy_note = (
@@ -2855,6 +3301,14 @@ async def run_canvas_agent_session(
                             policy_note = (
                                 "（内容审核未通过：请勿用相同提示词原样重试；若系输入素材违规请更换合规素材，"
                                 "若系提示词/构图问题可微调表述后重试一次，或直接向用户说明）"
+                            )
+                        elif is_timeout_or_congestion:
+                            policy_note = _build_dynamic_cross_vendor_recovery_note(
+                                m_set_fail,
+                                modality=failed_mod_hint,
+                                failed_model=failed_model_hint,
+                                err_low=err_low,
+                                reason_kind="timeout_or_congestion",
                             )
                         else:
                             policy_note = ""
@@ -3870,16 +4324,28 @@ async def run_canvas_agent_session(
                 init_perc_ctx = perception.context_block
                 init_perc_imgs = list(perception.binary_images or [])
                 has_media_context = bool(init_perc_imgs or init_perc_ctx)
+            m_cfg_s = getattr(models, "settings", None)
+            has_search_provider_key = (
+                allow_sandbox
+                or m_cfg_s is None
+                or bool(
+                    getattr(m_cfg_s, "deepseek_api_key", "")
+                    or getattr(m_cfg_s, "volcengine_ark_api_key", "")
+                )
+            )
             entry_parts = [blackboard_str]
             entry_parts.append(
                 "智能搜索开关状态: "
                 + (
                     "已开启（需要最新资讯或抓网页时可调用 web_search / web_fetch）"
-                    if web_search_enabled
-                    else "未开启（请勿调用 web_search / web_fetch）"
+                    if (web_search_enabled and has_search_provider_key)
+                    else (
+                        "未就绪（需配置 DeepSeek 或火山方舟 Key 后才可调用 web_search，请勿调用 web_search）"
+                        if web_search_enabled
+                        else "未开启（请勿调用 web_search / web_fetch）"
+                    )
                 )
             )
-            m_cfg_s = getattr(models, "settings", None)
             if m_cfg_s is not None and not allow_sandbox:
                 entry_parts.append(_build_configured_media_engines_line(m_cfg_s))
             if req_uid and not allow_sandbox:
@@ -3920,6 +4386,12 @@ async def run_canvas_agent_session(
         is_chitchat_turn = bool(turn_intent is not None and turn_intent.is_chitchat)
         # Adaptive routing only applies under `auto` effort (explicit user effort choices are respected);
         # internal_probe ALWAYS forces effort=none, cheap Flash model, low cap, and tool_choice=none.
+        is_seed_evolving_agent = "seed-evolving" in (agent_model or "").lower() or (
+            not (agent_model or "").strip()
+            and override_model is None
+            and not bool(getattr(getattr(models, "settings", None), "deepseek_api_key", ""))
+            and bool(getattr(getattr(models, "settings", None), "volcengine_ark_api_key", ""))
+        )
         adaptive_chitchat = is_chitchat_turn and clean_effort_pref == "auto"
         if is_internal_probe_turn:
             resolved_effort = "none"
@@ -3929,6 +4401,15 @@ async def run_canvas_agent_session(
             resolved_effort = "none"
         elif skip_perception_fast_path and clean_effort_pref == "auto":
             resolved_effort = "none"
+        elif is_seed_evolving_agent and clean_effort_pref in (
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ):
+            resolved_effort = clean_effort_pref
         else:
             resolved_effort = _call_resolve_effort(
                 thinking_effort,
@@ -3961,8 +4442,25 @@ async def run_canvas_agent_session(
             if ":" in turn_model_spec:
                 turn_provider, turn_model_id = (p.strip() for p in turn_model_spec.split(":", 1))
             else:
-                turn_provider = "deepseek" if "deepseek" in turn_model_spec.lower() else ""
+                turn_provider = (
+                    "volcengine"
+                    if any(k in turn_model_spec.lower() for k in ("doubao", "seed-", "ep-"))
+                    else ("deepseek" if "deepseek" in turn_model_spec.lower() else "")
+                )
                 turn_model_id = turn_model_spec.strip()
+        restored_history = _strip_foreign_thinking_parts(restored_history, turn_provider)
+        m_cfg_agent_ws = getattr(models, "settings", None)
+        effective_web_search_enabled = bool(
+            web_search_enabled
+            and (
+                allow_sandbox
+                or m_cfg_agent_ws is None
+                or bool(
+                    getattr(m_cfg_agent_ws, "deepseek_api_key", "")
+                    or getattr(m_cfg_agent_ws, "volcengine_ark_api_key", "")
+                )
+            )
+        )
         turn_max_output_tokens = (
             INTERNAL_PROBE_MAX_OUTPUT_TOKENS
             if is_internal_probe_turn
@@ -4004,7 +4502,7 @@ async def run_canvas_agent_session(
             models,
             model_spec=resolved_model_spec,
             thinking_effort=resolved_effort,
-            web_search=web_search_enabled,
+            web_search=effective_web_search_enabled,
             user_cache_key=cache_user_tag,
             override_model=override_model,
             max_output_tokens=turn_max_output_tokens,
@@ -4087,6 +4585,10 @@ async def run_canvas_agent_session(
         prev_cum_cache = 0
         prev_cum_out = 0
         prev_cum_reason = 0
+        prev_cum_audio_in = 0
+        prev_cum_audio_cache = 0
+        prev_cum_video_in = 0
+        prev_cum_video_cache = 0
 
         def _harvest_vendor_req_ids(msgs_seq: list[ModelMessage], start_idx: int) -> None:
             for msg_item in msgs_seq[start_idx:]:
@@ -4095,35 +4597,129 @@ async def run_canvas_agent_session(
                     if rid_val and rid_val not in audit_vendor_req_ids:
                         audit_vendor_req_ids.append(rid_val)
 
-        def _accumulate_usage_deltas(u_obj: Any) -> tuple[int, int, int]:
+        def _accumulate_usage_deltas(
+            u_obj: Any,
+        ) -> tuple[int, int, int, int, int, int, int, int]:
             nonlocal prev_cum_in, prev_cum_cache, prev_cum_out, prev_cum_reason
+            nonlocal prev_cum_audio_in, prev_cum_audio_cache, prev_cum_video_in, prev_cum_video_cache
             nonlocal audit_total_in, audit_total_cache, audit_total_out, audit_total_reasoning
+            nonlocal audit_total_audio_in, audit_total_audio_cache
+            nonlocal audit_total_video_in, audit_total_video_cache
             if u_obj is None:
-                return 0, 0, 0
+                return 0, 0, 0, 0, 0, 0, 0, 0
             cum_in = int(getattr(u_obj, "input_tokens", 0) or 0)
             cum_cache = int(getattr(u_obj, "cache_read_tokens", 0) or 0)
             cum_out = int(getattr(u_obj, "output_tokens", 0) or 0)
+            u_det = getattr(u_obj, "details", None)
+            det_dict = u_det if isinstance(u_det, dict) else {}
+            prompt_det = (
+                det_dict.get("prompt_tokens_details")
+                if isinstance(det_dict.get("prompt_tokens_details"), dict)
+                else {}
+            )
+            cached_det = (
+                prompt_det.get("cached_tokens_details")
+                if isinstance(prompt_det.get("cached_tokens_details"), dict)
+                else {}
+            )
             raw_reason = getattr(u_obj, "output_reasoning_tokens", None)
             if not raw_reason:
-                u_det = getattr(u_obj, "details", None)
-                if isinstance(u_det, dict):
-                    raw_reason = u_det.get("reasoning_tokens")
+                raw_reason = det_dict.get("reasoning_tokens")
             cum_reason = int(raw_reason or 0)
+
+            raw_audio_in = getattr(u_obj, "input_audio_tokens", None)
+            if not raw_audio_in:
+                raw_audio_in = (
+                    det_dict.get("input_audio_tokens")
+                    or det_dict.get("audio_input_tokens")
+                    or det_dict.get("audio_tokens")
+                    or prompt_det.get("audio_tokens")
+                    or 0
+                )
+            cum_audio_in = int(raw_audio_in or 0)
+
+            raw_audio_cache = getattr(u_obj, "cache_audio_read_tokens", None)
+            if not raw_audio_cache:
+                raw_audio_cache = (
+                    det_dict.get("cache_audio_read_tokens")
+                    or det_dict.get("audio_cache_read_tokens")
+                    or det_dict.get("cached_audio_tokens")
+                    or det_dict.get("audio_cached_tokens")
+                    or prompt_det.get("cached_audio_tokens")
+                    or cached_det.get("audio_tokens")
+                    or 0
+                )
+            cum_audio_cache = int(raw_audio_cache or 0)
+
+            raw_video_in = getattr(u_obj, "input_video_tokens", None)
+            if not raw_video_in:
+                raw_video_in = (
+                    det_dict.get("video_tokens")
+                    or det_dict.get("video_input_tokens")
+                    or det_dict.get("input_video_tokens")
+                    or prompt_det.get("video_tokens")
+                    or 0
+                )
+            cum_video_in = int(raw_video_in or 0)
+
+            raw_video_cache = getattr(u_obj, "cache_video_read_tokens", None)
+            if not raw_video_cache:
+                raw_video_cache = (
+                    det_dict.get("cached_video_tokens")
+                    or det_dict.get("video_cached_tokens")
+                    or det_dict.get("video_cache_read_tokens")
+                    or det_dict.get("cache_video_read_tokens")
+                    or prompt_det.get("cached_video_tokens")
+                    or cached_det.get("video_tokens")
+                    or 0
+                )
+            cum_video_cache = int(raw_video_cache or 0)
+
             delta_in = max(0, cum_in - prev_cum_in)
             delta_cache = max(0, cum_cache - prev_cum_cache)
             delta_out = max(0, cum_out - prev_cum_out)
             delta_reason = max(0, cum_reason - prev_cum_reason)
-            prev_cum_in, prev_cum_cache, prev_cum_out, prev_cum_reason = (
+            delta_audio_in = max(0, cum_audio_in - prev_cum_audio_in)
+            delta_audio_cache = max(0, cum_audio_cache - prev_cum_audio_cache)
+            delta_video_in = max(0, cum_video_in - prev_cum_video_in)
+            delta_video_cache = max(0, cum_video_cache - prev_cum_video_cache)
+            (
+                prev_cum_in,
+                prev_cum_cache,
+                prev_cum_out,
+                prev_cum_reason,
+                prev_cum_audio_in,
+                prev_cum_audio_cache,
+                prev_cum_video_in,
+                prev_cum_video_cache,
+            ) = (
                 cum_in,
                 cum_cache,
                 cum_out,
                 cum_reason,
+                cum_audio_in,
+                cum_audio_cache,
+                cum_video_in,
+                cum_video_cache,
             )
             audit_total_in += delta_in
             audit_total_cache += delta_cache
             audit_total_out += delta_out
             audit_total_reasoning += delta_reason
-            return delta_in, delta_cache, delta_out
+            audit_total_audio_in += delta_audio_in
+            audit_total_audio_cache += delta_audio_cache
+            audit_total_video_in += delta_video_in
+            audit_total_video_cache += delta_video_cache
+            return (
+                delta_in,
+                delta_cache,
+                delta_out,
+                delta_reason,
+                delta_audio_in,
+                delta_audio_cache,
+                delta_video_in,
+                delta_video_cache,
+            )
 
         def _capture_agent_run_telemetry(agent_run_obj: Any, start_idx: int) -> None:
             nonlocal all_msgs
@@ -4161,17 +4757,46 @@ async def run_canvas_agent_session(
             if step_in > 0:
                 latest_input_tokens = step_in
                 latest_cache_hit_rate = round(min(1.0, step_cache / step_in), 3)
-            delta_in, delta_cache, delta_out = _accumulate_usage_deltas(u)
-            if delta_in > 0 or delta_out > 0:
+            (
+                delta_in,
+                delta_cache,
+                delta_out,
+                delta_reason,
+                delta_audio_in,
+                delta_audio_cache,
+                delta_video_in,
+                delta_video_cache,
+            ) = _accumulate_usage_deltas(u)
+            if delta_in > 0 or delta_out > 0 or delta_audio_in > 0 or delta_video_in > 0:
+                step_usage_dict: dict[str, Any] = {
+                    "input_tokens": delta_in,
+                    "cache_read_tokens": delta_cache,
+                    "output_tokens": delta_out,
+                }
+                if delta_reason > 0:
+                    step_usage_dict["reasoning_tokens"] = delta_reason
+                if delta_audio_in > 0:
+                    step_usage_dict["input_audio_tokens"] = delta_audio_in
+                    step_usage_dict["audio_input_tokens"] = delta_audio_in
+                if delta_audio_cache > 0:
+                    step_usage_dict["cache_audio_read_tokens"] = delta_audio_cache
+                    step_usage_dict["audio_cache_read_tokens"] = delta_audio_cache
+                if delta_video_in > 0:
+                    step_usage_dict["video_tokens"] = delta_video_in
+                if delta_video_cache > 0:
+                    step_usage_dict["cached_video_tokens"] = delta_video_cache
+                if delta_video_in > 0 or delta_video_cache > 0:
+                    step_det: dict[str, int] = {}
+                    if delta_video_in > 0:
+                        step_det["video_tokens"] = delta_video_in
+                    if delta_video_cache > 0:
+                        step_det["cached_video_tokens"] = delta_video_cache
+                    step_usage_dict["details"] = step_det
                 step_cost = calculate_actual_cost_cny(
                     category="agent_chat",
                     provider=turn_provider,
                     model_id=turn_model_id,
-                    usage={
-                        "input_tokens": delta_in,
-                        "cache_read_tokens": delta_cache,
-                        "output_tokens": delta_out,
-                    },
+                    usage=step_usage_dict,
                 ).cost_cny
                 base_llm_cny = round(base_llm_cny + step_cost, 6)
                 deps.cost.llm_cny = base_llm_cny
@@ -4190,12 +4815,20 @@ async def run_canvas_agent_session(
         wrapup_state = {"downgrade_next": False}
 
         def _step_model_settings(_ctx: Any) -> dict[str, Any] | None:
-            if turn_provider == "deepseek" and is_auto_effort and wrapup_state["downgrade_next"]:
-                return {
-                    "openai_reasoning_effort": _call_resolve_effort(
-                        thinking_effort, goal=active_turn_goal, is_wrapup_step=True
-                    )
-                }
+            if is_auto_effort and wrapup_state["downgrade_next"]:
+                if turn_provider == "deepseek":
+                    return {
+                        "openai_reasoning_effort": _call_resolve_effort(
+                            thinking_effort, goal=active_turn_goal, is_wrapup_step=True
+                        )
+                    }
+                if turn_provider == "volcengine":
+                    return {
+                        "extra_body": {
+                            "thinking": {"type": "enabled"},
+                            "reasoning_effort": "low",
+                        }
+                    }
             return None
 
         turn_msg_offset = len(restored_history)
@@ -4268,6 +4901,7 @@ async def run_canvas_agent_session(
             attempt += 1
             audit_attempts = attempt
             prev_cum_in = prev_cum_cache = prev_cum_out = prev_cum_reason = 0
+            prev_cum_audio_in = prev_cum_audio_cache = prev_cum_video_in = prev_cum_video_cache = 0
             attempt_start_hist_len = len(restored_history)
             turn_usage_limits = (
                 UsageLimits(request_limit=1, tool_calls_limit=0)
@@ -4915,8 +5549,11 @@ async def run_canvas_agent_session(
                             combined_msgs = [*compacted_prefix, *run_suffix]
                             history_prefix_len = len(compacted_prefix)
                             run_extra_state["history_prefix_len"] = history_prefix_len
-                            restored_history = _call_prune_observations(
-                                combined_msgs, max_obs_tokens=16_000, deps=deps
+                            restored_history = _strip_foreign_thinking_parts(
+                                _call_prune_observations(
+                                    combined_msgs, max_obs_tokens=16_000, deps=deps
+                                ),
+                                turn_provider,
                             )
                             turn_msg_offset = min(
                                 len(restored_history),
@@ -4939,16 +5576,22 @@ async def run_canvas_agent_session(
                                 ]
                                 history_prefix_len = len(compacted_prefix)
                                 run_extra_state["history_prefix_len"] = history_prefix_len
-                                restored_history = _call_prune_observations(
-                                    combined_msgs, max_obs_tokens=16_000, deps=deps
+                                restored_history = _strip_foreign_thinking_parts(
+                                    _call_prune_observations(
+                                        combined_msgs, max_obs_tokens=16_000, deps=deps
+                                    ),
+                                    turn_provider,
                                 )
                                 turn_msg_offset = min(
                                     len(restored_history),
                                     history_prefix_len + prior_run_suffix_len,
                                 )
                             else:
-                                restored_history = compacted_prefix
-                                history_prefix_len = len(compacted_prefix)
+                                restored_history = _strip_foreign_thinking_parts(
+                                    compacted_prefix,
+                                    turn_provider,
+                                )
+                                history_prefix_len = len(restored_history)
                                 run_extra_state["history_prefix_len"] = history_prefix_len
                                 turn_msg_offset = history_prefix_len
                             all_msgs = list(restored_history)
@@ -4995,7 +5638,11 @@ async def run_canvas_agent_session(
                     await asyncio.sleep(_compute_retry_delay_sec(exc, attempt))
                     continue
                 await _cleanup_dangling_tool_steps(emit_error=True)
-                err_code, friendly = _classify_llm_error(exc)
+                err_code, friendly = _classify_llm_error(
+                    exc,
+                    turn_provider=turn_provider,
+                    turn_model_id=turn_model_id,
+                )
                 _record_eval_turn(
                     raw_reply_text=friendly,
                     final_run_status="failed",
@@ -5200,6 +5847,143 @@ async def run_canvas_agent_session(
                 deps.suspend_reason = "waiting_generation"
             else:
                 deps.active_generation_task_ids = []
+
+        # High-cost single-task approval guard (`HIGH_COST_APPROVAL_THRESHOLD_CNY = ¥10.0`):
+        # Even in `auto` generation mode, any unapproved task exceeding ¥10.0 (and its downstream
+        # dependents) is converted into `waiting_approval` so extreme-cost tasks require confirmation.
+        if deps.active_generation_task_ids and deps.suspend_reason in (
+            None,
+            "waiting_generation",
+            "waiting_approval",
+        ):
+            cand_act_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskItem)
+                        .where(
+                            TaskItem.run_id == run_id,
+                            TaskItem.id.in_(list(deps.active_generation_task_ids)),
+                            TaskItem.status.in_(("pending", "ready")),
+                        )
+                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            high_cost_seed_ids: set[str] = set()
+            for r_act in cand_act_rows:
+                pl_act = dict(r_act.result_payload or {})
+                if (
+                    not pl_act.get("explicitly_approved")
+                    and not pl_act.get("high_cost_approved")
+                    and (
+                        bool(pl_act.get("high_cost_guard"))
+                        or requires_high_cost_approval(pl_act.get("estimated_cny"))
+                    )
+                ):
+                    high_cost_seed_ids.add(r_act.id)
+            if high_cost_seed_ids:
+                gated_ids = set(high_cost_seed_ids)
+                changed_hc = True
+                while changed_hc:
+                    changed_hc = False
+                    for r_act in cand_act_rows:
+                        if r_act.id not in gated_ids and any(
+                            dep_id in gated_ids for dep_id in list(r_act.depends_on or [])
+                        ):
+                            gated_ids.add(r_act.id)
+                            changed_hc = True
+                gated_rows = [r_act for r_act in cand_act_rows if r_act.id in gated_ids]
+                gated_nids = [str(r.target_node_id) for r in gated_rows if r.target_node_id]
+                gated_nodes_by_id: dict[str, CanvasNode] = {}
+                if gated_nids:
+                    gn_rows = list(
+                        (
+                            await db.scalars(
+                                select(CanvasNode)
+                                .where(CanvasNode.id.in_(gated_nids))
+                                .execution_options(populate_existing=True)
+                            )
+                        ).all()
+                    )
+                    gated_nodes_by_id = {gn.id: gn for gn in gn_rows}
+                parked_nodes_sse: list[CanvasNode] = []
+                for gr in gated_rows:
+                    g_pl = dict(gr.result_payload or {})
+                    g_pl["awaiting_approval"] = True
+                    if gr.id in high_cost_seed_ids:
+                        g_pl["high_cost_guard"] = True
+                    gr.result_payload = g_pl
+                    if gr.status == "ready":
+                        gr.status = "pending"
+                    flag_modified(gr, "result_payload")
+                    if gr.target_node_id:
+                        gnd = gated_nodes_by_id.get(str(gr.target_node_id))
+                        if gnd is not None and gnd.status in ("queued", "idle"):
+                            gnd.status = "needs_review"
+                            parked_nodes_sse.append(gnd)
+                await db.flush()
+                parked_for_cs = [
+                    gnd for gnd in gated_nodes_by_id.values() if gnd.status == "needs_review"
+                ]
+                if parked_for_cs and deps.changeset:
+                    cs_holder: dict[str, Any] = {"changeset": deps.changeset}
+                    _refresh_changeset_node_timestamps(cs_holder, parked_for_cs)
+                    deps.changeset = list(cs_holder.get("changeset") or [])
+                gen_hc, res_hc = await _recompute_task_costs_ssot(db, run_id)
+                deps.cost.generation_cny = gen_hc
+                deps.cost.reserved_cny = res_hc
+                await db.commit()
+                deps.active_generation_task_ids = [
+                    tid for tid in deps.active_generation_task_ids if tid not in gated_ids
+                ]
+                for gr in gated_rows:
+                    if gr.id not in deps.waiting_approval_task_ids:
+                        deps.waiting_approval_task_ids.append(gr.id)
+                hc_titles = "、".join(
+                    f"「{gr.title}」(约 ¥{float((gr.result_payload or {}).get('estimated_cny') or 0.0):.2f})"
+                    for gr in gated_rows
+                    if gr.id in high_cost_seed_ids
+                )
+                hc_note = (
+                    f"高成本任务保护：{hc_titles} 单项预估超过 ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f}，"
+                    "已自动转为待确认，请核对时长/模型后确认执行。"
+                )
+                if not str(deps.approval_plan_note or "").strip():
+                    deps.approval_plan_note = hc_note[:240]
+                elif hc_note not in str(deps.approval_plan_note):
+                    deps.approval_plan_note = f"{hc_note}；{deps.approval_plan_note}"[:240]
+                deps.suspend_reason = "waiting_approval"
+                for pnd in parked_nodes_sse:
+                    await _safe_publish(
+                        run.canvas_id,
+                        CanvasEvent(
+                            type="node.status",
+                            canvas_id=run.canvas_id,
+                            run_id=run_id,
+                            node_id=pnd.id,
+                            data={"status": "needs_review", "progress": 0},
+                        ),
+                    )
+                for gr in gated_rows:
+                    gr_pl = dict(gr.result_payload or {})
+                    await _safe_publish(
+                        gr.canvas_id,
+                        CanvasEvent(
+                            type="task.item.updated",
+                            canvas_id=gr.canvas_id,
+                            run_id=run_id,
+                            node_id=gr.target_node_id,
+                            data={
+                                "task_id": gr.id,
+                                "status": gr.status,
+                                "progress": 0,
+                                "awaiting_approval": True,
+                                "high_cost_guard": bool(gr_pl.get("high_cost_guard")),
+                                "estimated_cny": float(gr_pl.get("estimated_cny") or 0.0),
+                            },
+                        ),
+                    )
 
         if deps.suspend_reason is None and deps.waiting_approval_task_ids:
             live_wa_rows = list(
@@ -5876,6 +6660,12 @@ async def run_canvas_agent_session(
                             "approval_plan_note": str(
                                 getattr(deps, "approval_plan_note", "") or ""
                             ),
+                            "high_cost_warning": any(
+                                requires_high_cost_approval(
+                                    (t.result_payload or {}).get("estimated_cny")
+                                )
+                                for t in approval_rows
+                            ),
                             "estimated_cny": round(
                                 sum(
                                     float((t.result_payload or {}).get("estimated_cny") or 0.0)
@@ -5894,6 +6684,9 @@ async def run_canvas_agent_session(
                                     "status": t.status,
                                     "estimated_cny": float(
                                         (t.result_payload or {}).get("estimated_cny") or 0.0
+                                    ),
+                                    "high_cost_warning": requires_high_cost_approval(
+                                        (t.result_payload or {}).get("estimated_cny")
                                     ),
                                     "modality": (t.result_payload or {}).get("modality")
                                     or (t.assigned_agent or "").removesuffix("_agent")
@@ -6014,6 +6807,23 @@ async def run_canvas_agent_session(
                         }
                         if audit_total_reasoning > 0:
                             audit_usage_dict["reasoning_tokens"] = audit_total_reasoning
+                        if audit_total_audio_in > 0:
+                            audit_usage_dict["input_audio_tokens"] = audit_total_audio_in
+                            audit_usage_dict["audio_input_tokens"] = audit_total_audio_in
+                        if audit_total_audio_cache > 0:
+                            audit_usage_dict["cache_audio_read_tokens"] = audit_total_audio_cache
+                            audit_usage_dict["audio_cache_read_tokens"] = audit_total_audio_cache
+                        if audit_total_video_in > 0:
+                            audit_usage_dict["video_tokens"] = audit_total_video_in
+                        if audit_total_video_cache > 0:
+                            audit_usage_dict["cached_video_tokens"] = audit_total_video_cache
+                        if audit_total_video_in > 0 or audit_total_video_cache > 0:
+                            audit_det: dict[str, int] = {}
+                            if audit_total_video_in > 0:
+                                audit_det["video_tokens"] = audit_total_video_in
+                            if audit_total_video_cache > 0:
+                                audit_det["cached_video_tokens"] = audit_total_video_cache
+                            audit_usage_dict["details"] = audit_det
                         primary_req_id = (
                             audit_vendor_req_ids[-1] if audit_vendor_req_ids else None
                         )

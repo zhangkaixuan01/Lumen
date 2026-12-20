@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { useStore } from '@xyflow/react';
 import {
   AlignLeft,
@@ -332,6 +332,7 @@ export interface UpstreamNodeRefItem {
   modality: NodeModality;
   url: string;
   thumb: string;
+  lastFrameUrl?: string;
   textPreview: string;
   slot?: string;
   duration?: number;
@@ -347,18 +348,80 @@ const EMPTY_INCOMING_EDGES: LumenEdge[] = [];
 const EMPTY_UPSTREAM_REFS: UpstreamNodeRefItem[] = [];
 
 export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamNodeRefItem[] {
-  const incomingEdges = useCanvasStore((s) =>
-    enabled ? (s.incomingEdgesByTarget[nodeId] ?? EMPTY_INCOMING_EDGES) : EMPTY_INCOMING_EDGES,
-  );
-  const graphMetaVersion = useCanvasStore((s) =>
-    enabled && (s.incomingEdgesByTarget[nodeId]?.length ?? 0) > 0 ? s.graphMetaVersion : -1,
-  );
+  const sigCacheRef = useRef<{
+    nodeId: string;
+    metaVer: number;
+    edgesRef: LumenEdge[];
+    sig: string;
+  }>({
+    nodeId: '',
+    metaVer: -1,
+    edgesRef: EMPTY_INCOMING_EDGES,
+    sig: '',
+  });
+
+  const upstreamSig = useCanvasStore((s) => {
+    if (!enabled) return '';
+    const edges = s.incomingEdgesByTarget[nodeId];
+    if (!edges || edges.length === 0) return '';
+    const cache = sigCacheRef.current;
+    if (
+      cache.nodeId === nodeId &&
+      cache.metaVer === s.graphMetaVersion &&
+      cache.edgesRef === edges
+    ) {
+      return cache.sig;
+    }
+    let neededSourceIds: Set<string> | null = null;
+    let edgesPart = '';
+    for (let i = 0; i < edges.length; i += 1) {
+      const e = edges[i];
+      if (isDerivedEdge(e)) continue;
+      if (!neededSourceIds) neededSourceIds = new Set<string>();
+      neededSourceIds.add(e.source);
+      edgesPart += `${e.id}:${e.source}:${typeof e.data?.slot === 'string' ? e.data.slot : ''}:${typeof e.data?.created_at === 'string' ? e.data.created_at : ''};`;
+    }
+    if (!neededSourceIds || neededSourceIds.size === 0) {
+      sigCacheRef.current = {
+        nodeId,
+        metaVer: s.graphMetaVersion,
+        edgesRef: edges,
+        sig: '',
+      };
+      return '';
+    }
+    let nodesPart = '';
+    let found = 0;
+    const nodes = s.nodes;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      if (!neededSourceIds.has(n.id)) continue;
+      found += 1;
+      if (n.type === 'mediaNode') {
+        const out = n.data.output;
+        const dur = out?.duration ?? n.data.params?.duration ?? '';
+        nodesPart += `${n.id}:${n.data.modality}:${n.data.title ?? ''}:${n.data.created_at ?? ''}:${out?.url ?? ''}:${out?.thumbnail_url ?? ''}:${out?.last_frame_url ?? ''}:${out?.text ?? ''}:${String(dur)};`;
+      }
+      if (found >= neededSourceIds.size) break;
+    }
+    const sig = `${edgesPart}#${nodesPart}`;
+    sigCacheRef.current = {
+      nodeId,
+      metaVer: s.graphMetaVersion,
+      edgesRef: edges,
+      sig,
+    };
+    return sig;
+  });
 
   return useMemo(() => {
-    if (!enabled || incomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
+    if (!enabled || !upstreamSig) return EMPTY_UPSTREAM_REFS;
+    const state = useCanvasStore.getState();
+    const incomingEdges = state.incomingEdgesByTarget[nodeId] ?? EMPTY_INCOMING_EDGES;
+    if (incomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
     const refIncomingEdges = incomingEdges.filter((e) => !isDerivedEdge(e));
     if (refIncomingEdges.length === 0) return EMPTY_UPSTREAM_REFS;
-    const { nodes } = useCanvasStore.getState();
+    const { nodes } = state;
     const neededSourceIds = new Set<string>();
     for (let i = 0; i < refIncomingEdges.length; i += 1) {
       neededSourceIds.add(refIncomingEdges[i].source);
@@ -391,6 +454,11 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
         const slot = typeof edge.data?.slot === 'string' ? edge.data.slot : undefined;
         const rawDur = Number(src.data.output?.duration ?? src.data.params?.duration ?? 0);
         const duration = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined;
+        const lastFrameUrl =
+          typeof src.data.output?.last_frame_url === 'string' &&
+          src.data.output.last_frame_url.trim()
+            ? src.data.output.last_frame_url.trim()
+            : undefined;
         return {
           edgeId: edge.id,
           nodeId: src.id,
@@ -398,13 +466,14 @@ export function useUpstreamNodeRefs(nodeId: string, enabled: boolean): UpstreamN
           modality: src.data.modality,
           url: src.data.output?.url || src.data.output?.thumbnail_url || '',
           thumb: src.data.output?.thumbnail_url || src.data.output?.url || '',
+          ...(lastFrameUrl ? { lastFrameUrl } : {}),
           textPreview: src.data.output?.text || '',
           ...(slot ? { slot } : {}),
           ...(duration !== undefined ? { duration } : {}),
         };
       })
       .filter((x): x is UpstreamNodeRefItem => Boolean(x));
-  }, [enabled, incomingEdges, graphMetaVersion]);
+  }, [enabled, nodeId, upstreamSig]);
 }
 
 export function useNodeSpeechDictation(opts: {

@@ -36,6 +36,8 @@ ARK_PROBE_MODELS: tuple[tuple[str, str, VolcengineProbeCategory], ...] = (
     ("doubao-seedance-2-5-flash-261115", "Seedance 2.5 Flash", "video"),
     ("doubao-seedance-2-0-260128", "Seedance 2.0", "video"),
     ("doubao-seed-audio-1-5-261128", "Seed Audio 1.5", "audio"),
+    ("doubao-seedance-2-6-261215", "Seedance 2.6", "video"),
+    ("doubao-seed-evolving", "Doubao Seed Evolving", "llm"),
 )
 
 
@@ -109,7 +111,7 @@ async def probe_volcengine_models(
     *,
     base_url: str,
 ) -> dict[str, Any]:
-    """Concurrently probe all 9 Ark models at ¥0.00 cost (0 tasks created, 0 images generated)."""
+    """Concurrently probe all 11 Ark models at ¥0.00 cost (0 tasks created, 0 images generated)."""
     clean_base = base_url.rstrip("/")
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -123,8 +125,8 @@ async def probe_volcengine_models(
         category: VolcengineProbeCategory,
     ) -> dict[str, Any]:
         if category == "llm":
-            url = f"{clean_base}/tokenization"
-            req_json: dict[str, Any] = {"model": model_id, "text": ["ok"]}
+            url = f"{clean_base}/chat/completions"
+            req_json: dict[str, Any] = {"model": model_id, "messages": []}
         elif category == "image":
             url = f"{clean_base}/images/generations"
             req_json = {"model": model_id, "prompt": "", "size": "0x0"}
@@ -587,7 +589,7 @@ def _translate_volcengine_error_inner(
             "当前火山方舟账号的 Agent Plan（AFP）套餐配额已用尽（AgentPlanQuotaExceeded），"
             "请前往火山方舟控制台升级或增购套餐后重试。"
         )
-    if "free trial quota" in low:
+    if "free trial quota" in low or "freetrialquota" in low:
         return RuntimeError(
             f"当前火山方舟模型{model_label}的免费试用额度已用尽（免费额度已用尽），"
             f"请前往火山方舟控制台「开通管理」（{ARK_OPEN_MANAGEMENT_URL}）开通按量计费后重试。"
@@ -673,4 +675,5 @@ def build_volcengine_openai_client(
         base_url=settings.volcengine_ark_base_url,
         timeout=eff_http.timeout,
         http_client=eff_http,
+        max_retries=0,
     )

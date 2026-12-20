@@ -78,6 +78,20 @@ async def _emit_step(
     return step_id
 
 
+_EVOLVING_EFFORT_MAP: dict[str, str] = {
+    "minimal": "minimal",
+    "low": "low",
+    "fast": "low",
+    "auto": "medium",
+    "medium": "medium",
+    "high": "high",
+    "expert": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+    "ultra": "max",
+}
+
+
 def build_unified_canvas_agent(
     models: ModelRegistry,
     *,
@@ -95,7 +109,9 @@ def build_unified_canvas_agent(
     it never touches Zone-1 instructions or tool schemas, so the KV prefix cache stays intact.
     """
     del web_search  # Communicated in Zone 4 runtime context, never mutating Zone 1 schemas!
-    effort = normalize_deepseek_effort(thinking_effort)
+    raw_eff = (thinking_effort or "").strip().lower()
+    is_disabled_eff = raw_eff in ("none", "off", "disabled")
+    effort = "none" if is_disabled_eff else normalize_deepseek_effort(thinking_effort)
     model_settings: dict[str, Any] = {}
     if override_model is not None:
         ai_model = override_model
@@ -107,10 +123,22 @@ def build_unified_canvas_agent(
             if user_cache_key:
                 model_settings["openai_user"] = user_cache_key[:128]
         elif llm_provider.provider_name == "volcengine":
-            thinking_type = "disabled" if effort == "none" else "enabled"
-            extra_body: dict[str, Any] = {"thinking": {"type": thinking_type}}
-            if effort != "none" and "doubao-seed-2" in model_id:
-                extra_body["reasoning_effort"] = "high" if effort in ("high", "max") else "low"
+            low_mid = (model_id or "").lower()
+            if effort == "none":
+                extra_body: dict[str, Any] = {"thinking": {"type": "disabled"}}
+            elif "doubao-seed-evolving" in low_mid or "seed-evolving" in low_mid:
+                mapped_eff = _EVOLVING_EFFORT_MAP.get(raw_eff, effort)
+                extra_body = {
+                    "thinking": {"type": "enabled"},
+                    "reasoning_effort": mapped_eff,
+                }
+            elif "doubao-seed-2" in low_mid:
+                extra_body = {
+                    "thinking": {"type": "enabled"},
+                    "reasoning_effort": "high" if effort in ("high", "max") else "low",
+                }
+            else:
+                extra_body = {"thinking": {"type": "enabled"}}
             model_settings["extra_body"] = extra_body
     if max_output_tokens and max_output_tokens > 0:
         model_settings["max_tokens"] = int(max_output_tokens)

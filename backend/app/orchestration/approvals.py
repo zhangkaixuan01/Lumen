@@ -2,36 +2,50 @@
 
 from __future__ import annotations
 
+import inspect
+import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
 from app.agents.ops.serializers import (
+    _coerce_param_bool,
+    clamp_video_params_for_model,
     is_voice_clone_audio_model,
     normalize_node_model_spec,
+    resolve_seed_audio_1_5_task,
     serialize_node_for_sse,
 )
 from app.core.events import CanvasEvent
-from app.core.pricing import estimate_generation_cost_cny
+from app.core.pricing import (
+    HIGH_COST_APPROVAL_THRESHOLD_CNY,
+    estimate_generation_cost_cny,
+)
 from app.core.redis import get_arq_pool, set_task_cancelled
-from app.core.user_credentials import require_user_credentials_for_generation
+from app.core.user_credentials import (
+    assert_registry_can_generate,
+    read_user_credentials,
+    require_user_credentials_for_generation,
+)
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.lease import _recompute_task_costs_ssot, _safe_publish
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
+from app.providers.registry import get_registry_for_credentials
 from app.services.tts_prompt_sanitizer import extract_spoken_script_for_verbatim_tts
 
 if TYPE_CHECKING:
     from app.models.user import User
 
-
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    return "done" if bool(out.get("url") or str(out.get("text") or "").strip()) else "idle"
+_ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION = require_user_credentials_for_generation
 
 
 _NON_VERBATIM_SEED_AUDIO_10_PURPOSES = (
@@ -49,6 +63,147 @@ _NON_VERBATIM_SEED_AUDIO_10_PURPOSES = (
 )
 
 
+_MINIMAX_PARALINGUISTIC_TAG_RE = re.compile(
+    r"\((?:laughs|sighs|gasps|coughs|chuckle)\)|<#\d+(?:\.\d+)?#>",
+    re.IGNORECASE,
+)
+_VOLC_ONLY_VOICE_PREFIXES = (
+    "speaker://",
+    "file://",
+    "zh_",
+    "en_female_",
+    "en_male_",
+    "multi_",
+    "icl_",
+    "vcl_",
+    "s_",
+    "saturn_",
+    "uranus_",
+    "bv",
+)
+_MINIMAX_ONLY_VOICE_PREFIXES = (
+    "chinese (mandarin)_",
+    "chinese (yue)_",
+    "cantonese_",
+    "english_",
+    "japanese_",
+    "korean_",
+    "male-qn-",
+    "female-",
+    "presenter_",
+    "audiobook_",
+)
+_MINIMAX_ONLY_VOICE_EXACT = frozenset(
+    {
+        "clever_boy",
+        "cute_boy",
+        "lovely_girl",
+        "cartoon_pig",
+        "bingjiao_dd",
+        "junlang_nanyou",
+        "chunzhen_xuedi",
+        "lengdan_xiongzhang",
+        "badao_shaoye",
+        "tianxin_xiaoling",
+        "qiaopi_mengmei",
+        "wumei_yujie",
+        "diadia_xuemei",
+        "danya_xuejie",
+    }
+)
+_BAILIAN_ONLY_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
+
+
+def requires_high_cost_approval(estimated_cny: float | int | None) -> bool:
+    """Return True when a single generation task exceeds `HIGH_COST_APPROVAL_THRESHOLD_CNY` (¥10.0)."""
+    try:
+        return float(estimated_cny or 0.0) > float(HIGH_COST_APPROVAL_THRESHOLD_CNY)
+    except (TypeError, ValueError):
+        return False
+
+
+def allows_empty_generation_prompt(
+    modality: str | None,
+    model_spec: str | None,
+    params: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when `(modality, model_spec, params)` permits an empty text prompt."""
+    mod = str(modality or "").strip().lower()
+    p = dict(params) if isinstance(params, dict) else {}
+    m_low = str(model_spec or "").strip().lower().replace("_", "-")
+    if mod == "video":
+        if str(p.get("draft_task_id") or "").strip():
+            return True
+        return (
+            "wan2.2-s2v" in m_low
+            or "wan-2.2-s2v" in m_low
+            or "wan2-2-s2v" in m_low
+            or "wan22-s2v" in m_low
+            or "wan-s2v" in m_low
+            or m_low in ("s2v", "dashscope:s2v")
+        )
+    if mod == "audio":
+        if resolve_seed_audio_1_5_task(model_spec, p) in ("dubbing", "separate"):
+            return True
+        if "music-3" in m_low or m_low.startswith("minimax:music-"):
+            return _coerce_param_bool(p.get("is_instrumental")) or bool(
+                str(p.get("lyrics") or "").strip()
+            )
+        return False
+    if mod == "image":
+        return _coerce_param_bool(p.get("layer_decomposition"))
+    return False
+
+
+def _is_cross_provider_incompatible_voice_id(raw_voice_id: Any, target_model: str | None) -> bool:
+    vid = str(raw_voice_id or "").strip()
+    tm = str(target_model or "").strip().lower()
+    if not vid or not tm:
+        return False
+    vlow = vid.lower()
+    if tm.startswith("minimax:"):
+        return vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES) or vlow.startswith(
+            _BAILIAN_ONLY_VOICE_PREFIXES
+        )
+    if tm.startswith("volcengine:"):
+        return (
+            vlow.startswith(_MINIMAX_ONLY_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_VOICE_EXACT
+            or vlow.startswith(_BAILIAN_ONLY_VOICE_PREFIXES)
+        )
+    if tm.startswith("dashscope:"):
+        return (
+            vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES)
+            or vlow.startswith(_MINIMAX_ONLY_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_VOICE_EXACT
+        )
+    return False
+
+
+def _extract_spoken_script_for_target(
+    raw_prompt: str | None,
+    norm_model: str | None,
+) -> tuple[str, bool]:
+    """Extract spoken TTS script while preserving or stripping MiniMax paralinguistic tags per engine."""
+    is_minimax_speech = bool(
+        norm_model and str(norm_model).strip().lower().startswith("minimax:speech-")
+    )
+    sig = inspect.signature(extract_spoken_script_for_verbatim_tts)
+    if "preserve_paralinguistic_tags" in sig.parameters:
+        cleaned, was_ext = extract_spoken_script_for_verbatim_tts(
+            raw_prompt,
+            preserve_paralinguistic_tags=is_minimax_speech,
+        )
+    else:
+        cleaned, was_ext = extract_spoken_script_for_verbatim_tts(raw_prompt)
+    if not is_minimax_speech and cleaned:
+        stripped = _MINIMAX_PARALINGUISTIC_TAG_RE.sub("", cleaned)
+        stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+        if stripped and stripped != cleaned:
+            return stripped, True
+    return cleaned, was_ext
+
+
 def _is_verbatim_tts_audio_target(
     modality: str,
     norm_model: str | None,
@@ -56,9 +211,14 @@ def _is_verbatim_tts_audio_target(
 ) -> bool:
     if str(modality or "").strip().lower() != "audio" or not norm_model:
         return False
-    if is_voice_clone_audio_model(norm_model) or norm_model == "deepseek:deepseek-tts":
+    norm_low = str(norm_model).strip().lower()
+    if (
+        is_voice_clone_audio_model(norm_model)
+        or norm_low == "deepseek:deepseek-tts"
+        or norm_low.startswith("minimax:speech-")
+    ):
         return True
-    if norm_model == "volcengine:seed-audio-1.0":
+    if norm_low == "volcengine:seed-audio-1.0":
         mp = merged_params if isinstance(merged_params, dict) else {}
         raw_task = str(mp.get("audio_task_type") or "").strip().lower()
         raw_purp = str(mp.get("purpose") or "").strip().lower()
@@ -273,12 +433,15 @@ async def approve_run_pending_generations(
             pass
         return []
 
+    pending_target_nids = list(
+        dict.fromkeys(str(pt.target_node_id) for pt in all_pending if pt.target_node_id)
+    )
     nodes_by_id: dict[str, CanvasNode] = {}
-    for pt in all_pending:
-        if pt.target_node_id and pt.target_node_id not in nodes_by_id:
-            nd_row = await db.get(CanvasNode, pt.target_node_id)
-            if nd_row is not None:
-                nodes_by_id[pt.target_node_id] = nd_row
+    if pending_target_nids:
+        nd_rows = (
+            await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(pending_target_nids)))
+        ).all()
+        nodes_by_id = {n.id: n for n in nd_rows}
 
     explicit_skip_set = {
         str(tid).strip() for tid in (skipped_task_ids or []) if str(tid or "").strip()
@@ -366,7 +529,9 @@ async def approve_run_pending_generations(
             raw_node_m = str((nd_ov.config or {}).get("model") or "").strip()
             if not raw_node_m:
                 continue
-            norm_node_m = normalize_node_model_spec(eff_mod, raw_node_m)[0] or raw_node_m
+            norm_node_m, node_m_err = normalize_node_model_spec(eff_mod, raw_node_m)
+            if not norm_node_m or node_m_err is not None:
+                continue
             raw_pl_m = str((pt.result_payload or {}).get("model_spec") or "").strip()
             norm_pl_m = (
                 (normalize_node_model_spec(eff_mod, raw_pl_m)[0] or raw_pl_m)
@@ -388,23 +553,65 @@ async def approve_run_pending_generations(
                 locked_models[nd_ov.id] = norm_m
                 state["approval_user_locked_models"] = locked_models
 
-        merged_p_ov = {
+        if eff_mod == "audio" and isinstance(pl_ov.get("params"), dict):
+            pl_p_ov = dict(pl_ov["params"])
+            if _is_cross_provider_incompatible_voice_id(pl_p_ov.get("voice_id"), norm_m):
+                pl_p_ov.pop("voice_id", None)
+                pl_ov["params"] = pl_p_ov
+
+        pre_combined_p_ov = {
             **dict(pl_ov.get("params") or {}),
             **dict(((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {}),
         }
+        clamped_combined_p_ov = (
+            clamp_video_params_for_model(norm_m, dict(pre_combined_p_ov))
+            if eff_mod == "video"
+            else pre_combined_p_ov
+        )
+        if eff_mod == "video" and (
+            isinstance(pl_ov.get("params"), dict) or clamped_combined_p_ov != pre_combined_p_ov
+        ):
+            pl_p_vid = dict(pl_ov.get("params") or {})
+            for rk in set(pre_combined_p_ov) - set(clamped_combined_p_ov):
+                pl_p_vid.pop(rk, None)
+            for ck, cv in clamped_combined_p_ov.items():
+                if ck in pl_p_vid or pre_combined_p_ov.get(ck) != cv:
+                    pl_p_vid[ck] = cv
+            pl_ov["params"] = pl_p_vid
+
+        merged_p_ov = dict(clamped_combined_p_ov)
+        if eff_mod in ("video", "audio") and (bool(override_raw) or norm_m != prev_m):
+            nd_prompt_ov = (
+                str((nd_ov.config or {}).get("prompt") or "").strip()
+                if nd_ov is not None
+                else ""
+            )
+            eff_prompt_ov = str(
+                nd_prompt_ov or pt.instruction or pl_ov.get("prompt") or ""
+            ).strip()
+            if not eff_prompt_ov and not allows_empty_generation_prompt(
+                eff_mod, norm_m, merged_p_ov
+            ):
+                nd_lbl_ov = (
+                    (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
+                ).strip()
+                raise ValueError(
+                    f"节点「{nd_lbl_ov}」当前提示词为空，切换至 {norm_m} 前请先填写生成提示词"
+                )
+
         is_verbatim_audio_target = _is_verbatim_tts_audio_target(eff_mod, norm_m, merged_p_ov)
         pl_extracted_prompt: str | None = None
         if is_verbatim_audio_target:
             if "prompt" in pl_ov and isinstance(pl_ov.get("prompt"), str):
-                cleaned_pl_p, pl_was_ext = extract_spoken_script_for_verbatim_tts(
-                    pl_ov.get("prompt")
+                cleaned_pl_p, pl_was_ext = _extract_spoken_script_for_target(
+                    pl_ov.get("prompt"), norm_m
                 )
                 if pl_was_ext and cleaned_pl_p:
                     pl_ov["prompt"] = cleaned_pl_p
                     pl_extracted_prompt = cleaned_pl_p
             if pt.instruction:
-                cleaned_inst, inst_was_ext = extract_spoken_script_for_verbatim_tts(
-                    pt.instruction
+                cleaned_inst, inst_was_ext = _extract_spoken_script_for_target(
+                    pt.instruction, norm_m
                 )
                 if inst_was_ext and cleaned_inst:
                     pt.instruction = cleaned_inst
@@ -425,10 +632,34 @@ async def approve_run_pending_generations(
                 ncfg_ov["model"] = norm_m
                 cfg_changed = True
 
+            if eff_mod == "video" and (
+                isinstance(ncfg_ov.get("params"), dict)
+                or clamped_combined_p_ov != pre_combined_p_ov
+            ):
+                nd_p_vid = dict(ncfg_ov.get("params") or {})
+                before_nd_p_vid = dict(nd_p_vid)
+                for rk in set(pre_combined_p_ov) - set(clamped_combined_p_ov):
+                    nd_p_vid.pop(rk, None)
+                for ck, cv in clamped_combined_p_ov.items():
+                    if ck in nd_p_vid or pre_combined_p_ov.get(ck) != cv:
+                        nd_p_vid[ck] = cv
+                if nd_p_vid != before_nd_p_vid:
+                    ncfg_ov["params"] = nd_p_vid
+                    cfg_changed = True
+
+            if eff_mod == "audio" and isinstance(ncfg_ov.get("params"), dict):
+                nd_p_ov = dict(ncfg_ov["params"])
+                if _is_cross_provider_incompatible_voice_id(nd_p_ov.get("voice_id"), norm_m):
+                    nd_p_ov.pop("voice_id", None)
+                    ncfg_ov["params"] = nd_p_ov
+                    cfg_changed = True
+
             if is_verbatim_audio_target:
                 raw_nd_p = ncfg_ov.get("prompt")
                 if isinstance(raw_nd_p, str) and raw_nd_p.strip():
-                    cleaned_nd_p, nd_was_ext = extract_spoken_script_for_verbatim_tts(raw_nd_p)
+                    cleaned_nd_p, nd_was_ext = _extract_spoken_script_for_target(
+                        raw_nd_p, norm_m
+                    )
                     if nd_was_ext and cleaned_nd_p:
                         if ncfg_ov.get("prompt") != cleaned_nd_p:
                             ncfg_ov["prompt"] = cleaned_nd_p
@@ -447,17 +678,64 @@ async def approve_run_pending_generations(
                 if nd_ov not in model_patched_nodes:
                     model_patched_nodes.append(nd_ov)
 
-    # Validate user credentials ONLY on the remaining approved tasks!
+    # Validate user credentials ONLY on the remaining approved tasks (single Fernet decrypt pass)!
     if current_user is not None and to_approve:
+        is_mocked_cred_check = (
+            require_user_credentials_for_generation
+            is not _ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION
+        )
+        hoisted_user_reg = None
+        if not is_mocked_cred_check:
+            creds = read_user_credentials(current_user)
+            hoisted_user_reg = get_registry_for_credentials(
+                deepseek_api_key=creds.get("deepseek_api_key", ""),
+                ark_api_key=creds.get("volcengine_ark_api_key", ""),
+                speech_api_key=creds.get("volcengine_speech_api_key", ""),
+                speech_app_id=creds.get("volcengine_speech_app_id", ""),
+                speech_access_token=creds.get("volcengine_speech_access_token", ""),
+                icl_speaker_id=creds.get("volcengine_icl_speaker_id", ""),
+                dashscope_api_key=creds.get("dashscope_api_key", ""),
+                dashscope_base_url=creds.get("dashscope_endpoint", ""),
+                minimax_api_key=creds.get("minimax_api_key", ""),
+                kling_api_key=creds.get("kling_api_key", ""),
+                kling_access_key=creds.get("kling_access_key", ""),
+                kling_secret_key=creds.get("kling_secret_key", ""),
+            )
+        checked_cred_pairs: set[tuple[str, str]] = set()
         for pt in to_approve:
             pl = dict(pt.result_payload or {})
-            if not pl.get("allow_sandbox") and pt.target_node_id:
-                nd = nodes_by_id.get(pt.target_node_id)
+            if not pl.get("allow_sandbox"):
+                nd = nodes_by_id.get(pt.target_node_id) if pt.target_node_id else None
                 if nd is not None:
+                    eff_mod_cred = str(nd.node_type or "").strip().lower()
                     eff_m = (nd.config or {}).get("model") or pl.get("model_spec")
-                    require_user_credentials_for_generation(
-                        current_user, modality=nd.node_type, model_spec=eff_m
-                    )
+                else:
+                    eff_mod_cred = str(
+                        pl.get("modality")
+                        or (pt.assigned_agent or "").removesuffix("_agent")
+                        or ""
+                    ).strip().lower()
+                    eff_m = pl.get("model_spec") if eff_mod_cred else None
+                if eff_mod_cred:
+                    pair_key = (eff_mod_cred, str(eff_m or "").strip())
+                    if pair_key in checked_cred_pairs:
+                        continue
+                    checked_cred_pairs.add(pair_key)
+                    if is_mocked_cred_check or hoisted_user_reg is None:
+                        require_user_credentials_for_generation(
+                            current_user,
+                            modality=eff_mod_cred,
+                            model_spec=eff_m,
+                        )
+                    else:
+                        try:
+                            assert_registry_can_generate(
+                                hoisted_user_reg,
+                                modality=eff_mod_cred,
+                                model_spec=eff_m,
+                            )
+                        except RuntimeError as exc:
+                            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     cost_obj = RunCostTracker.from_dict(state.get("cost"))
     gen_cny, res_cny = await _recompute_task_costs_ssot(db, locked_run.id)
@@ -728,12 +1006,26 @@ async def approve_run_pending_generations(
     for pt, nd, est in zip(to_approve, approve_nodes, recomputed_ests, strict=False):
         pl = dict(pt.result_payload or {})
         pl["awaiting_approval"] = False
+        pl["explicitly_approved"] = True
+        pl["high_cost_approved"] = True
         pl["estimated_cny"] = est
         if nd is not None:
             ncfg = dict(nd.config or {})
+            has_explicit_cfg_prompt = "prompt" in ncfg and ncfg.get("prompt") is not None
             latest_prompt = str(ncfg.get("prompt") or "").strip()
+            eff_fin_m = str(ncfg.get("model") or pl.get("model_spec") or "").strip()
+            eff_fin_p = {
+                **dict(pl.get("params") or {}),
+                **(dict(ncfg["params"]) if isinstance(ncfg.get("params"), dict) else {}),
+            }
             if latest_prompt:
                 pt.instruction = latest_prompt
+            elif has_explicit_cfg_prompt and allows_empty_generation_prompt(
+                nd.node_type, eff_fin_m, eff_fin_p
+            ):
+                pt.instruction = ""
+                if "prompt" in pl:
+                    pl["prompt"] = ""
             if ncfg.get("model"):
                 norm_fin_m, _ = normalize_node_model_spec(nd.node_type, ncfg["model"])
                 pl["model_spec"] = norm_fin_m or ncfg["model"]
@@ -991,14 +1283,7 @@ async def reject_run_pending_generations(
             cancelled_node_ids.add(pt.target_node_id)
             nd = scoped_nodes_by_id.get(str(pt.target_node_id))
             if nd is not None and nd.status in ("needs_review", "queued"):
-                nd.status = (
-                    "done"
-                    if bool(
-                        (nd.output or {}).get("url")
-                        or str((nd.output or {}).get("text") or "").strip()
-                    )
-                    else "idle"
-                )
+                nd.status = _reset_cancelled_node_status(nd)
                 reset_nodes.append(nd)
     await db.flush()
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from app.core.config import Settings
@@ -27,6 +28,96 @@ from app.providers.volcengine.client import (
     build_volcengine_openai_client,
     translate_volcengine_error,
 )
+
+
+def _normalize_usage_dict(usage_obj: Any) -> dict[str, Any]:
+    """Normalize Ark Responses / Chat usage payloads while preserving `audio_tokens` & token details."""
+    if usage_obj is None:
+        return {}
+    if hasattr(usage_obj, "model_dump"):
+        usage: dict[str, Any] = usage_obj.model_dump()
+    elif isinstance(usage_obj, dict):
+        usage = dict(usage_obj)
+    else:
+        usage = {}
+        for fld in (
+            "input_tokens",
+            "output_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "audio_tokens",
+            "input_tokens_details",
+            "output_tokens_details",
+            "prompt_tokens_details",
+            "completion_tokens_details",
+            "tool_usage",
+            "tool_usage_details",
+        ):
+            val = getattr(usage_obj, fld, None)
+            if val is not None:
+                usage[fld] = val.model_dump() if hasattr(val, "model_dump") else val
+
+    for details_key in ("input_tokens_details", "prompt_tokens_details"):
+        raw_det = usage.get(details_key)
+        if raw_det is not None and not isinstance(raw_det, dict):
+            if hasattr(raw_det, "model_dump"):
+                usage[details_key] = raw_det.model_dump()
+            else:
+                det_dict: dict[str, Any] = {}
+                for sub_k in ("cached_tokens", "audio_tokens", "audio_cached_tokens"):
+                    sub_v = getattr(raw_det, sub_k, None)
+                    if sub_v is not None:
+                        det_dict[sub_k] = sub_v
+                if det_dict:
+                    usage[details_key] = det_dict
+
+    in_det = usage.get("input_tokens_details")
+    pr_det = usage.get("prompt_tokens_details")
+    if isinstance(in_det, dict) and not isinstance(pr_det, dict):
+        usage["prompt_tokens_details"] = dict(in_det)
+        pr_det = usage["prompt_tokens_details"]
+    elif isinstance(pr_det, dict) and not isinstance(in_det, dict):
+        usage["input_tokens_details"] = dict(pr_det)
+        in_det = usage["input_tokens_details"]
+
+    for det in (in_det, pr_det):
+        if isinstance(det, dict) and det.get("audio_tokens") is not None and "audio_tokens" not in usage:
+            usage["audio_tokens"] = det["audio_tokens"]
+            break
+    return usage
+
+
+_ARK_REASONING_EFFORT_MAP: dict[str, str] = {
+    "none": "none",
+    "disabled": "none",
+    "off": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "fast": "low",
+    "medium": "medium",
+    "high": "high",
+    "expert": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+    "ultra": "max",
+}
+
+
+def _resolve_ark_reasoning_effort(model_id: str, raw_effort: Any) -> str | None:
+    if raw_effort is None or isinstance(raw_effort, bool):
+        return None
+    clean = str(raw_effort).strip().lower()
+    if not clean or clean == "auto":
+        return None
+    mapped = _ARK_REASONING_EFFORT_MAP.get(clean)
+    if mapped is None:
+        return None
+    low_model = (model_id or "").strip().lower()
+    is_evolving_or_ep = "seed-evolving" in low_model or low_model.startswith("ep-")
+    if mapped in ("max", "xhigh") and not is_evolving_or_ep:
+        return "high"
+    return mapped
 
 
 def _extract_vendor_request_id(obj: Any) -> str | None:
@@ -136,12 +227,7 @@ def _extract_response_output(response: Any) -> tuple[list[str], list[str], dict[
         if isinstance(response, dict)
         else getattr(response, "usage", None)
     )
-    if hasattr(usage_obj, "model_dump"):
-        usage = usage_obj.model_dump()
-    elif isinstance(usage_obj, dict):
-        usage = dict(usage_obj)
-    else:
-        usage = {}
+    usage = _normalize_usage_dict(usage_obj)
     return text_parts, reasoning_parts, usage
 
 
@@ -193,8 +279,23 @@ class VolcengineLLMProvider(LLMProvider):
                     break
 
     def build_pydantic_ai_model(self, model_id: str) -> Any:
+        bare_model = model_id.split(":", 1)[1].strip() if ":" in model_id else model_id.strip()
         provider = OpenAIProvider(openai_client=self._get_openai())
-        return OpenAIChatModel(model_name=model_id, provider=provider)
+        profile = OpenAIModelProfile(
+            supports_thinking=True,
+            supports_image_input=True,
+            supports_video_input=False,
+            supports_audio_file_input=True,
+            openai_supports_strict_tool_definition=False,
+            openai_chat_supports_max_completion_tokens=False,
+            openai_chat_supports_allowed_tools=False,
+            openai_chat_thinking_field="reasoning_content",
+            openai_chat_send_back_thinking_parts="field",
+            openai_chat_supports_max_reasoning_effort=True,
+            openai_supports_reasoning_effort_none=True,
+            openai_supports_minimal_reasoning_effort=True,
+        )
+        return OpenAIChatModel(model_name=bare_model, provider=provider, profile=profile)
 
     async def upload_media_file(
         self,
@@ -281,6 +382,9 @@ class VolcengineLLMProvider(LLMProvider):
         user_content.append({"type": "input_text", "text": req.prompt})
         input_items.append({"role": "user", "content": user_content})
 
+        wire_model_id = (
+            req.model_id.split(":", 1)[1].strip() if ":" in req.model_id else req.model_id.strip()
+        )
         extra_params = {k: v for k, v in req.params.items() if k != "max_tokens"}
         if (
             "max_tokens" in req.params
@@ -288,6 +392,15 @@ class VolcengineLLMProvider(LLMProvider):
             and req.params["max_tokens"] is not None
         ):
             extra_params["max_output_tokens"] = req.params["max_tokens"]
+
+        raw_effort = extra_params.pop("reasoning_effort", None)
+        if raw_effort is None:
+            raw_effort = extra_params.pop("thinking_effort", None)
+        if raw_effort is None:
+            raw_effort = getattr(req, "reasoning_effort", None) or getattr(
+                req, "thinking_effort", None
+            )
+        resolved_effort = _resolve_ark_reasoning_effort(wire_model_id, raw_effort)
 
         use_stream = bool(extra_params.pop("stream", False))
 
@@ -299,12 +412,18 @@ class VolcengineLLMProvider(LLMProvider):
                 extra_params.pop(unsupported_key, None)
 
         kwargs: dict[str, Any] = {
-            "model": req.model_id,
+            "model": wire_model_id,
             "input": input_items,
             **extra_params,
         }
-        if req.thinking_enabled is not None:
-            kwargs["thinking"] = {"type": "enabled" if req.thinking_enabled else "disabled"}
+        if req.thinking_enabled is False or resolved_effort == "none":
+            kwargs["thinking"] = {"type": "disabled"}
+        else:
+            if req.thinking_enabled is True:
+                kwargs["thinking"] = {"type": "enabled"}
+            if resolved_effort is not None:
+                kwargs.setdefault("thinking", {"type": "enabled"})
+                kwargs.setdefault("reasoning", {"effort": resolved_effort})
 
         if use_stream:
             already_translated = False
@@ -520,10 +639,7 @@ class VolcengineLLMProvider(LLMProvider):
                                     else getattr(event, "usage", None)
                                 )
                                 if ev_usage is not None:
-                                    if hasattr(ev_usage, "model_dump"):
-                                        stream_usage = ev_usage.model_dump()
-                                    elif isinstance(ev_usage, dict):
-                                        stream_usage = dict(ev_usage)
+                                    stream_usage = _normalize_usage_dict(ev_usage)
                     finally:
                         close_fn = getattr(stream_resp, "close", None) or getattr(
                             stream_resp, "aclose", None

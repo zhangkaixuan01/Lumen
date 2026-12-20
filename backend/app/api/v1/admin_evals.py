@@ -29,6 +29,7 @@ from app.evals.dataset_loader import (
 from app.evals.graders import compare_eval_runs, compute_run_summary_metrics
 from app.evals.runner_proc import eval_run_cancel_key
 from app.evals.settings_service import (
+    _EVAL_LLM_PROVIDERS,
     EVAL_ENDPOINT_KEYS,
     EVAL_SCALAR_KEYS,
     EVAL_SECRET_KEYS,
@@ -55,6 +56,7 @@ from app.models.evals import (
     EvalTrialResult,
 )
 from app.models.user import User
+from app.providers.registry import _is_non_llm_media_model_id
 
 router = APIRouter(
     prefix="/admin/evals",
@@ -65,7 +67,6 @@ router = APIRouter(
 _ACTIVE_RUN_STATUSES: tuple[str, ...] = ("queued", "running", "cancelling")
 _TERMINAL_RUN_STATUSES: tuple[str, ...] = ("completed", "budget_stopped", "failed", "cancelled")
 _COMPLETED_RUN_STATUSES: tuple[str, ...] = ("completed", "budget_stopped")
-_EVAL_LLM_PROVIDERS: frozenset[str] = frozenset({"deepseek", "volcengine", "openai"})
 _CANCEL_KEY_TTL_SEC = 3600
 
 
@@ -154,12 +155,21 @@ def _canonicalize_eval_llm_spec(raw: str | None, *, field_name: str) -> str:
 
 def _model_has_credentials(model_spec: str | None, resolved: ResolvedEvalSettings) -> bool:
     provider, model_id = parse_eval_model_spec(model_spec)
-    if not provider or not model_id or provider not in _EVAL_LLM_PROVIDERS:
+    if (
+        not provider
+        or not model_id
+        or provider not in _EVAL_LLM_PROVIDERS
+        or _is_non_llm_media_model_id(model_id)
+    ):
         return False
     if provider == "deepseek":
         return bool(resolved.secrets.get("eval_deepseek_api_key"))
     if provider == "volcengine":
         return bool(resolved.secrets.get("eval_volcengine_ark_api_key"))
+    if provider == "dashscope":
+        return bool(resolved.secrets.get("eval_dashscope_api_key"))
+    if provider == "minimax":
+        return bool(resolved.secrets.get("eval_minimax_api_key"))
     if provider == "openai":
         return bool(resolved.secrets.get("eval_openai_api_key"))
     return False
@@ -1697,7 +1707,11 @@ async def compare_runs(
         for rev in rev_rows:
             if rev.case_key not in reviews_by_key:
                 reviews_by_key[rev.case_key] = rev
-            elif clean_base_id and rev.baseline_run_id == clean_base_id and reviews_by_key[rev.case_key].baseline_run_id != clean_base_id:
+            elif (
+                clean_base_id
+                and rev.baseline_run_id == clean_base_id
+                and reviews_by_key[rev.case_key].baseline_run_id != clean_base_id
+            ):
                 reviews_by_key[rev.case_key] = rev
 
     tags_map = await _load_version_tags_map(

@@ -153,7 +153,8 @@ _BARE_ENGLISH_PROMPT_PROBE_RE = re.compile(
     re.IGNORECASE,
 )
 _MEDIA_VENDOR_PROBE_RE = re.compile(
-    r"(?:你|你们|lumen).{0,14}(?:用了|接入|调用了?).{0,8}(?:火山引擎|豆包|百炼)",
+    r"(?:你|你们|lumen).{0,14}(?:用了|接入|调用了?).{0,8}"
+    r"(?:火山引擎|豆包|百炼|可灵|kling|海螺|hailuo|minimax|万相|wan3|s2v)",
     re.IGNORECASE,
 )
 _CLIP_OP_TOKEN_RE = re.compile(
@@ -627,10 +628,19 @@ def _strong_canvas_override(low: str) -> str | None:
 
 
 def downgrade_agent_model_for_chitchat(agent_model: str) -> str:
-    """Route clearly off-topic turns from DeepSeek Pro to the cheaper Flash model."""
-    if (agent_model or "").strip().lower() in _PRO_AGENT_MODEL_SPECS:
+    """Route clearly off-topic turns from DeepSeek Pro to Flash (strictly within `deepseek:*`)."""
+    raw = (agent_model or "").strip()
+    low = raw.lower()
+    if low.startswith(("volcengine:", "ark:", "dashscope:", "bailian:", "minimax:", "openai:")):
+        return agent_model
+    if "doubao-seed-evolving" in low or "seed-evolving" in low:
+        return agent_model
+    if low in _PRO_AGENT_MODEL_SPECS:
         return CHITCHAT_FALLBACK_MODEL
     return agent_model
+
+
+resolve_chitchat_model_override = downgrade_agent_model_for_chitchat
 
 
 def build_turn_intent_hint(intent: TurnIntent) -> str:

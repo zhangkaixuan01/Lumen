@@ -28,6 +28,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry, is_group_node
+from app.agents.character_cards import (
+    match_character_cards_in_prompt,
+    strip_dangling_voice_clone_model_spec,
+)
 from app.agents.deps import AgentDeps
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
@@ -75,6 +79,7 @@ from app.agents.ops.serializers import (
     _safe_float,
     _safe_int,
     _safe_publish,
+    clamp_video_params_for_model,
     enforce_economy_tier_model_guard,
     format_node_model_label,
     get_default_node_model_spec,
@@ -83,6 +88,9 @@ from app.agents.ops.serializers import (
     normalize_pin_colors,
     resolve_audio_smart_default_with_cards,
     resolve_smart_default_node_model,
+    scrub_cross_user_character_cards,
+    scrub_cross_user_output,
+    scrub_cross_user_params,
     serialize_edge_for_sse,
     serialize_node_for_sse,
     sync_video_mode_params,
@@ -1423,9 +1431,15 @@ EPHEMERAL_TEMPLATE_PARAM_KEYS = (
     "mask_url",
     "mask_bbox_pct",
     "crop_url",
+    "annotated_ref_url",
     "reference_image_urls",
     "reference_audio_urls",
     "reference_video_urls",
+    "character_refs",
+    "draft_task_id",
+    "vendor_task_id",
+    "_ephemeral_inpaint",
+    "_explicit_character_ids",
 )
 VALID_BIBLE_RATIOS = frozenset(
     {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"}
@@ -3019,6 +3033,19 @@ async def _stage_a_and_b_prepare_media(
             continue
 
         if op_name in ("image_studio_prompt", "multi_angle", "relight", "erase", "cutout"):
+            _isp_mode = (
+                str(raw_op.get("mode") or "multi_angle").strip().lower()
+                if op_name == "image_studio_prompt"
+                else op_name
+            )
+            _m_set_isp = getattr(getattr(deps, "models", None), "settings", None)
+            if (
+                _isp_mode == "cutout"
+                and not deps.allow_sandbox
+                and _m_set_isp is not None
+                and not bool(getattr(_m_set_isp, "volcengine_ark_api_key", ""))
+            ):
+                continue
             ref_isp = str(raw_op.get("ref") or "").strip() or None
             if ref_isp:
                 v_isp = {
@@ -3304,6 +3331,27 @@ async def _stage_a_and_b_prepare_media(
                     "error": "目标视频节点尚未生成真实视频文件（若仍在生成中请先调用 await_generations()）",
                 }
                 continue
+            ev_degraded_from_native = False
+            if ev_mode == "native":
+                _m_set_eva = getattr(getattr(deps, "models", None), "settings", None)
+                _ark_ok_eva = (
+                    True
+                    if (deps.allow_sandbox or _m_set_eva is None)
+                    else bool(getattr(_m_set_eva, "volcengine_ark_api_key", ""))
+                )
+                _ds_key_ok_eva = (
+                    True
+                    if (deps.allow_sandbox or _m_set_eva is None)
+                    else bool(getattr(_m_set_eva, "dashscope_api_key", ""))
+                )
+                _raw_ev_ma = raw_op.get("model") or ((tspec.get("config") or {}).get("model"))
+                _norm_ev_ma, _ = normalize_node_model_spec("video", _raw_ev_ma)
+                _is_wan30_ev = bool(_norm_ev_ma and "wan3.0-video" in _norm_ev_ma.lower())
+                if not _ark_ok_eva and not (
+                    _ds_key_ok_eva and (_is_wan30_ev or not _raw_ev_ma)
+                ):
+                    ev_mode = "last_frame"
+                    ev_degraded_from_native = True
             auth_err = await _verify_stage_a_spec_authorized(
                 tspec, check_last_frame=(ev_mode == "last_frame")
             )
@@ -3358,6 +3406,8 @@ async def _stage_a_and_b_prepare_media(
 
             stage_a_jobs[idx] = {
                 "op": "extend_video",
+                "mode": "last_frame",
+                "degraded_from_native": ev_degraded_from_native,
                 "target_spec": _clone_vspec(tspec),
                 "ref": ref_ev,
                 "frame_ref": frame_ref_ev,
@@ -3910,6 +3960,21 @@ async def _stage_a_and_b_prepare_media(
                 )
             )
             if is_prompt_studio_mode:
+                _m_set_ip = getattr(getattr(deps, "models", None), "settings", None)
+                if (
+                    mode_raw == "cutout"
+                    and not deps.allow_sandbox
+                    and _m_set_ip is not None
+                    and not bool(getattr(_m_set_ip, "volcengine_ark_api_key", ""))
+                ):
+                    staged_media[idx] = {
+                        "ok": False,
+                        "error": (
+                            "透明抠图（cutout）依赖火山方舟 Seedream 5.5 专属透明通道能力，"
+                            "当前未配置火山方舟 API Key；请提示用户在「个人设置 → 模型服务配置」中补充火山方舟 Key"
+                        ),
+                    }
+                    continue
                 ref_ps = str(raw_op.get("ref") or "").strip() or None
                 staged_media[idx] = {
                     "ok": True,
@@ -5293,6 +5358,8 @@ async def _stage_a_and_b_prepare_media(
                         all_uploaded_keys.append(stored_f.object_key)
                         staged_media[idx] = {
                             "ok": True,
+                            "mode": "last_frame" if op_type == "extend_video" else None,
+                            "degraded_from_native": bool(job.get("degraded_from_native", False)),
                             "stored": stored_f,
                             "width": fw,
                             "height": fh,
@@ -6909,18 +6976,13 @@ async def execute_canvas_ops_batch(
                 return fallback_cc
             return merged_cc
 
-        def _resolve_audio_op_character_ids(
-            raw_op_d: dict[str, Any],
-            params_d: dict[str, Any],
-            prompt_s: str,
+        def _normalize_explicit_character_ids_tokens(
+            raw_tokens: list[str],
             cards_list: list[dict[str, Any]],
-            *,
-            multi_audio_batch: bool = False,
         ) -> list[str]:
-            from app.agents.character_cards import match_character_cards_in_prompt
-
             cards_by_id_m: dict[str, dict[str, Any]] = {}
             cards_by_name_m: dict[str, str] = {}
+            alias_owners_m: dict[str, set[str]] = {}
             for c_it in cards_list:
                 if not isinstance(c_it, dict):
                     continue
@@ -6930,6 +6992,15 @@ async def execute_canvas_ops_batch(
                     cards_by_id_m[cid_s] = c_it
                 if cid_s and cn_low and cn_low not in cards_by_name_m:
                     cards_by_name_m[cn_low] = cid_s
+                raw_al = c_it.get("aliases")
+                if cid_s and isinstance(raw_al, (list, tuple)):
+                    for ra in raw_al:
+                        al_l = re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip().lower()
+                        if al_l and al_l not in cards_by_name_m:
+                            alias_owners_m.setdefault(al_l, set()).add(cid_s)
+            for al_l, owners in alias_owners_m.items():
+                if len(owners) == 1:
+                    cards_by_name_m[al_l] = next(iter(owners))
 
             def _norm_cid(tok_s: str) -> str:
                 cl = re.sub(r"\s+", " ", tok_s.strip()).lstrip("@").strip()
@@ -6937,23 +7008,27 @@ async def execute_canvas_ops_batch(
                     return cl
                 return cards_by_name_m.get(cl.lower(), cl)
 
-            op_exp = list(
-                dict.fromkeys(
-                    _norm_cid(t)
-                    for t in (
-                        _as_str_list(raw_op_d.get("character_ids"))
-                        + _as_str_list(params_d.get("character_ids"))
-                        + _as_str_list(params_d.get("_explicit_character_ids"))
-                    )
-                    if t.strip()
-                )
+            return list(
+                dict.fromkeys(_norm_cid(t) for t in raw_tokens if str(t or "").strip())
             )
-            turn_exp = list(
-                dict.fromkeys(
-                    _norm_cid(str(c))
-                    for c in list(getattr(deps, "explicit_character_ids", None) or [])
-                    if str(c or "").strip()
-                )
+
+        def _resolve_audio_op_character_ids(
+            raw_op_d: dict[str, Any],
+            params_d: dict[str, Any],
+            prompt_s: str,
+            cards_list: list[dict[str, Any]],
+            *,
+            multi_audio_batch: bool = False,
+        ) -> list[str]:
+            op_exp = _normalize_explicit_character_ids_tokens(
+                _as_str_list(raw_op_d.get("character_ids"))
+                + _as_str_list(params_d.get("character_ids"))
+                + _as_str_list(params_d.get("_explicit_character_ids")),
+                cards_list,
+            )
+            turn_exp = _normalize_explicit_character_ids_tokens(
+                [str(c) for c in list(getattr(deps, "explicit_character_ids", None) or []) if str(c or "").strip()],
+                cards_list,
             )
             aud_purp = str(params_d.get("purpose") or "").strip().lower()
             if aud_purp in ("music", "sfx", "bgm", "sound_effect"):
@@ -7302,6 +7377,12 @@ async def execute_canvas_ops_batch(
             has_any_media_key = bool(
                 getattr(m_set_chk, "volcengine_ark_api_key", "")
                 or getattr(m_set_chk, "dashscope_api_key", "")
+                or getattr(m_set_chk, "minimax_api_key", "")
+                or getattr(m_set_chk, "kling_api_key", "")
+                or (
+                    getattr(m_set_chk, "kling_access_key", "")
+                    and getattr(m_set_chk, "kling_secret_key", "")
+                )
                 or getattr(m_set_chk, "volcengine_speech_api_key", "")
                 or (
                     getattr(m_set_chk, "volcengine_speech_app_id", "")
@@ -7384,17 +7465,8 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} create_node 失败: {model_err}")
                     continue
                 is_auto_model = False
-                if model_str is not None and modality in ("image", "video"):
-                    model_str, was_guarded = enforce_economy_tier_model_guard(
-                        modality,
-                        model_str,
-                        media_tier=getattr(deps, "media_tier", "auto"),
-                        user_text=deps.latest_user_text or deps.goal,
-                        params=params_dict,
-                        prompt=prompt_str,
-                    )
-                    if was_guarded:
-                        is_auto_model = True
+                if modality == "video":
+                    sync_video_mode_params(params_dict, params_dict)
                 batch_ref_upstreams: list[CanvasNode] = []
                 planned_up_modalities: list[str] = []
                 if ref:
@@ -7423,12 +7495,55 @@ async def execute_canvas_ops_batch(
                 inferred_upstreams: list[CanvasNode] = (
                     list(batch_ref_upstreams) if (not placement and anchor_nd is None) else []
                 )
+                if model_str is not None and modality in ("image", "video", "audio"):
+                    _cr_img_cnt = sum(
+                        1 for u in batch_ref_upstreams if u.node_type == "image"
+                    ) + sum(1 for m in planned_up_modalities if m == "image")
+                    _cr_vid_cnt = sum(
+                        1 for u in batch_ref_upstreams if u.node_type == "video"
+                    ) + sum(1 for m in planned_up_modalities if m == "video")
+                    _cr_aud_cnt = sum(
+                        1 for u in batch_ref_upstreams if u.node_type == "audio"
+                    ) + sum(1 for m in planned_up_modalities if m == "audio")
+                    _cr_has_img_refs = bool(
+                        _cr_img_cnt > 0
+                        or str(
+                            params_dict.get("first_frame_url")
+                            or params_dict.get("first_frame")
+                            or ""
+                        ).strip()
+                        or str(
+                            params_dict.get("last_frame_url")
+                            or params_dict.get("last_frame")
+                            or ""
+                        ).strip()
+                        or (
+                            isinstance(params_dict.get("reference_images"), list)
+                            and len(params_dict["reference_images"]) > 0
+                        )
+                    )
+                    model_str, was_guarded = enforce_economy_tier_model_guard(
+                        modality,
+                        model_str,
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        params=params_dict,
+                        prompt=prompt_str,
+                        ref_image_count=_cr_img_cnt,
+                        ref_video_count=_cr_vid_cnt,
+                        ref_audio_count=_cr_aud_cnt,
+                        has_image_refs=_cr_has_img_refs,
+                    )
+                    if was_guarded:
+                        is_auto_model = True
 
+                _cids_cn: list[str] = []
                 if (
                     model_str is None
-                    and modality in ("image", "video", "audio")
+                    and modality in ("image", "video", "audio", "text")
                     and raw_op.get("attachment_index") is None
                     and not direct_url
+                    and not (modality == "text" and text_str)
                 ):
                     _m_set = getattr(getattr(deps, "models", None), "settings", None)
                     _has_speech_c = (
@@ -7445,6 +7560,21 @@ async def execute_canvas_ops_batch(
                     _has_dashscope_audio_c = (
                         bool(_m_set.dashscope_api_key) if _m_set is not None else None
                     )
+                    _has_dashscope_key_c = bool(_m_set and _m_set.dashscope_api_key)
+                    _has_minimax_c = bool(_m_set and getattr(_m_set, "minimax_api_key", ""))
+                    _has_kling_c = bool(
+                        _m_set
+                        and (
+                            getattr(_m_set, "kling_api_key", "")
+                            or (
+                                getattr(_m_set, "kling_access_key", "")
+                                and getattr(_m_set, "kling_secret_key", "")
+                            )
+                        )
+                    )
+                    _has_deepseek_c = (
+                        bool(_m_set.deepseek_api_key) if _m_set is not None else None
+                    )
                     _has_volc_icl_c = (
                         bool(
                             _has_speech_c
@@ -7453,23 +7583,14 @@ async def execute_canvas_ops_batch(
                         if _m_set is not None
                         else None
                     )
-                    _aud_up_img = (
-                        sum(1 for u in batch_ref_upstreams if u.node_type == "image")
-                        + sum(1 for pm in planned_up_modalities if pm == "image")
-                        if modality == "audio"
-                        else 0
+                    _aud_up_img = sum(1 for u in batch_ref_upstreams if u.node_type == "image") + sum(
+                        1 for pm in planned_up_modalities if pm == "image"
                     )
-                    _aud_up_vid = (
-                        sum(1 for u in batch_ref_upstreams if u.node_type == "video")
-                        + sum(1 for pm in planned_up_modalities if pm == "video")
-                        if modality == "audio"
-                        else 0
+                    _aud_up_vid = sum(1 for u in batch_ref_upstreams if u.node_type == "video") + sum(
+                        1 for pm in planned_up_modalities if pm == "video"
                     )
-                    _aud_up_aud = (
-                        sum(1 for u in batch_ref_upstreams if u.node_type == "audio")
-                        + sum(1 for pm in planned_up_modalities if pm == "audio")
-                        if modality == "audio"
-                        else 0
+                    _aud_up_aud = sum(1 for u in batch_ref_upstreams if u.node_type == "audio") + sum(
+                        1 for pm in planned_up_modalities if pm == "audio"
                     )
                     if modality == "audio":
                         _cards_cn = await _get_stage_c_character_cards()
@@ -7500,11 +7621,17 @@ async def execute_canvas_ops_batch(
                                 else None
                             ),
                             dashscope_audio_enabled=_has_dashscope_audio_c,
+                            dashscope_key_enabled=_has_dashscope_key_c,
                             ark_enabled=(
                                 bool(_m_set.volcengine_ark_api_key) if _m_set is not None else None
                             ),
                             speech_enabled=_has_speech_c,
                             volcengine_icl_enabled=_has_volc_icl_c,
+                            minimax_enabled=_has_minimax_c,
+                            kling_enabled=_has_kling_c,
+                            deepseek_enabled=(
+                                bool(_m_set.deepseek_api_key) if _m_set is not None else None
+                            ),
                             character_cards=_cards_cn,
                             explicit_character_ids=_cids_cn,
                         )
@@ -7521,7 +7648,9 @@ async def execute_canvas_ops_batch(
                             upstream_image_ref_count=_aud_up_img,
                             upstream_video_ref_count=_aud_up_vid,
                             upstream_audio_ref_count=_aud_up_aud,
-                            has_multimodal_video_ref=False,
+                            has_multimodal_video_ref=bool(
+                                modality == "video" and (_aud_up_vid > 0 or _aud_up_aud > 0)
+                            ),
                             has_explicit_characters=bool(
                                 getattr(deps, "explicit_character_ids", None)
                             ),
@@ -7532,13 +7661,37 @@ async def execute_canvas_ops_batch(
                                 else None
                             ),
                             dashscope_audio_enabled=_has_dashscope_audio_c,
+                            dashscope_key_enabled=_has_dashscope_key_c,
                             ark_enabled=(
                                 bool(_m_set.volcengine_ark_api_key) if _m_set is not None else None
                             ),
                             speech_enabled=_has_speech_c,
                             volcengine_icl_enabled=_has_volc_icl_c,
+                            minimax_enabled=_has_minimax_c,
+                            kling_enabled=_has_kling_c,
+                            deepseek_enabled=_has_deepseek_c,
                         )
                     is_auto_model = True
+                if raw_op.get("character_ids") is not None or "character_ids" in params_dict:
+                    raw_cn_cid_toks = _as_str_list(raw_op.get("character_ids")) + _as_str_list(
+                        params_dict.get("character_ids")
+                    )
+                    if raw_cn_cid_toks:
+                        if not _cids_cn:
+                            _cards_cn_exp = await _get_stage_c_character_cards()
+                            _cids_cn = _resolve_audio_op_character_ids(
+                                raw_op,
+                                params_dict,
+                                prompt_str,
+                                _cards_cn_exp,
+                                multi_audio_batch=batch_create_counts.get(modality, 1) > 1,
+                            )
+                        if _cids_cn:
+                            params_dict["_explicit_character_ids"] = list(_cids_cn)
+                    else:
+                        params_dict.pop("_explicit_character_ids", None)
+                if modality == "video" and model_str:
+                    clamp_video_params_for_model(model_str, params_dict)
                 card_color = raw_op.get("card_color") or raw_op.get("color")
                 raw_pin = (
                     raw_op.get("pin_colors")
@@ -7963,9 +8116,53 @@ async def execute_canvas_ops_batch(
                     target.title = str(raw_op["title"]).strip()[:200] or target.title
 
                 cfg = dict(target.config or {})
+                raw_params_patch = (
+                    dict(raw_op["params"]) if isinstance(raw_op.get("params"), dict) else None
+                )
+                base_upd_p = dict(cfg.get("params") or {})
+                persisted_upd_cids = _as_str_list(base_upd_p.get("_explicit_character_ids"))
+                has_explicit_upd_cids = (raw_op.get("character_ids") is not None) or (
+                    isinstance(raw_params_patch, dict) and "character_ids" in raw_params_patch
+                )
+                if has_explicit_upd_cids:
+                    if isinstance(raw_params_patch, dict):
+                        raw_params_patch.pop("_explicit_character_ids", None)
+                    raw_upd_cid_toks = _as_str_list(raw_op.get("character_ids")) + (
+                        _as_str_list(raw_params_patch.get("character_ids"))
+                        if isinstance(raw_params_patch, dict)
+                        else []
+                    )
+                    if raw_upd_cid_toks:
+                        _cards_upd_exp = await _get_stage_c_character_cards()
+                        norm_upd_cids = _normalize_explicit_character_ids_tokens(
+                            raw_upd_cid_toks, _cards_upd_exp
+                        )
+                        if norm_upd_cids:
+                            base_upd_p["_explicit_character_ids"] = norm_upd_cids
+                        else:
+                            base_upd_p.pop("_explicit_character_ids", None)
+                    else:
+                        base_upd_p.pop("_explicit_character_ids", None)
+                    cfg["params"] = base_upd_p
+                elif "prompt" in raw_op and raw_op.get("prompt") is not None and persisted_upd_cids:
+                    _cards_upd_p = await _get_stage_c_character_cards()
+                    prompt_matched_u = [
+                        str(c.get("id") or "").strip()
+                        for c in match_character_cards_in_prompt(
+                            str(raw_op["prompt"]), _cards_upd_p, explicit_ids=None
+                        )
+                        if isinstance(c, dict) and str(c.get("id") or "").strip()
+                    ]
+                    if prompt_matched_u:
+                        base_upd_p["_explicit_character_ids"] = prompt_matched_u
+                    else:
+                        base_upd_p["_explicit_character_ids"] = list(persisted_upd_cids)
+                    cfg["params"] = base_upd_p
                 model_switch_note = ""
                 if "model" in raw_op:
                     upd_ref_img_cnt = 0
+                    upd_frame_img_cnt = 0
+                    upd_has_lf_edge = False
                     upd_ref_vid_cnt = 0
                     upd_ref_aud_cnt = 0
                     upd_has_mm_vid_ref = False
@@ -7986,6 +8183,10 @@ async def execute_canvas_ops_batch(
                         )
                         ce_slot, _ = normalize_edge_slot(ce_meta.get("slot"))
                         if ce_slot in ("first_frame", "last_frame"):
+                            if src_nd.node_type == "image":
+                                upd_frame_img_cnt += 1
+                            if ce_slot == "last_frame":
+                                upd_has_lf_edge = True
                             continue
                         if ce_slot in ("audio_drive", "video_ref"):
                             upd_has_mm_vid_ref = True
@@ -8049,6 +8250,21 @@ async def execute_canvas_ops_batch(
                             _has_dashscope_audio_u = (
                                 bool(_m_set_u.dashscope_api_key) if _m_set_u is not None else None
                             )
+                            _has_ds_key_u = bool(_m_set_u and _m_set_u.dashscope_api_key)
+                            _has_mm_u = bool(_m_set_u and getattr(_m_set_u, "minimax_api_key", ""))
+                            _has_kl_u = bool(
+                                _m_set_u
+                                and (
+                                    getattr(_m_set_u, "kling_api_key", "")
+                                    or (
+                                        getattr(_m_set_u, "kling_access_key", "")
+                                        and getattr(_m_set_u, "kling_secret_key", "")
+                                    )
+                                )
+                            )
+                            _has_deepseek_u = (
+                                bool(_m_set_u.deepseek_api_key) if _m_set_u is not None else None
+                            )
                             _has_volc_icl_u = (
                                 bool(
                                     _has_speech_u
@@ -8088,6 +8304,7 @@ async def execute_canvas_ops_batch(
                                         else None
                                     ),
                                     dashscope_audio_enabled=_has_dashscope_audio_u,
+                                    dashscope_key_enabled=_has_ds_key_u,
                                     ark_enabled=(
                                         bool(_m_set_u.volcengine_ark_api_key)
                                         if _m_set_u is not None
@@ -8095,10 +8312,17 @@ async def execute_canvas_ops_batch(
                                     ),
                                     speech_enabled=_has_speech_u,
                                     volcengine_icl_enabled=_has_volc_icl_u,
+                                    minimax_enabled=_has_mm_u,
+                                    kling_enabled=_has_kl_u,
+                                    deepseek_enabled=(
+                                        bool(_m_set_u.deepseek_api_key)
+                                        if _m_set_u is not None
+                                        else None
+                                    ),
                                     character_cards=_cards_u,
                                     explicit_character_ids=_cids_u,
                                 )
-                            elif target.node_type in ("image", "video"):
+                            elif target.node_type in ("image", "video", "text"):
                                 def_m = resolve_smart_default_node_model(
                                     target.node_type,
                                     media_tier=getattr(deps, "media_tier", "auto"),
@@ -8124,6 +8348,7 @@ async def execute_canvas_ops_batch(
                                         else None
                                     ),
                                     dashscope_audio_enabled=_has_dashscope_audio_u,
+                                    dashscope_key_enabled=_has_ds_key_u,
                                     ark_enabled=(
                                         bool(_m_set_u.volcengine_ark_api_key)
                                         if _m_set_u is not None
@@ -8131,6 +8356,9 @@ async def execute_canvas_ops_batch(
                                     ),
                                     speech_enabled=_has_speech_u,
                                     volcengine_icl_enabled=_has_volc_icl_u,
+                                    minimax_enabled=_has_mm_u,
+                                    kling_enabled=_has_kl_u,
+                                    deepseek_enabled=_has_deepseek_u,
                                 )
                             else:
                                 def_m = get_default_node_model_spec(target.node_type)
@@ -8162,22 +8390,54 @@ async def execute_canvas_ops_batch(
                             }
                             if target.node_type == "video" and isinstance(raw_op.get("params"), dict):
                                 sync_video_mode_params(eff_upd_params, raw_op["params"])
-                            if norm_upd_m is not None and target.node_type in ("image", "video"):
+                            if norm_upd_m is not None and target.node_type in ("image", "video", "audio"):
                                 eff_upd_prompt = str(
                                     raw_op["prompt"]
                                     if raw_op.get("prompt") is not None
                                     else (cfg.get("prompt") or "")
+                                )
+                                eff_upd_guard_imgs = (
+                                    max(upd_ref_img_cnt + upd_frame_img_cnt, 0)
+                                    if target.node_type == "video"
+                                    else upd_ref_img_cnt
+                                )
+                                eff_upd_guard_p = (
+                                    {**eff_upd_params, "last_frame_url": "__connected_last_frame__"}
+                                    if (
+                                        target.node_type == "video"
+                                        and upd_has_lf_edge
+                                        and not eff_upd_params.get("last_frame_url")
+                                    )
+                                    else eff_upd_params
+                                )
+                                eff_upd_has_imgs = bool(
+                                    eff_upd_guard_imgs > 0
+                                    or str(
+                                        eff_upd_params.get("first_frame_url")
+                                        or eff_upd_params.get("first_frame")
+                                        or ""
+                                    ).strip()
+                                    or str(
+                                        eff_upd_params.get("last_frame_url")
+                                        or eff_upd_params.get("last_frame")
+                                        or ""
+                                    ).strip()
+                                    or (
+                                        isinstance(eff_upd_params.get("reference_images"), list)
+                                        and len(eff_upd_params["reference_images"]) > 0
+                                    )
                                 )
                                 norm_upd_m, was_upd_guarded = enforce_economy_tier_model_guard(
                                     target.node_type,
                                     norm_upd_m,
                                     media_tier=getattr(deps, "media_tier", "auto"),
                                     user_text=deps.latest_user_text or deps.goal,
-                                    params=eff_upd_params,
+                                    params=eff_upd_guard_p,
                                     prompt=eff_upd_prompt,
-                                    ref_image_count=upd_ref_img_cnt,
+                                    ref_image_count=eff_upd_guard_imgs,
                                     ref_video_count=upd_ref_vid_cnt,
                                     ref_audio_count=upd_ref_aud_cnt,
+                                    has_image_refs=eff_upd_has_imgs,
                                 )
                             cfg["model"] = norm_upd_m
                             if was_upd_guarded:
@@ -8193,13 +8453,25 @@ async def execute_canvas_ops_batch(
                                 )
                 if raw_op.get("prompt") is not None:
                     cfg["prompt"] = str(raw_op["prompt"])
-                raw_params_patch = (
-                    dict(raw_op["params"]) if isinstance(raw_op.get("params"), dict) else None
-                )
                 if raw_params_patch is not None:
                     merged_upd_p = {**dict(cfg.get("params") or {}), **raw_params_patch}
                     if target.node_type == "video":
-                        sync_video_mode_params(merged_upd_p, raw_params_patch)
+                        clamp_upd_vid_m = (
+                            None
+                            if (
+                                "model" not in raw_op
+                                and str(cfg.get("model_source") or "").strip().lower() == "auto"
+                                and not bool(cfg.get("locked"))
+                            )
+                            else str(cfg.get("model") or "")
+                        )
+                        sync_video_mode_params(
+                            merged_upd_p, raw_params_patch, model_spec=clamp_upd_vid_m
+                        )
+                    cfg["params"] = merged_upd_p
+                elif target.node_type == "video" and "model" in raw_op and cfg.get("model"):
+                    merged_upd_p = dict(cfg.get("params") or {})
+                    clamp_video_params_for_model(str(cfg.get("model") or ""), merged_upd_p)
                     cfg["params"] = merged_upd_p
                 if target.node_type == "audio":
                     aud_params = dict(cfg.get("params") or {})
@@ -8339,6 +8611,7 @@ async def execute_canvas_ops_batch(
                             dashscope_audio_enabled=(
                                 bool(_m_set_au.dashscope_api_key) if _m_set_au is not None else None
                             ),
+                            dashscope_key_enabled=bool(_m_set_au and _m_set_au.dashscope_api_key),
                             ark_enabled=(
                                 bool(_m_set_au.volcengine_ark_api_key)
                                 if _m_set_au is not None
@@ -8350,6 +8623,24 @@ async def execute_canvas_ops_batch(
                                     _has_speech_au
                                     and getattr(_m_set_au, "volcengine_icl_speaker_id", None)
                                 )
+                                if _m_set_au is not None
+                                else None
+                            ),
+                            minimax_enabled=bool(
+                                _m_set_au and getattr(_m_set_au, "minimax_api_key", "")
+                            ),
+                            kling_enabled=bool(
+                                _m_set_au
+                                and (
+                                    getattr(_m_set_au, "kling_api_key", "")
+                                    or (
+                                        getattr(_m_set_au, "kling_access_key", "")
+                                        and getattr(_m_set_au, "kling_secret_key", "")
+                                    )
+                                )
+                            ),
+                            deepseek_enabled=(
+                                bool(_m_set_au.deepseek_api_key)
                                 if _m_set_au is not None
                                 else None
                             ),
@@ -9095,6 +9386,7 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} 连线已存在，跳过重复连接")
                     continue
 
+                _m_set_val = getattr(getattr(deps, "models", None), "settings", None)
                 val_res = validate_agent_connection(
                     source=src,
                     target=dst,
@@ -9104,6 +9396,35 @@ async def execute_canvas_ops_batch(
                     exclude_edge_id=dup_edge.id if dup_edge is not None else None,
                     removed_node_ids=removed_node_ids,
                     removed_edge_ids=removed_edge_ids,
+                    ark_enabled=(
+                        bool(_m_set_val.volcengine_ark_api_key)
+                        if _m_set_val is not None
+                        else None
+                    ),
+                    dashscope_key_enabled=(
+                        bool(_m_set_val.dashscope_api_key) if _m_set_val is not None else None
+                    ),
+                    kling_enabled=(
+                        bool(
+                            getattr(_m_set_val, "kling_api_key", "")
+                            or (
+                                getattr(_m_set_val, "kling_access_key", "")
+                                and getattr(_m_set_val, "kling_secret_key", "")
+                            )
+                        )
+                        if _m_set_val is not None
+                        else None
+                    ),
+                    minimax_enabled=(
+                        bool(getattr(_m_set_val, "minimax_api_key", ""))
+                        if _m_set_val is not None
+                        else None
+                    ),
+                    deepseek_enabled=(
+                        bool(getattr(_m_set_val, "deepseek_api_key", ""))
+                        if _m_set_val is not None
+                        else None
+                    ),
                 )
                 if not val_res.ok:
                     results_lines.append(f"#{idx + 1} connect 失败: {val_res.reason}")
@@ -9213,6 +9534,7 @@ async def execute_canvas_ops_batch(
                         dashscope_audio_enabled=(
                             bool(_m_set_cn.dashscope_api_key) if _m_set_cn is not None else None
                         ),
+                        dashscope_key_enabled=bool(_m_set_cn and _m_set_cn.dashscope_api_key),
                         ark_enabled=(
                             bool(_m_set_cn.volcengine_ark_api_key)
                             if _m_set_cn is not None
@@ -9227,27 +9549,191 @@ async def execute_canvas_ops_batch(
                             if _m_set_cn is not None
                             else None
                         ),
+                        minimax_enabled=bool(
+                            _m_set_cn and getattr(_m_set_cn, "minimax_api_key", "")
+                        ),
+                        kling_enabled=bool(
+                            _m_set_cn
+                            and (
+                                getattr(_m_set_cn, "kling_api_key", "")
+                                or (
+                                    getattr(_m_set_cn, "kling_access_key", "")
+                                    and getattr(_m_set_cn, "kling_secret_key", "")
+                                )
+                            )
+                        ),
+                        deepseek_enabled=(
+                            bool(_m_set_cn.deepseek_api_key) if _m_set_cn is not None else None
+                        ),
                         character_cards=_cards_conn,
                         explicit_character_ids=_cids_conn,
                     )
                     if cand_auto_m and cand_auto_m != cand_d_cfg.get("model"):
                         refreshed_conn_audio_m = cand_auto_m
 
-                eff_target_model_upgrade = val_res.upgrade_target_model or refreshed_conn_audio_m
+                refreshed_conn_video_m: str | None = None
+                if (
+                    not is_connecting_derived
+                    and not val_res.upgrade_target_model
+                    and dst.status == "idle"
+                    and dst.node_type == "video"
+                    and (dst.config or {}).get("model_source") == "auto"
+                    and dst.id not in (getattr(deps, "approval_user_locked_models", None) or {})
+                ):
+                    conn_v_edges: list[tuple[CanvasNode, str | None]] = []
+                    seen_v_src_ids: set[str] = set()
+                    for ce_v in all_edges:
+                        if (
+                            ce_v.id in removed_edge_ids
+                            or (dup_edge is not None and ce_v.id == dup_edge.id)
+                            or ce_v.target_node_id != dst.id
+                            or ce_v.source_node_id in removed_node_ids
+                            or _is_derived_provenance_edge(ce_v)
+                        ):
+                            continue
+                        sn_v = by_id.get(ce_v.source_node_id)
+                        if (
+                            sn_v is not None
+                            and not is_group_node(sn_v)
+                            and sn_v.id not in seen_v_src_ids
+                        ):
+                            seen_v_src_ids.add(sn_v.id)
+                            sl_v, _ = normalize_edge_slot((ce_v.edge_meta or {}).get("slot"))
+                            conn_v_edges.append((sn_v, sl_v))
+                    if src.id not in seen_v_src_ids and not is_group_node(src):
+                        seen_v_src_ids.add(src.id)
+                        conn_v_edges.append((src, val_res.resolved_slot))
+
+                    v_ref_imgs = sum(
+                        1
+                        for sn_v, sl_v in conn_v_edges
+                        if sn_v.node_type == "image" and sl_v not in ("first_frame", "last_frame")
+                    )
+                    v_frame_imgs = sum(
+                        1
+                        for sn_v, sl_v in conn_v_edges
+                        if sn_v.node_type == "image" and sl_v in ("first_frame", "last_frame")
+                    )
+                    v_has_ff_e = any(sl_v == "first_frame" for _, sl_v in conn_v_edges)
+                    v_has_lf_e = any(sl_v == "last_frame" for _, sl_v in conn_v_edges)
+                    v_ref_vids = sum(
+                        1
+                        for sn_v, sl_v in conn_v_edges
+                        if sn_v.node_type == "video" and sl_v not in ("first_frame", "last_frame")
+                    )
+                    v_ref_auds = sum(1 for sn_v, _ in conn_v_edges if sn_v.node_type == "audio")
+                    v_has_mm = bool(
+                        v_ref_vids > 0
+                        or v_ref_auds > 0
+                        or any(sl_v in ("audio_drive", "video_ref") for _, sl_v in conn_v_edges)
+                    )
+                    cand_v_cfg = dict(dst.config or {})
+                    cand_v_params = dict(cand_v_cfg.get("params") or {})
+                    for pk, pv in params_patch.items():
+                        if pv is None:
+                            cand_v_params.pop(pk, None)
+                        else:
+                            cand_v_params[pk] = pv
+                    route_v_params = dict(cand_v_params)
+                    if v_has_ff_e and not route_v_params.get("first_frame_url"):
+                        route_v_params["first_frame_url"] = "__connected_frame__"
+                    if v_has_lf_e and not route_v_params.get("last_frame_url"):
+                        route_v_params["last_frame_url"] = "__connected_last_frame__"
+                    _m_set_cv = getattr(getattr(deps, "models", None), "settings", None)
+                    cand_vid_auto_m = resolve_smart_default_node_model(
+                        "video",
+                        media_tier=getattr(deps, "media_tier", "auto"),
+                        user_text=deps.latest_user_text or deps.goal,
+                        title=dst.title or "",
+                        prompt=str(cand_v_cfg.get("prompt") or ""),
+                        params=route_v_params,
+                        upstream_image_ref_count=max(v_ref_imgs, v_frame_imgs),
+                        upstream_video_ref_count=v_ref_vids,
+                        upstream_audio_ref_count=v_ref_auds,
+                        has_multimodal_video_ref=v_has_mm,
+                        has_explicit_characters=bool(
+                            getattr(deps, "explicit_character_ids", None)
+                        ),
+                        remaining_budget_cny=deps.cost.remaining_cny,
+                        dashscope_enabled=(
+                            bool(_m_set_cv.dashscope_api_key and _m_set_cv.dashscope_base_url)
+                            if _m_set_cv is not None
+                            else None
+                        ),
+                        dashscope_audio_enabled=(
+                            bool(_m_set_cv.dashscope_api_key) if _m_set_cv is not None else None
+                        ),
+                        dashscope_key_enabled=bool(_m_set_cv and _m_set_cv.dashscope_api_key),
+                        ark_enabled=(
+                            bool(_m_set_cv.volcengine_ark_api_key)
+                            if _m_set_cv is not None
+                            else None
+                        ),
+                        minimax_enabled=bool(
+                            _m_set_cv and getattr(_m_set_cv, "minimax_api_key", "")
+                        ),
+                        kling_enabled=bool(
+                            _m_set_cv
+                            and (
+                                getattr(_m_set_cv, "kling_api_key", "")
+                                or (
+                                    getattr(_m_set_cv, "kling_access_key", "")
+                                    and getattr(_m_set_cv, "kling_secret_key", "")
+                                )
+                            )
+                        ),
+                        deepseek_enabled=(
+                            bool(getattr(_m_set_cv, "deepseek_api_key", ""))
+                            if _m_set_cv is not None
+                            else None
+                        ),
+                    )
+                    if cand_vid_auto_m and cand_vid_auto_m != cand_v_cfg.get("model"):
+                        refreshed_conn_video_m = cand_vid_auto_m
+
+                eff_target_model_upgrade = (
+                    val_res.upgrade_target_model
+                    or refreshed_conn_audio_m
+                    or refreshed_conn_video_m
+                )
                 if eff_target_model_upgrade or params_patch:
                     if await _check_node_writable(dst, deps) is None:
                         dst_before_up = _node_snapshot(dst)
                         dcfg_up = dict(dst.config or {})
+                        prev_dst_model_low = str(dcfg_up.get("model") or "").strip().lower()
                         if eff_target_model_upgrade:
                             dcfg_up["model"] = eff_target_model_upgrade
                             dcfg_up["model_source"] = "auto"
+                        d_params_up = dict(dcfg_up.get("params") or {})
                         if params_patch:
-                            d_params_up = dict(dcfg_up.get("params") or {})
                             for pk, pv in params_patch.items():
                                 if pv is None:
                                     d_params_up.pop(pk, None)
                                 else:
                                     d_params_up[pk] = pv
+                        if dst.node_type == "video" and eff_target_model_upgrade:
+                            clamp_video_params_for_model(eff_target_model_upgrade, d_params_up)
+                            if (
+                                "wan2.2-s2v" in prev_dst_model_low
+                                and "wan3.0-video" in eff_target_model_upgrade.lower()
+                                and d_params_up.get("video_mode") == "reference"
+                            ):
+                                d_params_up.pop("first_frame_url", None)
+                                d_params_up.pop("last_frame_url", None)
+                                for ce_fix in all_edges:
+                                    if (
+                                        ce_fix.id not in removed_edge_ids
+                                        and ce_fix.target_node_id == dst.id
+                                        and not _is_derived_provenance_edge(ce_fix)
+                                    ):
+                                        em_fix = dict(ce_fix.edge_meta or {})
+                                        sl_fix, _ = normalize_edge_slot(em_fix.get("slot"))
+                                        if sl_fix == "first_frame":
+                                            em_fix["slot"] = "reference"
+                                            ce_fix.edge_meta = em_fix
+                                            flag_modified(ce_fix, "edge_meta")
+                                            upserted_edges[ce_fix.id] = ce_fix
+                        if params_patch or (dst.node_type == "video" and eff_target_model_upgrade):
                             dcfg_up["params"] = d_params_up
                         dst.config = dcfg_up
                         flag_modified(dst, "config")
@@ -9295,7 +9781,7 @@ async def execute_canvas_ops_batch(
                     summary_tags.append("更新连线槽位")
                     continue
 
-                eff_slot = slot_val if has_slot_key else val_res.resolved_slot
+                eff_slot = slot_val or val_res.resolved_slot
                 edge_meta_new = {"slot": eff_slot} if eff_slot else {}
                 edge = CanvasEdge(
                     id=generate_id("edg"),
@@ -10403,7 +10889,6 @@ async def execute_canvas_ops_batch(
 
             elif op_name == "save_template":
                 from app.agents.character_cards import (
-                    match_character_cards_in_prompt,
                     merge_character_cards,
                     resolve_character_card_live_urls,
                 )
@@ -10641,7 +11126,26 @@ async def execute_canvas_ops_batch(
                             }
                         )
                     else:
-                        nparams = dict(ncfg.get("params") or {})
+                        ncfg.pop("ark_asset_id", None)
+                        if isinstance(ncfg.get("stacked_node_ids"), list):
+                            ncfg["stacked_node_ids"] = [
+                                str(x) for x in ncfg["stacked_node_ids"] if str(x) in collected_ids
+                            ]
+                        if isinstance(ncfg.get("playlist_clips"), list):
+                            cleaned_tpl_clips: list[Any] = []
+                            for clip in ncfg["playlist_clips"]:
+                                if isinstance(clip, dict):
+                                    clip_copy = dict(clip)
+                                    if str(clip_copy.get("source_node_id") or "") not in collected_ids:
+                                        clip_copy.pop("source_node_id", None)
+                                    cleaned_tpl_clips.append(clip_copy)
+                                else:
+                                    cleaned_tpl_clips.append(clip)
+                            ncfg["playlist_clips"] = cleaned_tpl_clips
+                        nparams = scrub_cross_user_params(
+                            dict(ncfg.get("params") or {}),
+                            strip_personal_voice_clone_urls=(eff_space_type != "personal"),
+                        )
                         for ek in EPHEMERAL_TEMPLATE_PARAM_KEYS:
                             nparams.pop(ek, None)
                         ncfg["params"] = nparams
@@ -10722,8 +11226,11 @@ async def execute_canvas_ops_batch(
                                 if not card_copy.get("avatar_url"):
                                     card_copy["avatar_url"] = live_urls[0]
                             card_copy["source_node_ids"] = []
-                            if eff_space_type == "team":
-                                card_copy["ark_asset_id"] = None
+                            if eff_space_type != "personal":
+                                card_copy = scrub_cross_user_character_cards(
+                                    [card_copy],
+                                    strip_personal_voice_clone_urls=True,
+                                )[0]
                             bundled_cards.append(card_copy)
 
                 graph_data: dict[str, Any] = {
@@ -10994,9 +11501,22 @@ async def execute_canvas_ops_batch(
                 created_media_nodes: list[CanvasNode] = []
                 created_alias_pairs: list[str] = []
 
+                is_cross_user_or_team_tpl = bool(
+                    tpl.space_type in ("team", "public")
+                    or not deps.requester_user_id
+                    or not tpl.user_id
+                    or str(tpl.user_id) != str(deps.requester_user_id)
+                )
+                should_strip_tpl_personal_vc_urls = bool(
+                    is_cross_user_or_team_tpl
+                    or getattr(canvas, "space_type", "personal") != "personal"
+                )
+
                 for tn in raw_tpl_nodes:
                     tcfg = dict(tn.get("config") or {})
                     tcfg.pop("cloned_from_node_id", None)
+                    if should_strip_tpl_personal_vc_urls:
+                        tcfg.pop("ark_asset_id", None)
                     is_grp = bool(tcfg.get("is_group") or tn.get("is_group"))
                     mod = str(tn.get("node_type") or tn.get("modality") or "text").strip().lower()
                     if mod not in VALID_MODALITIES:
@@ -11024,9 +11544,14 @@ async def execute_canvas_ops_batch(
                         merged_params = dict(tcfg.get("params") or {})
                         if isinstance(tn.get("params"), dict):
                             merged_params.update(tn["params"])
-                        # Strip stale source-canvas ephemeral frame/mask URLs (`#21`)
+                        # Strip stale source-canvas ephemeral URLs & cross-user private bindings (`#21` / `[P0-8]`)
                         for ek in EPHEMERAL_TEMPLATE_PARAM_KEYS:
                             merged_params.pop(ek, None)
+                        if should_strip_tpl_personal_vc_urls:
+                            merged_params = scrub_cross_user_params(
+                                merged_params,
+                                strip_personal_voice_clone_urls=should_strip_tpl_personal_vc_urls,
+                            )
                         prompt_val = (
                             str(tn["prompt"])
                             if tn.get("prompt") is not None
@@ -11053,7 +11578,15 @@ async def execute_canvas_ops_batch(
                         if model_val is not None:
                             nd_cfg["model"] = str(model_val) or None
 
-                    nd_out: dict[str, Any] = dict(tn.get("output") or {}) if not is_grp else {}
+                    nd_out: dict[str, Any] = (
+                        (
+                            scrub_cross_user_output(dict(tn.get("output") or {}))
+                            if should_strip_tpl_personal_vc_urls
+                            else dict(tn.get("output") or {})
+                        )
+                        if not is_grp
+                        else {}
+                    )
                     if not is_grp:
                         for stale_out_k in (
                             "url",
@@ -11226,18 +11759,47 @@ async def execute_canvas_ops_batch(
                         }
                     )
 
-                if tpl_id_map:
+                if created_nodes:
                     from app.services.timeline_spec import remap_timeline_node_ids
 
                     tpl_str_id_map = {
-                        old_k: mapped_nd.id for old_k, mapped_nd in tpl_id_map.items()
+                        str(old_k): mapped_nd.id for old_k, mapped_nd in tpl_id_map.items()
                     }
                     for c_nd in created_nodes:
                         c_cfg = dict(c_nd.config or {})
+                        cfg_mutated = False
                         if isinstance(c_cfg.get("timeline_spec"), dict):
                             c_cfg["timeline_spec"] = remap_timeline_node_ids(
                                 c_cfg["timeline_spec"], tpl_str_id_map
                             )
+                            cfg_mutated = True
+                        if isinstance(c_cfg.get("stacked_node_ids"), list):
+                            c_cfg["stacked_node_ids"] = [
+                                tpl_str_id_map[str(x)]
+                                for x in c_cfg["stacked_node_ids"]
+                                if str(x) in tpl_str_id_map
+                            ]
+                            cfg_mutated = True
+                        if isinstance(c_cfg.get("playlist_clips"), list):
+                            remapped_tpl_clips: list[Any] = []
+                            for clip in c_cfg["playlist_clips"]:
+                                if isinstance(clip, dict):
+                                    clip_copy = dict(clip)
+                                    raw_clip_snid = str(
+                                        clip_copy.get("source_node_id") or ""
+                                    ).strip()
+                                    if raw_clip_snid and raw_clip_snid in tpl_str_id_map:
+                                        clip_copy["source_node_id"] = tpl_str_id_map[
+                                            raw_clip_snid
+                                        ]
+                                    else:
+                                        clip_copy.pop("source_node_id", None)
+                                    remapped_tpl_clips.append(clip_copy)
+                                else:
+                                    remapped_tpl_clips.append(clip)
+                            c_cfg["playlist_clips"] = remapped_tpl_clips
+                            cfg_mutated = True
+                        if cfg_mutated:
                             c_nd.config = c_cfg
                             flag_modified(c_nd, "config")
 
@@ -11405,8 +11967,11 @@ async def execute_canvas_ops_batch(
                             }
                             bc_copy["id"] = generate_id("chr")
                             bc_copy["source_node_ids"] = []
-                            if strip_foreign_ark:
-                                bc_copy["ark_asset_id"] = None
+                            if strip_foreign_ark or should_strip_tpl_personal_vc_urls:
+                                bc_copy = scrub_cross_user_character_cards(
+                                    [bc_copy],
+                                    strip_personal_voice_clone_urls=should_strip_tpl_personal_vc_urls,
+                                )[0]
                             valid_refs: list[str] = []
                             for ru in _as_str_list(bc_copy.get("reference_image_urls")):
                                 clean_ru = ru.strip()
@@ -11426,6 +11991,25 @@ async def execute_canvas_ops_batch(
                             bc_copy["avatar_url"] = valid_av or (
                                 valid_refs[0] if valid_refs else None
                             )
+                            raw_vref_bc = str(bc_copy.get("voice_reference_audio_url") or "").strip()
+                            if raw_vref_bc:
+                                ok_vref, _ = await _authorize_media_url(
+                                    raw_vref_bc,
+                                    deps=deps,
+                                    db=db,
+                                    allow_unauthenticated_same_canvas=(deps.requester_user_id is None),
+                                )
+                                if not ok_vref and auth_tpl_src_cid:
+                                    ok_vref, _ = await _authorize_media_url(
+                                        raw_vref_bc,
+                                        deps=deps,
+                                        db=db,
+                                        allow_unauthenticated_same_canvas=False,
+                                        canvas_id_override=auth_tpl_src_cid,
+                                    )
+                                if not ok_vref:
+                                    bc_copy.pop("voice_reference_audio_url", None)
+                            strip_dangling_voice_clone_model_spec(bc_copy)
                             cards_to_add.append(bc_copy)
                             existing_names.add(bname.lower())
 
@@ -12389,12 +12973,13 @@ async def execute_canvas_ops_batch(
                     if vid_model is not None:
                         _vm_chk = vid_model.strip().lower().replace("_", "-")
                         if (
-                            _vm_chk.startswith(("dashscope:", "bailian:"))
-                            or "happywan" in _vm_chk
+                            "happywan" in _vm_chk
                             or "happy-wan" in _vm_chk
+                            or "wan2.2-s2v" in _vm_chk
+                            or _vm_chk.startswith(("minimax:", "kling:"))
                         ):
-                            # Never attach Seedance-only `omni_reference_task_type="extend"` onto HappyWan!
-                            vid_model = "volcengine:doubao-seedance-2-5-260628"
+                            # Only Seedance & Wan 3.0 support native `extend`; re-route unsupported targets!
+                            vid_model = None
                     ev_is_auto = False
                     if vid_model is not None:
                         vid_model, ev_guarded = enforce_economy_tier_model_guard(
@@ -12403,6 +12988,8 @@ async def execute_canvas_ops_batch(
                             media_tier=getattr(deps, "media_tier", "auto"),
                             user_text=deps.latest_user_text or deps.goal,
                             params=vid_params,
+                            ref_video_count=1,
+                            has_image_refs=False,
                         )
                         if ev_guarded:
                             ev_is_auto = True
@@ -12425,36 +13012,81 @@ async def execute_canvas_ops_batch(
                                 if _m_set_ev is not None
                                 else None
                             ),
+                            dashscope_key_enabled=bool(_m_set_ev and _m_set_ev.dashscope_api_key),
                             ark_enabled=(
                                 bool(_m_set_ev.volcengine_ark_api_key)
                                 if _m_set_ev is not None
                                 else None
                             ),
+                            minimax_enabled=bool(
+                                _m_set_ev and getattr(_m_set_ev, "minimax_api_key", "")
+                            ),
+                            kling_enabled=bool(
+                                _m_set_ev
+                                and (
+                                    getattr(_m_set_ev, "kling_api_key", "")
+                                    or (
+                                        getattr(_m_set_ev, "kling_access_key", "")
+                                        and getattr(_m_set_ev, "kling_secret_key", "")
+                                    )
+                                )
+                            ),
                         )
                         ev_is_auto = True
+                    _m_set_ev_post = getattr(getattr(deps, "models", None), "settings", None)
+                    _ark_ok_post = (
+                        True
+                        if (deps.allow_sandbox or _m_set_ev_post is None)
+                        else bool(getattr(_m_set_ev_post, "volcengine_ark_api_key", ""))
+                    )
+                    _ds_key_ok_post = bool(
+                        _m_set_ev_post and getattr(_m_set_ev_post, "dashscope_api_key", "")
+                    )
                     _vm_post = str(vid_model or "").strip().lower().replace("_", "-")
                     if (
-                        _vm_post.startswith(("dashscope:", "bailian:"))
-                        or "happywan" in _vm_post
+                        "happywan" in _vm_post
                         or "happy-wan" in _vm_post
+                        or "wan2.2-s2v" in _vm_post
+                        or _vm_post.startswith(("minimax:", "kling:"))
+                        or (
+                            not _ark_ok_post
+                            and _ds_key_ok_post
+                            and _vm_post.startswith("volcengine:")
+                        )
                     ):
-                        vid_model = "volcengine:doubao-seedance-2-5-260628"
+                        vid_model = (
+                            "dashscope:wan3.0-video"
+                            if (not _ark_ok_post and _ds_key_ok_post)
+                            else "volcengine:doubao-seedance-2-5-260628"
+                        )
+                        _vm_post = vid_model.lower()
+                    if "wan3.0-video" in _vm_post:
+                        vid_prompt = vid_prompt.replace("@视频1", "视频1")
 
                     # Model-aware duration, protocol & resolution clamping AFTER resolving `vid_model`.
                     vm_ev_low = str(vid_model or "").strip().lower().replace("_", "-")
+                    is_wan30_ev_post = "wan3.0-video" in vm_ev_low
                     is_20_ev = (
                         "seedance-2-0" in vm_ev_low
                         or "seedance-2.0" in vm_ev_low
                         or "seedance2.0" in vm_ev_low
                         or "seedance2-0" in vm_ev_low
                     )
-                    is_flash_ev = (not is_20_ev) and ("flash" in vm_ev_low)
-                    min_ev_dur, max_ev_dur = (4, 15) if is_20_ev else (4, 30)
+                    is_flash_ev = (not is_20_ev) and (not is_wan30_ev_post) and ("flash" in vm_ev_low)
+                    min_ev_dur, max_ev_dur = (
+                        (2, 30)
+                        if is_wan30_ev_post
+                        else ((4, 15) if is_20_ev else (4, 30))
+                    )
                     if eff_dur != -1:
                         eff_dur = max(min_ev_dur, min(max_ev_dur, eff_dur))
                     vid_params["duration"] = eff_dur
                     res_ev_low = str(vid_params.get("resolution") or "").strip().lower()
-                    if is_20_ev:
+                    if is_wan30_ev_post:
+                        vid_params["output_format"] = "mp4"
+                        if res_ev_low in ("2k", "4k"):
+                            vid_params["resolution"] = "1080p"
+                    elif is_20_ev:
                         vid_params.pop("omni_reference_task_type", None)
                         vid_params["output_format"] = "mp4"
                         if ("fast" in vm_ev_low or "mini" in vm_ev_low) and res_ev_low in ("1080p", "4k"):
@@ -12677,10 +13309,24 @@ async def execute_canvas_ops_batch(
                 vid_params["video_mode"] = "first_last"
                 vid_params["first_frame_url"] = stored_f.public_url
 
+                _m_set_ev = getattr(getattr(deps, "models", None), "settings", None)
                 raw_ev_m = raw_op.get("model") or (target.config or {}).get("model")
                 vid_model, vid_m_err = normalize_node_model_spec("video", raw_ev_m)
                 if vid_m_err is not None:
                     vid_model = None
+                if vid_model is not None and not raw_op.get("model"):
+                    if "wan2.2-s2v" in vid_model.lower():
+                        vid_model = None
+                    elif not deps.allow_sandbox and _m_set_ev is not None:
+                        try:
+                            assert_registry_can_generate(
+                                deps.models,
+                                modality="video",
+                                requires_agent=False,
+                                model_spec=vid_model,
+                            )
+                        except RuntimeError:
+                            vid_model = None
                 ev_is_auto = False
                 if vid_model is not None:
                     vid_model, ev_guarded = enforce_economy_tier_model_guard(
@@ -12689,11 +13335,12 @@ async def execute_canvas_ops_batch(
                         media_tier=getattr(deps, "media_tier", "auto"),
                         user_text=deps.latest_user_text or deps.goal,
                         params=vid_params,
+                        ref_image_count=1,
+                        has_image_refs=True,
                     )
                     if ev_guarded:
                         ev_is_auto = True
                 if vid_model is None:
-                    _m_set_ev = getattr(getattr(deps, "models", None), "settings", None)
                     vid_model = resolve_smart_default_node_model(
                         "video",
                         media_tier=getattr(deps, "media_tier", "auto"),
@@ -12701,6 +13348,7 @@ async def execute_canvas_ops_batch(
                         title=vid_title,
                         prompt=vid_prompt,
                         params=vid_params,
+                        upstream_image_ref_count=1,
                         has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
                         remaining_budget_cny=deps.cost.remaining_cny,
                         dashscope_enabled=(
@@ -12708,13 +13356,29 @@ async def execute_canvas_ops_batch(
                             if _m_set_ev is not None
                             else None
                         ),
+                        dashscope_key_enabled=bool(_m_set_ev and _m_set_ev.dashscope_api_key),
                         ark_enabled=(
                             bool(_m_set_ev.volcengine_ark_api_key)
                             if _m_set_ev is not None
                             else None
                         ),
+                        minimax_enabled=bool(
+                            _m_set_ev and getattr(_m_set_ev, "minimax_api_key", "")
+                        ),
+                        kling_enabled=bool(
+                            _m_set_ev
+                            and (
+                                getattr(_m_set_ev, "kling_api_key", "")
+                                or (
+                                    getattr(_m_set_ev, "kling_access_key", "")
+                                    and getattr(_m_set_ev, "kling_secret_key", "")
+                                )
+                            )
+                        ),
                     )
                     ev_is_auto = True
+                if vid_model:
+                    clamp_video_params_for_model(vid_model, vid_params)
 
                 v_cw, v_ch = _estimate_node_dimensions("video", vid_params)
                 vpx, vpy = _compute_semantic_position(
@@ -12773,8 +13437,13 @@ async def execute_canvas_ops_batch(
                 new_changeset_entries.append(
                     {"kind": "create_node", "node_id": vid_nd.id, "title": vid_nd.title}
                 )
+                degrade_ev_note = (
+                    "（当前未配置支持原生延长的引擎，已自动降级为尾帧接续模式）"
+                    if bool(s_res.get("degraded_from_native"))
+                    else ""
+                )
                 results_lines.append(
-                    f"#{idx + 1} 已搭建视频续拍链路：尾帧 {al_ef}「{frame_title}」"
+                    f"#{idx + 1} 已搭建视频续拍链路{degrade_ev_note}：尾帧 {al_ef}「{frame_title}」"
                     f" --[first_frame]--> 续拍视频 {al_ev}「{vid_title}」"
                     f"（可立即调用 generate(target='{al_ev}') 启动续拍生成）"
                 )
@@ -13453,7 +14122,19 @@ async def execute_canvas_ops_batch(
                     results_lines.append(f"#{idx + 1} {op_name} 失败: {ps_m_err}")
                     continue
                 ps_is_auto = False
+                _m_set_ps = getattr(getattr(deps, "models", None), "settings", None)
                 if eff_ps_mode == "cutout":
+                    if (
+                        not deps.allow_sandbox
+                        and _m_set_ps is not None
+                        and not bool(getattr(_m_set_ps, "volcengine_ark_api_key", ""))
+                    ):
+                        results_lines.append(
+                            f"#{idx + 1} {op_name} 失败: 透明抠图（cutout）依赖火山方舟 Seedream 5.5 "
+                            "专属透明通道能力，当前未配置火山方舟 API Key；"
+                            "请提示用户在「个人设置 → 模型服务配置」中补充火山方舟 Key"
+                        )
+                        continue
                     # Seedream 5.0 Pro/Flash do NOT support RGB cutout; always route cutout to Seedream 5.5!
                     ps_model = "volcengine:doubao-seedream-5-5-261028"
                     ps_is_auto = False
@@ -13476,9 +14157,37 @@ async def execute_canvas_ops_batch(
                         title=studio_title,
                         prompt=studio_prompt,
                         params=studio_params,
+                        upstream_image_ref_count=1,
                         has_explicit_characters=bool(getattr(deps, "explicit_character_ids", None)),
                         is_refining_existing_output=True,
                         remaining_budget_cny=deps.cost.remaining_cny,
+                        dashscope_enabled=(
+                            bool(_m_set_ps.dashscope_api_key and _m_set_ps.dashscope_base_url)
+                            if _m_set_ps is not None
+                            else None
+                        ),
+                        dashscope_audio_enabled=(
+                            bool(_m_set_ps.dashscope_api_key) if _m_set_ps is not None else None
+                        ),
+                        dashscope_key_enabled=bool(_m_set_ps and _m_set_ps.dashscope_api_key),
+                        ark_enabled=(
+                            bool(_m_set_ps.volcengine_ark_api_key)
+                            if _m_set_ps is not None
+                            else None
+                        ),
+                        minimax_enabled=bool(
+                            _m_set_ps and getattr(_m_set_ps, "minimax_api_key", "")
+                        ),
+                        kling_enabled=bool(
+                            _m_set_ps
+                            and (
+                                getattr(_m_set_ps, "kling_api_key", "")
+                                or (
+                                    getattr(_m_set_ps, "kling_access_key", "")
+                                    and getattr(_m_set_ps, "kling_secret_key", "")
+                                )
+                            )
+                        ),
                     )
                     ps_is_auto = True
 

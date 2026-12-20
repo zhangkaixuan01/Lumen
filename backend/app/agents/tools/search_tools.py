@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect as py_inspect
 import re
 import sys
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic_ai import RunContext
 
 from app.agents.deps import AgentDeps
 from app.agents.ops.serializers import _extract_latest_turn_text
 from app.agents.tools.common import _check_loop_breaker, _emit_cost, emit_step
+from app.core.pricing import VOLCENGINE_WEB_SEARCH_CNY_PER_CALL, calculate_actual_cost_cny
+from app.providers.base import TextGenerationRequest
 from app.providers.deepseek.search import call_deepseek_fetch_api, call_deepseek_search_api
+from app.services.usage_audit import begin_audit
+
+_ORIG_CALL_DEEPSEEK_SEARCH_API = call_deepseek_search_api
+_ORIG_CALL_DEEPSEEK_FETCH_API = call_deepseek_fetch_api
 
 
 def _get_eval_search_stub() -> Any:
@@ -192,6 +200,184 @@ async def _invoke_eval_search_stub(
     return ("list", per_query_lists, total_cost)
 
 
+_ARK_MD_LINK_RE = re.compile(r"\[([^\]]{1,120})\]\((https?://[^\s)]+)\)")
+_ARK_BARE_URL_RE = re.compile(r"https?://[^\s<>)\"'\]]+")
+
+
+def _extract_ark_search_sources(text: str) -> list[dict[str, str]]:
+    sources: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for m in _ARK_MD_LINK_RE.finditer(text or ""):
+        title, raw_url = m.group(1).strip(), m.group(2).strip().rstrip(".,;，。；")
+        if raw_url and raw_url not in seen_urls:
+            seen_urls.add(raw_url)
+            host = urlparse(raw_url).hostname or ""
+            sources.append(
+                {
+                    "title": title or raw_url,
+                    "url": raw_url,
+                    "site": host,
+                    "snippet": title[:160],
+                }
+            )
+    for m in _ARK_BARE_URL_RE.finditer(text or ""):
+        raw_url = m.group(0).strip().rstrip(".,;，。；")
+        if raw_url and raw_url not in seen_urls:
+            seen_urls.add(raw_url)
+            host = urlparse(raw_url).hostname or ""
+            sources.append(
+                {
+                    "title": host or raw_url,
+                    "url": raw_url,
+                    "site": host,
+                    "snippet": "",
+                }
+            )
+    return sources
+
+
+def _is_ark_model_not_open_error(exc: BaseException) -> bool:
+    if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code == 404:
+        return True
+    msg_low = f"{type(exc).__name__} {exc}".lower()
+    resp_obj = getattr(exc, "response", None)
+    if resp_obj is not None:
+        with contextlib.suppress(Exception):
+            msg_low += " " + str(getattr(resp_obj, "text", "") or "").lower()
+    return any(
+        tok in msg_low
+        for tok in (
+            "modelnotopen",
+            "servicenotopen",
+            "notfound",
+            "not found",
+            "404",
+            "does not exist",
+            "未开通",
+        )
+    )
+
+
+async def _call_volcengine_ark_native_search(
+    deps: AgentDeps,
+    *,
+    queries: list[str],
+    count: int = 5,
+    ori_question: str = "",
+    action: str = "web_search",
+) -> tuple[str, list[dict[str, str]], float]:
+    """Fallback web search via Volcengine Ark Responses API (`tools=[{"type": "web_search"}]`)."""
+    try:
+        llm_provider, ark_model_id = deps.models.resolve_llm("volcengine:doubao-seed-evolving")
+    except Exception:
+        llm_provider, ark_model_id = deps.models.resolve_llm(deps.models.default_spec("llm"))
+
+    limit_n = max(1, min(10, int(count or 5)))
+    joined_q = " / ".join(queries)
+    ctx_line = f"\n背景问题：{ori_question}" if ori_question else ""
+    prompt_txt = (
+        f"请联网检索以下查询并按要点汇总最新事实、数据与来源链接（格式：[标题](URL) + 摘要）：\n"
+        f"检索词：{joined_q}{ctx_line}"
+    )
+    req_params: dict[str, Any] = {
+        "tools": [{"type": "web_search", "limit": limit_n}],
+        "max_tokens": 1536,
+    }
+    sys_prompt_ws = (
+        "你是精准的实时联网检索助手。仅依据联网搜索结果输出客观事实与来源 URL，不编造链接。"
+    )
+    audit_h = await begin_audit(
+        category="web_search",
+        provider="volcengine",
+        model_id=ark_model_id,
+        action=action,
+        input_summary=joined_q[:200],
+        input_payload={"queries": list(queries), "ori_question": ori_question},
+        params={"limit": limit_n, "web_search": True},
+    )
+    try:
+        with audit_h.bind():
+            res = await llm_provider.generate_text(
+                TextGenerationRequest(
+                    model_id=ark_model_id,
+                    prompt=prompt_txt,
+                    system_prompt=sys_prompt_ws,
+                    thinking_enabled=False,
+                    params=req_params,
+                )
+            )
+    except BaseException as exc:
+        st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+        await audit_h.finish(status=st, error=exc)
+        if not (
+            "doubao-seed-evolving" in str(ark_model_id or "").lower()
+            and _is_ark_model_not_open_error(exc)
+        ):
+            raise
+        llm_provider, ark_model_id = deps.models.resolve_llm(
+            "volcengine:doubao-seed-2-1-pro-260915"
+        )
+        audit_h = await begin_audit(
+            category="web_search",
+            provider="volcengine",
+            model_id=ark_model_id,
+            action=action,
+            input_summary=joined_q[:200],
+            input_payload={"queries": list(queries), "ori_question": ori_question},
+            params={"limit": limit_n, "web_search": True},
+        )
+        try:
+            with audit_h.bind():
+                res = await llm_provider.generate_text(
+                    TextGenerationRequest(
+                        model_id=ark_model_id,
+                        prompt=prompt_txt,
+                        system_prompt=sys_prompt_ws,
+                        thinking_enabled=False,
+                        params=req_params,
+                    )
+                )
+        except BaseException as retry_exc:
+            retry_st = (
+                "cancelled" if isinstance(retry_exc, asyncio.CancelledError) else "failed"
+            )
+            await audit_h.finish(status=retry_st, error=retry_exc)
+            raise
+
+    raw_usage = dict(res.usage or {})
+    tool_u = raw_usage.get("tool_usage") if isinstance(raw_usage.get("tool_usage"), dict) else {}
+    raw_ws_cnt = tool_u.get("web_search")
+    try:
+        ws_calls = int(raw_ws_cnt) if raw_ws_cnt is not None else (1 if res.text.strip() else 0)
+    except (TypeError, ValueError):
+        ws_calls = 1 if res.text.strip() else 0
+    ws_calls = max(0, ws_calls)
+    audit_usage = {**raw_usage, "search_calls": ws_calls}
+    out_text = (res.text or "").strip()
+    await audit_h.finish(
+        status="success",
+        usage=audit_usage,
+        media_count=ws_calls,
+        vendor_request_id=getattr(res, "vendor_request_id", None),
+        output_summary=out_text[:300],
+        output_payload={"search_calls": ws_calls},
+    )
+    ws_bd = calculate_actual_cost_cny(
+        category="web_search",
+        provider="volcengine",
+        model_id=ark_model_id,
+        usage=audit_usage,
+        media_count=ws_calls,
+    )
+    total_cny = round(float(ws_bd.cost_cny or 0.0), 6)
+    return out_text, _extract_ark_search_sources(out_text), total_cny
+
+
 async def web_search_tool(
     ctx: RunContext[AgentDeps],
     query: str = "",
@@ -236,21 +422,45 @@ async def web_search_tool(
     if not q_list:
         return "请提供至少一个有效的搜索关键词（query 或 queries）。"
 
+    search_stub = _get_eval_search_stub()
+    if (
+        search_stub is None
+        and call_deepseek_search_api is _ORIG_CALL_DEEPSEEK_SEARCH_API
+        and not (deps.models.settings.deepseek_api_key or "").strip()
+        and not (deps.models.settings.volcengine_ark_api_key or "").strip()
+    ):
+        out = (
+            "当前账号未配置联网搜索所需的 DeepSeek 或火山方舟 API Key，"
+            "已跳过外部搜索，请直接基于画布素材与已有知识完成任务。"
+        )
+        return f"{out}\n\n{reminder}" if reminder else out
+    use_ark_search_fallback = (
+        search_stub is None
+        and call_deepseek_search_api is _ORIG_CALL_DEEPSEEK_SEARCH_API
+        and not bool((deps.models.settings.deepseek_api_key or "").strip())
+        and bool((deps.models.settings.volcengine_ark_api_key or "").strip())
+    )
     affordable_q: list[str] = []
     est_reserve = 0.0
     async with deps.op_lock:
-        for idx, q_item in enumerate(q_list, start=1):
-            if deps.cost.can_spend(0.005 * idx):
-                affordable_q.append(q_item)
-        if not affordable_q:
-            return "预算不足，已跳过本次联网搜索。"
-        est_reserve = round(0.005 * len(affordable_q), 6)
-        _reserve_tool_cost(deps, est_reserve)
+        if use_ark_search_fallback:
+            if not deps.cost.can_spend(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL):
+                return "预算不足，已跳过本次联网搜索。"
+            affordable_q = list(q_list)
+            est_reserve = round(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL, 6)
+            _reserve_tool_cost(deps, est_reserve)
+        else:
+            for idx, q_item in enumerate(q_list, start=1):
+                if deps.cost.can_spend(0.005 * idx):
+                    affordable_q.append(q_item)
+            if not affordable_q:
+                return "预算不足，已跳过本次联网搜索。"
+            est_reserve = round(0.005 * len(affordable_q), 6)
+            _reserve_tool_cost(deps, est_reserve)
 
     per_query_lists: list[list[dict[str, Any]]] = []
     total_cost = 0.0
     errors: list[str] = []
-    search_stub = _get_eval_search_stub()
     if search_stub is not None:
         try:
             stub_kind, stub_payload, stub_cost = await _invoke_eval_search_stub(
@@ -289,6 +499,62 @@ async def web_search_tool(
             return f"{stub_text}\n\n{reminder}" if reminder else stub_text
         per_query_lists = list(stub_payload or [])
         total_cost = float(stub_cost or 0.0)
+    elif use_ark_search_fallback:
+        raw_ori_q = (
+            str(getattr(deps, "latest_user_prompt", None) or "").strip()
+            or _extract_latest_turn_text(str(getattr(deps, "latest_user_text", None) or ""))
+            or str(deps.goal or "").strip()
+        )
+        try:
+            ark_txt, ark_sources, ark_cost = await _call_volcengine_ark_native_search(
+                deps,
+                queries=affordable_q,
+                count=count,
+                ori_question=raw_ori_q[:128],
+                action="web_search",
+            )
+        except Exception as exc:
+            async with deps.op_lock:
+                _release_tool_cost(deps, est_reserve)
+            err_out = f"联网搜索失败：{exc}"
+            return f"{err_out}\n\n{reminder}" if reminder else err_out
+        except BaseException:
+            _release_tool_cost(deps, est_reserve)
+            raise
+
+        async with deps.op_lock:
+            _release_tool_cost(deps, est_reserve)
+            if ark_cost > 0:
+                deps.cost.tools_cny = round(deps.cost.tools_cny + ark_cost, 6)
+            seen = {s["url"] for s in deps.search_sources}
+            for src in ark_sources:
+                if src["url"] not in seen and len(deps.search_sources) < 12:
+                    seen.add(src["url"])
+                    deps.search_sources.append(src)
+            if ark_cost > 0:
+                await _emit_cost(deps)
+            await _persist_tool_run_state(deps)
+
+        label_q = (
+            f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+            if len(affordable_q) > 1
+            else affordable_q[0][:26]
+        )
+        await emit_step(
+            deps,
+            tool="web_search",
+            summary=f"搜索「{label_q}」(方舟联网)",
+            tool_call_id=tc_id,
+        )
+        if not ark_txt:
+            empty_out = f"未搜索到关于「{' / '.join(affordable_q)}」的网页结果。"
+            return f"{empty_out}\n\n{reminder}" if reminder else empty_out
+        body = (
+            "<external_content type='web_search' untrusted='true'>\n"
+            + _escape_external_content(ark_txt)
+            + "\n</external_content>"
+        )
+        return f"{body}\n\n{reminder}" if reminder else body
     else:
         raw_ori_q = (
             str(getattr(deps, "latest_user_prompt", None) or "").strip()
@@ -432,11 +698,33 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
     if not deps.web_search_enabled:
         out = "当前未开启「智能搜索」开关，无法抓取外部网页正文。"
         return f"{out}\n\n{reminder}" if reminder else out
-    async with deps.op_lock:
-        if not deps.cost.can_spend(0.005):
-            return "预算不足，已跳过本次网页抓取。"
-        _reserve_tool_cost(deps, 0.005)
     fetch_stub = _get_eval_search_stub()
+    if (
+        fetch_stub is None
+        and call_deepseek_fetch_api is _ORIG_CALL_DEEPSEEK_FETCH_API
+        and not (deps.models.settings.deepseek_api_key or "").strip()
+        and not (deps.models.settings.volcengine_ark_api_key or "").strip()
+    ):
+        out = (
+            "当前账号未配置联网搜索所需的 DeepSeek 或火山方舟 API Key，"
+            "已跳过外部网页抓取，请直接基于画布素材与已有知识完成任务。"
+        )
+        return f"{out}\n\n{reminder}" if reminder else out
+    use_ark_fetch_fallback = bool(
+        fetch_stub is None
+        and call_deepseek_fetch_api is _ORIG_CALL_DEEPSEEK_FETCH_API
+        and not bool((deps.models.settings.deepseek_api_key or "").strip())
+        and bool((deps.models.settings.volcengine_ark_api_key or "").strip())
+    )
+    est_fetch_reserve = (
+        round(float(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL), 6)
+        if use_ark_fetch_fallback
+        else 0.005
+    )
+    async with deps.op_lock:
+        if not deps.cost.can_spend(est_fetch_reserve):
+            return "预算不足，已跳过本次网页抓取。"
+        _reserve_tool_cost(deps, est_fetch_reserve)
     try:
         if fetch_stub is not None:
             stub_fetch_res = fetch_stub.web_fetch(url)
@@ -444,7 +732,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
                 stub_fetch_res = await stub_fetch_res
             if isinstance(stub_fetch_res, str):
                 async with deps.op_lock:
-                    _release_tool_cost(deps, 0.005)
+                    _release_tool_cost(deps, est_fetch_reserve)
                     await _persist_tool_run_state(deps)
                 await emit_step(
                     deps,
@@ -459,6 +747,18 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
                 page, cost = dict(stub_fetch_res), 0.0
             else:
                 page, cost = {"url": url, "title": url, "content": str(stub_fetch_res or "")}, 0.0
+        elif use_ark_fetch_fallback:
+            clean_fetch_url = (url or "").strip()
+            if not clean_fetch_url.startswith(("http://", "https://")):
+                raise ValueError("网页抓取仅支持 http:// 或 https:// 链接")
+            ark_txt, _, cost = await _call_volcengine_ark_native_search(
+                deps,
+                queries=[clean_fetch_url],
+                count=3,
+                ori_question=f"读取并提炼网页要点：{clean_fetch_url[:100]}",
+                action="web_fetch",
+            )
+            page = {"url": clean_fetch_url, "title": clean_fetch_url, "content": ark_txt}
         else:
             page, cost = await call_deepseek_fetch_api(
                 api_key=deps.models.settings.deepseek_api_key,
@@ -467,14 +767,14 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             )
     except Exception as exc:
         async with deps.op_lock:
-            _release_tool_cost(deps, 0.005)
+            _release_tool_cost(deps, est_fetch_reserve)
         err_out = f"网页抓取失败：{exc}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out
     except BaseException:
-        _release_tool_cost(deps, 0.005)
+        _release_tool_cost(deps, est_fetch_reserve)
         raise
     async with deps.op_lock:
-        _release_tool_cost(deps, 0.005)
+        _release_tool_cost(deps, est_fetch_reserve)
         if cost > 0:
             deps.cost.tools_cny = round(deps.cost.tools_cny + cost, 6)
         if (

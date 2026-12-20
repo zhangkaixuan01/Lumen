@@ -836,7 +836,7 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
     )
     assert (
         resolve_smart_default_node_model("video", media_tier="quality", batch_modality_count=5)
-        == "volcengine:doubao-seedance-2-5-260628"
+        == "volcengine:doubao-seedance-2-6-261215"
     )
 
     # 2. End-to-end `generate` (smart mode -> `waiting_approval`) + `/approve` with `task_models` override!

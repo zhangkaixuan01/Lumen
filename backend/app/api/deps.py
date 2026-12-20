@@ -24,6 +24,9 @@ from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.user import User
+from app.orchestration.node_status_utils import (
+    reset_cancelled_node_status as _reset_cancelled_node_status,
+)
 from app.schemas.canvas import AccessRole, CanvasRead, FolderRead
 
 READONLY_CANVAS_DETAIL = "当前画布为只读模式，请先向作者申请编辑权限"
@@ -1096,24 +1099,6 @@ async def cleanup_resource_permissions(
     for uid in revoked_grantees:
         if uid:
             queue_user_revocation(db, str(uid), "permission_revoked")
-
-
-def _reset_cancelled_node_status(nd: CanvasNode) -> str:
-    out = dict(nd.output or {})
-    versions = out.get("versions")
-    has_output = bool(
-        out.get("url")
-        or str(out.get("text") or "").strip()
-        or (
-            isinstance(versions, list)
-            and any(
-                isinstance(v, dict)
-                and (v.get("url") or str(v.get("text") or "").strip())
-                for v in versions
-            )
-        )
-    )
-    return "done" if has_output else "idle"
 
 
 async def cancel_agent_run_in_tx(

@@ -52,6 +52,10 @@ class ProviderSettingsRead(BaseModel):
     speech_enabled: bool = False
     dashscope_enabled: bool = False
     dashscope_audio_enabled: bool = False
+    dashscope_key_enabled: bool = False
+    dashscope_workspace_enabled: bool = False
+    minimax_enabled: bool = False
+    kling_enabled: bool = False
     volcengine_icl_enabled: bool = False
     volcengine_icl_train_enabled: bool = False
 
@@ -69,6 +73,10 @@ class ProviderSettingsUpdate(BaseModel):
     volcengine_icl_speaker_id: str | None = None
     dashscope_api_key: str | None = None
     dashscope_endpoint: str | None = None
+    minimax_api_key: str | None = None
+    kling_api_key: str | None = None
+    kling_access_key: str | None = None
+    kling_secret_key: str | None = None
 
 
 class DeepSeekBalanceInfo(BaseModel):
@@ -119,6 +127,35 @@ class DashScopeCheckRead(BaseModel):
     console_url: str = BAILIAN_CONSOLE_URL
 
 
+class MinimaxCheckQuery(BaseModel):
+    api_key: str | None = None
+
+
+class MinimaxCheckRead(BaseModel):
+    ok: bool = False
+    status: str = "error"
+    detail: str = ""
+    resolved_base_url: str = ""
+    checked_at: str
+    console_url: str = "https://platform.minimaxi.com"
+
+
+class KlingCheckQuery(BaseModel):
+    api_key: str | None = None
+    access_key: str | None = None
+    secret_key: str | None = None
+
+
+class KlingCheckRead(BaseModel):
+    ok: bool = False
+    status: str = "error"
+    detail: str = ""
+    auth_mode: str = ""
+    resolved_base_url: str = ""
+    checked_at: str
+    console_url: str = "https://app.klingai.com/cn/dev"
+
+
 _UNMASKED_CREDENTIAL_FIELDS = frozenset(
     {
         "dashscope_endpoint",
@@ -126,6 +163,13 @@ _UNMASKED_CREDENTIAL_FIELDS = frozenset(
         "volcengine_icl_speaker_id",
     }
 )
+
+
+def _unmasked_draft_or_empty(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val or "•" in val or is_masked_secret(val):
+        return ""
+    return val
 
 
 def _build_state(user: User) -> ProviderSettingsRead:
@@ -144,13 +188,26 @@ def _build_state(user: User) -> ProviderSettingsRead:
     volcengine_icl_train_enabled = bool(
         creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token")
     )
+    dashscope_key_enabled = bool(creds.get("dashscope_api_key"))
+    dashscope_workspace_enabled = bool(
+        creds.get("dashscope_api_key") and creds.get("dashscope_endpoint")
+    )
+    minimax_enabled = bool(creds.get("minimax_api_key"))
+    kling_enabled = bool(
+        creds.get("kling_api_key")
+        or (creds.get("kling_access_key") and creds.get("kling_secret_key"))
+    )
     return ProviderSettingsRead(
         fields=fields,
         deepseek_enabled=bool(creds.get("deepseek_api_key")),
         ark_enabled=bool(creds.get("volcengine_ark_api_key")),
         speech_enabled=speech_enabled,
-        dashscope_enabled=bool(creds.get("dashscope_api_key") and creds.get("dashscope_endpoint")),
-        dashscope_audio_enabled=bool(creds.get("dashscope_api_key")),
+        dashscope_enabled=dashscope_workspace_enabled,
+        dashscope_audio_enabled=dashscope_key_enabled,
+        dashscope_key_enabled=dashscope_key_enabled,
+        dashscope_workspace_enabled=dashscope_workspace_enabled,
+        minimax_enabled=minimax_enabled,
+        kling_enabled=kling_enabled,
         volcengine_icl_enabled=speech_enabled,
         volcengine_icl_train_enabled=volcengine_icl_train_enabled,
     )
@@ -272,6 +329,13 @@ async def check_my_dashscope_connection(
         return DashScopeCheckRead.model_validate(result)
     if api_key:
         ok, detail = await probe_dashscope_audio_connection(api_key)
+        if ok and "Qwen-Image" not in detail:
+            detail = (
+                "百炼 API Key 连通正常（基础能力就绪 · 补专属域名可解锁 HappyWan："
+                "声音复刻可用，Qwen-Image 3.0 Pro / Wan 2.7 Image Pro 生图、"
+                "Wan 3.0 / Wan 3.0 Prime 视频、Wan 2.2 数字人口型、Qwen 3.8 Omni 均已就绪；"
+                "如需 HappyWan / HappyWan Prime 视频请再配置业务空间专属部署 URL）"
+            )
         status = (
             "available"
             if ok
@@ -291,3 +355,65 @@ async def check_my_dashscope_connection(
         )
     result = await probe_dashscope_connection(api_key, endpoint)
     return DashScopeCheckRead.model_validate(result)
+
+
+@router.post("/providers/minimax/check", response_model=MinimaxCheckRead)
+async def check_my_minimax_connection(
+    payload: MinimaxCheckQuery | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MinimaxCheckRead:
+    from app.providers.minimax import MINIMAX_CONSOLE_URL, probe_minimax_connection
+
+    draft_key = _unmasked_draft_or_empty(payload.api_key if payload else None)
+    creds = read_user_credentials(current_user)
+    eff_key = draft_key or creds.get("minimax_api_key", "").strip()
+    await release_readonly_tx(db)
+    result = await probe_minimax_connection(
+        api_key=eff_key,
+        base_url=get_settings().minimax_base_url,
+    )
+    if isinstance(result, dict):
+        data = dict(result)
+        data.setdefault("checked_at", datetime.now(UTC).isoformat())
+        data.setdefault("console_url", MINIMAX_CONSOLE_URL)
+        return MinimaxCheckRead.model_validate(data)
+    return MinimaxCheckRead.model_validate(result)
+
+
+@router.post("/providers/kling/check", response_model=KlingCheckRead)
+async def check_my_kling_connection(
+    payload: KlingCheckQuery | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> KlingCheckRead:
+    from app.providers.kling import KLING_CONSOLE_URL, probe_kling_connection
+
+    draft_api_key = _unmasked_draft_or_empty(payload.api_key if payload else None)
+    draft_ak = _unmasked_draft_or_empty(payload.access_key if payload else None)
+    draft_sk = _unmasked_draft_or_empty(payload.secret_key if payload else None)
+    creds = read_user_credentials(current_user)
+    explicitly_cleared_api_key = bool(
+        payload is not None and payload.api_key is not None and payload.api_key.strip() == ""
+    )
+    eff_ak = draft_ak or creds.get("kling_access_key", "").strip()
+    eff_sk = draft_sk or creds.get("kling_secret_key", "").strip()
+    if draft_api_key:
+        eff_api_key = draft_api_key
+    elif (draft_ak or draft_sk) or (explicitly_cleared_api_key and (eff_ak or eff_sk)):
+        eff_api_key = ""
+    else:
+        eff_api_key = creds.get("kling_api_key", "").strip()
+    await release_readonly_tx(db)
+    result = await probe_kling_connection(
+        api_key=eff_api_key,
+        access_key=eff_ak,
+        secret_key=eff_sk,
+        base_url=get_settings().kling_base_url,
+    )
+    if isinstance(result, dict):
+        data = dict(result)
+        data.setdefault("checked_at", datetime.now(UTC).isoformat())
+        data.setdefault("console_url", KLING_CONSOLE_URL)
+        return KlingCheckRead.model_validate(data)
+    return KlingCheckRead.model_validate(result)

@@ -137,9 +137,17 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
                     },
                 )
             mid = (json or {}).get("model", "")
-            if mid == "doubao-seed-2-1-pro-260915":
-                assert url.endswith("/tokenization")
-                return httpx.Response(200, json={"data": [{"total_tokens": 1}]})
+            if mid in ("doubao-seed-2-1-pro-260915", "doubao-seed-evolving"):
+                assert url.endswith("/chat/completions")
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": "InvalidParameter",
+                            "message": "messages cannot be empty",
+                        }
+                    },
+                )
             if mid == "doubao-seed-2-1-lite-260915":
                 return httpx.Response(
                     404,
@@ -220,7 +228,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             assert r_empty.status_code == 400
             assert "火山方舟 API Key" in r_empty.json()["detail"]
 
-            # Direct draft invalid key -> all 9 models report auth_error
+            # Direct draft invalid key -> all 11 models report auth_error
             r_bad = await client.post(
                 "/api/v1/settings/providers/volcengine/check-models",
                 json={"api_key": "bad-key"},
@@ -228,7 +236,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             )
             assert r_bad.status_code == 200
             bad_models = r_bad.json()["models"]
-            assert len(bad_models) == 9
+            assert len(bad_models) == 11
             assert all(m["status"] == "auth_error" for m in bad_models)
 
             # Save real key, then send masked placeholder -> falls back to stored encrypted key
@@ -255,12 +263,14 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             )
 
             by_mid = {m["model_id"]: m for m in payload["models"]}
-            assert len(by_mid) == 9
+            assert len(by_mid) == 11
             assert by_mid["doubao-seed-2-1-pro-260915"]["status"] == "available"
+            assert by_mid["doubao-seed-evolving"]["status"] == "available"
             assert by_mid["doubao-seed-2-1-lite-260915"]["status"] == "not_activated"
             assert by_mid["doubao-seedream-5-5-261028"]["status"] == "available"
             assert by_mid["doubao-seedream-5-0-pro-260628"]["status"] == "not_found"
             assert by_mid["doubao-seedream-5-0-flash-260915"]["status"] == "quota_error"
+            assert by_mid["doubao-seedance-2-6-261215"]["status"] == "available"
             assert by_mid["doubao-seedance-2-5-260628"]["status"] == "available"
             assert by_mid["doubao-seedance-2-5-flash-261115"]["status"] == "available"
             assert by_mid["doubao-seedance-2-0-260128"]["status"] == "available"

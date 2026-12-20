@@ -4,7 +4,10 @@
    entry bundle does not pull heavy canvas node model lists or Lucide icons.
    ========================================================================== */
 
-export type AgentModelSpec = 'deepseek:deepseek-v4-pro' | 'deepseek:deepseek-flash';
+export type AgentModelSpec =
+  | 'deepseek:deepseek-v4-pro'
+  | 'deepseek:deepseek-flash'
+  | 'volcengine:doubao-seed-evolving';
 export type DeepSeekThinkingEffort = 'auto' | 'none' | 'low' | 'high' | 'max';
 
 export interface AgentModelOption {
@@ -33,7 +36,59 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
     descTw: '旗艦深度推理與複雜畫布任務拆解',
     descEn: 'Flagship reasoning & complex planning',
   },
+  {
+    id: 'volcengine:doubao-seed-evolving',
+    label: 'doubao-seed-evolving',
+    shortLabel: 'Seed Evolving',
+    desc: '火山方舟 1M 全模态持续进化推理主脑',
+    descTw: '火山方舟 1M 全模態持續進化推理主腦',
+    descEn: 'Volcengine Ark 1M omni-modal evolving agent brain',
+  },
 ];
+
+export function isVolcengineAgentModel(model?: unknown): boolean {
+  return (
+    typeof model === 'string' &&
+    (model.trim().toLowerCase().startsWith('volcengine:') ||
+      model.trim().toLowerCase().includes('doubao-seed-evolving'))
+  );
+}
+
+export function isAgentProviderConfigured(
+  agentModel: unknown,
+  status: { deepseekEnabled?: boolean; arkEnabled?: boolean },
+): boolean {
+  return Boolean(isVolcengineAgentModel(agentModel) ? status.arkEnabled : status.deepseekEnabled);
+}
+
+export interface BasicAgentProviderStatus {
+  loaded?: boolean;
+  deepseekEnabled?: boolean;
+  arkEnabled?: boolean;
+}
+
+let _registeredAgentProviderStatusGetter:
+  | (() => BasicAgentProviderStatus | null | undefined)
+  | null = null;
+
+export function registerAgentProviderStatusGetter(
+  getter: () => BasicAgentProviderStatus | null | undefined,
+): void {
+  _registeredAgentProviderStatusGetter = getter;
+}
+
+export function getRegisteredAgentProviderStatus(): BasicAgentProviderStatus | null | undefined {
+  return _registeredAgentProviderStatusGetter ? _registeredAgentProviderStatusGetter() : null;
+}
+
+export function resolvePreferredDefaultAgentModel(
+  status?: BasicAgentProviderStatus | null,
+): AgentModelSpec {
+  if (status?.loaded && !status.deepseekEnabled && status.arkEnabled) {
+    return 'volcengine:doubao-seed-evolving';
+  }
+  return DEFAULT_AGENT_MODEL;
+}
 
 export interface AgentThinkingOption {
   id: DeepSeekThinkingEffort;

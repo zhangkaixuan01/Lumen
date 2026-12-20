@@ -1,4 +1,8 @@
 import { stopReceptionRunApi, triggerReceptionRun } from '@/api/agentRuns';
+import {
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
+} from '@/config/agentPreferences';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -100,11 +104,21 @@ export async function dispatchCommentsToAgent(
   const originCanvasId = canvasState.activeCanvasId;
   if (!originCanvasId) return { dispatched: false };
 
-  if (!bypassByok && rt.providerStatus.loaded && !rt.providerStatus.deepseekEnabled) {
+  const curAgentModel = usePreferencesStore.getState().agentModel;
+  if (
+    !bypassByok &&
+    rt.providerStatus.loaded &&
+    !isAgentProviderConfigured(curAgentModel, rt.providerStatus)
+  ) {
     rt.setPendingByokAction(() =>
       dispatchCommentsToAgent({ ...options, bypassByok: true }).then(() => undefined),
     );
-    rt.showToast('请先配置 DeepSeek API Key，保存后将自动交给 Agent 处理', 'info');
+    rt.showToast(
+      isVolcengineAgentModel(curAgentModel)
+        ? '请先在设置中配置火山方舟 API Key，保存后将自动交给 Agent 处理'
+        : '请先在设置中配置 DeepSeek API Key，保存后将自动交给 Agent 处理',
+      'info',
+    );
     rt.openSettingsModal(true, 'providers');
     return { dispatched: false };
   }

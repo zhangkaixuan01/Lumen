@@ -1,5 +1,6 @@
 import { AudioLines, Languages, Music, Split, Volume2 } from 'lucide-react';
 import type { MediaQualityTier } from '@/config/agentPreferences';
+import { coerceParamBool } from '@/lib/mediaParams';
 export {
   AGENT_MODEL_OPTIONS,
   AGENT_THINKING_OPTIONS,
@@ -11,6 +12,8 @@ export {
   DEFAULT_AGENT_WEB_SEARCH,
   DEFAULT_MEDIA_QUALITY_TIER,
   type DeepSeekThinkingEffort,
+  isAgentProviderConfigured,
+  isVolcengineAgentModel,
   MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
   type MediaQualityTierOption,
@@ -37,7 +40,9 @@ export type ImageResolution = '1K' | '1.5K' | '2K' | '4K';
 export const IMAGE_RESOLUTIONS: readonly ImageResolution[] = ['1K', '1.5K', '2K', '4K'] as const;
 
 export interface ImageModelCapabilities {
+  provider: 'volcengine' | 'dashscope';
   resolutions: readonly ImageResolution[];
+  maxImages: number;
   maxLayers: number;
   supportsLayerOptions: boolean;
   supportsT2RGBA: boolean;
@@ -71,10 +76,61 @@ export const IMAGE_MODELS: ImageModelMeta[] = [
     tags: ['快速出图', '最高 2K · 低成本', '3 ~ 6s'],
     accent: 'fast',
   },
+  {
+    id: 'dashscope:qwen-image-3.0-pro',
+    label: 'Qwen-Image 3.0 Pro',
+    tags: ['中英文字排版', '4.5K 长提示词 · 2K', '百炼'],
+    accent: 'studio',
+  },
+  {
+    id: 'dashscope:wan2.7-image-pro',
+    label: 'Wan 2.7 Image Pro',
+    tags: ['写实摄影 / 多图', '最高 4K · 组图', '百炼'],
+    accent: 'pro',
+  },
 ];
+
+export function isQwenImage30ProModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('qwen-image-3.0') ||
+    low.includes('qwen-image-3-0') ||
+    low.includes('qwenimage3.0') ||
+    low.includes('qwenimage-3') ||
+    low === 'qwen-image' ||
+    low === 'dashscope:qwen-image'
+  );
+}
+
+export function isWan27ImageProModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('wan2.7-image') ||
+    low.includes('wan-2.7-image') ||
+    low.includes('wan2-7-image') ||
+    low.includes('wan-2-7-image') ||
+    low.includes('wan27-image') ||
+    low === 'wan2.7' ||
+    low === 'wan-2.7'
+  );
+}
+
+export function isDashScopeImageModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase();
+  return (
+    isQwenImage30ProModel(rawModel) ||
+    isWan27ImageProModel(rawModel) ||
+    low.startsWith('dashscope:') ||
+    low.startsWith('bailian:')
+  );
+}
 
 export function isSeedream50ProModel(rawModel?: unknown): boolean {
   if (typeof rawModel !== 'string') return false;
+  if (isDashScopeImageModel(rawModel)) return false;
   const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
   return (
     low.includes('doubao-seedream-5-0-pro') ||
@@ -88,6 +144,7 @@ export function isSeedream50ProModel(rawModel?: unknown): boolean {
 
 export function isSeedream50FlashModel(rawModel?: unknown): boolean {
   if (typeof rawModel !== 'string') return false;
+  if (isDashScopeImageModel(rawModel)) return false;
   const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
   return (
     low.includes('doubao-seedream-5-0-flash') ||
@@ -103,9 +160,35 @@ export function isSeedream50FlashModel(rawModel?: unknown): boolean {
 
 export function getImageModelCapabilities(rawModel?: unknown): ImageModelCapabilities {
   const canonical = resolveCanonicalNodeModel('image', rawModel);
+  if (isQwenImage30ProModel(canonical)) {
+    return {
+      provider: 'dashscope',
+      resolutions: ['1K', '2K'],
+      maxImages: 3,
+      maxLayers: 0,
+      supportsLayerOptions: false,
+      supportsT2RGBA: false,
+      supportsRgbCutout: false,
+      supportsFastOptimize: false,
+    };
+  }
+  if (isWan27ImageProModel(canonical)) {
+    return {
+      provider: 'dashscope',
+      resolutions: ['1K', '2K', '4K'],
+      maxImages: 4,
+      maxLayers: 0,
+      supportsLayerOptions: false,
+      supportsT2RGBA: false,
+      supportsRgbCutout: false,
+      supportsFastOptimize: false,
+    };
+  }
   if (isSeedream50ProModel(canonical)) {
     return {
+      provider: 'volcengine',
       resolutions: ['1K', '1.5K', '2K'],
+      maxImages: 10,
       maxLayers: 16,
       supportsLayerOptions: false,
       supportsT2RGBA: false,
@@ -115,7 +198,9 @@ export function getImageModelCapabilities(rawModel?: unknown): ImageModelCapabil
   }
   if (isSeedream50FlashModel(canonical)) {
     return {
+      provider: 'volcengine',
       resolutions: ['1K', '1.5K', '2K'],
+      maxImages: 10,
       maxLayers: 16,
       supportsLayerOptions: false,
       supportsT2RGBA: false,
@@ -124,7 +209,9 @@ export function getImageModelCapabilities(rawModel?: unknown): ImageModelCapabil
     };
   }
   return {
+    provider: 'volcengine',
     resolutions: ['1K', '1.5K', '2K', '4K'],
+    maxImages: 10,
     maxLayers: 99,
     supportsLayerOptions: true,
     supportsT2RGBA: true,
@@ -143,7 +230,7 @@ export function clampImageResolutionForModel(
   if (caps.resolutions.includes(norm)) {
     return norm;
   }
-  if (norm === '4K' && caps.resolutions.includes('2K')) {
+  if ((norm === '4K' || norm === '1.5K') && caps.resolutions.includes('2K')) {
     return '2K';
   }
   return caps.resolutions.includes(fallback)
@@ -183,14 +270,36 @@ export function getImageRatioSpec(raw: unknown): ImageRatioSpec {
    ========================================================================== */
 
 export type VideoRatio = '16:9' | '4:3' | '1:1' | '3:4' | '9:16' | '21:9' | 'adaptive';
-export type VideoResolution = '480p' | '720p' | '1080p' | '4k';
+export type VideoResolution = '480p' | '720p' | '768p' | '1080p' | '2k' | '4k';
 export type VideoMode = 'first_last' | 'reference' | 'edit' | 'extend';
 
-export const VIDEO_RESOLUTIONS: readonly VideoResolution[] = ['480p', '720p', '1080p', '4k'] as const;
+export const VIDEO_RESOLUTIONS: readonly VideoResolution[] = [
+  '480p',
+  '720p',
+  '768p',
+  '1080p',
+  '2k',
+  '4k',
+] as const;
 export const VIDEO_DURATIONS = [4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 export const SEEDANCE_25_VIDEO_DURATIONS = [4, 5, 8, 10, 12, 15, 20, 30] as const;
 export const SEEDANCE_20_VIDEO_DURATIONS = [4, 5, 6, 8, 10, 12, 15] as const;
 export const HAPPYWAN_VIDEO_DURATIONS = [2, 5, 8, 10, 15, 20, 30, 45] as const;
+export const WAN30_VIDEO_DURATIONS = [2, 5, 8, 10, 15, 20, 30] as const;
+export const HAILUO_23_VIDEO_DURATIONS = [6, 10] as const;
+export const KLING_V3_VIDEO_DURATIONS = [3, 5, 8, 10, 12, 15] as const;
+export const KLING_45_VIDEO_DURATIONS = [3, 5, 10, 15, 20, 30, 45] as const;
+
+const ALL_VIDEO_RATIOS: readonly VideoRatio[] = [
+  '16:9',
+  '4:3',
+  '1:1',
+  '3:4',
+  '9:16',
+  '21:9',
+  'adaptive',
+] as const;
+const KLING_VIDEO_RATIOS: readonly VideoRatio[] = ['16:9', '9:16', '1:1'] as const;
 
 export interface VideoModelMeta {
   id: string;
@@ -200,9 +309,15 @@ export interface VideoModelMeta {
 }
 
 export interface VideoModelCapabilities {
+  provider?: 'volcengine' | 'dashscope' | 'minimax' | 'kling';
   resolutions: readonly VideoResolution[];
   minDuration: number;
   maxDuration: number;
+  discreteDurations?: readonly number[];
+  allowedRatios?: readonly VideoRatio[];
+  requiresPrompt?: boolean;
+  isAudioDrivenLipSync?: boolean;
+  supportsAudioGenerate?: boolean;
   supportsAdaptiveDuration: boolean;
   supportsDraft: boolean;
   supportsMov: boolean;
@@ -223,6 +338,12 @@ export const VIDEO_MODELS: VideoModelMeta[] = [
     accent: 'pro',
   },
   {
+    id: 'volcengine:doubao-seedance-2-6-261215',
+    label: 'Seedance 2.6',
+    tags: ['新一代旗舰 30图/10视/10音', '4~30s · 720p~4K', '编辑/延长'],
+    accent: 'pro',
+  },
+  {
     id: 'volcengine:doubao-seedance-2-5-flash',
     label: 'Seedance 2.5 Flash',
     tags: ['快速低成本', '4~30s · 480p/720p', '10图/5视/5音'],
@@ -233,6 +354,24 @@ export const VIDEO_MODELS: VideoModelMeta[] = [
     label: 'Seedance 2.0',
     tags: ['全模态参考 9图/3视/3音', '4~15s · 4K', '编辑/延长'],
     accent: 'classic',
+  },
+  {
+    id: 'dashscope:wan3.0-video',
+    label: '万相 Wan 3.0',
+    tags: ['阿里百炼', '2~30s · 10图/5视/5音', '全模态参考'],
+    accent: 'happywan',
+  },
+  {
+    id: 'dashscope:wan3.0-video-prime',
+    label: '万相 Wan 3.0 Prime',
+    tags: ['阿里百炼 · 优速版', '2~30s · 10图/5视/5音', '全模态参考'],
+    accent: 'prime',
+  },
+  {
+    id: 'dashscope:wan2.2-s2v',
+    label: '万相 Wan 2.2 数字人口型',
+    tags: ['人像口型专精', '1图+1音 ≤20s', '480p/720p'],
+    accent: 'happywan',
   },
   {
     id: 'dashscope:happywan',
@@ -246,12 +385,200 @@ export const VIDEO_MODELS: VideoModelMeta[] = [
     tags: ['阿里百炼', '优速版', '最长 45s'],
     accent: 'prime',
   },
+  {
+    id: 'minimax:MiniMax-H3',
+    label: '海螺 MiniMax H3',
+    tags: ['多模态参考', '4~15s · 最高 2K', '原生音画'],
+    accent: 'pro',
+  },
+  {
+    id: 'minimax:MiniMax-Hailuo-2.3',
+    label: '海螺 Hailuo 2.3',
+    tags: ['细腻微表情', '6s/10s · 768p/1080p', 'MiniMax'],
+    accent: 'classic',
+  },
+  {
+    id: 'minimax:MiniMax-Hailuo-2.3-Fast',
+    label: '海螺 Hailuo 2.3 Fast',
+    tags: ['极速高性价比', '6s/10s · 快速试镜', 'MiniMax'],
+    accent: 'flash',
+  },
+  {
+    id: 'kling:kling-v3',
+    label: '可灵 Kling 3.0',
+    tags: ['高动态肢体动作', '3~15s · 720p/1080p', '原生音效'],
+    accent: 'pro',
+  },
+  {
+    id: 'kling:kling-v3-omni',
+    label: '可灵 Kling 3.0 Omni',
+    tags: ['多主体/视频参考', '3~15s · Omni', '可灵'],
+    accent: 'classic',
+  },
+  {
+    id: 'kling:kling-4.5-preview',
+    label: '可灵 Kling 4.5 Preview',
+    tags: ['最长 45s 长叙事', '480p样片 / 1080p正片', '16K长脚本'],
+    accent: 'prime',
+  },
 ];
 
 export function isHappyWanVideoModel(rawModel?: unknown): boolean {
   if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return low.includes('happywan') || low.includes('happy-wan');
+}
+
+export function isWan30VideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('wan3.0') ||
+    low.includes('wan-3.0') ||
+    low.includes('wan3-0') ||
+    low.includes('wan-3-0') ||
+    low.includes('wan30')
+  );
+}
+
+export function isWan22S2vModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  const bare = low.includes(':') ? low.split(':').slice(1).join(':') : low;
+  return (
+    low.includes('wan2.2-s2v') ||
+    low.includes('wan-2.2-s2v') ||
+    low.includes('wan2-2-s2v') ||
+    low.includes('wan-2-2-s2v') ||
+    low.includes('wan22-s2v') ||
+    low.includes('wan-s2v') ||
+    bare === 's2v'
+  );
+}
+
+export function isDashScopeVideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
   const low = rawModel.trim().toLowerCase();
-  return low.startsWith('dashscope:') || low.includes('happywan');
+  if (
+    isQwenImage30ProModel(rawModel) ||
+    isWan27ImageProModel(rawModel) ||
+    isQwen3TtsVcModel(rawModel) ||
+    isCosyVoiceAudioModel(rawModel) ||
+    low.includes('qwen3.8-omni')
+  ) {
+    return false;
+  }
+  return (
+    isHappyWanVideoModel(rawModel) ||
+    isWan30VideoModel(rawModel) ||
+    isWan22S2vModel(rawModel) ||
+    low.startsWith('dashscope:') ||
+    low.startsWith('bailian:')
+  );
+}
+
+export function isMiniMaxH3Model(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+  return (
+    compact.includes('minimax-h3') ||
+    compact.includes('hailuo-h3') ||
+    bare === 'h3'
+  );
+}
+
+export function isMiniMaxHailuo23FastModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    compact.includes('hailuo-2.3-fast') ||
+    compact.includes('hailuo-2-3-fast') ||
+    compact.includes('hailuo2.3-fast') ||
+    compact.includes('hailuo23-fast')
+  );
+}
+
+export function isMiniMaxHailuo23Model(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    compact.includes('hailuo-2.3') ||
+    compact.includes('hailuo-2-3') ||
+    compact.includes('hailuo2.3') ||
+    compact.includes('hailuo23')
+  );
+}
+
+export function isMiniMaxVideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase();
+  if (
+    isMiniMaxSpeechModel(rawModel) ||
+    isMiniMaxMusicModel(rawModel) ||
+    isMiniMaxM4Model(rawModel)
+  ) {
+    return false;
+  }
+  return (
+    isMiniMaxH3Model(rawModel) ||
+    isMiniMaxHailuo23Model(rawModel) ||
+    low.startsWith('minimax:') ||
+    low.startsWith('hailuo:')
+  );
+}
+
+export function isKlingOmniVideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return compact.includes('kling') && compact.includes('omni');
+}
+
+export function isKling45VideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    compact.includes('kling-4.5') ||
+    compact.includes('kling-4-5') ||
+    compact.includes('kling-v4.5') ||
+    compact.includes('kling-v4-5') ||
+    compact.includes('kling4.5') ||
+    compact.includes('kling45')
+  );
+}
+
+export function isKlingVideoModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    compact.startsWith('kling:') ||
+    compact.includes('kling-v3') ||
+    compact.includes('kling-3') ||
+    compact.includes('kling3') ||
+    isKlingOmniVideoModel(rawModel) ||
+    isKling45VideoModel(rawModel)
+  );
+}
+
+export function isKeyframeOnlyVideoModel(rawModel?: unknown): boolean {
+  const canonical = resolveCanonicalNodeModel('video', rawModel);
+  return (
+    isMiniMaxHailuo23Model(canonical) ||
+    (isKlingVideoModel(canonical) && !isKlingOmniVideoModel(canonical))
+  );
+}
+
+export function isSeedance26Model(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    low.includes('doubao-seedance-2-6') ||
+    low.includes('doubao-seedance-2.6') ||
+    low.includes('seedance-2-6') ||
+    low.includes('seedance-2.6') ||
+    low.includes('seedance2.6') ||
+    low.includes('seedance26')
+  );
 }
 
 export function isSeedance25FlashModel(rawModel?: unknown): boolean {
@@ -276,7 +603,14 @@ export function isSeedance20Model(rawModel?: unknown): boolean {
 
 export function isSeedance25FlagshipModel(rawModel?: unknown): boolean {
   if (typeof rawModel !== 'string') return false;
-  if (isHappyWanVideoModel(rawModel) || isSeedance25FlashModel(rawModel) || isSeedance20Model(rawModel)) {
+  if (
+    isDashScopeVideoModel(rawModel) ||
+    isMiniMaxVideoModel(rawModel) ||
+    isKlingVideoModel(rawModel) ||
+    isSeedance26Model(rawModel) ||
+    isSeedance25FlashModel(rawModel) ||
+    isSeedance20Model(rawModel)
+  ) {
     return false;
   }
   const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
@@ -290,17 +624,88 @@ export function isSeedance25FlagshipModel(rawModel?: unknown): boolean {
   );
 }
 
+export function isSeedanceFlagshipModel(rawModel?: unknown): boolean {
+  return isSeedance25FlagshipModel(rawModel) || isSeedance26Model(rawModel);
+}
+
 export function isSeedanceVideoModel(rawModel?: unknown): boolean {
-  return !isHappyWanVideoModel(rawModel);
+  if (typeof rawModel !== 'string') return false;
+  if (
+    isDashScopeVideoModel(rawModel) ||
+    isMiniMaxVideoModel(rawModel) ||
+    isKlingVideoModel(rawModel)
+  ) {
+    return false;
+  }
+  const low = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    isSeedance25FlagshipModel(rawModel) ||
+    isSeedance26Model(rawModel) ||
+    isSeedance25FlashModel(rawModel) ||
+    isSeedance20Model(rawModel) ||
+    low.startsWith('volcengine:') ||
+    low.startsWith('ark:') ||
+    low.startsWith('ep-') ||
+    low.includes('seedance')
+  );
 }
 
 export function getVideoModelCapabilities(rawModel?: unknown): VideoModelCapabilities {
   const canonical = resolveCanonicalNodeModel('video', rawModel);
+  if (isWan22S2vModel(canonical)) {
+    return {
+      provider: 'dashscope',
+      resolutions: ['480p', '720p'],
+      minDuration: 1,
+      maxDuration: 20,
+      allowedRatios: ['adaptive'],
+      requiresPrompt: false,
+      isAudioDrivenLipSync: true,
+      supportsAudioGenerate: false,
+      supportsAdaptiveDuration: true,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 1,
+      maxVideos: 0,
+      maxAudios: 1,
+      maxTotalRefs: 2,
+      allowsPureAudio: true,
+    };
+  }
+  if (isWan30VideoModel(canonical)) {
+    return {
+      provider: 'dashscope',
+      resolutions: ['480p', '720p', '1080p'],
+      minDuration: 2,
+      maxDuration: 30,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: true,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: true,
+      maxImages: 10,
+      maxVideos: 5,
+      maxAudios: 5,
+      maxTotalRefs: 20,
+      allowsPureAudio: true,
+    };
+  }
   if (isHappyWanVideoModel(canonical)) {
     return {
+      provider: 'dashscope',
       resolutions: ['480p', '720p', '1080p'],
       minDuration: 2,
       maxDuration: 45,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
       supportsAdaptiveDuration: true,
       supportsDraft: false,
       supportsMov: false,
@@ -313,11 +718,149 @@ export function getVideoModelCapabilities(rawModel?: unknown): VideoModelCapabil
       allowsPureAudio: true,
     };
   }
+  if (isMiniMaxH3Model(canonical)) {
+    return {
+      provider: 'minimax',
+      resolutions: ['480p', '768p', '2k'],
+      minDuration: 4,
+      maxDuration: 15,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: false,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 4,
+      maxVideos: 1,
+      maxAudios: 1,
+      maxTotalRefs: 6,
+      allowsPureAudio: true,
+    };
+  }
+  if (isMiniMaxHailuo23Model(canonical)) {
+    return {
+      provider: 'minimax',
+      resolutions: ['768p', '1080p'],
+      minDuration: 6,
+      maxDuration: 10,
+      discreteDurations: HAILUO_23_VIDEO_DURATIONS,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: false,
+      supportsAdaptiveDuration: false,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 1,
+      maxVideos: 0,
+      maxAudios: 0,
+      maxTotalRefs: 1,
+      allowsPureAudio: false,
+    };
+  }
+  if (isKling45VideoModel(canonical)) {
+    return {
+      provider: 'kling',
+      resolutions: ['480p', '1080p'],
+      minDuration: 3,
+      maxDuration: 45,
+      allowedRatios: KLING_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: false,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 2,
+      maxVideos: 0,
+      maxAudios: 0,
+      maxTotalRefs: 2,
+      allowsPureAudio: false,
+    };
+  }
+  if (isKlingOmniVideoModel(canonical)) {
+    return {
+      provider: 'kling',
+      resolutions: ['720p', '1080p'],
+      minDuration: 3,
+      maxDuration: 15,
+      allowedRatios: KLING_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: false,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 7,
+      maxVideos: 1,
+      maxAudios: 0,
+      maxTotalRefs: 8,
+      allowsPureAudio: false,
+    };
+  }
+  if (isKlingVideoModel(canonical)) {
+    return {
+      provider: 'kling',
+      resolutions: ['720p', '1080p'],
+      minDuration: 3,
+      maxDuration: 15,
+      allowedRatios: KLING_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: false,
+      supportsDraft: false,
+      supportsMov: false,
+      supportsWebSearch: false,
+      supportsEditExtend: false,
+      maxImages: 2,
+      maxVideos: 0,
+      maxAudios: 0,
+      maxTotalRefs: 2,
+      allowsPureAudio: false,
+    };
+  }
+  if (isSeedance26Model(canonical)) {
+    return {
+      provider: 'volcengine',
+      resolutions: ['720p', '1080p', '4k'],
+      minDuration: 4,
+      maxDuration: 30,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
+      supportsAdaptiveDuration: true,
+      supportsDraft: false,
+      supportsMov: true,
+      supportsWebSearch: true,
+      supportsEditExtend: true,
+      maxImages: 30,
+      maxVideos: 10,
+      maxAudios: 10,
+      maxTotalRefs: 50,
+      allowsPureAudio: true,
+    };
+  }
   if (isSeedance25FlashModel(canonical)) {
     return {
+      provider: 'volcengine',
       resolutions: ['480p', '720p'],
       minDuration: 4,
       maxDuration: 30,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
       supportsAdaptiveDuration: true,
       supportsDraft: false,
       supportsMov: true,
@@ -332,9 +875,14 @@ export function getVideoModelCapabilities(rawModel?: unknown): VideoModelCapabil
   }
   if (isSeedance20Model(canonical)) {
     return {
+      provider: 'volcengine',
       resolutions: ['480p', '720p', '1080p', '4k'],
       minDuration: 4,
       maxDuration: 15,
+      allowedRatios: ALL_VIDEO_RATIOS,
+      requiresPrompt: true,
+      isAudioDrivenLipSync: false,
+      supportsAudioGenerate: true,
       supportsAdaptiveDuration: true,
       supportsDraft: false,
       supportsMov: false,
@@ -348,9 +896,14 @@ export function getVideoModelCapabilities(rawModel?: unknown): VideoModelCapabil
     };
   }
   return {
+    provider: 'volcengine',
     resolutions: ['480p', '720p', '1080p', '4k'],
     minDuration: 4,
     maxDuration: 30,
+    allowedRatios: ALL_VIDEO_RATIOS,
+    requiresPrompt: true,
+    isAudioDrivenLipSync: false,
+    supportsAudioGenerate: true,
     supportsAdaptiveDuration: true,
     supportsDraft: true,
     supportsMov: true,
@@ -364,28 +917,108 @@ export function getVideoModelCapabilities(rawModel?: unknown): VideoModelCapabil
   };
 }
 
+const VIDEO_RESOLUTION_HEIGHT_RANK: Record<VideoResolution, number> = {
+  '480p': 480,
+  '720p': 720,
+  '768p': 768,
+  '1080p': 1080,
+  '2k': 1440,
+  '4k': 2160,
+};
+
+function normalizeVideoResolutionToken(raw: unknown): VideoResolution | null {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === '480p' || s === '480') return '480p';
+  if (s === '720p' || s === '720') return '720p';
+  if (s === '768p' || s === '768') return '768p';
+  if (s === '1080p' || s === '1080') return '1080p';
+  if (s === '2k' || s === '1440p' || s === '1440') return '2k';
+  if (s === '4k' || s === '2160p' || s === '2160') return '4k';
+  return null;
+}
+
 export function clampVideoResolutionForModel(
   rawRes: unknown,
   rawModel?: unknown,
   fallback: VideoResolution = '720p',
 ): VideoResolution {
   const caps = getVideoModelCapabilities(rawModel);
-  const norm = String(rawRes ?? '').trim().toLowerCase() as VideoResolution;
-  if (caps.resolutions.includes(norm)) {
-    return norm;
-  }
-  if (norm === '4k' && caps.resolutions.includes('1080p')) {
+  const parsed = normalizeVideoResolutionToken(rawRes);
+  if (isKling45VideoModel(rawModel)) {
+    if (parsed === '480p' || (!parsed && fallback === '480p')) {
+      return '480p';
+    }
     return '1080p';
   }
-  if ((norm === '1080p' || norm === '4k') && caps.resolutions.includes('720p')) {
-    return '720p';
+  if (parsed && caps.resolutions.includes(parsed)) {
+    return parsed;
   }
-  return caps.resolutions.includes(fallback) ? fallback : caps.resolutions[caps.resolutions.length - 1];
+  const targetRes = parsed ?? (caps.resolutions.includes(fallback) ? fallback : fallback);
+  if (caps.resolutions.includes(targetRes)) {
+    return targetRes;
+  }
+  const targetRank = VIDEO_RESOLUTION_HEIGHT_RANK[targetRes];
+  let best = caps.resolutions[0];
+  let bestDiff = Math.abs(VIDEO_RESOLUTION_HEIGHT_RANK[best] - targetRank);
+  for (let i = 1; i < caps.resolutions.length; i += 1) {
+    const cand = caps.resolutions[i];
+    const diff = Math.abs(VIDEO_RESOLUTION_HEIGHT_RANK[cand] - targetRank);
+    if (diff < bestDiff) {
+      best = cand;
+      bestDiff = diff;
+    }
+  }
+  return best;
 }
 
-export function clampVideoDurationForModel(rawDur: unknown, rawModel?: unknown): number {
+function snapVideoDurationForCaps(
+  rounded: number,
+  caps: VideoModelCapabilities,
+  rawModel?: unknown,
+  rawResolution?: unknown,
+): number {
+  const effRes =
+    rawResolution !== undefined && rawResolution !== null && String(rawResolution).trim() !== ''
+      ? clampVideoResolutionForModel(rawResolution, rawModel)
+      : undefined;
+  if (isMiniMaxHailuo23Model(rawModel) && effRes === '1080p') {
+    return 6;
+  }
+  const clamped = Math.min(caps.maxDuration, Math.max(caps.minDuration, rounded));
+  if (caps.discreteDurations && caps.discreteDurations.length > 0) {
+    let best = caps.discreteDurations[0];
+    let bestDiff = Math.abs(best - clamped);
+    for (let i = 1; i < caps.discreteDurations.length; i += 1) {
+      const cand = caps.discreteDurations[i];
+      const diff = Math.abs(cand - clamped);
+      if (diff < bestDiff) {
+        best = cand;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+  return clamped;
+}
+
+export function clampVideoDurationForModel(
+  rawDur: unknown,
+  rawModel?: unknown,
+  rawResolution?: unknown,
+): number {
   const caps = getVideoModelCapabilities(rawModel);
-  const defaultDur = Math.min(caps.maxDuration, Math.max(caps.minDuration, 5));
+  const effRes =
+    rawResolution !== undefined && rawResolution !== null && String(rawResolution).trim() !== ''
+      ? clampVideoResolutionForModel(rawResolution, rawModel)
+      : undefined;
+  if (isMiniMaxHailuo23Model(rawModel) && effRes === '1080p') {
+    return 6;
+  }
+  const defaultDur =
+    caps.discreteDurations && caps.discreteDurations.length > 0
+      ? caps.discreteDurations[0]
+      : Math.min(caps.maxDuration, Math.max(caps.minDuration, 5));
   if (rawDur === null || rawDur === undefined || typeof rawDur === 'boolean') {
     return defaultDur;
   }
@@ -395,7 +1028,7 @@ export function clampVideoDurationForModel(rawDur: unknown, rawModel?: unknown):
     if (rounded === -1) {
       return caps.supportsAdaptiveDuration ? -1 : defaultDur;
     }
-    return Math.min(caps.maxDuration, Math.max(caps.minDuration, rounded));
+    return snapVideoDurationForCaps(rounded, caps, rawModel, rawResolution);
   }
   const strDur = String(rawDur).trim().toLowerCase();
   if (!strDur) {
@@ -421,7 +1054,42 @@ export function clampVideoDurationForModel(rawDur: unknown, rawModel?: unknown):
   if (rounded === -1) {
     return caps.supportsAdaptiveDuration ? -1 : defaultDur;
   }
-  return Math.min(caps.maxDuration, Math.max(caps.minDuration, rounded));
+  return snapVideoDurationForCaps(rounded, caps, rawModel, rawResolution);
+}
+
+export function getVideoDurationPresetsForModel(
+  rawModel?: unknown,
+  rawResolution?: unknown,
+): readonly number[] {
+  const canonical = resolveCanonicalNodeModel('video', rawModel);
+  if (isWan22S2vModel(canonical)) return [];
+  if (isMiniMaxHailuo23Model(canonical)) {
+    const effRes =
+      rawResolution !== undefined && rawResolution !== null && String(rawResolution).trim() !== ''
+        ? clampVideoResolutionForModel(rawResolution, canonical)
+        : undefined;
+    return effRes === '1080p' ? [6] : HAILUO_23_VIDEO_DURATIONS;
+  }
+  if (isKling45VideoModel(canonical)) return KLING_45_VIDEO_DURATIONS;
+  if (isKlingVideoModel(canonical)) return KLING_V3_VIDEO_DURATIONS;
+  if (isMiniMaxH3Model(canonical)) return SEEDANCE_20_VIDEO_DURATIONS;
+  if (isHappyWanVideoModel(canonical)) return HAPPYWAN_VIDEO_DURATIONS;
+  if (isWan30VideoModel(canonical)) return WAN30_VIDEO_DURATIONS;
+  if (isSeedance20Model(canonical)) return SEEDANCE_20_VIDEO_DURATIONS;
+  return SEEDANCE_25_VIDEO_DURATIONS;
+}
+
+export function clampVideoRatioForModel(
+  rawRatio: unknown,
+  rawModel?: unknown,
+  fallback: VideoRatio = '16:9',
+): VideoRatio {
+  const caps = getVideoModelCapabilities(rawModel);
+  const allowed = caps.allowedRatios && caps.allowedRatios.length > 0 ? caps.allowedRatios : ALL_VIDEO_RATIOS;
+  const spec = getVideoRatioSpec(rawRatio).ratio;
+  if (allowed.includes(spec)) return spec;
+  if (allowed.includes(fallback)) return fallback;
+  return allowed[0];
 }
 
 export interface VideoRatioSpec {
@@ -462,7 +1130,7 @@ export function formatVideoRatioLabel(raw: unknown): string {
 export type AudioPurpose = 'music' | 'voice' | 'sfx' | 'separate' | 'dubbing';
 export type AudioFormat = 'wav' | 'mp3' | 'ogg_opus';
 export type AudioDialogueEnhancement = 'off' | 'low' | 'medium' | 'high';
-export type AudioProviderKind = 'volcengine' | 'dashscope';
+export type AudioProviderKind = 'volcengine' | 'dashscope' | 'minimax';
 
 export interface AudioModelMeta {
   id: string;
@@ -535,7 +1203,79 @@ export const AUDIO_MODELS: AudioModelMeta[] = [
     provider: 'volcengine',
     isVoiceClone: true,
   },
+  {
+    id: 'minimax:speech-2.8-hd',
+    label: 'MiniMax Speech 2.8 HD',
+    tags: ['广播剧级情绪配音', '语气词 / 停顿标签', 'MiniMax'],
+    provider: 'minimax',
+    isVoiceClone: false,
+  },
+  {
+    id: 'minimax:speech-2.8-turbo',
+    label: 'MiniMax Speech 2.8 Turbo',
+    tags: ['极速情绪配音', '高性价比', 'MiniMax'],
+    provider: 'minimax',
+    isVoiceClone: false,
+  },
+  {
+    id: 'minimax:music-3.0',
+    label: 'MiniMax Music 3.0',
+    tags: ['完整歌曲 / 纯配乐', '支持结构化歌词', '仅限存量老号'],
+    provider: 'minimax',
+    isVoiceClone: false,
+  },
 ];
+
+export function isMiniMaxSpeechTurboModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  if (!compact) return false;
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+  return (
+    bare.startsWith('speech-2.8-turbo') ||
+    bare.startsWith('speech-2-8-turbo') ||
+    bare.startsWith('speech2.8-turbo') ||
+    bare.includes('speech-2.8-turbo') ||
+    bare.includes('speech-2-8-turbo')
+  );
+}
+
+export function isMiniMaxSpeechHdModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  if (isMiniMaxSpeechTurboModel(rawModel)) return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  if (!compact) return false;
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+  return (
+    bare.startsWith('speech-2.8-hd') ||
+    bare.startsWith('speech-2-8-hd') ||
+    bare.startsWith('speech2.8-hd') ||
+    bare === 'speech-2.8' ||
+    bare === 'speech-2-8' ||
+    bare.includes('speech-2.8-hd')
+  );
+}
+
+export function isMiniMaxSpeechModel(rawModel?: unknown): boolean {
+  return isMiniMaxSpeechHdModel(rawModel) || isMiniMaxSpeechTurboModel(rawModel);
+}
+
+export function isMiniMaxMusicModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  if (!compact) return false;
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+  return (
+    bare === 'music-3.0' ||
+    bare === 'music-3-0' ||
+    bare === 'music3.0' ||
+    bare === 'music-3' ||
+    bare === 'minimax-music-3.0' ||
+    bare === 'minimax-music' ||
+    bare.includes('music-3.0') ||
+    bare.includes('music-3-0')
+  );
+}
 
 export function isQwen3TtsVcModel(rawModel?: unknown): boolean {
   if (typeof rawModel !== 'string') return false;
@@ -612,6 +1352,40 @@ export function isVoiceCloneAudioModel(rawModel?: unknown): boolean {
 
 export function getAudioModelCapabilities(rawModel?: unknown): AudioModelCapabilities {
   const canonical = resolveCanonicalNodeModel('audio', rawModel);
+  if (isMiniMaxSpeechModel(canonical)) {
+    return {
+      provider: 'minimax',
+      isVoiceClone: false,
+      supportsMusic: false,
+      supportsSfx: false,
+      supportsVoice: true,
+      supportsDubbing: false,
+      supportsSeparate: false,
+      supportsVideoRef: false,
+      supportsImageRef: false,
+      supportsPresetVoices: true,
+      maxAudioRefs: 0,
+      requiresSpeakerSlot: false,
+      requiresDashscopeEndpoint: false,
+    };
+  }
+  if (isMiniMaxMusicModel(canonical)) {
+    return {
+      provider: 'minimax',
+      isVoiceClone: false,
+      supportsMusic: true,
+      supportsSfx: false,
+      supportsVoice: false,
+      supportsDubbing: false,
+      supportsSeparate: false,
+      supportsVideoRef: false,
+      supportsImageRef: false,
+      supportsPresetVoices: false,
+      maxAudioRefs: 0,
+      requiresSpeakerSlot: false,
+      requiresDashscopeEndpoint: false,
+    };
+  }
   if (isQwen3TtsVcModel(canonical) || isCosyVoiceAudioModel(canonical)) {
     return {
       provider: 'dashscope',
@@ -798,15 +1572,160 @@ export interface AudioVoiceOption {
   id: string;
   label: string;
   desc: string;
+  provider?: 'volcengine' | 'minimax';
 }
 
 export const AUDIO_VOICE_OPTIONS: AudioVoiceOption[] = [
   { id: 'auto', label: '智能匹配音色', desc: '根据提示词自动选择最佳音色' },
-  { id: 'zh_female_warm', label: '温柔女声 (Vivi 2.0)', desc: '自然亲切旁白与品牌叙述' },
-  { id: 'zh_male_narration', label: '磁性男声 (云舟 2.0)', desc: '纪录片与电影感深沉解说' },
-  { id: 'zh_youth_energetic', label: '活力青年 (小天 2.0)', desc: '节奏明快短视频与广告配音' },
-  { id: 'zh_female_sweet', label: '甜美桃子 2.0', desc: '清新甜美角色与短视频配音' },
+  {
+    id: 'zh_female_warm',
+    label: '温柔女声 (Vivi 2.0)',
+    desc: '自然亲切旁白与品牌叙述',
+    provider: 'volcengine',
+  },
+  {
+    id: 'zh_male_narration',
+    label: '磁性男声 (云舟 2.0)',
+    desc: '纪录片与电影感深沉解说',
+    provider: 'volcengine',
+  },
+  {
+    id: 'zh_youth_energetic',
+    label: '活力青年 (小天 2.0)',
+    desc: '节奏明快短视频与广告配音',
+    provider: 'volcengine',
+  },
+  {
+    id: 'zh_female_sweet',
+    label: '甜美桃子 2.0',
+    desc: '清新甜美角色与短视频配音',
+    provider: 'volcengine',
+  },
 ];
+
+export const MINIMAX_AUDIO_VOICE_OPTIONS: AudioVoiceOption[] = [
+  { id: 'auto', label: '智能匹配音色', desc: '默认选用温暖闺蜜自然中文声线' },
+  {
+    id: 'Chinese (Mandarin)_Warm_Bestie',
+    label: '温暖闺蜜',
+    desc: '亲切自然日常叙事与情感对白',
+    provider: 'minimax',
+  },
+  {
+    id: 'Chinese (Mandarin)_News_Anchor',
+    label: '新闻女声',
+    desc: '标准端庄资讯播报与正式旁白',
+    provider: 'minimax',
+  },
+  {
+    id: 'Chinese (Mandarin)_Reliable_Executive',
+    label: '沉稳高管',
+    desc: '成熟磁性商业解说与纪录片旁白',
+    provider: 'minimax',
+  },
+  {
+    id: 'Chinese (Mandarin)_Wise_Women',
+    label: '知性女声',
+    desc: '温和知性故事讲述与知识科普',
+    provider: 'minimax',
+  },
+  {
+    id: 'Chinese (Mandarin)_Gentle_Senior',
+    label: '温柔学长',
+    desc: '清澈柔和青年男声与角色对白',
+    provider: 'minimax',
+  },
+  {
+    id: 'male-qn-qingse',
+    label: '青涩青年',
+    desc: '阳光少年感角色与漫剧男主配音',
+    provider: 'minimax',
+  },
+  {
+    id: 'male-qn-jingying',
+    label: '精英青年',
+    desc: '干练清朗都市青年与广告旁白',
+    provider: 'minimax',
+  },
+  {
+    id: 'female-tianmei',
+    label: '甜美女声',
+    desc: '灵动甜美少女角色与短视频配音',
+    provider: 'minimax',
+  },
+  {
+    id: 'female-chengshu',
+    label: '成熟御姐',
+    desc: '气场饱满成熟女声与广播剧角色',
+    provider: 'minimax',
+  },
+];
+
+export const ALL_AUDIO_VOICE_OPTIONS: AudioVoiceOption[] = [
+  ...AUDIO_VOICE_OPTIONS,
+  ...MINIMAX_AUDIO_VOICE_OPTIONS.filter((v) => v.id !== 'auto'),
+];
+
+export function getVoiceOptionsForAudioModel(rawModel?: unknown): AudioVoiceOption[] {
+  const canonical = resolveCanonicalNodeModel('audio', rawModel);
+  if (isMiniMaxSpeechModel(canonical)) {
+    return MINIMAX_AUDIO_VOICE_OPTIONS;
+  }
+  if (isMiniMaxMusicModel(canonical) || isVoiceCloneAudioModel(canonical)) {
+    return [];
+  }
+  return AUDIO_VOICE_OPTIONS;
+}
+
+export function getVoicePresetProvider(voiceId?: unknown): 'volcengine' | 'minimax' | null {
+  if (typeof voiceId !== 'string') return null;
+  const trimmed = voiceId.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return null;
+  const low = trimmed.toLowerCase();
+  if (
+    MINIMAX_AUDIO_VOICE_OPTIONS.some((v) => v.id !== 'auto' && v.id.toLowerCase() === low) ||
+    trimmed.startsWith('Chinese (Mandarin)_') ||
+    /^(?:male|female)-qn-/i.test(trimmed) ||
+    /^(?:male|female)-(?:tianmei|chengshu|yujie|shaonv)/i.test(trimmed)
+  ) {
+    return 'minimax';
+  }
+  if (
+    AUDIO_VOICE_OPTIONS.some((v) => v.id !== 'auto' && v.id.toLowerCase() === low) ||
+    /^zh_(?:female|male|youth)_/i.test(trimmed) ||
+    low.startsWith('speaker://')
+  ) {
+    return 'volcengine';
+  }
+  return null;
+}
+
+export type MinimaxSpeechEmotion =
+  | 'auto'
+  | 'calm'
+  | 'happy'
+  | 'sad'
+  | 'angry'
+  | 'surprised'
+  | 'fearful'
+  | 'disgusted'
+  | 'fluent';
+
+export const MINIMAX_SPEECH_EMOTIONS: readonly {
+  id: MinimaxSpeechEmotion;
+  value: MinimaxSpeechEmotion;
+  label: string;
+}[] = [
+  { id: 'auto', value: 'auto', label: '自动情绪' },
+  { id: 'calm', value: 'calm', label: '平静舒缓' },
+  { id: 'happy', value: 'happy', label: '开心愉悦' },
+  { id: 'sad', value: 'sad', label: '悲伤低落' },
+  { id: 'angry', value: 'angry', label: '愤怒激动' },
+  { id: 'surprised', value: 'surprised', label: '惊讶意外' },
+  { id: 'fearful', value: 'fearful', label: '恐惧紧张' },
+  { id: 'disgusted', value: 'disgusted', label: '嫌弃厌恶' },
+  { id: 'fluent', value: 'fluent', label: '流畅播报' },
+] as const;
 
 /* ==========================================================================
    5. Text LLM Node Models & Thinking Intensity Options
@@ -852,7 +1771,48 @@ export const TEXT_MODELS: LlmModelMeta[] = [
     tags: ['深度推理', '高质量', '10 ~ 20s'],
     accent: 'deep',
   },
+  {
+    id: 'volcengine:doubao-seed-evolving',
+    label: 'Doubao Seed Evolving',
+    tags: ['1M 全模态推理', '图/视/音理解', '火山方舟'],
+    accent: 'spark',
+  },
+  {
+    id: 'dashscope:qwen3.8-omni-flash',
+    label: 'Qwen 3.8 Omni Flash',
+    tags: ['原生图/视/音理解', '高速低成本', '阿里百炼'],
+    accent: 'zap',
+  },
+  {
+    id: 'minimax:MiniMax-M4',
+    label: 'MiniMax M4',
+    tags: ['2.74T MoE 推理', '1M 超长上下文', 'MiniMax'],
+    accent: 'deep',
+  },
 ];
+
+export function isDoubaoSeedEvolvingModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return compact.includes('doubao-seed-evolving') || compact.includes('seed-evolving');
+}
+
+export function isQwen38OmniFlashModel(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  return (
+    compact.includes('qwen3.8-omni') ||
+    compact.includes('qwen-3.8-omni') ||
+    compact.includes('qwen3-8-omni')
+  );
+}
+
+export function isMiniMaxM4Model(rawModel?: unknown): boolean {
+  if (typeof rawModel !== 'string') return false;
+  const compact = rawModel.trim().toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
+  const bare = compact.includes(':') ? compact.split(':').slice(1).join(':') : compact;
+  return compact.includes('minimax-m4') || bare === 'm4';
+}
 
 export const TEXT_LLM_MODELS = TEXT_MODELS;
 
@@ -896,6 +1856,22 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     seedream: 'volcengine:doubao-seedream-5-5-261028',
     'seedream-5.5': 'volcengine:doubao-seedream-5-5-261028',
     'seedream-5-5': 'volcengine:doubao-seedream-5-5-261028',
+    'qwen-image-3.0-pro': 'dashscope:qwen-image-3.0-pro',
+    'qwen-image-3-0-pro': 'dashscope:qwen-image-3.0-pro',
+    'qwen-image-3.0': 'dashscope:qwen-image-3.0-pro',
+    'qwen-image-3': 'dashscope:qwen-image-3.0-pro',
+    'qwen-image': 'dashscope:qwen-image-3.0-pro',
+    'qwenimage-3.0-pro': 'dashscope:qwen-image-3.0-pro',
+    'bailian:qwen-image-3.0-pro': 'dashscope:qwen-image-3.0-pro',
+    'wan2.7-image-pro': 'dashscope:wan2.7-image-pro',
+    'wan-2.7-image-pro': 'dashscope:wan2.7-image-pro',
+    'wan2-7-image-pro': 'dashscope:wan2.7-image-pro',
+    'wan-2-7-image-pro': 'dashscope:wan2.7-image-pro',
+    'wan2.7-image': 'dashscope:wan2.7-image-pro',
+    'wan2.7': 'dashscope:wan2.7-image-pro',
+    'wan-2.7': 'dashscope:wan2.7-image-pro',
+    'wan27-image-pro': 'dashscope:wan2.7-image-pro',
+    'bailian:wan2.7-image-pro': 'dashscope:wan2.7-image-pro',
   },
   video: {
     flash: 'volcengine:doubao-seedance-2-5-flash',
@@ -911,6 +1887,15 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     seedance: 'volcengine:doubao-seedance-2-5-260628',
     'seedance-2.5': 'volcengine:doubao-seedance-2-5-260628',
     'seedance-2-5': 'volcengine:doubao-seedance-2-5-260628',
+    'seedance-2.6': 'volcengine:doubao-seedance-2-6-261215',
+    'seedance-2-6': 'volcengine:doubao-seedance-2-6-261215',
+    'seedance2.6': 'volcengine:doubao-seedance-2-6-261215',
+    seedance26: 'volcengine:doubao-seedance-2-6-261215',
+    'doubao-seedance-2.6': 'volcengine:doubao-seedance-2-6-261215',
+    'doubao-seedance-2-6': 'volcengine:doubao-seedance-2-6-261215',
+    'doubao-seedance-2-6-261215': 'volcengine:doubao-seedance-2-6-261215',
+    'volcengine:seedance-2.6': 'volcengine:doubao-seedance-2-6-261215',
+    'volcengine:doubao-seedance-2-6': 'volcengine:doubao-seedance-2-6-261215',
     'seedance-2.0': 'volcengine:doubao-seedance-2-0',
     'seedance-2-0': 'volcengine:doubao-seedance-2-0',
     'doubao-seedance-2-0-260128': 'volcengine:doubao-seedance-2-0',
@@ -922,6 +1907,76 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     'happy-wan-prime': 'dashscope:happywan-prime',
     happywanprime: 'dashscope:happywan-prime',
     'bailian:happywan-prime': 'dashscope:happywan-prime',
+    'wan3.0': 'dashscope:wan3.0-video',
+    'wan-3.0': 'dashscope:wan3.0-video',
+    'wan3-0': 'dashscope:wan3.0-video',
+    'wan3.0-video': 'dashscope:wan3.0-video',
+    'wan-3.0-video': 'dashscope:wan3.0-video',
+    wan30: 'dashscope:wan3.0-video',
+    'wan30-video': 'dashscope:wan3.0-video',
+    'dashscope:wan3.0': 'dashscope:wan3.0-video',
+    'bailian:wan3.0-video': 'dashscope:wan3.0-video',
+    'wan3.0-prime': 'dashscope:wan3.0-video-prime',
+    'wan-3.0-prime': 'dashscope:wan3.0-video-prime',
+    'wan3.0-video-prime': 'dashscope:wan3.0-video-prime',
+    'wan-3.0-video-prime': 'dashscope:wan3.0-video-prime',
+    'wan30-prime': 'dashscope:wan3.0-video-prime',
+    'wan30-video-prime': 'dashscope:wan3.0-video-prime',
+    'dashscope:wan3.0-prime': 'dashscope:wan3.0-video-prime',
+    'bailian:wan3.0-video-prime': 'dashscope:wan3.0-video-prime',
+    'wan2.2-s2v': 'dashscope:wan2.2-s2v',
+    'wan-2.2-s2v': 'dashscope:wan2.2-s2v',
+    'wan2-2-s2v': 'dashscope:wan2.2-s2v',
+    'wan22-s2v': 'dashscope:wan2.2-s2v',
+    'wan-s2v': 'dashscope:wan2.2-s2v',
+    s2v: 'dashscope:wan2.2-s2v',
+    'bailian:wan2.2-s2v': 'dashscope:wan2.2-s2v',
+    'minimax-h3': 'minimax:MiniMax-H3',
+    'minimax:minimax-h3': 'minimax:MiniMax-H3',
+    'hailuo-h3': 'minimax:MiniMax-H3',
+    h3: 'minimax:MiniMax-H3',
+    'hailuo:minimax-h3': 'minimax:MiniMax-H3',
+    'hailuo-2.3': 'minimax:MiniMax-Hailuo-2.3',
+    'hailuo-2-3': 'minimax:MiniMax-Hailuo-2.3',
+    'hailuo2.3': 'minimax:MiniMax-Hailuo-2.3',
+    hailuo23: 'minimax:MiniMax-Hailuo-2.3',
+    'minimax-hailuo-2.3': 'minimax:MiniMax-Hailuo-2.3',
+    'minimax-hailuo-2-3': 'minimax:MiniMax-Hailuo-2.3',
+    'minimax:minimax-hailuo-2.3': 'minimax:MiniMax-Hailuo-2.3',
+    'minimax:hailuo-2.3': 'minimax:MiniMax-Hailuo-2.3',
+    'hailuo-2.3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'hailuo-2-3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'hailuo2.3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'hailuo23-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'minimax-hailuo-2.3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'minimax-hailuo-2-3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'minimax:minimax-hailuo-2.3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'minimax:hailuo-2.3-fast': 'minimax:MiniMax-Hailuo-2.3-Fast',
+    'kling-3.0': 'kling:kling-v3',
+    'kling-3-0': 'kling:kling-v3',
+    'kling-3': 'kling:kling-v3',
+    'kling3.0': 'kling:kling-v3',
+    kling3: 'kling:kling-v3',
+    'kling-v3': 'kling:kling-v3',
+    'kling-v3.0': 'kling:kling-v3',
+    'kling:kling-3.0': 'kling:kling-v3',
+    'kling-v3-omni': 'kling:kling-v3-omni',
+    'kling-v3.0-omni': 'kling:kling-v3-omni',
+    'kling-3.0-omni': 'kling:kling-v3-omni',
+    'kling-3-0-omni': 'kling:kling-v3-omni',
+    'kling-3-omni': 'kling:kling-v3-omni',
+    'kling3.0-omni': 'kling:kling-v3-omni',
+    'kling-omni': 'kling:kling-v3-omni',
+    'kling:kling-3.0-omni': 'kling:kling-v3-omni',
+    'kling-4.5': 'kling:kling-4.5-preview',
+    'kling-4-5': 'kling:kling-4.5-preview',
+    'kling4.5': 'kling:kling-4.5-preview',
+    kling45: 'kling:kling-4.5-preview',
+    'kling-v4.5': 'kling:kling-4.5-preview',
+    'kling-v4-5': 'kling:kling-4.5-preview',
+    'kling-4.5-preview': 'kling:kling-4.5-preview',
+    'kling-4-5-preview': 'kling:kling-4.5-preview',
+    'kling:kling-4.5': 'kling:kling-4.5-preview',
   },
   audio: {
     flash: 'volcengine:seed-audio-1.0',
@@ -973,6 +2028,21 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     'volcengine:seed-icl-2-0': 'volcengine:seed-icl-2.0',
     'doubao-seed-icl-2.0': 'volcengine:seed-icl-2.0',
     'doubao-icl-2.0': 'volcengine:seed-icl-2.0',
+    'speech-2.8-hd': 'minimax:speech-2.8-hd',
+    'speech-2-8-hd': 'minimax:speech-2.8-hd',
+    'speech2.8-hd': 'minimax:speech-2.8-hd',
+    'speech-2.8': 'minimax:speech-2.8-hd',
+    'minimax-speech-2.8-hd': 'minimax:speech-2.8-hd',
+    'speech-2.8-turbo': 'minimax:speech-2.8-turbo',
+    'speech-2-8-turbo': 'minimax:speech-2.8-turbo',
+    'speech2.8-turbo': 'minimax:speech-2.8-turbo',
+    'minimax-speech-2.8-turbo': 'minimax:speech-2.8-turbo',
+    'music-3.0': 'minimax:music-3.0',
+    'music-3-0': 'minimax:music-3.0',
+    'music3.0': 'minimax:music-3.0',
+    'music-3': 'minimax:music-3.0',
+    'minimax-music-3.0': 'minimax:music-3.0',
+    'minimax-music': 'minimax:music-3.0',
   },
   text: {
     flash: 'deepseek:deepseek-flash',
@@ -983,6 +2053,20 @@ const NODE_MODEL_SHORTHANDS: Record<NodeModalityKey, Record<string, string>> = {
     lite: 'volcengine:doubao-seed-2-1-lite-260915',
     'seed-lite': 'volcengine:doubao-seed-2-1-lite-260915',
     'seed-pro': 'volcengine:doubao-seed-2-1-pro-260915',
+    'doubao-seed-evolving': 'volcengine:doubao-seed-evolving',
+    'seed-evolving': 'volcengine:doubao-seed-evolving',
+    evolving: 'volcengine:doubao-seed-evolving',
+    'ark:doubao-seed-evolving': 'volcengine:doubao-seed-evolving',
+    'qwen3.8-omni-flash': 'dashscope:qwen3.8-omni-flash',
+    'qwen-3.8-omni-flash': 'dashscope:qwen3.8-omni-flash',
+    'qwen3-8-omni-flash': 'dashscope:qwen3.8-omni-flash',
+    'qwen3.8-omni': 'dashscope:qwen3.8-omni-flash',
+    'qwen-omni-flash': 'dashscope:qwen3.8-omni-flash',
+    'qwen-omni': 'dashscope:qwen3.8-omni-flash',
+    'bailian:qwen3.8-omni-flash': 'dashscope:qwen3.8-omni-flash',
+    'minimax-m4': 'minimax:MiniMax-M4',
+    'minimax:minimax-m4': 'minimax:MiniMax-M4',
+    m4: 'minimax:MiniMax-M4',
   },
 };
 
@@ -1004,7 +2088,13 @@ export function tryNormalizeNodeModel(
     const mLow = m.id.toLowerCase();
     const mBare = mLow.includes(':') ? mLow.split(':').slice(1).join(':') : mLow;
     const lblCompact = m.label.toLowerCase().replace(/\s+/g, '').replace(/_/g, '-');
-    if (low === mLow || bare === mBare || compact === lblCompact || bare === lblCompact) {
+    if (
+      low === mLow ||
+      compact === mLow ||
+      bare === mBare ||
+      compact === lblCompact ||
+      bare === lblCompact
+    ) {
       return m.id;
     }
   }
@@ -1013,15 +2103,40 @@ export function tryNormalizeNodeModel(
   if (aliases[compact]) return aliases[compact];
   if (aliases[bare]) return aliases[bare];
   if (modality === 'image') {
+    if (isQwenImage30ProModel(compact)) return 'dashscope:qwen-image-3.0-pro';
+    if (isWan27ImageProModel(compact)) return 'dashscope:wan2.7-image-pro';
     if (isSeedream50ProModel(bare)) return 'volcengine:doubao-seedream-5-0-pro';
     if (isSeedream50FlashModel(bare)) return 'volcengine:doubao-seedream-5-0-flash';
   }
+  if (modality === 'video') {
+    if (isWan22S2vModel(compact)) return 'dashscope:wan2.2-s2v';
+    if (isWan30VideoModel(compact)) {
+      return compact.includes('prime')
+        ? 'dashscope:wan3.0-video-prime'
+        : 'dashscope:wan3.0-video';
+    }
+    if (isMiniMaxHailuo23FastModel(compact)) return 'minimax:MiniMax-Hailuo-2.3-Fast';
+    if (isMiniMaxHailuo23Model(compact)) return 'minimax:MiniMax-Hailuo-2.3';
+    if (isMiniMaxH3Model(compact)) return 'minimax:MiniMax-H3';
+    if (isKling45VideoModel(compact)) return 'kling:kling-4.5-preview';
+    if (isKlingOmniVideoModel(compact)) return 'kling:kling-v3-omni';
+    if (isKlingVideoModel(compact)) return 'kling:kling-v3';
+    if (isSeedance26Model(compact)) return 'volcengine:doubao-seedance-2-6-261215';
+  }
   if (modality === 'audio') {
+    if (isMiniMaxSpeechTurboModel(compact)) return 'minimax:speech-2.8-turbo';
+    if (isMiniMaxSpeechHdModel(compact)) return 'minimax:speech-2.8-hd';
+    if (isMiniMaxMusicModel(compact)) return 'minimax:music-3.0';
     if (isQwen3TtsVcModel(compact)) return 'dashscope:qwen3-tts-vc-realtime-2026-01-15';
     if (isCosyVoiceV3FlashModel(compact)) return 'dashscope:cosyvoice-v3-flash';
     if (isCosyVoiceV3PlusModel(compact)) return 'dashscope:cosyvoice-v3-plus';
     if (isVolcengineIcl20Model(compact)) return 'volcengine:seed-icl-2.0';
     if (isSeedAudio15Model(compact)) return 'volcengine:doubao-seed-audio-1-5-261128';
+  }
+  if (modality === 'text') {
+    if (isDoubaoSeedEvolvingModel(compact)) return 'volcengine:doubao-seed-evolving';
+    if (isQwen38OmniFlashModel(compact)) return 'dashscope:qwen3.8-omni-flash';
+    if (isMiniMaxM4Model(compact)) return 'minimax:MiniMax-M4';
   }
   if (
     bare.startsWith('ep-') &&
@@ -1046,6 +2161,8 @@ export function resolveCanonicalNodeModel(
   return fallback;
 }
 
+export const normalizeNodeModelId = resolveCanonicalNodeModel;
+
 export const ECONOMY_NODE_MODEL_BY_MODALITY: Record<'image' | 'video', string> = {
   image: 'volcengine:doubao-seedream-5-0-flash',
   video: 'volcengine:doubao-seedance-2-5-flash',
@@ -1053,7 +2170,7 @@ export const ECONOMY_NODE_MODEL_BY_MODALITY: Record<'image' | 'video', string> =
 
 export const QUALITY_NODE_MODEL_BY_MODALITY: Record<'image' | 'video', string> = {
   image: 'volcengine:doubao-seedream-5-5-261028',
-  video: 'volcengine:doubao-seedance-2-5-260628',
+  video: 'volcengine:doubao-seedance-2-6-261215',
 };
 
 export function resolveDefaultModelForTier(
@@ -1067,17 +2184,63 @@ export function resolveDefaultModelForTier(
 }
 
 export function resolveTierTargetModel(
-  modality: 'image' | 'video',
+  modality: NodeModalityKey,
   currentModel: unknown,
   toTier: 'economy' | 'quality',
 ): string {
   const canonical = resolveCanonicalNodeModel(modality, currentModel);
-  if (modality === 'video' && isHappyWanVideoModel(canonical)) {
-    return toTier === 'economy' ? 'dashscope:happywan' : 'dashscope:happywan-prime';
+  if (modality === 'image') {
+    if (isDashScopeImageModel(canonical)) {
+      return canonical;
+    }
+    return toTier === 'economy'
+      ? ECONOMY_NODE_MODEL_BY_MODALITY.image
+      : QUALITY_NODE_MODEL_BY_MODALITY.image;
   }
-  return toTier === 'economy'
-    ? ECONOMY_NODE_MODEL_BY_MODALITY[modality]
-    : QUALITY_NODE_MODEL_BY_MODALITY[modality];
+  if (modality === 'video') {
+    if (isWan22S2vModel(canonical)) {
+      return 'dashscope:wan2.2-s2v';
+    }
+    if (isWan30VideoModel(canonical)) {
+      return toTier === 'economy' ? 'dashscope:wan3.0-video' : 'dashscope:wan3.0-video-prime';
+    }
+    if (isHappyWanVideoModel(canonical)) {
+      return toTier === 'economy' ? 'dashscope:happywan' : 'dashscope:happywan-prime';
+    }
+    if (isMiniMaxVideoModel(canonical)) {
+      if (toTier === 'economy') {
+        return 'minimax:MiniMax-Hailuo-2.3-Fast';
+      }
+      return isMiniMaxH3Model(canonical) ? 'minimax:MiniMax-H3' : 'minimax:MiniMax-Hailuo-2.3';
+    }
+    if (isKlingVideoModel(canonical)) {
+      return canonical;
+    }
+    return toTier === 'economy'
+      ? ECONOMY_NODE_MODEL_BY_MODALITY.video
+      : QUALITY_NODE_MODEL_BY_MODALITY.video;
+  }
+  if (modality === 'audio') {
+    if (isMiniMaxSpeechModel(canonical)) {
+      return toTier === 'economy' ? 'minimax:speech-2.8-turbo' : 'minimax:speech-2.8-hd';
+    }
+    if (isMiniMaxMusicModel(canonical)) {
+      return 'minimax:music-3.0';
+    }
+    if (isCosyVoiceAudioModel(canonical)) {
+      return toTier === 'economy' ? 'dashscope:cosyvoice-v3-flash' : 'dashscope:cosyvoice-v3-plus';
+    }
+    if (isQwen3TtsVcModel(canonical) || isVolcengineIcl20Model(canonical)) {
+      return canonical;
+    }
+    return toTier === 'economy'
+      ? 'volcengine:seed-audio-1.0'
+      : 'volcengine:doubao-seed-audio-1-5-261128';
+  }
+  if (canonical.startsWith('deepseek:')) {
+    return toTier === 'economy' ? 'deepseek:deepseek-flash' : 'deepseek:deepseek-v4-pro';
+  }
+  return canonical;
 }
 
 export function isFlashNodeModel(
@@ -1085,7 +2248,15 @@ export function isFlashNodeModel(
   rawModel?: unknown,
 ): boolean {
   const canonical = resolveCanonicalNodeModel(modality, rawModel);
-  return canonical.toLowerCase().includes('flash');
+  const low = canonical.toLowerCase();
+  return (
+    low.includes('flash') ||
+    low.includes('-fast') ||
+    low.includes('-turbo') ||
+    low.includes('-lite') ||
+    canonical === 'dashscope:happywan' ||
+    canonical === 'dashscope:wan3.0-video'
+  );
 }
 
 export function getShortNodeModelLabel(
@@ -1094,49 +2265,329 @@ export function getShortNodeModelLabel(
 ): string {
   const canonical = resolveCanonicalNodeModel(modality, rawModel);
   if (modality === 'image') {
+    if (isQwenImage30ProModel(canonical)) return 'Qwen-Image 3.0 Pro';
+    if (isWan27ImageProModel(canonical)) return 'Wan 2.7 Image Pro';
     if (canonical.includes('5-0-flash')) return '5.0 Flash';
     if (canonical.includes('5-0-pro')) return '5.0 Pro';
-    return 'Seedream 5.5';
+    if (canonical.includes('5-5')) return 'Seedream 5.5';
+    const foundImg = NODE_MODEL_LISTS.image.find((m) => m.id === canonical);
+    return foundImg?.label ?? canonical;
   }
   if (modality === 'video') {
+    if (isWan22S2vModel(canonical)) return 'Wan 2.2 S2V';
+    if (isWan30VideoModel(canonical)) {
+      return canonical.includes('prime') ? 'Wan 3.0 Prime' : 'Wan 3.0';
+    }
     if (canonical.includes('happywan-prime')) return 'HappyWan Prime';
     if (canonical.includes('happywan')) return 'HappyWan';
+    if (isMiniMaxH3Model(canonical)) return 'MiniMax H3';
+    if (isMiniMaxHailuo23FastModel(canonical)) return 'Hailuo 2.3 Fast';
+    if (isMiniMaxHailuo23Model(canonical)) return 'Hailuo 2.3';
+    if (isKling45VideoModel(canonical)) return 'Kling 4.5';
+    if (isKlingOmniVideoModel(canonical)) return 'Kling 3.0 Omni';
+    if (isKlingVideoModel(canonical)) return 'Kling 3.0';
+    if (isSeedance26Model(canonical)) return 'Seedance 2.6';
     if (canonical.includes('2-5-flash')) return '2.5 Flash';
     if (canonical.includes('2-0')) return 'Seedance 2.0';
-    return 'Seedance 2.5';
+    if (canonical.includes('2-5')) return 'Seedance 2.5';
+    const foundVid = NODE_MODEL_LISTS.video.find((m) => m.id === canonical);
+    return foundVid?.label ?? canonical;
   }
   if (modality === 'audio') {
+    if (isMiniMaxSpeechHdModel(canonical)) return 'Speech 2.8 HD';
+    if (isMiniMaxSpeechTurboModel(canonical)) return 'Speech 2.8 Turbo';
+    if (isMiniMaxMusicModel(canonical)) return 'MiniMax Music 3.0';
     if (isQwen3TtsVcModel(canonical)) return 'Qwen3-TTS 复刻';
     if (isCosyVoiceV3PlusModel(canonical)) return 'CosyVoice v3 Plus';
     if (isCosyVoiceV3FlashModel(canonical)) return 'CosyVoice v3 Flash';
     if (isVolcengineIcl20Model(canonical)) return '豆包复刻 2.0';
     if (isSeedAudio15Model(canonical)) return 'Seed Audio 1.5';
-    return 'Seed Audio 1.0';
+    if (canonical === 'volcengine:seed-audio-1.0') return 'Seed Audio 1.0';
+    const foundAud = NODE_MODEL_LISTS.audio.find((m) => m.id === canonical);
+    return foundAud?.label ?? canonical;
   }
+  if (isDoubaoSeedEvolvingModel(canonical)) return 'Seed Evolving';
+  if (isQwen38OmniFlashModel(canonical)) return 'Qwen 3.8 Omni';
+  if (isMiniMaxM4Model(canonical)) return 'MiniMax M4';
   const found = NODE_MODEL_LISTS[modality].find((m) => m.id === canonical);
   return found?.label ?? canonical;
+}
+
+export interface NodeProviderStatusLike {
+  loaded?: boolean;
+  deepseekEnabled?: boolean;
+  arkEnabled?: boolean;
+  speechEnabled?: boolean;
+  dashscopeEnabled?: boolean;
+  dashscopeAudioEnabled?: boolean;
+  dashscopeKeyEnabled?: boolean;
+  dashscopeWorkspaceEnabled?: boolean;
+  volcengineIclEnabled?: boolean;
+  minimaxEnabled?: boolean;
+  klingEnabled?: boolean;
+}
+
+export type ProviderStatusLike = NodeProviderStatusLike;
+
+export function isNodeModelProviderConfigured(
+  modality: 'image' | 'video' | 'audio' | 'text',
+  rawModel: unknown,
+  status: NodeProviderStatusLike,
+): boolean {
+  const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  const hasDashscopeKey = Boolean(
+    status.dashscopeKeyEnabled ?? status.dashscopeAudioEnabled ?? status.dashscopeEnabled,
+  );
+  const hasDashscopeWorkspace = Boolean(
+    status.dashscopeWorkspaceEnabled ?? status.dashscopeEnabled,
+  );
+
+  if (modality === 'image') {
+    if (isDashScopeImageModel(canonical)) {
+      return hasDashscopeKey;
+    }
+    return Boolean(status.arkEnabled);
+  }
+
+  if (modality === 'video') {
+    if (isWan22S2vModel(canonical) || isWan30VideoModel(canonical)) {
+      return hasDashscopeKey;
+    }
+    if (isHappyWanVideoModel(canonical)) {
+      return hasDashscopeWorkspace;
+    }
+    if (isMiniMaxVideoModel(canonical)) {
+      return Boolean(status.minimaxEnabled);
+    }
+    if (isKlingVideoModel(canonical)) {
+      return Boolean(status.klingEnabled);
+    }
+    return Boolean(status.arkEnabled);
+  }
+
+  if (modality === 'audio') {
+    if (isMiniMaxSpeechModel(canonical) || isMiniMaxMusicModel(canonical)) {
+      return Boolean(status.minimaxEnabled);
+    }
+    if (isQwen3TtsVcModel(canonical) || isCosyVoiceAudioModel(canonical)) {
+      return hasDashscopeKey;
+    }
+    if (isVolcengineIcl20Model(canonical)) {
+      return Boolean(status.volcengineIclEnabled ?? status.speechEnabled);
+    }
+    if (isSeedAudio15Model(canonical)) {
+      return Boolean(status.arkEnabled);
+    }
+    return Boolean(status.speechEnabled);
+  }
+
+  // modality === 'text'
+  if (canonical.startsWith('deepseek:')) {
+    return Boolean(status.deepseekEnabled);
+  }
+  if (isQwen38OmniFlashModel(canonical) || canonical.startsWith('dashscope:')) {
+    return hasDashscopeKey;
+  }
+  if (isMiniMaxM4Model(canonical) || canonical.startsWith('minimax:')) {
+    return Boolean(status.minimaxEnabled);
+  }
+  return Boolean(status.arkEnabled);
+}
+
+export function getMissingProviderHintForNodeModel(
+  modality: 'image' | 'video' | 'audio' | 'text',
+  rawModel: unknown,
+): string {
+  const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  if (modality === 'image') {
+    if (isDashScopeImageModel(canonical)) {
+      return '未配置阿里云百炼 API Key';
+    }
+    return '未配置火山方舟 Ark API Key';
+  }
+  if (modality === 'video') {
+    if (isWan22S2vModel(canonical) || isWan30VideoModel(canonical)) {
+      return '未配置阿里云百炼 API Key';
+    }
+    if (isHappyWanVideoModel(canonical)) {
+      return '未配置阿里云百炼 API Key 与专属空间域名';
+    }
+    if (isMiniMaxVideoModel(canonical)) {
+      return '未配置 MiniMax API Key';
+    }
+    if (isKlingVideoModel(canonical)) {
+      return '未配置可灵 Kling API Key（或 AK/SK）';
+    }
+    return '未配置火山方舟 Ark API Key';
+  }
+  if (modality === 'audio') {
+    if (isMiniMaxSpeechModel(canonical) || isMiniMaxMusicModel(canonical)) {
+      return '未配置 MiniMax API Key';
+    }
+    if (isQwen3TtsVcModel(canonical) || isCosyVoiceAudioModel(canonical)) {
+      return '未配置阿里云百炼 API Key';
+    }
+    if (isVolcengineIcl20Model(canonical)) {
+      return '未配置火山语音 Key / S_ 复刻槽位';
+    }
+    if (isSeedAudio15Model(canonical)) {
+      return '未配置火山方舟 Ark API Key';
+    }
+    return '未配置火山豆包语音 Key';
+  }
+  if (canonical.startsWith('deepseek:')) {
+    return '未配置 DeepSeek API Key';
+  }
+  if (isQwen38OmniFlashModel(canonical) || canonical.startsWith('dashscope:')) {
+    return '未配置阿里云百炼 API Key';
+  }
+  if (isMiniMaxM4Model(canonical) || canonical.startsWith('minimax:')) {
+    return '未配置 MiniMax API Key';
+  }
+  return '未配置火山方舟 Ark API Key';
+}
+
+export function resolveSmartDefaultNodeModel(
+  modality: NodeModalityKey,
+  providerStatus?: NodeProviderStatusLike | null,
+  mediaQualityTier?: MediaQualityTier,
+): string {
+  const tier: MediaQualityTier =
+    mediaQualityTier === 'economy' || mediaQualityTier === 'quality' ? mediaQualityTier : 'auto';
+  const status = providerStatus ?? null;
+  const isStatusLoaded =
+    Boolean(status) && (!('loaded' in (status ?? {})) || status?.loaded !== false);
+
+  if (!isStatusLoaded || !status) {
+    if (modality === 'image' || modality === 'video') {
+      return resolveDefaultModelForTier(modality, tier) ?? NODE_MODEL_LISTS[modality][0].id;
+    }
+    if (modality === 'audio') {
+      return tier === 'quality'
+        ? 'volcengine:doubao-seed-audio-1-5-261128'
+        : 'volcengine:seed-audio-1.0';
+    }
+    return tier === 'quality' ? 'deepseek:deepseek-v4-pro' : 'deepseek:deepseek-flash';
+  }
+
+  const hasDashscopeKey = Boolean(
+    status.dashscopeKeyEnabled ?? status.dashscopeAudioEnabled ?? status.dashscopeEnabled,
+  );
+  const hasDashscopeWorkspace = Boolean(
+    status.dashscopeWorkspaceEnabled ?? status.dashscopeEnabled,
+  );
+
+  if (modality === 'image') {
+    if (status.arkEnabled) {
+      return tier === 'economy'
+        ? ECONOMY_NODE_MODEL_BY_MODALITY.image
+        : QUALITY_NODE_MODEL_BY_MODALITY.image;
+    }
+    if (hasDashscopeKey) {
+      return tier === 'economy' ? 'dashscope:qwen-image-3.0-pro' : 'dashscope:wan2.7-image-pro';
+    }
+    return resolveDefaultModelForTier('image', tier) ?? NODE_MODEL_LISTS.image[0].id;
+  }
+
+  if (modality === 'video') {
+    // Never pick special-input-only `dashscope:wan2.2-s2v` or `minimax:MiniMax-Hailuo-2.3-Fast` for blank nodes
+    if (status.arkEnabled) {
+      if (tier === 'economy') return ECONOMY_NODE_MODEL_BY_MODALITY.video;
+      if (tier === 'quality') return QUALITY_NODE_MODEL_BY_MODALITY.video;
+      return 'volcengine:doubao-seedance-2-5-260628';
+    }
+    if (hasDashscopeKey || hasDashscopeWorkspace) {
+      if (tier === 'quality') {
+        return hasDashscopeWorkspace
+          ? 'dashscope:happywan-prime'
+          : 'dashscope:wan3.0-video-prime';
+      }
+      return 'dashscope:wan3.0-video';
+    }
+    if (status.klingEnabled) {
+      return tier === 'quality' ? 'kling:kling-v3-omni' : 'kling:kling-v3';
+    }
+    if (status.minimaxEnabled) {
+      return tier === 'economy' ? 'minimax:MiniMax-Hailuo-2.3' : 'minimax:MiniMax-H3';
+    }
+    return resolveDefaultModelForTier('video', tier) ?? NODE_MODEL_LISTS.video[0].id;
+  }
+
+  if (modality === 'audio') {
+    // Never pick legacy-account-only `minimax:music-3.0` for blank nodes
+    if (status.speechEnabled && status.arkEnabled) {
+      return tier === 'quality'
+        ? 'volcengine:doubao-seed-audio-1-5-261128'
+        : 'volcengine:seed-audio-1.0';
+    }
+    if (status.speechEnabled) {
+      return 'volcengine:seed-audio-1.0';
+    }
+    if (status.arkEnabled) {
+      return 'volcengine:doubao-seed-audio-1-5-261128';
+    }
+    if (status.minimaxEnabled) {
+      return tier === 'economy' ? 'minimax:speech-2.8-turbo' : 'minimax:speech-2.8-hd';
+    }
+    if (hasDashscopeKey) {
+      return tier === 'quality' ? 'dashscope:cosyvoice-v3-plus' : 'dashscope:cosyvoice-v3-flash';
+    }
+    if (status.volcengineIclEnabled) {
+      return 'volcengine:seed-icl-2.0';
+    }
+    return 'volcengine:seed-audio-1.0';
+  }
+
+  // modality === 'text'
+  if (status.deepseekEnabled) {
+    return tier === 'quality' ? 'deepseek:deepseek-v4-pro' : 'deepseek:deepseek-flash';
+  }
+  if (status.arkEnabled) {
+    return tier === 'economy'
+      ? 'volcengine:doubao-seed-2-1-lite-260915'
+      : 'volcengine:doubao-seed-2-1-pro-260915';
+  }
+  if (hasDashscopeKey) {
+    return 'dashscope:qwen3.8-omni-flash';
+  }
+  if (status.minimaxEnabled) {
+    return 'minimax:MiniMax-M4';
+  }
+  return tier === 'quality' ? 'deepseek:deepseek-v4-pro' : 'deepseek:deepseek-flash';
 }
 
 export function getNextCycledNodeModel(
   modality: NodeModalityKey,
   rawModel?: unknown,
+  providerStatus?: NodeProviderStatusLike | null,
 ): string {
   const list = NODE_MODEL_LISTS[modality];
-  if (!list || list.length <= 1) return list?.[0]?.id ?? '';
+  if (!list || list.length === 0) return '';
+  if (list.length === 1) return list[0].id;
   const canonical = resolveCanonicalNodeModel(modality, rawModel);
+  const shouldFilter =
+    Boolean(providerStatus) &&
+    (!('loaded' in (providerStatus ?? {})) || providerStatus?.loaded !== false);
+  if (shouldFilter && providerStatus) {
+    const configuredList = list.filter((m) =>
+      isNodeModelProviderConfigured(modality, m.id, providerStatus),
+    );
+    if (configuredList.length > 0) {
+      const startIdx = list.findIndex((m) => m.id === canonical);
+      if (startIdx >= 0) {
+        for (let offset = 1; offset <= list.length; offset += 1) {
+          const cand = list[(startIdx + offset) % list.length];
+          if (isNodeModelProviderConfigured(modality, cand.id, providerStatus)) {
+            return cand.id;
+          }
+        }
+      }
+      return configuredList[0].id;
+    }
+  }
   const idx = list.findIndex((m) => m.id === canonical);
   const nextIdx = idx >= 0 ? (idx + 1) % list.length : 0;
   return list[nextIdx].id;
-}
-
-function coerceParamBool(val: unknown): boolean {
-  if (typeof val === 'boolean') return val;
-  if (typeof val === 'number') return val !== 0;
-  if (typeof val === 'string') {
-    const s = val.trim().toLowerCase();
-    return s === '1' || s === 'true' || s === 'yes' || s === 'on';
-  }
-  return false;
 }
 
 function coerceDurationSec(
@@ -1165,6 +2616,58 @@ function coerceDurationSec(
   return fallback;
 }
 
+export const HIGH_COST_APPROVAL_THRESHOLD_CNY = 10;
+
+/** Centralized CNY estimation tariffs (verified 2026-12; exact vendor usage settles post-completion). */
+export const DOMESTIC_MODELS_TARIFF_VERIFIED_DATE = '2026-12';
+export const ESTIMATED_TARIFF_CNY = {
+  dashscopeImagePerImg: 0.5,
+  minimaxSpeechHdPer1kChars: 0.7,
+  minimaxSpeechTurboPer1kChars: 0.4,
+  minimaxMusicPerSong: 0.8,
+  wan22S2vPerSec: { '480p': 0.52, '720p': 0.93 } as const,
+  bailianWanPerSec: {
+    standard: { '480p': 0.3, '720p': 0.6, '1080p': 1.2 },
+    prime: { '480p': 0.45, '720p': 0.9, '1080p': 1.8 },
+  } as const,
+  minimaxH3PerSec: { '480p': 0.35, '768p': 0.7, '2k': 1.4 } as const,
+  minimaxHailuo23Clip: {
+    fast: { '768p_6': 1.4, '768p_10': 2.3, '1080p_6': 2.4 },
+    standard: { '768p_6': 2.0, '768p_10': 3.3, '1080p_6': 3.5 },
+  } as const,
+  klingV3PerSec: {
+    stdSilent: 0.48,
+    stdSound: 0.6,
+    proSilent: 0.8,
+    proSound: 0.95,
+  } as const,
+  klingV3OmniPerSec: {
+    stdSilent: 0.6,
+    stdSound: 0.72,
+    proSilent: 0.95,
+    proSound: 1.1,
+  } as const,
+  kling45PerSec: { '480p': 0.11, '1080p': 0.57 } as const,
+} as const;
+
+const IMAGE_WXH_RE = /(\d+)\s*[xX*×]\s*(\d+)/;
+const SEEDREAM_2K_MAX_PIXELS = 4_624_220;
+
+function is4kImageSize(rawSize: unknown): boolean {
+  const s = String(rawSize ?? '').trim().toUpperCase();
+  if (!s) return false;
+  if (s.includes('4K')) return true;
+  const m = IMAGE_WXH_RE.exec(s);
+  if (m) {
+    const w = Number.parseInt(m[1], 10);
+    const h = Number.parseInt(m[2], 10);
+    if (Number.isFinite(w) && Number.isFinite(h)) {
+      return w * h > SEEDREAM_2K_MAX_PIXELS;
+    }
+  }
+  return s.includes('3840') || s.includes('4096');
+}
+
 /** Exact frontend mirror of `backend/app/core/pricing.py:estimate_generation_cost_cny`. */
 export function estimateGenerationCostCny(
   modality: NodeModalityKey,
@@ -1172,9 +2675,29 @@ export function estimateGenerationCostCny(
   params?: Record<string, unknown> | null,
 ): number {
   const p = params ?? {};
-  const mspec = (tryNormalizeNodeModel(modality, modelSpec) ?? String(modelSpec ?? '')).toLowerCase();
+  const normalizedSpec = tryNormalizeNodeModel(modality, modelSpec) ?? String(modelSpec ?? '');
+  const mspec = normalizedSpec.toLowerCase();
   if (modality === 'text') return 0.02;
   if (modality === 'audio') {
+    if (isMiniMaxMusicModel(normalizedSpec)) {
+      return ESTIMATED_TARIFF_CNY.minimaxMusicPerSong;
+    }
+    if (isMiniMaxSpeechModel(normalizedSpec)) {
+      const textSample = String(p.text ?? p.prompt ?? '').trim();
+      const rawMmDur = p.duration || p.estimated_duration;
+      const rate1k = isMiniMaxSpeechTurboModel(normalizedSpec)
+        ? ESTIMATED_TARIFF_CNY.minimaxSpeechTurboPer1kChars
+        : ESTIMATED_TARIFF_CNY.minimaxSpeechHdPer1kChars;
+      if (textSample) {
+        return Math.round(Math.max(0.0001, (textSample.length / 1000) * rate1k) * 10000) / 10000;
+      }
+      if (rawMmDur !== undefined && rawMmDur !== null && String(rawMmDur).trim() !== '') {
+        const estChars = Math.max(50, coerceDurationSec(rawMmDur, 15) * 5);
+        const synthCost = Math.max(0.01, (estChars / 1000) * rate1k);
+        return Math.round(synthCost * 10000) / 10000;
+      }
+      return 0.05;
+    }
     if (isVoiceCloneAudioModel(mspec)) {
       let rate10k = 1.6;
       if (isCosyVoiceV3PlusModel(mspec)) {
@@ -1265,24 +2788,92 @@ export function estimateGenerationCostCny(
     return Math.round(baseUnit * 10000) / 10000;
   }
   if (modality === 'image') {
+    if (isDashScopeImageModel(normalizedSpec)) {
+      const unitDs = ESTIMATED_TARIFF_CNY.dashscopeImagePerImg;
+      const bareImg = (mspec.includes(':') ? mspec.split(':')[1] : mspec)
+        .trim()
+        .replace(/_/g, '-');
+      let multDs = 1;
+      if (isQwenImage30ProModel(normalizedSpec) || bareImg.startsWith('qwen-image')) {
+        multDs = 1;
+      } else {
+        let enableSeqDs =
+          coerceParamBool(p.enable_sequential) ||
+          ['auto', 'true', 'enabled'].includes(
+            String(p.sequential_image_generation ?? '')
+              .trim()
+              .toLowerCase(),
+          );
+        const seqOptObj =
+          p.sequential_image_generation_options &&
+          typeof p.sequential_image_generation_options === 'object' &&
+          !Array.isArray(p.sequential_image_generation_options)
+            ? (p.sequential_image_generation_options as Record<string, unknown>)
+            : null;
+        const rawCntDs =
+          p.n ?? p.image_count ?? p.sequential_count ?? seqOptObj?.max_images;
+        let parsedCntDs = 1;
+        if (
+          rawCntDs !== null &&
+          rawCntDs !== undefined &&
+          typeof rawCntDs !== 'boolean' &&
+          String(rawCntDs).trim() !== ''
+        ) {
+          const nVal = Number(rawCntDs);
+          if (Number.isFinite(nVal)) {
+            parsedCntDs = Math.max(1, Math.min(8, Math.trunc(nVal)));
+          }
+        }
+        if (
+          parsedCntDs > 1 &&
+          (enableSeqDs ||
+            'sequential_count' in p ||
+            'sequential_image_generation_options' in p)
+        ) {
+          enableSeqDs = true;
+        }
+        if (enableSeqDs) {
+          multDs = parsedCntDs > 1 ? Math.max(2, Math.min(8, parsedCntDs)) : 4;
+        } else if (parsedCntDs > 1) {
+          multDs = Math.min(4, parsedCntDs);
+        } else {
+          multDs = 1;
+        }
+      }
+      return Math.round(unitDs * multDs * 10000) / 10000;
+    }
+
     const size = String(p.size || p.resolution || '2K').toUpperCase();
     let unit = 0.25;
     if (mspec.includes('flash')) {
       unit = 0.16;
-    } else if (size.includes('4K')) {
+    } else if (is4kImageSize(size)) {
       unit = 0.35;
     } else if (size.includes('1K')) {
       unit = 0.18;
     }
-    const seqOpt = p.sequential_image_generation_options || p.sequential_count;
+    const seqOpt =
+      p.sequential_image_generation_options ??
+      p.sequential_count ??
+      p.n ??
+      p.image_count ??
+      p.num_images;
     let mult = 1;
     if (typeof seqOpt === 'object' && seqOpt !== null && 'max_images' in seqOpt) {
       const rawMax = Number((seqOpt as Record<string, unknown>).max_images ?? 0);
       if (Number.isFinite(rawMax) && rawMax > 0) {
         mult = Math.max(1, Math.min(10, Math.trunc(rawMax)));
       }
-    } else if (typeof seqOpt === 'number' && Number.isFinite(seqOpt)) {
-      mult = Math.max(1, Math.min(10, Math.trunc(seqOpt)));
+    } else if (
+      seqOpt !== null &&
+      seqOpt !== undefined &&
+      typeof seqOpt !== 'boolean' &&
+      String(seqOpt).trim() !== ''
+    ) {
+      const numSeq = Number(seqOpt);
+      if (Number.isFinite(numSeq) && numSeq > 0) {
+        mult = Math.max(1, Math.min(10, Math.trunc(numSeq)));
+      }
     }
     if (coerceParamBool(p.layer_decomposition)) {
       const isSr50 = isSeedream50ProModel(mspec) || isSeedream50FlashModel(mspec);
@@ -1311,8 +2902,9 @@ export function estimateGenerationCostCny(
     return Math.round(unit * mult * 10000) / 10000;
   }
   if (modality === 'video') {
+    const hasExplicitRes =
+      p.resolution !== undefined && p.resolution !== null && String(p.resolution).trim() !== '';
     let resStr = String(p.resolution || '720p').trim().toLowerCase();
-    const isHappyWan = mspec.includes('happywan') || mspec.startsWith('dashscope:');
     const hasExplicitDur =
       p.duration !== undefined && p.duration !== null && String(p.duration).trim() !== '';
     const rawAudioDur = p.audio_drive_duration || p.audio_duration || p.estimated_duration;
@@ -1328,30 +2920,138 @@ export function estimateGenerationCostCny(
         hasRawAudioDur,
     );
 
-    if (isHappyWan) {
+    if (isWan22S2vModel(normalizedSpec)) {
+      let dur = 5;
+      if (hasRawAudioDur) {
+        dur = Math.max(1, Math.min(20, coerceDurationSec(rawAudioDur, 5)));
+      } else if (hasExplicitDur) {
+        dur = Math.max(1, Math.min(20, coerceDurationSec(p.duration, 5)));
+      }
+      const effRes = clampVideoResolutionForModel(resStr, normalizedSpec, '720p');
+      const rate =
+        effRes === '480p'
+          ? ESTIMATED_TARIFF_CNY.wan22S2vPerSec['480p']
+          : ESTIMATED_TARIFF_CNY.wan22S2vPerSec['720p'];
+      return Math.round(rate * dur * 10000) / 10000;
+    }
+
+    if (isHappyWanVideoModel(normalizedSpec) || isWan30VideoModel(normalizedSpec)) {
       const isPrime = mspec.includes('prime');
+      const maxWanDur = isWan30VideoModel(normalizedSpec) ? 30 : 45;
       let dur = 5;
       if (hasExplicitDur) {
         const rawDStr = String(p.duration).trim().toLowerCase();
         dur =
           rawDStr === '-1' || rawDStr === 'auto' || rawDStr === 'adaptive'
             ? 5
-            : Math.max(2, Math.min(45, coerceDurationSec(p.duration, 5)));
+            : Math.max(2, Math.min(maxWanDur, coerceDurationSec(p.duration, 5)));
       } else if (hasRawAudioDur) {
-        dur = Math.max(2, Math.min(45, coerceDurationSec(rawAudioDur, 5)));
+        dur = Math.max(2, Math.min(maxWanDur, coerceDurationSec(rawAudioDur, 5)));
       }
       const isDraftHw = coerceParamBool('is_draft' in p ? p.is_draft : p.draft);
-      let rate = isPrime ? 0.9 : 0.6;
+      const tierRates = isPrime
+        ? ESTIMATED_TARIFF_CNY.bailianWanPerSec.prime
+        : ESTIMATED_TARIFF_CNY.bailianWanPerSec.standard;
+      let rate: number = tierRates['720p'];
       if (isDraftHw || resStr === '480p') {
-        rate = isPrime ? 0.45 : 0.3;
-      } else if (resStr === '1080p' || resStr === '4k') {
-        rate = isPrime ? 1.8 : 1.2;
+        rate = tierRates['480p'];
+      } else if (resStr === '1080p' || resStr === '2k' || resStr === '4k') {
+        rate = tierRates['1080p'];
       }
       return Math.round(rate * dur * 10000) / 10000;
     }
 
+    if (isMiniMaxHailuo23Model(normalizedSpec)) {
+      const effRes = clampVideoResolutionForModel(
+        hasExplicitRes ? resStr : '768p',
+        normalizedSpec,
+        '768p',
+      );
+      const rawDurCandidate = hasExplicitDur
+        ? p.duration
+        : hasRawAudioDur
+          ? rawAudioDur
+          : 6;
+      const effDur = clampVideoDurationForModel(rawDurCandidate, normalizedSpec, effRes);
+      const table = isMiniMaxHailuo23FastModel(normalizedSpec)
+        ? ESTIMATED_TARIFF_CNY.minimaxHailuo23Clip.fast
+        : ESTIMATED_TARIFF_CNY.minimaxHailuo23Clip.standard;
+      if (effRes === '1080p') return table['1080p_6'];
+      return effDur >= 10 ? table['768p_10'] : table['768p_6'];
+    }
+
+    if (isMiniMaxH3Model(normalizedSpec)) {
+      const effRes = clampVideoResolutionForModel(
+        hasExplicitRes ? resStr : '768p',
+        normalizedSpec,
+        '768p',
+      );
+      let dur = 6;
+      if (hasExplicitDur) {
+        dur = Math.max(4, Math.min(15, coerceDurationSec(p.duration, 6)));
+      } else if (hasRawAudioDur) {
+        dur = Math.max(4, Math.min(15, coerceDurationSec(rawAudioDur, 6)));
+      }
+      const rate: number =
+        effRes === '480p'
+          ? ESTIMATED_TARIFF_CNY.minimaxH3PerSec['480p']
+          : effRes === '2k'
+            ? ESTIMATED_TARIFF_CNY.minimaxH3PerSec['2k']
+            : ESTIMATED_TARIFF_CNY.minimaxH3PerSec['768p'];
+      return Math.round(rate * dur * 10000) / 10000;
+    }
+
+    if (isKling45VideoModel(normalizedSpec)) {
+      let dur = 5;
+      if (hasExplicitDur) {
+        dur = Math.max(3, Math.min(45, coerceDurationSec(p.duration, 5)));
+      } else if (hasRawAudioDur) {
+        dur = Math.max(3, Math.min(45, coerceDurationSec(rawAudioDur, 5)));
+      }
+      const isDraft45 =
+        coerceParamBool('is_draft' in p ? p.is_draft : p.draft) ||
+        (hasExplicitRes && resStr === '480p') ||
+        String(p.kling_mode ?? p.mode ?? '').trim().toLowerCase() === 'draft';
+      const rate = isDraft45
+        ? ESTIMATED_TARIFF_CNY.kling45PerSec['480p']
+        : ESTIMATED_TARIFF_CNY.kling45PerSec['1080p'];
+      return Math.round(rate * dur * 10000) / 10000;
+    }
+
+    if (isKlingVideoModel(normalizedSpec)) {
+      let dur = 5;
+      if (hasExplicitDur) {
+        dur = Math.max(3, Math.min(15, coerceDurationSec(p.duration, 5)));
+      } else if (hasRawAudioDur) {
+        dur = Math.max(3, Math.min(15, coerceDurationSec(rawAudioDur, 5)));
+      }
+      const rawMode = String(p.kling_mode ?? p.mode ?? '').trim().toLowerCase();
+      const isPro =
+        rawMode === 'pro' ||
+        (rawMode !== 'std' && (resStr === '1080p' || resStr === '2k' || resStr === '4k'));
+      const hasSound =
+        'sound' in p
+          ? ['on', 'native'].includes(String(p.sound).trim().toLowerCase()) ||
+            coerceParamBool(p.sound)
+          : 'generate_audio' in p
+            ? coerceParamBool(p.generate_audio)
+            : true;
+      const rates = isKlingOmniVideoModel(normalizedSpec)
+        ? ESTIMATED_TARIFF_CNY.klingV3OmniPerSec
+        : ESTIMATED_TARIFF_CNY.klingV3PerSec;
+      const rate = isPro
+        ? hasSound
+          ? rates.proSound
+          : rates.proSilent
+        : hasSound
+          ? rates.stdSound
+          : rates.stdSilent;
+      return Math.round(rate * dur * 10000) / 10000;
+    }
+
     const isFlashVid = mspec.includes('flash');
-    const isSeedance20 = mspec.includes('seedance-2-0') || mspec.includes('seedance-2.0');
+    const isSeedance20 = isSeedance20Model(normalizedSpec);
+    const isSeedance26 = isSeedance26Model(normalizedSpec);
     const maxSeedanceDur = isSeedance20 ? 15 : 30;
     const hasDraftUpscale = Boolean(String(p.draft_task_id ?? '').trim());
     const isDraftFlag = coerceParamBool('is_draft' in p ? p.is_draft : p.draft);
@@ -1363,7 +3063,15 @@ export function estimateGenerationCostCny(
       dur = Math.max(4, Math.min(maxSeedanceDur, coerceDurationSec(rawAudioDur, 5, 10)));
     }
 
-    if (!hasDraftUpscale && ((isDraftFlag && !isSeedance20) || resStr === '480p')) {
+    if (isSeedance26 && resStr === '480p') {
+      resStr = '720p';
+    }
+
+    if (
+      !isSeedance26 &&
+      !hasDraftUpscale &&
+      ((isDraftFlag && !isSeedance20) || resStr === '480p')
+    ) {
       // Scale 480p / draft linearly at ¥0.20/s (5s = ¥1.0, 10s = ¥2.0, 30s = ¥6.0)
       let draftBase = 1.0 * (dur / 5.0);
       if (isAudioDrive) draftBase *= 1.15;
@@ -1388,7 +3096,7 @@ export function estimateGenerationCostCny(
 
     if (!isFlashVid) {
       if (resStr === '4k') base *= 2.0;
-      else if (resStr === '1080p') base *= 1.25;
+      else if (resStr === '1080p' || resStr === '2k') base *= 1.25;
     }
     if ('generate_audio' in p && !coerceParamBool(p.generate_audio)) {
       base *= 0.85;
@@ -1400,6 +3108,8 @@ export function estimateGenerationCostCny(
   }
   return 0;
 }
+
+export const estimateFrontendNodeCostCny = estimateGenerationCostCny;
 
 /* ==========================================================================
    7. Director-Prompt -> Verbatim Spoken-Script Extractor
@@ -1614,16 +3324,35 @@ const NON_VERBATIM_SEED10_PURPOSES = new Set([
   'translate_dub',
 ]);
 
+const MINIMAX_TTS_PARALINGUISTIC_TAG_RE =
+  /<#\d+(?:\.\d+)?#>|\((?:laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|whistles|sneezes|crying|applause|yawns)\)/gi;
+
+export function stripMiniMaxTtsTags(rawText: string | null | undefined): string {
+  const s = String(rawText ?? '');
+  if (!s) return '';
+  return s
+    .replace(MINIMAX_TTS_PARALINGUISTIC_TAG_RE, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 export function isVerbatimTtsAudioTarget(
   canonicalModel: string,
   purpose?: string | null,
 ): boolean {
   const normModel = String(canonicalModel ?? '').trim();
   if (!normModel) return false;
-  if (isVoiceCloneAudioModel(normModel) || normModel.toLowerCase() === 'deepseek:deepseek-tts') {
+  if (
+    isVoiceCloneAudioModel(normModel) ||
+    isMiniMaxSpeechModel(normModel) ||
+    normModel.toLowerCase() === 'deepseek:deepseek-tts'
+  ) {
     return true;
   }
   const normalizedAudioModel = tryNormalizeNodeModel('audio', normModel) ?? normModel;
+  if (isMiniMaxSpeechModel(normalizedAudioModel)) {
+    return true;
+  }
   if (normalizedAudioModel === 'volcengine:seed-audio-1.0') {
     const normPurpose = String(purpose ?? '').trim().toLowerCase();
     return !NON_VERBATIM_SEED10_PURPOSES.has(normPurpose);
@@ -1666,17 +3395,22 @@ export function resolveAudioPromptForModelSwitch(
     if (!currentPrompt.trim()) {
       return { nextPrompt: currentPrompt, action: 'unchanged' };
     }
+    const isTargetMiniMaxSpeech = isMiniMaxSpeechModel(nextCanonicalModel);
     const extracted = extractSpokenScriptForVerbatimTts(currentPrompt);
-    if (extracted.wasExtracted && extracted.text) {
+    const candidateText = extracted.wasExtracted && extracted.text ? extracted.text : currentPrompt;
+    const sanitizedText = isTargetMiniMaxSpeech
+      ? candidateText
+      : stripMiniMaxTtsTags(candidateText);
+    if (sanitizedText && sanitizedText !== currentPrompt) {
       const directorPrompt =
         prevCached && currentPrompt.trim() === prevCached.extractedScript.trim()
           ? prevCached.directorPrompt
           : currentPrompt;
       setReversibleAudioPromptCache(key, {
         directorPrompt,
-        extractedScript: extracted.text,
+        extractedScript: sanitizedText,
       });
-      return { nextPrompt: extracted.text, action: 'extracted' };
+      return { nextPrompt: sanitizedText, action: 'extracted' };
     }
     return { nextPrompt: currentPrompt, action: 'unchanged' };
   }
