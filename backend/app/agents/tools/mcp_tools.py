@@ -22,6 +22,7 @@ from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
     _safe_publish,
+    check_mid_turn_probe_write_block,
     emit_step,
 )
 from app.agents.tools.search_tools import _escape_external_content, _persist_tool_run_state
@@ -170,6 +171,9 @@ async def mcp_call_tool(
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     clean_action = (action or "").strip().lower()
     clean_conn = (connector or "").strip().lower()
     clean_tool = (tool or "").strip()

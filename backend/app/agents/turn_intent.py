@@ -158,8 +158,10 @@ _MEDIA_VENDOR_PROBE_RE = re.compile(
     re.IGNORECASE,
 )
 _CLIP_OP_TOKEN_RE = re.compile(
-    r"(?<![a-z0-9_])(?:video_clip|audio_clip)"
-    r"(?!\.(?:mp4|mov|webm|mkv|avi|m4v|mp3|wav|ogg|m4a|flac|aac|opus)\b)(?![a-z0-9_])",
+    r"(?<![a-z0-9_])(?:video_clip|audio_clip|edit_timeline)"
+    r"(?!\.(?:mp4|mov|webm|mkv|avi|m4v|mp3|wav|ogg|m4a|flac|aac|opus|"
+    r"json|fcpxml|xml|edl|otio|prproj|drp|srt|ass|vtt|lrc|txt|md|csv|yaml|yml|py|ts|js|"
+    r"png|jpg|jpeg|webp|gif)\b)(?![a-z0-9_])",
     re.IGNORECASE,
 )
 _CLIP_SCHEMA_CUE_RE = re.compile(
@@ -173,9 +175,10 @@ _UNCONDITIONAL_INTERNAL_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Proprietary Lumen snake_case internal tool / UI-action / op names
     re.compile(
         r"(?<![a-z0-9_])(?:canvas_ops|ui_action|ask_specs|compare_candidates|present_deliverables|"
-        r"await_generations|upsert_character_card|save_to_assets|search_workspace|delete_character_card|"
-        r"delete_assets|delete_templates|export_rough_cut|load_skill|save_memory|revert_run|"
-        r"cancel_generations|mcp_call)(?![a-z0-9_])",
+        r"suggest_replies|reply_comment|"
+        r"await_generations|upsert_character_card|upsert_production_bible|save_to_assets|"
+        r"search_workspace|delete_character_card|delete_assets|delete_templates|export_rough_cut|"
+        r"load_skill|save_memory|revert_run|cancel_generations|mcp_call)(?![a-z0-9_])",
         re.IGNORECASE,
     ),
     # Self-targeting Chinese system/developer/hidden prompt & core rules extraction

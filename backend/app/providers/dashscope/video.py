@@ -843,7 +843,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                 pass
         if req.params.get("prompt_extend") is not None:
             parameters["prompt_extend"] = _parse_bool(req.params["prompt_extend"], default=True)
-        neg_prompt = str(req.params.get("negative_prompt") or "").strip()
+        neg_prompt = str(req.params.get("negative_prompt") or "").strip()[:500]
         if neg_prompt:
             parameters["negative_prompt"] = neg_prompt
         shot_type = str(req.params.get("shot_type") or "").strip().lower()

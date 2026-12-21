@@ -62,7 +62,7 @@ import {
 } from '@/lib/mediaTools';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import { type ImageStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, LumenNode } from '@/types/canvas';
+import type { LumenMediaNode, LumenNode, MediaNodeData, NodeVersionItem } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
 const MAX_MASK_SIDE = 1280;
@@ -86,14 +86,82 @@ const STUDIO_TOOL_OPTIONS: SegmentedOption<ImageStudioTool>[] = [
 
 const ANNOTATE_SWATCHES = ['#ffffff', '#e5675f', '#4cb88a', '#6fa0e0', '#e0a84b'] as const;
 
+const STUDIO_CANONICAL_RATIOS: Array<[string, number]> = [
+  ['1:1', 1],
+  ['16:9', 16 / 9],
+  ['9:16', 9 / 16],
+  ['4:3', 4 / 3],
+  ['3:4', 3 / 4],
+  ['4:5', 4 / 5],
+  ['3:2', 3 / 2],
+  ['2:3', 2 / 3],
+  ['21:9', 21 / 9],
+];
+
+function inferCanonicalImageRatio(width?: number | null, height?: number | null): string | null {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  const ar = w / h;
+  let best = '1:1';
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const [label, targetAr] of STUDIO_CANONICAL_RATIOS) {
+    const dist = Math.abs(Math.log(ar / targetAr));
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = label;
+    }
+  }
+  return best;
+}
+
+async function measureImageFileDimensions(
+  file: File,
+): Promise<{ w: number; h: number } | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file);
+      const w = Math.round(bmp.width);
+      const h = Math.round(bmp.height);
+      bmp.close?.();
+      if (w > 0 && h > 0) {
+        return { w, h };
+      }
+    } catch {
+      // Fall back to HTMLImageElement decode below
+    }
+  }
+  if (typeof Image === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+    return null;
+  }
+  const objUrl = URL.createObjectURL(file);
+  try {
+    const dims = await new Promise<{ w: number; h: number } | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = Math.round(img.naturalWidth || img.width || 0);
+        const h = Math.round(img.naturalHeight || img.height || 0);
+        resolve(w > 0 && h > 0 ? { w, h } : null);
+      };
+      img.onerror = () => resolve(null);
+      img.src = objUrl;
+    });
+    return dims;
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 function buildCleanStudioBaseParams(
   rawParams?: Record<string, unknown> | null,
   targetModel?: string,
+  sourceRatio?: string | null,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = {
     ...(rawParams ?? {}),
     is_uploaded: false,
   };
+  delete next.source;
   delete next.layer_decomposition;
   delete next.layer_decomposition_options;
   delete next.mask_url;
@@ -102,6 +170,11 @@ function buildCleanStudioBaseParams(
   delete next.reference_image_url;
   delete next.image_url;
   delete next.annotated_ref_url;
+  delete next.studio_mode;
+  delete next.image_process_mode;
+  delete next.studio_action;
+  delete next.action;
+  delete next.cutout;
   delete next.max_images;
   delete next.layer_max_images;
   delete next.text_recognition;
@@ -114,6 +187,10 @@ function buildCleanStudioBaseParams(
   delete next.n;
   delete next.image_count;
   delete next.num_images;
+  if (typeof sourceRatio === 'string' && sourceRatio.trim().length > 0) {
+    next.ratio = sourceRatio.trim();
+    delete next.aspect_ratio;
+  }
   if (targetModel && isDashScopeImageModel(targetModel)) {
     delete next.transparent_bg;
     delete next.background;
@@ -357,6 +434,44 @@ export function ImageStudioModal() {
     posOffset = { dx: 320, dy: 0 },
   ) => {
     const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+    let w =
+      typeof uploaded.width === 'number' && Number.isFinite(uploaded.width) && uploaded.width > 0
+        ? Math.round(uploaded.width)
+        : 0;
+    let h =
+      typeof uploaded.height === 'number' &&
+      Number.isFinite(uploaded.height) &&
+      uploaded.height > 0
+        ? Math.round(uploaded.height)
+        : 0;
+    if (!w || !h) {
+      const decoded = await measureImageFileDimensions(file);
+      if (decoded) {
+        w = decoded.w;
+        h = decoded.h;
+      }
+    }
+    const inferredRatio = w > 0 && h > 0 ? inferCanonicalImageRatio(w, h) : null;
+    const versionEntry: NodeVersionItem & Record<string, unknown> = {
+      version: 1,
+      prompt: titleSuffix,
+      created_at: new Date().toISOString(),
+      url: uploaded.url,
+      thumbnail_url: uploaded.thumbnail_url,
+      source: 'upload',
+      ...(w > 0 && h > 0 ? { width: w, height: h } : {}),
+      ...(inferredRatio ? { ratio: inferredRatio } : {}),
+    };
+    const outputPatch: NonNullable<MediaNodeData['output']> & Record<string, unknown> = {
+      url: uploaded.url,
+      thumbnail_url: uploaded.thumbnail_url,
+      source: 'upload',
+      is_uploaded: true,
+      ...(w > 0 && h > 0 ? { width: w, height: h } : {}),
+      ...(inferredRatio ? { ratio: inferredRatio } : {}),
+      active_version: 1,
+      versions: [versionEntry],
+    };
     const nid = addNode(
       'image',
       { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
@@ -364,20 +479,12 @@ export function ImageStudioModal() {
         title: `${activeNode.data.title} · ${titleSuffix}`,
         executionMode: 'manual',
         prompt: `${activeNode.data.prompt || activeNode.data.title} (${titleSuffix})`,
-        output: {
-          url: uploaded.url,
-          thumbnail_url: uploaded.thumbnail_url,
-          active_version: 1,
-          versions: [
-            {
-              version: 1,
-              prompt: titleSuffix,
-              created_at: new Date().toISOString(),
-              url: uploaded.url,
-              thumbnail_url: uploaded.thumbnail_url,
-            },
-          ],
+        params: {
+          is_uploaded: true,
+          source: 'upload',
+          ...(inferredRatio ? { ratio: inferredRatio } : {}),
         },
+        output: outputPatch,
       },
     );
     onConnect({ source: activeNode.id, target: nid, sourceHandle: null, targetHandle: null });
@@ -514,6 +621,23 @@ export function ImageStudioModal() {
     return true;
   };
 
+  const resolveSourceNodeRatio = (): string | null => {
+    const outRatio = activeNode.data.output?.ratio;
+    if (typeof outRatio === 'string' && outRatio.trim()) {
+      return outRatio.trim().replace('：', ':');
+    }
+    const fromOutDims = inferCanonicalImageRatio(
+      activeNode.data.output?.width,
+      activeNode.data.output?.height,
+    );
+    if (fromOutDims) return fromOutDims;
+    const imgEl = stageImgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+      return inferCanonicalImageRatio(imgEl.naturalWidth, imgEl.naturalHeight);
+    }
+    return null;
+  };
+
   const handleRelightAiGenerate = () => {
     if (!canEditActiveCanvas) return;
     const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
@@ -523,7 +647,13 @@ export function ImageStudioModal() {
     const tempDesc = warmth > 15 ? '暖金色调' : warmth < -15 ? '清冷蓝调' : '自然中性色温';
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [AI 重新打光：${dirDesc}，${tempDesc}，轮廓光强度 ${rimLight}%]`;
     const nextParams = {
-      ...buildCleanStudioBaseParams(activeNode.data.params, effectiveModel),
+      ...buildCleanStudioBaseParams(
+        activeNode.data.params,
+        effectiveModel,
+        resolveSourceNodeRatio(),
+      ),
+      studio_mode: 'relight',
+      studio_action: 'relight',
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
@@ -682,7 +812,11 @@ export function ImageStudioModal() {
 
       const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
       const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
-      const baseParams = buildCleanStudioBaseParams(activeNode.data.params, effectiveModel);
+      const baseParams = buildCleanStudioBaseParams(
+        activeNode.data.params,
+        effectiveModel,
+        resolveSourceNodeRatio(),
+      );
 
       if (activeTool === 'annotate') {
         const compFile = await compositeMaskOverlayToFile(
@@ -706,6 +840,7 @@ export function ImageStudioModal() {
         const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
         const nextParams: Record<string, unknown> = {
           ...baseParams,
+          studio_mode: 'annotate',
           reference_images: [uploadedRef.url],
           annotated_ref_url: uploadedRef.url,
         };
@@ -751,6 +886,8 @@ export function ImageStudioModal() {
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
       const nextParams: Record<string, unknown> = {
         ...baseParams,
+        studio_mode: activeTool === 'erase' ? 'erase' : 'inpaint',
+        ...(activeTool === 'inpaint' ? { studio_action: 'inpaint' } : {}),
         mask_url: uploadedMask.url,
         mask_bbox_pct: bboxPct,
         reference_images: [activeImgUrl],
@@ -803,7 +940,12 @@ export function ImageStudioModal() {
     const yawLabel = yaw === 0 ? '正面 0°' : yaw > 0 ? `右旋 ${yaw}°` : `左旋 ${Math.abs(yaw)}°`;
     const prompt = `${activeNode.data.prompt || activeNode.data.title} · [多角度重拍：水平旋转 ${yawLabel}，${pitch}视角，${shotZoom}景别，保持人物与主体细节完全一致]`;
     const nextParams = {
-      ...buildCleanStudioBaseParams(activeNode.data.params, effectiveModel),
+      ...buildCleanStudioBaseParams(
+        activeNode.data.params,
+        effectiveModel,
+        resolveSourceNodeRatio(),
+      ),
+      studio_mode: 'multi_angle',
       reference_images: [activeImgUrl],
     };
     const newId = branchDownstreamNode(activeNode.id, 'image');
@@ -874,7 +1016,9 @@ export function ImageStudioModal() {
     const model = SEEDREAM_55_MODEL_ID;
     const prompt = '保留原图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG';
     const nextParams: Record<string, unknown> = {
-      ...buildCleanStudioBaseParams(activeNode.data.params),
+      ...buildCleanStudioBaseParams(activeNode.data.params, model, resolveSourceNodeRatio()),
+      studio_mode: 'cutout',
+      cutout: true,
       transparent_bg: true,
       reference_images: [activeImgUrl],
     };
@@ -920,7 +1064,7 @@ export function ImageStudioModal() {
     const prompt = layerPrompt.trim();
     const clampedMaxImages = Math.max(4, Math.min(30, Math.round(layerMaxImages)));
     const nextParams: Record<string, unknown> = {
-      ...buildCleanStudioBaseParams(activeNode.data.params),
+      ...buildCleanStudioBaseParams(activeNode.data.params, model, resolveSourceNodeRatio()),
       layer_decomposition: true,
       layer_decomposition_options: {
         max_images: clampedMaxImages,

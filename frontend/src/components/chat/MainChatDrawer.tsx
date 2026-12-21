@@ -150,6 +150,8 @@ import {
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  buildFallbackStyleRefs,
+  isOptimisticUserMessage,
   isRunTerminated,
   markRunTerminated,
   parseChangesetSummary,
@@ -384,6 +386,7 @@ function isDefaultReceptionTitle(title?: string | null): boolean {
 interface DrawerComposerBridge {
   getAttachedFiles: () => AttachedComposerFile[];
   getComposerCharacterIds: () => string[];
+  addComposerCharacterIds: (ids: string[]) => void;
   getEffectiveRefIds: () => string[];
   getAmbientSelectedIds: () => string[];
   getAwaitingSendUploads: () => boolean;
@@ -1546,6 +1549,15 @@ const DrawerComposer = memo(function DrawerComposer({
   composerBridgeRef.current = {
     getAttachedFiles: () => attachedFilesRef.current,
     getComposerCharacterIds: () => composerCharacterIdsRef.current,
+    addComposerCharacterIds: (ids: string[]) => {
+      const clean = ids.map((id) => (id || '').trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      setComposerCharacterIds((prev) => {
+        const next = Array.from(new Set([...prev, ...clean]));
+        composerCharacterIdsRef.current = next;
+        return next;
+      });
+    },
     getEffectiveRefIds: () => effectiveComposerRefIdsRef.current,
     getAmbientSelectedIds: () => ambientSelectedIdsRef.current,
     getAwaitingSendUploads: () => awaitingSendUploadsRef.current,
@@ -4254,18 +4266,114 @@ export function MainChatDrawer({
       latestThreadRunId;
     const targetTid = steer.threadId ?? currentThread?.id ?? null;
 
+    const findMatchingSteerBubble = () => {
+      const rtSnap = useRuntimeStore.getState();
+      const threadMessages = targetTid ? (rtSnap.messagesByThread[targetTid] ?? []) : [];
+      const exactSteerBubble = threadMessages.find((m) => m.id === steer.id);
+      if (exactSteerBubble) return exactSteerBubble;
+      const cleanSteerContent = steer.content.trim();
+      const hasExplicitSteerStyleIds = Boolean(
+        steer.styleCardIds && steer.styleCardIds.length > 0,
+      );
+      const targetStyleSig = (steer.styleCardIds ?? []).join(',');
+      for (let i = 0; i < threadMessages.length; i += 1) {
+        const cand = threadMessages[i];
+        if (
+          isOptimisticUserMessage(cand) &&
+          cand.content.trim() === cleanSteerContent &&
+          (cand.styleCardIds ?? []).join(',') === targetStyleSig
+        ) {
+          return cand;
+        }
+      }
+      if (!hasExplicitSteerStyleIds) {
+        for (let i = 0; i < threadMessages.length; i += 1) {
+          const cand = threadMessages[i];
+          if (
+            isOptimisticUserMessage(cand) &&
+            cand.content.trim() === cleanSteerContent
+          ) {
+            return cand;
+          }
+        }
+      }
+      return undefined;
+    };
+
+    // Snapshot the steer's message bubble BEFORE `await deleteQueuedSteerApi(...)`, because
+    // the backend publishes `run.steer.removed` over SSE before returning HTTP 200, which
+    // immediately removes the bubble from `messagesByThread[targetTid]` while the fetch is in flight.
+    const preDeleteBubble = findMatchingSteerBubble();
+
     setBusySteerId(steer.id);
     try {
       if (originCanvasId && targetRunId && !steer.id.startsWith('steer_')) {
         await deleteQueuedSteerApi(originCanvasId, targetRunId, steer.id);
       }
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      removeQueuedSteer(steer.id, { threadId: targetTid, content: steer.content });
+      const matchedSteerBubble = preDeleteBubble ?? findMatchingSteerBubble();
+      const effectiveStyleCardIds = steer.styleCardIds ?? matchedSteerBubble?.styleCardIds;
+      removeQueuedSteer(steer.id, {
+        threadId: targetTid,
+        content: steer.content,
+        ...(effectiveStyleCardIds && effectiveStyleCardIds.length > 0
+          ? { styleCardIds: effectiveStyleCardIds }
+          : {}),
+      });
       if (restoreToInput) {
-        const prevDraft = useRuntimeStore.getState().composerDraft;
-        useRuntimeStore
-          .getState()
-          .setComposerDraft(prevDraft.trim() ? `${prevDraft.trim()}\n${steer.content}` : steer.content);
+        const rtState = useRuntimeStore.getState();
+        const prevDraft = rtState.composerDraft;
+        if (steer.content.trim()) {
+          rtState.setComposerDraft(
+            prevDraft.trim() ? `${prevDraft.trim()}\n${steer.content}` : steer.content,
+          );
+        }
+        const candidateNodeIds = [
+          ...(matchedSteerBubble?.selectedNodeIds ?? []),
+          ...(matchedSteerBubble?.attachments ?? [])
+            .map((att) => att.node_id)
+            .filter((nid): nid is string => Boolean(nid)),
+        ];
+        if (candidateNodeIds.length > 0) {
+          const liveNodeIds = new Set(useCanvasStore.getState().nodes.map((n) => n.id));
+          const validRestoredNodeIds = Array.from(
+            new Set(
+              candidateNodeIds
+                .map((nid) => nid.trim())
+                .filter((nid) => Boolean(nid) && liveNodeIds.has(nid)),
+            ),
+          );
+          if (validRestoredNodeIds.length > 0) {
+            rtState.addComposerRefNodes(validRestoredNodeIds);
+          }
+        }
+        if (matchedSteerBubble?.characterIds && matchedSteerBubble.characterIds.length > 0) {
+          composerBridgeRef.current?.addComposerCharacterIds(matchedSteerBubble.characterIds);
+        }
+        if (matchedSteerBubble?.pointAnchor) {
+          rtState.setPointAnchor(matchedSteerBubble.pointAnchor);
+        }
+        const restoredStyleRefs: SelectedStyleRef[] =
+          steer.styleRefs && steer.styleRefs.length > 0
+            ? steer.styleRefs
+            : matchedSteerBubble?.styleRefs && matchedSteerBubble.styleRefs.length > 0
+              ? matchedSteerBubble.styleRefs
+              : buildFallbackStyleRefs(
+                  steer.styleCardIds ?? matchedSteerBubble?.styleCardIds,
+                  steer.styleTitles ?? matchedSteerBubble?.styleTitles,
+                );
+        if (restoredStyleRefs.length > 0) {
+          const combinedStyleRefs = [...rtState.composerStyleRefs, ...restoredStyleRefs];
+          const distinctStyleIds = new Set<string>();
+          for (const ref of combinedStyleRefs) {
+            const sid = (ref?.style_id || '').trim();
+            if (sid) distinctStyleIds.add(sid);
+          }
+          rtState.setComposerStyleRefs(combinedStyleRefs);
+          if (distinctStyleIds.size > 3) {
+            showToast('最多同时关联 3 张风格/体裁参考卡，已保留前 3 张', 'info');
+          }
+        }
         composerBridgeRef.current?.focusTextarea();
       }
     } catch (err) {
@@ -4736,6 +4844,7 @@ export function MainChatDrawer({
           : {}),
         ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
         createdAt: new Date().toISOString(),

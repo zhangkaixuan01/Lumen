@@ -2296,9 +2296,27 @@ def resolve_smart_default_node_model(
                     else "dashscope:wan3.0-video"
                 )
             if kling_enabled:
-                if dur_val > 15 and eff_v_vid_cnt == 0 and eff_v_img_cnt <= 2:
+                if (
+                    dur_val > 15
+                    and eff_v_vid_cnt == 0
+                    and (
+                        eff_v_img_cnt <= 1
+                        or (
+                            eff_v_img_cnt == 2
+                            and (vmode_for_route == "first_last" or has_ff_route or has_lf_route)
+                        )
+                    )
+                ):
                     return "kling:kling-4.5-preview"
-                if eff_v_vid_cnt > 0 or eff_v_img_cnt > 2:
+                if (
+                    eff_v_vid_cnt > 0
+                    or eff_v_img_cnt > 2
+                    or (
+                        eff_v_img_cnt >= 2
+                        and vmode_for_route != "first_last"
+                        and not (has_ff_route or has_lf_route)
+                    )
+                ):
                     return "kling:kling-v3-omni"
                 return "kling:kling-v3"
             if minimax_enabled:

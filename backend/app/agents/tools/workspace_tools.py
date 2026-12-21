@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 from typing import Any, Literal
@@ -22,7 +23,12 @@ from app.agents.context import (
 )
 from app.agents.deps import AgentDeps
 from app.agents.skills import get_skill_card
-from app.agents.tools.common import _check_loop_breaker, emit_step
+from app.agents.tools.common import (
+    _check_loop_breaker,
+    check_mid_turn_probe_write_block,
+    emit_step,
+)
+from app.core.database import release_readonly_tx
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.collaboration import EditPermissionGrant
@@ -329,7 +335,15 @@ async def search_workspace(
     def _with_reminder(body: str) -> str:
         return f"{body}\n\n{reminder}" if reminder else body
 
-    async with deps.op_lock:
+    @contextlib.asynccontextmanager
+    async def _locked_readonly_workspace_scope():
+        async with deps.op_lock:
+            try:
+                yield
+            finally:
+                await release_readonly_tx(deps.db)
+
+    async with _locked_readonly_workspace_scope():
         db = deps.db
         q = (query or "").strip().lower()
 
@@ -1877,27 +1891,41 @@ async def load_skill(
     """按需加载专业参数规范卡：image_edit | video_motion | audio_voice | storyboard | layout。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     reminder = _check_loop_breaker(deps, "load_skill", {"name": name}, is_mutating=False)
     if deps.loop_breaker_triggered and reminder:
         return reminder
     skill_name = str(name or "").strip()
-    loaded_set = getattr(deps, "loaded_skills", None)
-    if isinstance(loaded_set, set) and skill_name in loaded_set:
-        receipt = f"技能规范「{skill_name}」本轮已在上下文中生效，无需重复加载。"
+
+    @contextlib.asynccontextmanager
+    async def _maybe_op_lock():
+        lock = getattr(deps, "op_lock", None)
+        if lock is not None:
+            async with lock:
+                yield
+        else:
+            yield
+
+    async with _maybe_op_lock():
+        loaded_set = getattr(deps, "loaded_skills", None)
+        if isinstance(loaded_set, set) and skill_name in loaded_set:
+            receipt = f"技能规范「{skill_name}」本轮已在上下文中生效，无需重复加载。"
+            await emit_step(
+                deps,
+                tool="load_skill",
+                summary=f"复用已加载规范「{skill_name}」",
+                tool_call_id=tc_id,
+            )
+            return f"{receipt}\n\n{reminder}" if reminder else receipt
+        card = get_skill_card(name)
+        if isinstance(loaded_set, set) and skill_name and not card.startswith("未知技能卡"):
+            loaded_set.add(skill_name)
         await emit_step(
             deps,
             tool="load_skill",
-            summary=f"复用已加载规范「{skill_name}」",
+            summary=f"加载技能规范「{name}」",
             tool_call_id=tc_id,
         )
-        return f"{receipt}\n\n{reminder}" if reminder else receipt
-    card = get_skill_card(name)
-    if isinstance(loaded_set, set) and skill_name and not card.startswith("未知技能卡"):
-        loaded_set.add(skill_name)
-    await emit_step(
-        deps,
-        tool="load_skill",
-        summary=f"加载技能规范「{name}」",
-        tool_call_id=tc_id,
-    )
     return f"{card}\n\n{reminder}" if reminder else card

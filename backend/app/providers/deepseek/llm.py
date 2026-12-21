@@ -152,6 +152,18 @@ _NON_STRUCTURAL_CREATIVE_KEYWORDS: tuple[str, ...] = (
     "比稿",
     "为什么",
     "风格",
+    "画风",
+    "调色",
+    "配色",
+    "色调",
+    "打光",
+    "擦除",
+    "消除",
+    "抹掉",
+    "去水印",
+    "去杂物",
+    "杂物",
+    "路人",
     "/review",
     "generate",
     "render",
@@ -329,6 +341,7 @@ def resolve_adaptive_deepseek_effort(
     has_media_or_attachments: bool = False,
     has_attachments: bool = False,
     has_spatial_annotations: bool = False,
+    has_style_cards: bool = False,
     selected_count: int = 0,
     canvas_node_count: int = 0,
     all_generations_succeeded: bool = False,
@@ -366,16 +379,22 @@ def resolve_adaptive_deepseek_effort(
         return "high"
 
     # Checked BEFORE `has_media_or_attachments` so selecting an image to rename/pin/move uses `"none"`,
-    # while uploaded chat attachments (`has_attachments=True`) never downgrade to `"none"`.
-    if resume_reason in (
-        None,
-        "",
-        "user_steer",
-        "approval_replaced",
-    ) and is_pure_structural_canvas_goal(
-        text,
-        has_spatial_annotations=has_spatial_annotations,
-        has_attachments=has_attachments,
+    # while uploaded chat attachments (`has_attachments=True`) or explicit style cards (`has_style_cards=True`)
+    # never downgrade to `"none"`.
+    if (
+        not has_style_cards
+        and resume_reason
+        in (
+            None,
+            "",
+            "user_steer",
+            "approval_replaced",
+        )
+        and is_pure_structural_canvas_goal(
+            text,
+            has_spatial_annotations=has_spatial_annotations,
+            has_attachments=has_attachments,
+        )
     ):
         return "none"
 
@@ -387,8 +406,8 @@ def resolve_adaptive_deepseek_effort(
     ):
         return "max"
 
-    # `"high"`: Circle-to-Agent annotations, multimodal critique, failed-gen diagnosis, or 2~5 shot workflows
-    if has_spatial_annotations or has_media_or_attachments or has_attachments:
+    # `"high"`: annotations, multimodal critique, style cards, failed-gen diagnosis, or 2~5 shot workflows
+    if has_spatial_annotations or has_media_or_attachments or has_attachments or has_style_cards:
         return "high"
     if (
         2 <= shot_count <= 5

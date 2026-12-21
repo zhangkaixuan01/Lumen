@@ -11,7 +11,11 @@ from sqlalchemy import select
 from app.agents.canvas_ops import revert_run_changeset
 from app.agents.deps import AgentDeps
 from app.agents.memory import MemoryScope, persist_scoped_memory
-from app.agents.tools.common import _check_loop_breaker, emit_step
+from app.agents.tools.common import (
+    _check_loop_breaker,
+    check_mid_turn_probe_write_block,
+    emit_step,
+)
 from app.models.canvas import Canvas
 from app.models.task import AgentRun
 
@@ -63,6 +67,9 @@ async def save_memory(
 category: style/character/workflow/constraint/general；冲突时传 replaces=<旧ID> 替换。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     norm_scope: MemoryScope = scope if scope in ("canvas", "project", "user") else "canvas"
     call_sig = (norm_scope, str(text or ""), str(category or ""), str(replaces or ""))
     sig_cache: dict[str, tuple[str, str, str, str]] = getattr(deps, "_save_memory_call_sigs", None)
@@ -145,80 +152,85 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
                 pass
             return _record_result(f"保存记忆失败（数据库已安全回滚）：{exc}")
 
-    if res is None:
-        eff_dup_scope = (
-            "canvas"
-            if norm_scope == "project" and (canvas is None or canvas.folder_id is None)
-            else norm_scope
-        )
-        return _record_result(f"该偏好已存在于{_SCOPE_NOUN[eff_dup_scope]}中，无需重复保存。")
+        if res is None:
+            eff_dup_scope = (
+                "canvas"
+                if norm_scope == "project" and (canvas is None or canvas.folder_id is None)
+                else norm_scope
+            )
+            return _record_result(
+                f"该偏好已存在于{_SCOPE_NOUN[eff_dup_scope]}中，无需重复保存。"
+            )
 
-    if res.get("paused_duplicate"):
-        return _record_result(
-            "该记忆已被用户手动暂停，未自动重新启用（仅当用户明确要求「记住…」时才恢复启用）。"
-        )
+        if res.get("paused_duplicate"):
+            return _record_result(
+                "该记忆已被用户手动暂停，未自动重新启用（仅当用户明确要求「记住…」时才恢复启用）。"
+            )
 
-    eff_scope = str(res.get("effective_scope") or norm_scope)
-    if res.get("duplicate_replaced"):
-        rep_id = str(res.get("replaced_id") or replaces or "").strip()
+        eff_scope = str(res.get("effective_scope") or norm_scope)
+        if res.get("duplicate_replaced"):
+            rep_id = str(res.get("replaced_id") or replaces or "").strip()
+            proj_mems = getattr(deps, "project_memories", None)
+            if isinstance(proj_mems, list) and rep_id:
+                proj_mems[:] = [
+                    m
+                    for m in proj_mems
+                    if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
+                ]
+            noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
+            await emit_step(
+                deps,
+                tool="save_memory",
+                summary=f"清理旧冲突记忆 [{rep_id}]",
+                tool_call_id=tc_id,
+            )
+            return _record_result(
+                f"该偏好已存在于{noun}中，已同步清理旧冲突记忆 [{rep_id}]。"
+            )
+
+        saved = res["memory"]
         proj_mems = getattr(deps, "project_memories", None)
-        if isinstance(proj_mems, list) and rep_id:
-            proj_mems[:] = [
-                m
-                for m in proj_mems
-                if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
-            ]
-        noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
+        if isinstance(proj_mems, list):
+            if replaces and replaces.strip():
+                rep_id = replaces.strip()
+                proj_mems[:] = [
+                    m
+                    for m in proj_mems
+                    if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
+                ]
+            saved_id = str(saved.get("id") or "")
+            if not any(
+                isinstance(m, dict) and str(m.get("id") or "") == saved_id for m in proj_mems
+            ):
+                proj_mems.append(dict(saved))
+        step_prefix = _SCOPE_STEP_VERB.get(eff_scope, "记录画布记忆")
+        txt = str(saved.get("text") or "")
+        mem_preview = txt[:24].rstrip("，,、；;：:_- ") + ("…" if len(txt) > 24 else "")
         await emit_step(
             deps,
             tool="save_memory",
-            summary=f"清理旧冲突记忆 [{rep_id}]",
+            summary=f"{step_prefix}「{mem_preview}」",
             tool_call_id=tc_id,
         )
+        fallback_suffix = ""
+        if res.get("fallback_note"):
+            if res.get("fallback_reason") == "no_permission":
+                fallback_suffix = "（当前无该项目文件夹编辑权限，已自动存入本画布记忆）"
+            else:
+                fallback_suffix = "（当前画布未归属项目文件夹，已自动存入本画布记忆）"
+        noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
         return _record_result(
-            f"该偏好已存在于{noun}中，已同步清理旧冲突记忆 [{rep_id}]。"
+            f"已保存{noun} [{saved['id']}] ({saved['category']})：{saved['text']}{fallback_suffix}"
         )
-
-    saved = res["memory"]
-    proj_mems = getattr(deps, "project_memories", None)
-    if isinstance(proj_mems, list):
-        if replaces and replaces.strip():
-            rep_id = replaces.strip()
-            proj_mems[:] = [
-                m
-                for m in proj_mems
-                if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
-            ]
-        saved_id = str(saved.get("id") or "")
-        if not any(
-            isinstance(m, dict) and str(m.get("id") or "") == saved_id for m in proj_mems
-        ):
-            proj_mems.append(dict(saved))
-    step_prefix = _SCOPE_STEP_VERB.get(eff_scope, "记录画布记忆")
-    txt = str(saved.get("text") or "")
-    mem_preview = txt[:24].rstrip("，,、；;：:_- ") + ("…" if len(txt) > 24 else "")
-    await emit_step(
-        deps,
-        tool="save_memory",
-        summary=f"{step_prefix}「{mem_preview}」",
-        tool_call_id=tc_id,
-    )
-    fallback_suffix = ""
-    if res.get("fallback_note"):
-        if res.get("fallback_reason") == "no_permission":
-            fallback_suffix = "（当前无该项目文件夹编辑权限，已自动存入本画布记忆）"
-        else:
-            fallback_suffix = "（当前画布未归属项目文件夹，已自动存入本画布记忆）"
-    noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
-    return _record_result(
-        f"已保存{noun} [{saved['id']}] ({saved['category']})：{saved['text']}{fallback_suffix}"
-    )
 
 
 async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> str:
     """当用户说「撤销刚才的操作」时，撤销本会话上一个已完成 Run 的画布变更（自动跳过之后被用户手改过的节点）。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     reminder = _check_loop_breaker(deps, "revert_run", {"run_id": run_id}, is_mutating=False)
     if deps.loop_breaker_triggered and reminder:
         return reminder
@@ -258,12 +270,12 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
             except Exception:
                 pass
             return _with_reminder(f"撤销操作失败（数据库已安全回滚）：{exc}")
-    await emit_step(
-        deps,
-        tool="revert_run",
-        summary=f"撤销上一次操作（恢复 {res['reverted']} 项）",
-        tool_call_id=tc_id,
-    )
+        await emit_step(
+            deps,
+            tool="revert_run",
+            summary=f"撤销上一次操作（恢复 {res['reverted']} 项）",
+            tool_call_id=tc_id,
+        )
     skipped = list(res.get("skipped") or [])
     skip_str = (
         "；已跳过用户随后手动改过的节点：" + "、".join(f"[{s['title']}]" for s in skipped)

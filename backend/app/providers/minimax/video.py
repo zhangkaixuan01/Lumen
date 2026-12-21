@@ -193,7 +193,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
         capped_ref_auds = ref_auds[:1]
 
         content: list[dict[str, Any]] = []
-        clean_prompt = (request.prompt or "").strip()
+        clean_prompt = (request.prompt or "").strip()[:4000]
         if clean_prompt:
             content.append({"type": "text", "text": clean_prompt})
         if request.first_frame_url:
@@ -301,7 +301,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
         params = dict(request.params or {})
         payload: dict[str, Any] = {
             "model": wire_model,
-            "prompt": (request.prompt or "").strip(),
+            "prompt": (request.prompt or "").strip()[:2000],
             "resolution": res_upper,
             "duration": duration,
             "prompt_optimizer": _parse_bool(params.get("prompt_optimizer"), default=True),

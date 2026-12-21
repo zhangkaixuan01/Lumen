@@ -61,6 +61,7 @@ from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
     _safe_publish,
+    check_mid_turn_probe_write_block,
     emit_step,
 )
 from app.api.deps import has_canvas_access
@@ -529,6 +530,9 @@ clip_audio_mode?,ratio?,transition?,resolution?,title?}(支持**重点词**)
 image_studio_prompt|rename_canvas(详参load_skill)"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     deps.canvas_ops_in_flight += 1
     deps.canvas_ops_idle_event.clear()
     try:
@@ -2690,6 +2694,9 @@ async def _execute_ui_action_locked(
     highlight: bool = True,
 ) -> str:
     if True:
+        probe_block = check_mid_turn_probe_write_block(deps)
+        if probe_block:
+            return probe_block
         questions_sig = (
             [q.model_dump() if isinstance(q, BaseModel) else q for q in questions]
             if questions is not None

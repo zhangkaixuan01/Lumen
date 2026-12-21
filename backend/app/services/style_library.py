@@ -418,6 +418,7 @@ async def resolve_style_card_by_id(
     *,
     requester_user_id: str | None = None,
     only_team_id: str | None = None,
+    accessible_team_ids: set[str] | None = None,
 ) -> StyleArchetypeCard | None:
     """Resolve an official or authorized private/team `StyleArchetypeCard` by `style_id`."""
     sid = str(style_id or "").strip()
@@ -432,7 +433,11 @@ async def resolve_style_card_by_id(
     row = await db.get(UserStyleCard, sid)
     if row is None:
         return None
-    accessible_tids = await get_user_team_ids(db, uid)
+    accessible_tids = (
+        set(accessible_team_ids)
+        if accessible_team_ids is not None
+        else await get_user_team_ids(db, uid)
+    )
     clean_only_tid = str(only_team_id or "").strip()
     if clean_only_tid:
         accessible_tids = accessible_tids & {clean_only_tid}

@@ -36,7 +36,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from sqlalchemy import or_, select
+from sqlalchemy import String, and_, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -2188,11 +2188,54 @@ async def search_thread_history(
     if not words and not bigrams:
         return []
 
+    is_sqlite = bool(
+        db.bind is not None and getattr(db.bind.dialect, "name", "") == "sqlite"
+    )
     sql_terms = list(dict.fromkeys([*words[:20], *bigrams[:28]]))
+    content_clauses = []
+    meta_clauses = []
+    att_clauses = []
+    for term in sql_terms:
+        if not term:
+            continue
+        esc_term = _escape_sql_like(term)
+        pat = f"%{esc_term}%"
+        content_clauses.append(Message.content.ilike(pat, escape="\\"))
+        meta_clauses.append(cast(Message.metadata_json, String).ilike(pat, escape="\\"))
+        att_clauses.append(cast(Message.attachments, String).ilike(pat, escape="\\"))
+        if is_sqlite:
+            ascii_json_term = json.dumps(term, ensure_ascii=True)[1:-1]
+            if ascii_json_term and ascii_json_term != term:
+                esc_ascii_pat = f"%{_escape_sql_like(ascii_json_term)}%"
+                meta_clauses.append(
+                    cast(Message.metadata_json, String).ilike(esc_ascii_pat, escape="\\")
+                )
+                att_clauses.append(
+                    cast(Message.attachments, String).ilike(esc_ascii_pat, escape="\\")
+                )
     like_clauses = [
-        Message.content.ilike(f"%{_escape_sql_like(term)}%", escape="\\")
-        for term in sql_terms
-        if term
+        *content_clauses,
+        *(
+            [
+                and_(
+                    Message.sender_role == "user",
+                    or_(*meta_clauses, *att_clauses),
+                )
+            ]
+            if (meta_clauses or att_clauses)
+            else []
+        ),
+        *(
+            [
+                and_(
+                    Message.sender_role == "assistant",
+                    (Message.content == "") | Message.content.is_(None),
+                    or_(*meta_clauses),
+                )
+            ]
+            if meta_clauses
+            else []
+        ),
     ]
     base_stmt = select(Message).where(
         Message.thread_id == thread_id,
@@ -2209,11 +2252,15 @@ async def search_thread_history(
             )
         ).all()
     )
-    scored: list[tuple[int, int, Message]] = []
+    scored: list[tuple[int, int, str, Message]] = []
     for m in msgs:
         if m.sender_role not in ("user", "assistant"):
             continue
-        txt = (m.content or "").strip()
+        txt = (
+            _format_user_history_message(m).strip()
+            if m.sender_role == "user"
+            else ((m.content or "").strip() or _format_folded_assistant_message(m).strip())
+        )
         if not txt:
             continue
         low = txt.lower()
@@ -2232,14 +2279,13 @@ async def search_thread_history(
                 if first_pos < 0 or pos < first_pos:
                     first_pos = pos
         if score > 0:
-            scored.append((score, max(0, first_pos), m))
+            scored.append((score, max(0, first_pos), txt, m))
     scored.sort(key=lambda item: item[0], reverse=True)
 
     out: list[dict[str, str]] = []
-    for _, pos, m in scored[:limit]:
+    for _, pos, full, m in scored[:limit]:
         role = "用户" if m.sender_role == "user" else "Agent"
         ts = m.created_at.strftime("%m-%d %H:%M") if m.created_at else ""
-        full = (m.content or "").strip()
         if len(full) <= 600:
             snippet = full
         else:
@@ -2969,6 +3015,8 @@ async def build_canvas_blackboard_and_diff(
     saved_refs: dict[str, str] | None = None,
     focused_node_ids: Sequence[str] | None = None,
     deps: Any = None,
+    already_injected_style_card_ids: Sequence[str] | None = None,
+    style_wake_mode: str = "full",
 ) -> tuple[str, list[CanvasNode], AliasRegistry]:
     """Build Zone 4 Dynamic Tail: L0 map + L1 focus (with coordinates!) + change diff + sibling runs."""
     from app.agents.character_cards import (
@@ -3066,6 +3114,7 @@ async def build_canvas_blackboard_and_diff(
     ]
     if explicit_style_ids:
         from app.agents.knowledge.catalog import format_style_card_for_agent
+        from app.services.library_ops import get_user_team_ids
         from app.services.style_library import resolve_style_card_by_id
 
         req_uid_z4 = getattr(deps, "requester_user_id", None)
@@ -3076,25 +3125,68 @@ async def build_canvas_blackboard_and_diff(
             if (canvas is not None and canvas.space_type == "team" and canvas.team_id)
             else None
         )
-        rendered_turn_styles: list[str] = []
+        prefetched_tids_z4: set[str] | None = None
+        if (
+            db is not None
+            and req_uid_z4
+            and any(sid.startswith("stl_") for sid in explicit_style_ids)
+        ):
+            prefetched_tids_z4 = await get_user_team_ids(db, str(req_uid_z4))
+        already_style_set = {
+            str(x).strip()
+            for x in (already_injected_style_card_ids or ())
+            if str(x or "").strip()
+        }
+        rendered_new_styles: list[str] = []
+        retained_prev_cards: list[Any] = []
         for st_id_z4 in explicit_style_ids:
             resolved_sc_z4 = await resolve_style_card_by_id(
                 db,
                 st_id_z4,
                 requester_user_id=req_uid_z4,
                 only_team_id=only_tid_z4,
+                accessible_team_ids=prefetched_tids_z4,
             )
-            if resolved_sc_z4 is not None:
-                rendered_turn_styles.append(
+            if resolved_sc_z4 is None:
+                continue
+            if style_wake_mode != "full" and resolved_sc_z4.style_id in already_style_set:
+                retained_prev_cards.append(resolved_sc_z4)
+            else:
+                rendered_new_styles.append(
                     format_style_card_for_agent(resolved_sc_z4, settings=eff_settings_z4)
                 )
-        if rendered_turn_styles:
+        if rendered_new_styles:
             sections.append(
                 "【本轮用户显式选定的参考风格/体裁（仅作用于本轮创作，不自动锁死全局圣经；"
                 "完整光学与构图配方已注入下方，无需再调 search_workspace 检索该卡；"
                 "若用户文字有额外个性化要求，以用户文字为准）】\n"
-                + "\n\n".join(rendered_turn_styles)
+                + "\n\n".join(rendered_new_styles)
             )
+        if retained_prev_cards and style_wake_mode != "suppress_unchanged":
+            if style_wake_mode == "critique":
+                crit_lines: list[str] = []
+                for sc_prev in retained_prev_cards:
+                    t_prev = _escape_memory_guidance_tags(str(sc_prev.title or ""))
+                    chk_items = [
+                        _escape_memory_guidance_tags(str(ci).strip())
+                        for ci in list(sc_prev.inspect_checklist or [])[:3]
+                        if str(ci or "").strip()
+                    ]
+                    chk_str = f" — 审片核查要点：{'；'.join(chk_items)}" if chk_items else ""
+                    crit_lines.append(f"- 「{t_prev}」{chk_str}")
+                sections.append(
+                    "【本轮选定参考风格/体裁审片锚点（完整配方已在首轮上下文中）】\n"
+                    + "\n".join(crit_lines)
+                )
+            else:
+                prev_titles_s = "、".join(
+                    f"「{_escape_memory_guidance_tags(str(sc_p.title or ''))}」"
+                    for sc_p in retained_prev_cards
+                )
+                sections.append(
+                    f"【本轮延续参考风格/体裁：{prev_titles_s}"
+                    "（完整配方见首轮上下文；若用户最新指令调整了风格，以用户最新指令为准）】"
+                )
 
     explicit_char_set = {
         str(cid).strip() for cid in (explicit_character_ids or ()) if str(cid or "").strip()

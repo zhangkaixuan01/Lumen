@@ -91,6 +91,8 @@ export interface RuntimeActiveRunSnapshot {
     message_id?: string;
     content: string;
     thread_id?: string | null;
+    style_card_ids?: string[];
+    style_titles?: string[];
   }[];
   waiting_titles?: string[];
   pending_titles?: string[];
@@ -470,8 +472,11 @@ export async function deleteQueuedSteerApi(
   runId: string,
   messageId: string,
 ): Promise<{
+  ok?: boolean;
   removed?: boolean;
   message_id?: string;
+  content?: string;
+  style_card_ids?: string[];
 }> {
   const res = await fetch(
     `${API_BASE}/canvases/${canvasId}/runs/${runId}/steers/${encodeURIComponent(messageId)}`,
@@ -482,11 +487,17 @@ export async function deleteQueuedSteerApi(
   );
   if (!res.ok) throw new Error(await parseErrorMessage(res, '移除排队插话失败'));
   const text = await res.text();
-  if (!text) return { removed: true, message_id: messageId };
+  if (!text) return { ok: true, removed: true, message_id: messageId };
   try {
-    return JSON.parse(text) as { removed?: boolean; message_id?: string };
+    return JSON.parse(text) as {
+      ok?: boolean;
+      removed?: boolean;
+      message_id?: string;
+      content?: string;
+      style_card_ids?: string[];
+    };
   } catch {
-    return { removed: true, message_id: messageId };
+    return { ok: true, removed: true, message_id: messageId };
   }
 }
 

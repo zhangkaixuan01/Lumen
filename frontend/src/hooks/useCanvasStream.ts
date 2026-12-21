@@ -26,6 +26,7 @@ import {
   isRunTerminated,
   markRunTerminated,
   type NodeRuntimeInfo,
+  normalizePairedStyleIdsAndTitles,
   parseAgentStep,
   parseChangesetSummary,
   parseClientAction,
@@ -1211,12 +1212,19 @@ export function useCanvasStream(canvasId: string) {
             evt.data.message_id ?? evt.data.id ?? `steer_${Date.now()}`,
           );
           const content = String(evt.data.content ?? '').trim();
-          if (content) {
+          const { styleCardIds, styleTitles } = normalizePairedStyleIdsAndTitles(
+            evt.data.style_card_ids,
+            evt.data.style_titles,
+            3,
+          );
+          if (content || styleCardIds.length > 0) {
             runtime.addQueuedSteer({
               id: steerId,
               content,
               threadId: threadId || null,
               runId: runId || null,
+              ...(styleCardIds.length > 0 ? { styleCardIds } : {}),
+              ...(styleTitles.length > 0 ? { styleTitles } : {}),
             });
           }
         } else if (evt.type === 'run.steer.consumed') {
@@ -1246,10 +1254,16 @@ export function useCanvasStream(canvasId: string) {
           );
           const steerId = String(evt.data.message_id ?? evt.data.id ?? '');
           const content = typeof evt.data.content === 'string' ? evt.data.content : undefined;
+          const styleCardIds = Array.isArray(evt.data.style_card_ids)
+            ? evt.data.style_card_ids
+                .map((s) => String(s ?? '').trim())
+                .filter(Boolean)
+            : undefined;
           if (steerId) {
             runtime.removeQueuedSteer(steerId, {
               threadId: threadId || null,
               content,
+              ...(styleCardIds && styleCardIds.length > 0 ? { styleCardIds } : {}),
             });
           }
         } else if (evt.type === 'task.plan.created') {

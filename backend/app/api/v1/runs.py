@@ -1251,6 +1251,16 @@ async def start_reception_run(
                         "thread_id": target_thread.id,
                         "message_id": user_msg.id,
                         "content": payload.message,
+                        **(
+                            {"style_card_ids": list(clean_style_card_ids)}
+                            if clean_style_card_ids
+                            else {}
+                        ),
+                        **(
+                            {"style_titles": list(clean_style_titles)}
+                            if clean_style_titles
+                            else {}
+                        ),
                     },
                 ),
             )
@@ -1349,6 +1359,16 @@ async def start_reception_run(
                     "thread_id": target_thread.id,
                     "message_id": user_msg.id,
                     "content": payload.message,
+                    **(
+                        {"style_card_ids": list(clean_style_card_ids)}
+                        if clean_style_card_ids
+                        else {}
+                    ),
+                    **(
+                        {"style_titles": list(clean_style_titles)}
+                        if clean_style_titles
+                        else {}
+                    ),
                 },
             ),
         )
@@ -2833,6 +2853,11 @@ async def delete_queued_steer(
 
     removed_item = steers.pop(matched_idx)
     removed_content = str(removed_item.get("content") or "")
+    removed_style_card_ids = [
+        str(sid).strip()
+        for sid in (removed_item.get("style_card_ids") or [])
+        if str(sid).strip()
+    ]
     st["queued_steers"] = steers
     if not steers and st.get("pending_wake_reason") == "user_steer":
         st["pending_wake_reason"] = None
@@ -2847,6 +2872,14 @@ async def delete_queued_steer(
         await db.delete(rep_msg)
     await db.commit()
 
+    removed_event_data: dict[str, Any] = {
+        "run_id": run_id,
+        "thread_id": run.thread_id,
+        "message_id": message_id,
+        "content": removed_content,
+    }
+    if removed_style_card_ids:
+        removed_event_data["style_card_ids"] = removed_style_card_ids
     await _safe_publish(
         canvas_id,
         CanvasEvent(
@@ -2854,11 +2887,7 @@ async def delete_queued_steer(
             canvas_id=canvas_id,
             run_id=run_id,
             thread_id=run.thread_id,
-            data={
-                "run_id": run_id,
-                "thread_id": run.thread_id,
-                "message_id": message_id,
-            },
+            data=removed_event_data,
         ),
     )
     return {"ok": True, "message_id": message_id, "content": removed_content}

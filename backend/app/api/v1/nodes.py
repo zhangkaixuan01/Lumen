@@ -47,6 +47,7 @@ from app.orchestration.direct_runner import (
     _encode_url_for_cloud_provider,
     _has_valid_media_caption,
     _is_seedance_2_0_model,
+    _is_uploaded_media_node,
     collect_upstream_context,
     compute_node_input_ref_mapping,
     fetch_upstream_nodes,
@@ -140,6 +141,59 @@ def _is_non_sa15_explicit_audio_model(model_spec: str | None) -> bool:
         or "seed-icl" in low
         or "seed-audio-1.0" in low
     )
+
+
+def _card_has_voice_binding(mc: dict[str, Any]) -> bool:
+    if not isinstance(mc, dict):
+        return False
+    c_vcl = str(mc.get("voice_clone_id") or "").strip()
+    c_vref = str(mc.get("voice_reference_audio_url") or "").strip()
+    c_vms = str(mc.get("voice_model_spec") or "").strip()
+    c_vid = str(mc.get("voice_id") or "").strip()
+    return bool(c_vcl or c_vref or c_vms or (c_vid and c_vid.lower() != "auto"))
+
+
+def _count_matched_card_visual_refs(
+    matched_cards: list[dict[str, Any]] | None,
+    *,
+    upstream_img_nodes: list[CanvasNode] | None = None,
+    ark_enabled: bool = True,
+) -> int:
+    if not matched_cards:
+        return 0
+    seen_nids = {sn.id for sn in (upstream_img_nodes or ()) if sn is not None}
+    seen_urls = {
+        str((sn.output or {}).get("url") or "").strip()
+        for sn in (upstream_img_nodes or ())
+        if sn is not None and str((sn.output or {}).get("url") or "").strip()
+    }
+    cnt = 0
+    for mc in matched_cards:
+        if not isinstance(mc, dict):
+            continue
+        c_urls = [
+            str(u or "").strip()
+            for u in list(mc.get("reference_image_urls") or [])
+            if str(u or "").strip()
+            and (ark_enabled or not str(u or "").strip().startswith(("asset://", "asset-")))
+        ]
+        c_sids = [
+            str(sid or "").strip()
+            for sid in list(mc.get("source_node_ids") or [])
+            if str(sid or "").strip()
+        ]
+        c_ark = str(mc.get("ark_asset_id") or "").strip() if ark_enabled else ""
+        has_new_url = any(u not in seen_urls for u in c_urls)
+        has_new_sid = any(sid not in seen_nids for sid in c_sids)
+        if has_new_url or has_new_sid or (c_ark and c_ark not in seen_urls):
+            cnt += 1
+            for u in c_urls:
+                seen_urls.add(u)
+            for sid in c_sids:
+                seen_nids.add(sid)
+            if c_ark:
+                seen_urls.add(c_ark)
+    return cnt
 
 
 def _format_kling_omni_ref_mapping(ref_mapping: dict[str, Any] | None) -> str:
@@ -968,6 +1022,18 @@ async def polish_node_prompt_endpoint(
         if (canvas is not None and canvas.folder_id)
         else None
     )
+    canvas_media_by_id: dict[str, CanvasNode] = dict(src_by_id)
+    if eff_modality in ("video", "image"):
+        canvas_media_rows = (
+            await db.scalars(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == node.canvas_id,
+                    CanvasNode.node_type.in_(("image", "video")),
+                )
+            )
+        ).all()
+        for cm_nd in canvas_media_rows:
+            canvas_media_by_id.setdefault(cm_nd.id, cm_nd)
 
     # Encode URLs sequentially first (SQLAlchemy AsyncSession is not concurrency-safe), then run VLM concurrently!
     encoded_caption_targets: list[tuple[CanvasNode, str | None]] = []
@@ -1121,6 +1187,120 @@ async def polish_node_prompt_endpoint(
     upstream_vid_nodes = [sn for sn in src_nodes if sn.node_type == "video"]
     upstream_aud_nodes = [sn for sn in src_nodes if sn.node_type == "audio"]
     has_audio_video_ref = bool(upstream_vid_nodes)
+
+    # Partial-BYOK smart dialect inference when node has no explicit model pinned:
+    # if Volcengine is unconfigured (or video duration > 30s with HappyWan configured) and user has
+    # configured an alternative media vendor key, resolve target model so `/polish-prompt` uses
+    # the matching vendor prompt dialect (`<<<image_1>>>` / `图1` / `(laughs)`).
+    if node_model_spec is None and eff_modality in ("image", "video", "audio"):
+        _p_set = models.settings
+        _pol_ark_ok = bool(getattr(_p_set, "volcengine_ark_api_key", ""))
+        _pol_sp_ok = bool(
+            getattr(_p_set, "volcengine_speech_api_key", "")
+            or (
+                getattr(_p_set, "volcengine_speech_app_id", "")
+                and getattr(_p_set, "volcengine_speech_access_token", "")
+            )
+        )
+        _pol_icl_ok = bool(
+            _pol_sp_ok and getattr(_p_set, "volcengine_icl_speaker_id", "")
+        )
+        _pol_ds_key_ok = bool(getattr(_p_set, "dashscope_api_key", ""))
+        _pol_ds_full_ok = bool(
+            _pol_ds_key_ok and getattr(_p_set, "dashscope_base_url", "")
+        )
+        _pol_mm_ok = bool(getattr(_p_set, "minimax_api_key", ""))
+        _pol_kl_ok = bool(
+            getattr(_p_set, "kling_api_key", "")
+            or (
+                getattr(_p_set, "kling_access_key", "")
+                and getattr(_p_set, "kling_secret_key", "")
+            )
+        )
+        _pol_dsk_ok = bool(getattr(_p_set, "deepseek_api_key", ""))
+        _pol_dur_f = float(_parse_polish_duration_seconds(eff_params.get("duration")) or 0.0)
+        if eff_modality == "audio":
+            _has_any_media_audio_key = bool(
+                _pol_sp_ok or _pol_ark_ok or _pol_ds_key_ok or _pol_mm_ok
+            )
+            _has_voice_bound_cards = any(
+                _card_has_voice_binding(mc) for mc in (matched_cards or ())
+            )
+            _should_infer_pol_audio = bool(
+                _has_any_media_audio_key or _has_voice_bound_cards
+            )
+            if _should_infer_pol_audio:
+                inferred_aud_spec = resolve_audio_smart_default_with_cards(
+                    title=node.title or "",
+                    prompt=clean_prompt,
+                    params=eff_params,
+                    upstream_image_ref_count=len(upstream_img_nodes),
+                    upstream_video_ref_count=len(upstream_vid_nodes),
+                    upstream_audio_ref_count=len(upstream_aud_nodes),
+                    has_multimodal_video_ref=bool(upstream_vid_nodes),
+                    has_explicit_characters=bool(matched_cards or raw_cids_list),
+                    ark_enabled=_pol_ark_ok,
+                    speech_enabled=_pol_sp_ok,
+                    volcengine_icl_enabled=_pol_icl_ok,
+                    dashscope_enabled=_pol_ds_full_ok,
+                    dashscope_key_enabled=_pol_ds_key_ok,
+                    dashscope_audio_enabled=_pol_ds_key_ok,
+                    minimax_enabled=_pol_mm_ok,
+                    kling_enabled=_pol_kl_ok,
+                    deepseek_enabled=_pol_dsk_ok,
+                    character_cards=all_cards,
+                    explicit_character_ids=raw_cids_list,
+                )
+                if _has_any_media_audio_key or inferred_aud_spec != "volcengine:seed-audio-1.0":
+                    node_model_spec = inferred_aud_spec
+        else:
+            _should_infer_pol_model = False
+            if eff_modality == "image":
+                _should_infer_pol_model = not _pol_ark_ok and _pol_ds_key_ok
+            elif eff_modality == "video":
+                _should_infer_pol_model = (
+                    not _pol_ark_ok and (_pol_ds_key_ok or _pol_mm_ok or _pol_kl_ok)
+                ) or (_pol_ds_full_ok and _pol_dur_f > 30.0)
+            if _should_infer_pol_model:
+                _pol_char_img_cnt = (
+                    0
+                    if (
+                        eff_modality == "image"
+                        and _coerce_param_bool(eff_params.get("layer_decomposition"))
+                    )
+                    else _count_matched_card_visual_refs(
+                        matched_cards,
+                        upstream_img_nodes=upstream_img_nodes,
+                        ark_enabled=_pol_ark_ok,
+                    )
+                )
+                node_model_spec = resolve_smart_default_node_model(
+                    eff_modality,
+                    title=node.title or "",
+                    prompt=clean_prompt,
+                    params=eff_params,
+                    upstream_image_ref_count=len(upstream_img_nodes) + _pol_char_img_cnt,
+                    upstream_video_ref_count=len(upstream_vid_nodes),
+                    upstream_audio_ref_count=len(upstream_aud_nodes),
+                    has_multimodal_video_ref=(
+                        eff_modality == "video"
+                        and bool(upstream_vid_nodes or upstream_aud_nodes)
+                    ),
+                    ark_enabled=_pol_ark_ok,
+                    speech_enabled=_pol_sp_ok,
+                    volcengine_icl_enabled=_pol_icl_ok,
+                    dashscope_enabled=_pol_ds_full_ok,
+                    dashscope_key_enabled=_pol_ds_key_ok,
+                    dashscope_audio_enabled=_pol_ds_key_ok,
+                    minimax_enabled=_pol_mm_ok,
+                    kling_enabled=_pol_kl_ok,
+                    deepseek_enabled=_pol_dsk_ok,
+                )
+    if eff_modality == "video" and _classify_video_polish_dialect(node_model_spec) == "s2v":
+        raise HTTPException(
+            status_code=400,
+            detail="万相 Wan 2.2 数字人口型由输入人像与音频直驱，无需文本提示词润色",
+        )
     is_sep_audio = eff_modality == "audio" and (
         audio_task_type in ("separate", "split", "stem", "stems")
         or (
@@ -1148,7 +1328,7 @@ async def polish_node_prompt_endpoint(
         compute_node_input_ref_mapping(
             node,
             incoming_edges,
-            src_by_id,
+            canvas_media_by_id,
             matched_cards=matched_cards,
             model_spec=mapping_model_spec,
             params=eff_params,
@@ -1263,7 +1443,14 @@ async def polish_node_prompt_endpoint(
         and not is_qwen_or_wan_im
     )
     img_studio_mode = (
-        str(eff_params.get("studio_mode") or eff_params.get("image_process_mode") or "")
+        str(
+            eff_params.get("studio_mode")
+            or eff_params.get("image_process_mode")
+            or eff_params.get("studio_action")
+            or eff_params.get("action")
+            or eff_params.get("mode")
+            or ""
+        )
         .strip()
         .lower()
     )
@@ -1405,20 +1592,173 @@ async def polish_node_prompt_endpoint(
         _coerce_param_bool(eff_params.get("ignore_production_bible"))
         or is_sep_audio
         or (eff_modality == "audio" and purpose == "voice" and not is_sa15)
+        or (eff_modality == "video" and eff_vmode in ("edit", "extend"))
         or (
             eff_modality == "image"
             and (
                 is_ld
                 or is_trans
                 or _coerce_param_bool(eff_params.get("transparent_bg"))
+                or _coerce_param_bool(eff_params.get("cutout"))
+                or bool(str(eff_params.get("annotated_ref_url") or "").strip())
+                or bool(str(eff_params.get("mask_url") or "").strip())
+                or isinstance(eff_params.get("mask_bbox_pct"), dict)
                 or str(eff_params.get("background") or "").strip().lower() == "transparent"
-                or img_studio_mode in ("erase", "cutout", "relight", "multi_angle")
+                or img_studio_mode
+                in (
+                    "erase",
+                    "cutout",
+                    "relight",
+                    "multi_angle",
+                    "annotate",
+                    "inpaint",
+                    "outpaint",
+                    "upscale",
+                )
             )
         )
     )
     if production_bible and not skip_polish_bible:
         def _esc_pb(val: Any) -> str:
             return _escape_memory_guidance_tags(str(val or "").strip())
+
+        pol_vid_has_master_visual_lock = False
+        if eff_modality == "video":
+            non_derived_in_edges = [
+                e for e in incoming_edges if not _is_derived_provenance_edge(e)
+            ]
+            pol_param_ref_imgs = list(
+                dict.fromkeys(
+                    [
+                        *_as_str_list(eff_params.get("reference_images")),
+                        *_as_str_list(eff_params.get("reference_image_url")),
+                        *_as_str_list(eff_params.get("image_url")),
+                    ]
+                )
+            )
+            pol_has_frame_lock = bool(
+                eff_vmode == "first_last"
+                or bool((ref_mapping or {}).get("first_frame") or (ref_mapping or {}).get("last_frame"))
+                or any(
+                    bool(str(eff_params.get(fk) or "").strip())
+                    for fk in ("first_frame_url", "first_frame", "last_frame_url", "last_frame")
+                )
+                or any(
+                    normalize_edge_slot((e.edge_meta or {}).get("slot"))[0]
+                    in ("first_frame", "last_frame")
+                    for e in non_derived_in_edges
+                )
+            )
+            pol_has_vid_lock = bool(
+                upstream_vid_nodes
+                or _as_str_list(eff_params.get("reference_videos"))
+                or str(eff_params.get("reference_video_url") or "").strip()
+            )
+            pol_has_aud_drive_img_lock = bool(
+                (
+                    bool(upstream_aud_nodes)
+                    or any(
+                        normalize_edge_slot((e.edge_meta or {}).get("slot"))[0] == "audio_drive"
+                        for e in non_derived_in_edges
+                    )
+                    or bool(_as_str_list(eff_params.get("reference_audios")))
+                )
+                and (bool(upstream_img_nodes) or bool(pol_param_ref_imgs))
+            )
+            pol_uploaded_img_lock = False
+            if not (pol_has_frame_lock or pol_has_vid_lock or pol_has_aud_drive_img_lock):
+                uploaded_by_url_pol: dict[str, bool] = {}
+                uploaded_by_title_pol: dict[str, bool] = {}
+                for cm_nd in canvas_media_by_id.values():
+                    cm_up = _is_uploaded_media_node(cm_nd)
+                    cm_out = dict(cm_nd.output or {})
+                    cm_t = str(cm_nd.title or "").strip().lstrip("@").strip()
+                    if cm_t:
+                        uploaded_by_title_pol.setdefault(cm_t.lower(), cm_up)
+                    for uk_p in ("url", "last_frame_url", "thumbnail_url"):
+                        u_str_p = str(cm_out.get(uk_p) or "").strip()
+                        if u_str_p:
+                            uploaded_by_url_pol[u_str_p] = cm_up
+
+                def _pol_tok_is_uploaded(raw_t: Any) -> bool | None:
+                    ts = str(raw_t or "").strip()
+                    if not ts:
+                        return None
+                    if ts in uploaded_by_url_pol:
+                        return uploaded_by_url_pol[ts]
+                    clean_ts = ts.lstrip("@").strip("[]「」【】").strip()
+                    if clean_ts in canvas_media_by_id:
+                        return _is_uploaded_media_node(canvas_media_by_id[clean_ts])
+                    if clean_ts.lower() in uploaded_by_title_pol:
+                        return uploaded_by_title_pol[clean_ts.lower()]
+                    return None
+
+                active_pol_ref_flags: list[bool] = []
+                seen_pol_ref_keys: set[str] = set()
+                for p_tok in pol_param_ref_imgs:
+                    pk = p_tok.strip()
+                    if pk and pk not in seen_pol_ref_keys:
+                        seen_pol_ref_keys.add(pk)
+                        active_pol_ref_flags.append(bool(_pol_tok_is_uploaded(pk)))
+                for sn_i in upstream_img_nodes:
+                    sk = str((sn_i.output or {}).get("url") or sn_i.id).strip()
+                    if sk and sk not in seen_pol_ref_keys:
+                        seen_pol_ref_keys.add(sk)
+                        active_pol_ref_flags.append(_is_uploaded_media_node(sn_i))
+
+                is_sd_pol = vid_dialect in ("s20", "s25")
+                has_non_uploaded_visual_card_pol = False
+                for mc_p in matched_cards or ():
+                    if not isinstance(mc_p, dict):
+                        continue
+                    mc_sids = [
+                        str(s or "").strip()
+                        for s in list(mc_p.get("source_node_ids") or [])
+                        if str(s or "").strip()
+                    ]
+                    mc_rurls = [
+                        str(u or "").strip()
+                        for u in list(mc_p.get("reference_image_urls") or [])
+                        if str(u or "").strip()
+                        and (is_sd_pol or not str(u or "").strip().startswith(("asset://", "asset-")))
+                    ]
+                    mc_ark = str(mc_p.get("ark_asset_id") or "").strip() if is_sd_pol else ""
+                    if not (mc_sids or mc_rurls or mc_ark):
+                        continue
+                    c_flags: list[bool] = []
+                    for sid_p in mc_sids:
+                        if sid_p in canvas_media_by_id:
+                            c_flags.append(_is_uploaded_media_node(canvas_media_by_id[sid_p]))
+                    for ru_p in mc_rurls:
+                        det_p = _pol_tok_is_uploaded(ru_p)
+                        if det_p is not None:
+                            c_flags.append(det_p)
+                    card_up_pol = bool(c_flags) and all(c_flags) and not (mc_ark and not c_flags)
+                    if not card_up_pol:
+                        has_non_uploaded_visual_card_pol = True
+                    card_ref_key = (
+                        mc_ark
+                        if mc_ark
+                        else (mc_rurls[0] if mc_rurls else (f"sid:{mc_sids[0]}" if mc_sids else ""))
+                    )
+                    if card_ref_key and card_ref_key not in seen_pol_ref_keys:
+                        seen_pol_ref_keys.add(card_ref_key)
+                        active_pol_ref_flags.append(card_up_pol)
+
+                pol_uploaded_img_lock = bool(
+                    any(active_pol_ref_flags)
+                    and (
+                        all(active_pol_ref_flags)
+                        or (active_pol_ref_flags[0] and not has_non_uploaded_visual_card_pol)
+                    )
+                )
+
+            pol_vid_has_master_visual_lock = bool(
+                pol_has_frame_lock
+                or pol_has_vid_lock
+                or pol_has_aud_drive_img_lock
+                or pol_uploaded_img_lock
+            )
 
         bible_bits: list[str] = []
         pb_ratio = _esc_pb(production_bible.get("default_ratio"))
@@ -1430,13 +1770,22 @@ async def polish_node_prompt_endpoint(
         pb_neg = _esc_pb(production_bible.get("negative_constraints"))
         pb_aud = _esc_pb(production_bible.get("audio_pacing"))
 
-        if pb_ratio and eff_modality in ("image", "video"):
+        if pb_ratio and eff_modality in ("image", "video") and not pol_vid_has_master_visual_lock:
             bible_bits.append(f"- 默认画幅：{pb_ratio}")
-        if pb_visual and eff_modality in ("image", "video", "text"):
+        if (
+            pb_visual
+            and eff_modality in ("image", "video", "text")
+            and not pol_vid_has_master_visual_lock
+        ):
             bible_bits.append(f"- 全片视觉介质基调：{pb_visual}")
-        if pb_color and eff_modality in ("image", "video"):
+        if pb_color and eff_modality in ("image", "video") and not pol_vid_has_master_visual_lock:
             bible_bits.append(f"- 参考色板与光影：{pb_color}")
-        if pb_light and pb_light != pb_color and eff_modality in ("image", "video"):
+        if (
+            pb_light
+            and pb_light != pb_color
+            and eff_modality in ("image", "video")
+            and not pol_vid_has_master_visual_lock
+        ):
             bible_bits.append(f"- 参考布光基调：{pb_light}")
         if pb_cam and eff_modality in ("image", "video"):
             bible_bits.append(
@@ -1665,6 +2014,7 @@ async def execute_node_direct_endpoint(
         up_img_cnt = 0
         up_vid_cnt = 0
         up_aud_cnt = 0
+        up_img_nodes_direct: list[CanvasNode] = []
         if in_edges:
             src_ids = list(
                 dict.fromkeys(e.source_node_id for e in in_edges if e.source_node_id)
@@ -1694,19 +2044,22 @@ async def execute_node_direct_endpoint(
                     seen_up_pairs.add(pair_key)
                     if sn.node_type == "image":
                         up_img_cnt += 1
+                        up_img_nodes_direct.append(sn)
                     elif sn.node_type == "video":
                         up_vid_cnt += 1
                     elif sn.node_type == "audio":
                         up_aud_cnt += 1
 
-        if node.node_type == "audio":
+        all_cards_direct: list[dict[str, Any]] = []
+        explicit_cids: list[str] = []
+        if node.node_type in ("audio", "video", "image"):
             canvas_direct = await db.get(Canvas, node.canvas_id)
             folder_direct = (
                 await db.get(CanvasFolder, canvas_direct.folder_id)
                 if (canvas_direct is not None and canvas_direct.folder_id)
                 else None
             )
-            all_cards = merge_character_cards(
+            all_cards_direct = merge_character_cards(
                 list((folder_direct.settings or {}).get("character_cards") or [])
                 if folder_direct is not None
                 else [],
@@ -1722,6 +2075,8 @@ async def execute_node_direct_endpoint(
                     ]
                 )
             )
+
+        if node.node_type == "audio":
             smart_m = resolve_audio_smart_default_with_cards(
                 title=node.title or "",
                 prompt=effective_direct_prompt,
@@ -1739,16 +2094,32 @@ async def execute_node_direct_endpoint(
                 minimax_enabled=mm_ok,
                 kling_enabled=kl_ok,
                 deepseek_enabled=dsk_ok,
-                character_cards=all_cards,
+                character_cards=all_cards_direct,
                 explicit_character_ids=explicit_cids,
             )
         else:
+            matched_char_img_cnt = 0
+            if node.node_type in ("video", "image") and not (
+                node.node_type == "image"
+                and _coerce_param_bool(merged_direct_params.get("layer_decomposition"))
+            ):
+                matched_cards_direct = match_character_cards_in_prompt(
+                    effective_direct_prompt,
+                    all_cards_direct,
+                    explicit_cids or None,
+                    order_by_appearance=True,
+                )
+                matched_char_img_cnt = _count_matched_card_visual_refs(
+                    matched_cards_direct,
+                    upstream_img_nodes=up_img_nodes_direct,
+                    ark_enabled=ark_ok,
+                )
             smart_m = resolve_smart_default_node_model(
                 node.node_type,
                 title=node.title or "",
                 prompt=effective_direct_prompt,
                 params=merged_direct_params,
-                upstream_image_ref_count=up_img_cnt,
+                upstream_image_ref_count=up_img_cnt + matched_char_img_cnt,
                 upstream_video_ref_count=up_vid_cnt,
                 upstream_audio_ref_count=up_aud_cnt,
                 has_multimodal_video_ref=(
@@ -1767,10 +2138,10 @@ async def execute_node_direct_endpoint(
 
         if node.node_type == "image":
             any_configured_for_mod = bool(ark_ok or ds_key_ok)
-            volc_configured_for_mod = ark_ok
+            volc_configured_for_mod = bool(ark_ok and smart_m.startswith("volcengine:"))
         elif node.node_type == "video":
             any_configured_for_mod = bool(ark_ok or ds_key_ok or mm_ok or kl_ok)
-            volc_configured_for_mod = ark_ok
+            volc_configured_for_mod = bool(ark_ok and smart_m.startswith("volcengine:"))
         elif node.node_type == "audio":
             any_configured_for_mod = bool(sp_ok or ark_ok or ds_key_ok or mm_ok or dsk_ok)
             volc_configured_for_mod = (
@@ -1781,7 +2152,11 @@ async def execute_node_direct_endpoint(
             )
         else:
             any_configured_for_mod = bool(dsk_ok or ark_ok or ds_key_ok or mm_ok)
-            volc_configured_for_mod = bool(dsk_ok or ark_ok)
+            volc_configured_for_mod = bool(
+                (dsk_ok and smart_m.startswith("deepseek:"))
+                or (ark_ok and smart_m.startswith("volcengine:"))
+                or (ark_ok and not dsk_ok and smart_m == "deepseek:deepseek-flash")
+            )
 
         has_explicit_auto_override = bool(payload_model_str and cfg_model_str)
         if not any_configured_for_mod:

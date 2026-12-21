@@ -112,8 +112,10 @@ def _install_tx_write_tracker() -> None:
 _install_tx_write_tracker()
 
 
-async def release_readonly_tx(db: AsyncSession) -> bool:
+async def release_readonly_tx(db: AsyncSession | None) -> bool:
     """Release an idle read-only transaction before external I/O without expiring ORM state."""
+    if db is None or not callable(getattr(db, "in_transaction", None)):
+        return False
     if (
         db.in_transaction()
         and getattr(db, "is_active", True)

@@ -28,7 +28,22 @@ from app.orchestration.lease import _build_canvas_event, _safe_publish
 DELTA_FLUSH_INTERVAL_SEC = 0.08
 DELTA_FLUSH_MAX_CHARS = 256
 DELTA_FLUSH_MIN_CHARS = DELTA_FLUSH_MAX_CHARS
-_TRAILING_PARTIAL_ID_RE = re.compile(r"(?:[ng][0-9a-z]{0,7}|(?:nod|edg)_[A-Za-z0-9_-]{0,60})$")
+_PARTIAL_STYLE_KEY_PAT = r"(?i:s(?:t(?:y(?:l(?:e(?:_(?:i(?:d)?)?)?)?)?)?)?)\s*[:=]?\s*"
+_PARTIAL_INNER_ID_PAT = (
+    r"(?:[ng][0-9a-z]{0,7}|(?i:s|st|stl|n|no|nod|e|ed|edg)"
+    r"|(?:nod|edg|(?i:stl))_[A-Za-z0-9_-]{0,60}(?:\.[A-Za-z0-9]{0,5})?)"
+)
+_TRAILING_PARTIAL_ID_RE = re.compile(
+    r"(?:"
+    r"(?i:stl)_[A-Za-z0-9_-]{1,60}\.[A-Za-z0-9]{0,5}"
+    r"|[_/:.?&=-](?:(?i:s|st|stl)|(?i:stl)_[A-Za-z0-9_-]{0,60})?"
+    rf"|[ \t]{{0,4}}[（(](?:\s*(?:{_PARTIAL_STYLE_KEY_PAT})?`?{_PARTIAL_INNER_ID_PAT}?`?\s*)?"
+    rf"|\[(?:\s*(?:{_PARTIAL_STYLE_KEY_PAT})?`?{_PARTIAL_INNER_ID_PAT}?`?\s*)?"
+    rf"|(?<![A-Za-z0-9_/:.?&=-`])`{_PARTIAL_INNER_ID_PAT}?"
+    r"|(?<![A-Za-z0-9_/:.?&=-])"
+    r"(?:[ng][0-9a-z]{0,7}|(?i:n|no|nod|e|ed|edg|s|st|stl)|(?:nod|edg|(?i:stl))_[A-Za-z0-9_-]{0,60})"
+    r")$"
+)
 _JSON_TITLE_RE = re.compile(r'"title"\s*:\s*"([^"\\]{1,40})"')
 _JSON_TITLE_LOOKBEHIND_CHARS = 128
 
@@ -194,9 +209,9 @@ class DeltaStreamThrottler:
             emit_raw = self._buf_text
             hold_tail = ""
             if not force:
-                # Hold back any trailing incomplete word that could be part of an internal alias/ID
+                # Hold back any trailing incomplete word/wrapper that could be part of an internal alias/ID
                 m = _TRAILING_PARTIAL_ID_RE.search(emit_raw)
-                if m and (m.start() > 0 or len(self._buf_text) <= 64):
+                if m and (len(emit_raw) - m.start()) <= 96:
                     hold_tail = emit_raw[m.start() :]
                     emit_raw = emit_raw[: m.start()]
             if emit_raw:

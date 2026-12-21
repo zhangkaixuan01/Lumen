@@ -171,14 +171,40 @@ def sanitize_character_cards(
     raw_items: Any,
     *,
     max_items: int = MAX_CHARACTER_CARDS,
+    existing_cards: Any = None,
 ) -> list[dict[str, Any]]:
     """Sanitize & deduplicate `CharacterCardItem` list (case-insensitive by `name`, keeping latest).
 
-    All internal runtime keys prefixed with `_` (such as `_scope`) are stripped so they never
-    persist to database JSON or `WorkflowTemplate.graph_data`.
+    When `existing_cards` is provided, IDless incoming items reuse the matching existing card's `id`
+    (by normalized lowercase `name`) as long as that `id` is not explicitly claimed by another item
+    in `raw_items`. All internal runtime keys prefixed with `_` (such as `_scope`) are stripped so
+    they never persist to database JSON or `WorkflowTemplate.graph_data`.
     """
     if not isinstance(raw_items, list):
         return []
+
+    existing_id_by_name: dict[str, str] = {}
+    if isinstance(existing_cards, list):
+        for ec in existing_cards:
+            if not isinstance(ec, dict):
+                continue
+            ec_id = re.sub(r"[<>\r\n]+", "", str(ec.get("id") or "")).strip()[:64]
+            ec_name = (
+                re.sub(r"\s+", " ", str(ec.get("name") or "").strip())
+                .lstrip("@")
+                .strip()[:48]
+                .lower()
+            )
+            if ec_name and ec_id:
+                existing_id_by_name[ec_name] = ec_id
+
+    claimed_explicit_ids: set[str] = set()
+    for ri in raw_items:
+        if not isinstance(ri, dict):
+            continue
+        ri_id = re.sub(r"[<>\r\n]+", "", str(ri.get("id") or "")).strip()[:64]
+        if ri_id:
+            claimed_explicit_ids.add(ri_id)
 
     now_iso = datetime.now(UTC).isoformat()
     by_lower_name: dict[str, dict[str, Any]] = {}
@@ -197,7 +223,21 @@ def sanitize_character_cards(
         prev = by_lower_name.get(name_key)
 
         raw_id = re.sub(r"[<>\r\n]+", "", str(item.get("id") or "")).strip()[:64]
-        card_id = raw_id or (str(prev["id"]) if prev else generate_id("chr"))
+        if raw_id:
+            card_id = raw_id
+            claimed_explicit_ids.add(card_id)
+        elif prev:
+            card_id = str(prev["id"])
+        else:
+            existing_cid = existing_id_by_name.get(name_key, "")
+            if existing_cid and existing_cid not in claimed_explicit_ids:
+                card_id = existing_cid
+                claimed_explicit_ids.add(card_id)
+            else:
+                card_id = generate_id("chr")
+                while card_id in claimed_explicit_ids:
+                    card_id = generate_id("chr")
+                claimed_explicit_ids.add(card_id)
 
         role_tag = re.sub(r"\s+", " ", str(item.get("role_tag") or "").strip())[:32]
         description = str(item.get("description") or "").strip()[:800]
@@ -1198,3 +1238,119 @@ def scrub_cross_user_character_cards(
         strip_dangling_voice_clone_model_spec(c_copy)
         cleaned.append(c_copy)
     return cleaned
+
+
+def _next_distinct_utc_iso(prev_ts: Any) -> str:
+    from datetime import timedelta
+
+    prev_s = str(prev_ts or "").strip()
+    now_dt = datetime.now(UTC)
+    if prev_s:
+        try:
+            prev_dt = datetime.fromisoformat(prev_s.replace("Z", "+00:00"))
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=UTC)
+            else:
+                prev_dt = prev_dt.astimezone(UTC)
+            if prev_dt >= now_dt:
+                now_dt = prev_dt + timedelta(microseconds=1)
+        except ValueError:
+            pass
+    cand = now_dt.isoformat()
+    if cand == prev_s:
+        cand = (now_dt + timedelta(microseconds=1)).isoformat()
+    return cand
+
+
+def refresh_character_cards_timestamps_on_change(
+    prev_cards: Any,
+    next_cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Advance `updated_at` on REST-saved character cards whose semantic content changed."""
+    if not isinstance(prev_cards, list) or not next_cards:
+        return next_cards
+    prev_by_id: dict[str, dict[str, Any]] = {}
+    prev_by_name: dict[str, dict[str, Any]] = {}
+    for pc in prev_cards:
+        if not isinstance(pc, dict):
+            continue
+        pid = str(pc.get("id") or "").strip()
+        pname = (
+            re.sub(r"\s+", " ", str(pc.get("name") or "").strip())
+            .lstrip("@")
+            .strip()[:48]
+            .lower()
+        )
+        if pid:
+            prev_by_id[pid] = pc
+        if pname:
+            prev_by_name[pname] = pc
+
+    claimed_next_ids = {
+        str(nc.get("id") or "").strip()
+        for nc in next_cards
+        if isinstance(nc, dict) and str(nc.get("id") or "").strip()
+    }
+
+    out: list[dict[str, Any]] = []
+    for nc in next_cards:
+        if not isinstance(nc, dict):
+            continue
+        nid = str(nc.get("id") or "").strip()
+        nname = (
+            re.sub(r"\s+", " ", str(nc.get("name") or "").strip())
+            .lstrip("@")
+            .strip()[:48]
+            .lower()
+        )
+        prev_match: dict[str, Any] | None = None
+        if nid:
+            prev_match = prev_by_id.get(nid)
+        elif nname:
+            cand = prev_by_name.get(nname)
+            if cand is not None:
+                cand_id = str(cand.get("id") or "").strip()
+                if not cand_id or cand_id not in claimed_next_ids:
+                    prev_match = cand
+                    if cand_id:
+                        claimed_next_ids.add(cand_id)
+                        nc = {**nc, "id": cand_id}
+        if prev_match is not None:
+            norm_prev_list = sanitize_character_cards([prev_match])
+            norm_prev = norm_prev_list[0] if norm_prev_list else prev_match
+            prev_sem = {
+                k: v for k, v in norm_prev.items() if k not in ("updated_at", "created_at")
+            }
+            next_sem = {
+                k: v for k, v in nc.items() if k not in ("updated_at", "created_at")
+            }
+            prev_ts = str(prev_match.get("updated_at") or "").strip()
+            prev_created = str(prev_match.get("created_at") or "").strip()
+            next_ts = str(nc.get("updated_at") or "").strip()
+            if prev_created:
+                nc = {**nc, "created_at": prev_created}
+            if next_sem != prev_sem and (not next_ts or next_ts == prev_ts):
+                nc = {**nc, "updated_at": _next_distinct_utc_iso(prev_ts)}
+            elif next_sem == prev_sem and prev_ts:
+                nc = {**nc, "updated_at": prev_ts}
+        out.append(nc)
+    return out
+
+
+def refresh_production_bible_timestamp_on_change(
+    prev_bible: Any,
+    next_bible: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Advance `updated_at` on REST-saved `production_bible` only when semantic fields changed."""
+    if not isinstance(next_bible, dict) or not isinstance(prev_bible, dict):
+        return next_bible
+    norm_prev_b = sanitize_production_bible(prev_bible) or prev_bible
+    prev_sem = {k: v for k, v in norm_prev_b.items() if k != "updated_at"}
+    next_sem = {k: v for k, v in next_bible.items() if k != "updated_at"}
+    prev_ts = str(prev_bible.get("updated_at") or "").strip()
+    next_ts = str(next_bible.get("updated_at") or "").strip()
+    if next_sem == prev_sem and prev_ts:
+        return {**next_bible, "updated_at": prev_ts}
+    if next_sem != prev_sem and (not next_ts or next_ts == prev_ts):
+        return {**next_bible, "updated_at": _next_distinct_utc_iso(prev_ts)}
+    return next_bible

@@ -802,6 +802,24 @@ async def _persist_run_state(
                     if str(sid or "").strip()
                 )
             )[:3]
+            dep_inj_styles = [
+                str(sid).strip()
+                for sid in list(getattr(deps, "bb_injected_style_ids", None) or [])
+                if str(sid or "").strip()
+            ]
+            if dep_inj_styles:
+                state["bb_injected_style_ids"] = list(
+                    dict.fromkeys(
+                        [
+                            *[
+                                str(x).strip()
+                                for x in list(state.get("bb_injected_style_ids") or [])
+                                if str(x or "").strip()
+                            ],
+                            *dep_inj_styles,
+                        ]
+                    )
+                )
             state["selected_node_ids"] = list(
                 dict.fromkeys(
                     str(sid).strip()
@@ -880,8 +898,39 @@ async def _persist_run_state(
             state.pop("in_flight_steers", None)
             if extra_state:
                 for k, v in extra_state.items():
-                    if k != "queued_steers":
+                    if k == "queued_steers":
+                        continue
+                    if k == "bb_injected_style_ids" and dep_inj_styles:
+                        state[k] = list(
+                            dict.fromkeys(
+                                [
+                                    *[
+                                        str(x).strip()
+                                        for x in list(state.get("bb_injected_style_ids") or [])
+                                        if str(x or "").strip()
+                                    ],
+                                    *[
+                                        str(x).strip()
+                                        for x in list(v or [])
+                                        if str(x or "").strip()
+                                    ],
+                                    *dep_inj_styles,
+                                ]
+                            )
+                        )
+                    else:
                         state[k] = v
+            mid_guard_ti = getattr(deps, "mid_turn_guard_intent", None)
+            if isinstance(mid_guard_ti, dict) and (
+                mid_guard_ti.get("label") == "internal_probe"
+                or bool(mid_guard_ti.get("is_internal_probe"))
+            ):
+                prev_ti_dict = (
+                    state.get("turn_intent")
+                    if isinstance(state.get("turn_intent"), dict)
+                    else {}
+                )
+                state["turn_intent"] = {**prev_ti_dict, **mid_guard_ti}
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
 
             fresh.state = state

@@ -242,8 +242,18 @@ async def put_folder_character_cards(
 ) -> dict[str, Any]:
     folder = await _get_accessible_folder(db, folder_id, current_user, for_update=True)
     await require_folder_edit(db, folder, current_user.id)
-    sanitized = sanitize_character_cards(payload.items, max_items=MAX_CHARACTER_CARDS)
+    from app.agents.character_cards import refresh_character_cards_timestamps_on_change
+
     f_settings = dict(folder.settings or {})
+    prev_cards = f_settings.get("character_cards")
+    sanitized = refresh_character_cards_timestamps_on_change(
+        prev_cards,
+        sanitize_character_cards(
+            payload.items,
+            max_items=MAX_CHARACTER_CARDS,
+            existing_cards=prev_cards,
+        ),
+    )
     f_settings["character_cards"] = sanitized
     folder.settings = f_settings
     flag_modified(folder, "settings")
@@ -310,12 +320,23 @@ async def update_folder(
                     inc_settings["memories"], max_items=MAX_FOLDER_MEMORIES
                 )
             if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
-                inc_settings["character_cards"] = sanitize_character_cards(
-                    inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+                from app.agents.character_cards import refresh_character_cards_timestamps_on_change
+
+                prev_cards = (folder.settings or {}).get("character_cards")
+                inc_settings["character_cards"] = refresh_character_cards_timestamps_on_change(
+                    prev_cards,
+                    sanitize_character_cards(
+                        inc_settings["character_cards"],
+                        max_items=MAX_CHARACTER_CARDS,
+                        existing_cards=prev_cards,
+                    ),
                 )
             if "production_bible" in inc_settings:
-                inc_settings["production_bible"] = sanitize_production_bible(
-                    inc_settings["production_bible"]
+                from app.agents.character_cards import refresh_production_bible_timestamp_on_change
+
+                inc_settings["production_bible"] = refresh_production_bible_timestamp_on_change(
+                    prev_pb,
+                    sanitize_production_bible(inc_settings["production_bible"]),
                 )
         else:
             inc_settings = {}
@@ -324,12 +345,23 @@ async def update_folder(
                     raw_settings["memories"], max_items=MAX_FOLDER_MEMORIES
                 )
             if "character_cards" in raw_settings and raw_settings["character_cards"] is not None:
-                inc_settings["character_cards"] = sanitize_character_cards(
-                    raw_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+                from app.agents.character_cards import refresh_character_cards_timestamps_on_change
+
+                prev_cards = (folder.settings or {}).get("character_cards")
+                inc_settings["character_cards"] = refresh_character_cards_timestamps_on_change(
+                    prev_cards,
+                    sanitize_character_cards(
+                        raw_settings["character_cards"],
+                        max_items=MAX_CHARACTER_CARDS,
+                        existing_cards=prev_cards,
+                    ),
                 )
             if "production_bible" in raw_settings:
-                inc_settings["production_bible"] = sanitize_production_bible(
-                    raw_settings["production_bible"]
+                from app.agents.character_cards import refresh_production_bible_timestamp_on_change
+
+                inc_settings["production_bible"] = refresh_production_bible_timestamp_on_change(
+                    prev_pb,
+                    sanitize_production_bible(raw_settings["production_bible"]),
                 )
         if inc_settings or is_manager:
             merged = {**dict(folder.settings or {}), **inc_settings}

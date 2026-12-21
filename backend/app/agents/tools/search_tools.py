@@ -14,7 +14,13 @@ from pydantic_ai import RunContext
 
 from app.agents.deps import AgentDeps
 from app.agents.ops.serializers import _extract_latest_turn_text
-from app.agents.tools.common import _check_loop_breaker, _emit_cost, emit_step
+from app.agents.tools.common import (
+    _check_loop_breaker,
+    _emit_cost,
+    check_mid_turn_probe_write_block,
+    emit_step,
+)
+from app.core.database import release_readonly_tx
 from app.core.pricing import VOLCENGINE_WEB_SEARCH_CNY_PER_CALL, calculate_actual_cost_cny
 from app.providers.base import TextGenerationRequest
 from app.providers.deepseek.search import call_deepseek_fetch_api, call_deepseek_search_api
@@ -392,6 +398,9 @@ async def web_search_tool(
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     q_list: list[str] = []
     if isinstance(queries, list):
         for raw_q in queries:
@@ -457,6 +466,7 @@ async def web_search_tool(
                 return "预算不足，已跳过本次联网搜索。"
             est_reserve = round(0.005 * len(affordable_q), 6)
             _reserve_tool_cost(deps, est_reserve)
+        await release_readonly_tx(deps.db)
 
     per_query_lists: list[list[dict[str, Any]]] = []
     total_cost = 0.0
@@ -470,31 +480,44 @@ async def web_search_tool(
                 need_content=bool(need_content),
             )
         except Exception as exc:
+            label_q = (
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+                if len(affordable_q) > 1
+                else affordable_q[0][:26]
+            )
             async with deps.op_lock:
                 _release_tool_cost(deps, est_reserve)
+                await emit_step(
+                    deps,
+                    tool="web_search",
+                    summary=f"联网搜索失败「{label_q}」",
+                    status="error",
+                    tool_call_id=tc_id,
+                )
+                await _persist_tool_run_state(deps)
             err_out = f"联网搜索失败：{exc}"
             return f"{err_out}\n\n{reminder}" if reminder else err_out
         except BaseException:
             _release_tool_cost(deps, est_reserve)
             raise
         if stub_kind == "str":
-            async with deps.op_lock:
-                _release_tool_cost(deps, est_reserve)
-                if stub_cost > 0:
-                    deps.cost.tools_cny = round(deps.cost.tools_cny + stub_cost, 6)
-                    await _emit_cost(deps)
-                await _persist_tool_run_state(deps)
             label_q = (
                 f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
                 if len(affordable_q) > 1
                 else affordable_q[0][:26]
             )
-            await emit_step(
-                deps,
-                tool="web_search",
-                summary=f"搜索「{label_q}」(eval_stub)",
-                tool_call_id=tc_id,
-            )
+            async with deps.op_lock:
+                _release_tool_cost(deps, est_reserve)
+                if stub_cost > 0:
+                    deps.cost.tools_cny = round(deps.cost.tools_cny + stub_cost, 6)
+                    await _emit_cost(deps)
+                await emit_step(
+                    deps,
+                    tool="web_search",
+                    summary=f"搜索「{label_q}」(eval_stub)",
+                    tool_call_id=tc_id,
+                )
+                await _persist_tool_run_state(deps)
             stub_text = str(stub_payload or "")
             return f"{stub_text}\n\n{reminder}" if reminder else stub_text
         per_query_lists = list(stub_payload or [])
@@ -514,14 +537,32 @@ async def web_search_tool(
                 action="web_search",
             )
         except Exception as exc:
+            label_q = (
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+                if len(affordable_q) > 1
+                else affordable_q[0][:26]
+            )
             async with deps.op_lock:
                 _release_tool_cost(deps, est_reserve)
+                await emit_step(
+                    deps,
+                    tool="web_search",
+                    summary=f"联网搜索失败「{label_q}」",
+                    status="error",
+                    tool_call_id=tc_id,
+                )
+                await _persist_tool_run_state(deps)
             err_out = f"联网搜索失败：{exc}"
             return f"{err_out}\n\n{reminder}" if reminder else err_out
         except BaseException:
             _release_tool_cost(deps, est_reserve)
             raise
 
+        label_q = (
+            f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+            if len(affordable_q) > 1
+            else affordable_q[0][:26]
+        )
         async with deps.op_lock:
             _release_tool_cost(deps, est_reserve)
             if ark_cost > 0:
@@ -533,19 +574,13 @@ async def web_search_tool(
                     deps.search_sources.append(src)
             if ark_cost > 0:
                 await _emit_cost(deps)
+            await emit_step(
+                deps,
+                tool="web_search",
+                summary=f"搜索「{label_q}」(方舟联网)",
+                tool_call_id=tc_id,
+            )
             await _persist_tool_run_state(deps)
-
-        label_q = (
-            f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-            if len(affordable_q) > 1
-            else affordable_q[0][:26]
-        )
-        await emit_step(
-            deps,
-            tool="web_search",
-            summary=f"搜索「{label_q}」(方舟联网)",
-            tool_call_id=tc_id,
-        )
         if not ark_txt:
             empty_out = f"未搜索到关于「{' / '.join(affordable_q)}」的网页结果。"
             return f"{empty_out}\n\n{reminder}" if reminder else empty_out
@@ -598,13 +633,25 @@ async def web_search_tool(
         per_query_lists, limit=max(5, min(20, int(count or 5) * len(affordable_q)))
     )
 
+    label_q = (
+        f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
+        if len(affordable_q) > 1
+        else affordable_q[0][:26]
+    )
     if not results and errors:
         async with deps.op_lock:
             _release_tool_cost(deps, est_reserve)
             if total_cost > 0:
                 deps.cost.tools_cny = round(deps.cost.tools_cny + total_cost, 6)
                 await _emit_cost(deps)
-                await _persist_tool_run_state(deps)
+            await emit_step(
+                deps,
+                tool="web_search",
+                summary=f"联网搜索失败「{label_q}」",
+                status="error",
+                tool_call_id=tc_id,
+            )
+            await _persist_tool_run_state(deps)
         err_out = f"联网搜索失败：{errors[0]}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out
 
@@ -626,18 +673,13 @@ async def web_search_tool(
                 )
         if total_cost > 0:
             await _emit_cost(deps)
+        await emit_step(
+            deps,
+            tool="web_search",
+            summary=f"搜索「{label_q}」({len(results)} 条)",
+            tool_call_id=tc_id,
+        )
         await _persist_tool_run_state(deps)
-    label_q = (
-        f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-        if len(affordable_q) > 1
-        else affordable_q[0][:26]
-    )
-    await emit_step(
-        deps,
-        tool="web_search",
-        summary=f"搜索「{label_q}」({len(results)} 条)",
-        tool_call_id=tc_id,
-    )
     if not results:
         empty_out = f"未搜索到关于「{' / '.join(affordable_q)}」的网页结果。"
         return f"{empty_out}\n\n{reminder}" if reminder else empty_out
@@ -692,6 +734,9 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
     """抓取指定网页的 Markdown 正文（仅当用户开启「智能搜索」开关时可用，¥0.005/次）。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    probe_block = check_mid_turn_probe_write_block(deps)
+    if probe_block:
+        return probe_block
     reminder = _check_loop_breaker(deps, "web_fetch", {"url": url}, is_mutating=False)
     if deps.loop_breaker_triggered and reminder:
         return reminder
@@ -725,6 +770,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         if not deps.cost.can_spend(est_fetch_reserve):
             return "预算不足，已跳过本次网页抓取。"
         _reserve_tool_cost(deps, est_fetch_reserve)
+        await release_readonly_tx(deps.db)
     try:
         if fetch_stub is not None:
             stub_fetch_res = fetch_stub.web_fetch(url)
@@ -733,13 +779,13 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             if isinstance(stub_fetch_res, str):
                 async with deps.op_lock:
                     _release_tool_cost(deps, est_fetch_reserve)
+                    await emit_step(
+                        deps,
+                        tool="web_fetch",
+                        summary=f"读取网页「{url[:26]}」",
+                        tool_call_id=tc_id,
+                    )
                     await _persist_tool_run_state(deps)
-                await emit_step(
-                    deps,
-                    tool="web_fetch",
-                    summary=f"读取网页「{url[:26]}」",
-                    tool_call_id=tc_id,
-                )
                 return f"{stub_fetch_res}\n\n{reminder}" if reminder else stub_fetch_res
             if isinstance(stub_fetch_res, tuple) and len(stub_fetch_res) == 2:
                 page, cost = dict(stub_fetch_res[0] or {}), float(stub_fetch_res[1] or 0.0)
@@ -768,11 +814,24 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
     except Exception as exc:
         async with deps.op_lock:
             _release_tool_cost(deps, est_fetch_reserve)
+            await emit_step(
+                deps,
+                tool="web_fetch",
+                summary=f"网页抓取失败「{(url or '')[:22]}」",
+                status="error",
+                tool_call_id=tc_id,
+            )
+            await _persist_tool_run_state(deps)
         err_out = f"网页抓取失败：{exc}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out
     except BaseException:
         _release_tool_cost(deps, est_fetch_reserve)
         raise
+    page_err = str(page.get("error") or "").strip()
+    page_status = str(page.get("status") or "").strip()
+    is_restricted = bool(
+        page_err or page_status in ("blocked_403", "not_found_404", "http_5xx")
+    )
     async with deps.op_lock:
         _release_tool_cost(deps, est_fetch_reserve)
         if cost > 0:
@@ -793,28 +852,28 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             )
         if cost > 0:
             await _emit_cost(deps)
+        if is_restricted:
+            await emit_step(
+                deps,
+                tool="web_fetch",
+                summary=f"网页抓取受限「{(page.get('title') or url)[:22]}」",
+                status="error",
+                tool_call_id=tc_id,
+            )
+        else:
+            await emit_step(
+                deps,
+                tool="web_fetch",
+                summary=f"读取网页「{(page.get('title') or url)[:26]}」",
+                tool_call_id=tc_id,
+            )
         await _persist_tool_run_state(deps)
-    page_err = str(page.get("error") or "").strip()
-    page_status = str(page.get("status") or "").strip()
-    if page_err or page_status in ("blocked_403", "not_found_404", "http_5xx"):
-        await emit_step(
-            deps,
-            tool="web_fetch",
-            summary=f"网页抓取受限「{(page.get('title') or url)[:22]}」",
-            status="error",
-            tool_call_id=tc_id,
-        )
+    if is_restricted:
         err_out = (
             f"网页抓取受限（{page_status or 'error'}）："
             f"{page_err or '无法读取该网页，请勿重复请求。'}"
         )
         return f"{err_out}\n\n{reminder}" if reminder else err_out
-    await emit_step(
-        deps,
-        tool="web_fetch",
-        summary=f"读取网页「{(page.get('title') or url)[:26]}」",
-        tool_call_id=tc_id,
-    )
     if not page.get("content"):
         empty_out = f"未能从 {url} 提取到可用正文。"
         return f"{empty_out}\n\n{reminder}" if reminder else empty_out

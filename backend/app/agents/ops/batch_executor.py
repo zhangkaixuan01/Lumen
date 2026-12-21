@@ -1516,6 +1516,35 @@ def _format_missing_node_hint(
     return f"（相近候选：{'、'.join(top)}）"
 
 
+_STUDIO_CANONICAL_RATIO_BUCKETS: tuple[tuple[str, float], ...] = (
+    ("1:1", 1.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("4:5", 4.0 / 5.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("21:9", 21.0 / 9.0),
+)
+
+
+def _infer_studio_source_ratio(width: Any, height: Any) -> str:
+    w_f = _safe_float(width, 0.0)
+    h_f = _safe_float(height, 0.0)
+    if not (math.isfinite(w_f) and math.isfinite(h_f)) or w_f <= 0.0 or h_f <= 0.0:
+        return ""
+    ar = w_f / h_f
+    best_lbl = "1:1"
+    best_dist = float("inf")
+    for lbl, target_ar in _STUDIO_CANONICAL_RATIO_BUCKETS:
+        dist = abs(math.log(ar / target_ar))
+        if dist < best_dist:
+            best_dist = dist
+            best_lbl = lbl
+    return best_lbl
+
+
 def _build_image_studio_prompt_spec(
     mode: str,
     target: CanvasNode,
@@ -1527,19 +1556,40 @@ def _build_image_studio_prompt_spec(
     extra = str(raw_op.get("prompt") or raw_op.get("extra_prompt") or "").strip()
     t_out = dict(target.output or {})
     t_params = dict((target.config or {}).get("params") or {})
-    inherited_ratio = str(
-        raw_op.get("ratio")
-        or (
-            (raw_op.get("params") or {}).get("ratio")
-            if isinstance(raw_op.get("params"), dict)
-            else ""
+    explicit_op_ratio = (
+        str(
+            raw_op.get("ratio")
+            or (
+                (raw_op.get("params") or {}).get("ratio")
+                if isinstance(raw_op.get("params"), dict)
+                else ""
+            )
         )
-    ).strip() or str(t_out.get("ratio") or t_params.get("ratio") or "").strip()
-    params_patch: dict[str, Any] = {}
+        .strip()
+        .replace("：", ":")
+    )
+    canonical_studio_ratios = {lbl for lbl, _ in _STUDIO_CANONICAL_RATIO_BUCKETS}
+    t_out_ratio_raw = str(t_out.get("ratio") or "").strip().replace("：", ":")
+    t_out_ratio_canon = t_out_ratio_raw if t_out_ratio_raw in canonical_studio_ratios else ""
+    inherited_ratio = (
+        explicit_op_ratio
+        or t_out_ratio_canon
+        or _infer_studio_source_ratio(t_out.get("width"), t_out.get("height"))
+        or t_out_ratio_raw
+        or str(t_params.get("ratio") or t_params.get("aspect_ratio") or "")
+        .strip()
+        .replace("：", ":")
+    )
+    params_patch: dict[str, Any] = {"studio_mode": mode}
+    if mode == "relight":
+        params_patch["studio_action"] = "relight"
     if inherited_ratio:
         params_patch["ratio"] = inherited_ratio
     if isinstance(raw_op.get("params"), dict):
         params_patch.update(dict(raw_op["params"]))
+        params_patch.setdefault("studio_mode", mode)
+        if mode == "relight":
+            params_patch.setdefault("studio_action", "relight")
 
     if mode == "multi_angle":
         angle_explicit = str(raw_op.get("angle") or raw_op.get("camera_angle") or "").strip()
@@ -11508,6 +11558,7 @@ async def execute_canvas_ops_batch(
                     continue
                 gdata = dict(tpl.graph_data or {})
                 raw_tpl_nodes = [n for n in list(gdata.get("nodes") or []) if isinstance(n, dict)]
+                tpl_bible_default_ratio = await _get_bible_default_ratio()
                 span_boxes: list[tuple[float, float, float, float]] = []
                 for stn in raw_tpl_nodes:
                     stcfg = dict(stn.get("config") or {})
@@ -11544,7 +11595,9 @@ async def execute_canvas_ops_batch(
                             s_params.update(stn["params"])
                         s_out = stn.get("output") if isinstance(stn.get("output"), dict) else {}
                         s_text = str(stn.get("text") or s_out.get("text") or "")
-                        sew, seh = _estimate_node_dimensions(s_mod, s_params, s_text)
+                        sew, seh = _estimate_node_dimensions(
+                            s_mod, s_params, s_text, default_ratio=tpl_bible_default_ratio
+                        )
                         sw = (
                             _safe_float(stn.get("width"), sew)
                             if stn.get("width") is not None
@@ -11791,6 +11844,7 @@ async def execute_canvas_ops_batch(
                             mod,
                             nd_cfg.get("params") if isinstance(nd_cfg.get("params"), dict) else None,
                             str(nd_out.get("text") or ""),
+                            default_ratio=tpl_bible_default_ratio,
                         )
                         nd_w = (
                             _safe_float(tn.get("width"), est_w)
@@ -11995,7 +12049,10 @@ async def execute_canvas_ops_batch(
                         if isinstance(c, dict)
                     ]
                     existing_names = {
-                        str(c.get("name") or "").strip().lstrip("@").strip().lower()
+                        re.sub(r"\s+", " ", str(c.get("name") or "").strip())
+                        .lstrip("@")
+                        .strip()[:48]
+                        .lower()
                         for c in cur_cards
                     }
                     strip_foreign_ark = bool(
@@ -12041,7 +12098,11 @@ async def execute_canvas_ops_batch(
                     for bc in raw_bundled_cards:
                         if not isinstance(bc, dict):
                             continue
-                        bname = str(bc.get("name") or "").strip().lstrip("@").strip()
+                        bname = (
+                            re.sub(r"\s+", " ", str(bc.get("name") or "").strip())
+                            .lstrip("@")
+                            .strip()[:48]
+                        )
                         if bname and bname.lower() not in existing_names:
                             bc_copy = {
                                 k: v
@@ -12049,6 +12110,7 @@ async def execute_canvas_ops_batch(
                                 if not str(k).startswith("_")
                             }
                             bc_copy["id"] = generate_id("chr")
+                            bc_copy["updated_at"] = datetime.now(UTC).isoformat()
                             bc_copy["source_node_ids"] = []
                             if strip_foreign_ark or should_strip_tpl_personal_vc_urls:
                                 bc_copy = scrub_cross_user_character_cards(
@@ -12093,6 +12155,7 @@ async def execute_canvas_ops_batch(
                                 if not ok_vref:
                                     bc_copy.pop("voice_reference_audio_url", None)
                             strip_dangling_voice_clone_model_spec(bc_copy)
+                            bc_copy["updated_at"] = datetime.now(UTC).isoformat()
                             cards_to_add.append(bc_copy)
                             existing_names.add(bname.lower())
 
@@ -12112,14 +12175,31 @@ async def execute_canvas_ops_batch(
                         merged_bundled_count = len(cards_to_add)
                         touched_character_cards = True
                         for added_c in cards_to_add:
-                            added_saved = next(
-                                (
-                                    sc
-                                    for sc in sanitized_tpl_cards
-                                    if str(sc.get("name") or "").lower()
-                                    == str(added_c.get("name") or "").strip().lower()
-                                ),
-                                added_c,
+                            added_cid = str(added_c.get("id") or "").strip()
+                            added_norm_name = (
+                                re.sub(r"\s+", " ", str(added_c.get("name") or "").strip())
+                                .lstrip("@")
+                                .strip()[:48]
+                                .lower()
+                            )
+                            added_saved = (
+                                next(
+                                    (
+                                        sc
+                                        for sc in sanitized_tpl_cards
+                                        if added_cid and str(sc.get("id") or "").strip() == added_cid
+                                    ),
+                                    None,
+                                )
+                                or next(
+                                    (
+                                        sc
+                                        for sc in sanitized_tpl_cards
+                                        if str(sc.get("name") or "").strip().lower()
+                                        == added_norm_name
+                                    ),
+                                    added_c,
+                                )
                             )
                             new_changeset_entries.append(
                                 {
@@ -12129,6 +12209,7 @@ async def execute_canvas_ops_batch(
                                     "card_id": str(added_saved.get("id") or ""),
                                     "before_card": None,
                                     "before_cards": prev_snap,
+                                    "after_updated_at": str(added_saved.get("updated_at") or ""),
                                 }
                             )
                         deferred_sse_events.append(
@@ -12525,7 +12606,7 @@ async def execute_canvas_ops_batch(
                         }
                     )
                     results_lines.append(
-                        f"#{idx + 1} 已更新项目级创作圣经 ProductionBible"
+                        f"#{idx + 1} 已更新项目级制片圣经"
                         f"（默认画幅 {merged_bible.get('default_ratio')}）"
                     )
                     summary_tags.append("更新创作圣经")
@@ -12596,7 +12677,7 @@ async def execute_canvas_ops_batch(
                         }
                     )
                     results_lines.append(
-                        f"#{idx + 1} 已更新画布创作圣经 ProductionBible"
+                        f"#{idx + 1} 已更新画布制片圣经"
                         f"（默认画幅 {eff_canvas_pb.get('default_ratio') or merged_bible.get('default_ratio')}）"
                     )
                     summary_tags.append("更新创作圣经")
@@ -14529,19 +14610,9 @@ async def execute_canvas_ops_batch(
                     )
                     ps_is_auto = True
 
-                bible_ratio_ps = (
-                    None
-                    if (
-                        str(
-                            studio_params.get("ratio") or studio_params.get("aspect_ratio") or ""
-                        ).strip()
-                        or _coerce_param_bool(studio_params.get("ignore_production_bible"))
-                        or _coerce_param_bool(raw_op.get("ignore_production_bible"))
-                    )
-                    else await _get_bible_default_ratio()
-                )
+                # Studio image edits inherit source image aspect ratio and never get hijacked by global bible ratio
                 ps_w, ps_h = _estimate_node_dimensions(
-                    "image", studio_params, default_ratio=bible_ratio_ps
+                    "image", studio_params, default_ratio=None
                 )
                 px_ps, py_ps = _compute_semantic_position(
                     placement=placement_ps,

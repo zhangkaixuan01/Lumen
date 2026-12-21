@@ -57,6 +57,7 @@ from app.agents.tools.common import (
     _emit_cost,
     _has_dag_cycle,
     _safe_publish,
+    check_mid_turn_probe_write_block,
     emit_step,
     reset_loop_breaker,
 )
@@ -867,6 +868,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
     if deps.canvas_ops_in_flight > 0:
         await deps.canvas_ops_idle_event.wait()
     async with deps.op_lock:
+        probe_block = check_mid_turn_probe_write_block(deps)
+        if probe_block:
+            return probe_block
         if tc_id and tc_id in deps.executed_tool_calls:
             return f"TOOL_ALREADY_EXECUTED: {deps.executed_tool_calls[tc_id]}（幂等重放，请勿重复调用）"
         if getattr(deps, "pending_spec_confirmation", False):

@@ -1231,8 +1231,18 @@ async def put_canvas_character_cards(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
-    sanitized = sanitize_character_cards(payload.items, max_items=MAX_CHARACTER_CARDS)
+    from app.agents.character_cards import refresh_character_cards_timestamps_on_change
+
     c_settings = dict(canvas.settings or {})
+    prev_cards = c_settings.get("character_cards")
+    sanitized = refresh_character_cards_timestamps_on_change(
+        prev_cards,
+        sanitize_character_cards(
+            payload.items,
+            max_items=MAX_CHARACTER_CARDS,
+            existing_cards=prev_cards,
+        ),
+    )
     c_settings["character_cards"] = sanitized
     canvas.settings = c_settings
     flag_modified(canvas, "settings")
@@ -1742,12 +1752,23 @@ async def update_canvas(
                     inc_settings["memories"], max_items=MAX_PROJECT_MEMORIES
                 )
             if "character_cards" in inc_settings and inc_settings["character_cards"] is not None:
-                inc_settings["character_cards"] = sanitize_character_cards(
-                    inc_settings["character_cards"], max_items=MAX_CHARACTER_CARDS
+                from app.agents.character_cards import refresh_character_cards_timestamps_on_change
+
+                prev_cards = cur_settings.get("character_cards")
+                inc_settings["character_cards"] = refresh_character_cards_timestamps_on_change(
+                    prev_cards,
+                    sanitize_character_cards(
+                        inc_settings["character_cards"],
+                        max_items=MAX_CHARACTER_CARDS,
+                        existing_cards=prev_cards,
+                    ),
                 )
             if "production_bible" in inc_settings:
-                inc_settings["production_bible"] = sanitize_production_bible(
-                    inc_settings["production_bible"]
+                from app.agents.character_cards import refresh_production_bible_timestamp_on_change
+
+                inc_settings["production_bible"] = refresh_production_bible_timestamp_on_change(
+                    cur_settings.get("production_bible"),
+                    sanitize_production_bible(inc_settings["production_bible"]),
                 )
                 production_bible_changed = cur_settings.get("production_bible") != inc_settings.get(
                     "production_bible"

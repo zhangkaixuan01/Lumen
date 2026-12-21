@@ -112,6 +112,7 @@ import {
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
+  buildFallbackStyleRefs,
   isRunTerminated,
   markRunTerminated,
   parseChangesetSummary,
@@ -1842,6 +1843,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
         characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+        ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
         ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
@@ -3751,7 +3753,12 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const retryCommentIds =
         info.commentIds && info.commentIds.length > 0 ? info.commentIds : undefined;
       const referencedCharacterIds = info.characterIds ?? [];
-      const retryStyleRefs = info.styleRefs ?? [];
+      const retryStyleRefs =
+        info.styleRefs && info.styleRefs.length > 0
+          ? info.styleRefs
+          : info.styleCardIds && info.styleCardIds.length > 0
+            ? buildFallbackStyleRefs(info.styleCardIds, info.styleTitles)
+            : [];
       const retryStyleCardIds =
         retryStyleRefs.length > 0
           ? retryStyleRefs.map((r) => r.style_id)
@@ -3779,6 +3786,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
           pointAnchor: anchor ?? undefined,
           characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+          ...(retryStyleRefs.length > 0 ? { styleRefs: retryStyleRefs } : {}),
           ...(retryStyleCardIds.length > 0 ? { styleCardIds: retryStyleCardIds } : {}),
           ...(retryStyleTitles.length > 0 ? { styleTitles: retryStyleTitles } : {}),
           ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),

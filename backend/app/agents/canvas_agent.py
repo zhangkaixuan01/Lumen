@@ -45,11 +45,22 @@ async def _emit_step(
     step_id: int | None = None,
     tool_call_id: str | None = None,
 ) -> int:
-    if step_id is None and tool_call_id and tool_call_id in deps.active_tool_step_ids:
-        step_id = deps.active_tool_step_ids.pop(tool_call_id)
+    completed_map = getattr(deps, "completed_tool_step_ids", None)
+    if step_id is None and tool_call_id:
+        if tool_call_id in deps.active_tool_step_ids:
+            step_id = deps.active_tool_step_ids.pop(tool_call_id)
+        elif isinstance(completed_map, dict) and tool_call_id in completed_map:
+            step_id = completed_map[tool_call_id]
+    elif step_id is not None and tool_call_id and status != "running":
+        deps.active_tool_step_ids.pop(tool_call_id, None)
     if step_id is None:
         deps.step_counter += 1
         step_id = deps.step_counter
+    if tool_call_id:
+        if status == "running":
+            deps.active_tool_step_ids[tool_call_id] = step_id
+        elif isinstance(completed_map, dict):
+            completed_map[tool_call_id] = step_id
     item = {
         "step": step_id,
         "tool": tool,

@@ -566,7 +566,7 @@ _DEFAULT_AUTO_LAYER_PROMPTS = frozenset(
         "未命名",
     }
 )
-_QUOTE_SPAN_RE = re.compile(r'“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|「[^」\n]*」|『[^』\n]*』')
+_QUOTE_SPAN_RE = re.compile(r'“[^”]*”|‘[^’]*’|"[^"\n]*"|「[^」]*」|『[^』]*』|\{[^{}\n]*\}')
 _SPATIAL_TAG_SPAN_RE = re.compile(r"<(?:point|bbox)>.*?</(?:point|bbox)>", re.IGNORECASE | re.DOTALL)
 _SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR = (
     "Seed Audio 1.5 参考视频/翻配仅支持公网 HTTP(S) 或 tos:// 链接，"
@@ -789,6 +789,224 @@ _CANONICAL_IMAGE_RATIO_BUCKETS: tuple[tuple[str, float], ...] = (
 _CANONICAL_IMAGE_RATIO_SET: frozenset[str] = frozenset(
     k for k, _ in _CANONICAL_IMAGE_RATIO_BUCKETS
 )
+
+_STUDIO_SKIP_BIBLE_MODES: frozenset[str] = frozenset(
+    {
+        "erase",
+        "cutout",
+        "relight",
+        "multi_angle",
+        "annotate",
+        "inpaint",
+        "outpaint",
+        "upscale",
+    }
+)
+
+_DANGLING_TAG_TAIL_RE = re.compile(
+    r"(?:[（(]\s*(?:参考|见)?\s*)?(?:"
+    r"<<<(?:image|video)_\d+>{0,2}"
+    r"|<<<[a-z_]*"
+    r"|<(?:"
+    r"(?:point|bbox)\b(?:(?!</(?:point|bbox)>).)*"
+    r"|p(?:o(?:i(?:n(?:t)?)?)?)?"
+    r"|b(?:b(?:o(?:x)?)?)?"
+    r")"
+    r"|</(?:"
+    r"p(?:o(?:i(?:n(?:t)?)?)?)?"
+    r"|b(?:b(?:o(?:x)?)?)?"
+    r")?"
+    r"|<{1,2}"
+    r"|@(?:图片?|视频?|音频?)?\s*"
+    r")$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _image_vendor_prompt_max_chars(prov_name: str, model_id: str) -> int:
+    p_low = (prov_name or "").strip().lower()
+    m_low = (model_id or "").strip().lower()
+    if p_low == "dashscope" or "qwen-image" in m_low or "wan2.7-image" in m_low:
+        return 2000
+    return 5000
+
+
+def _video_vendor_prompt_max_chars(prov_name: str, model_id: str) -> int:
+    p_low = (prov_name or "").strip().lower()
+    m_low = (model_id or "").strip().lower()
+    if p_low == "minimax" or "hailuo" in m_low or "minimax" in m_low:
+        if "h3" in m_low:
+            return 4000
+        return 2000
+    if p_low == "kling" or m_low.startswith("kling"):
+        return 2500
+    if p_low == "dashscope" or "wan" in m_low or "happywan" in m_low:
+        return 20000
+    return 5000
+
+
+def _trim_prompt_preserving_tags(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    sliced = text[:max_len]
+    rewound_tag = False
+    # Avoid slicing inside parenthesized ref tags, `<<<image_N>>>`, `<point>/<bbox>`, or `@?图N` spans
+    for tag_re in (
+        re.compile(
+            r"[（(]\s*(?:参考|见)?\s*(?:<<<(?:image|video)_\d+>>>|@?(?:图片?|视频|音频)\s*\d+)\s*[）)]",
+            re.IGNORECASE,
+        ),
+        re.compile(r"<<<(?:image|video)_\d+>>>", re.IGNORECASE),
+        _SPATIAL_TAG_SPAN_RE,
+        re.compile(r"@?(?:图片?|视频|音频)\s*\d+"),
+    ):
+        for tm in tag_re.finditer(text):
+            if tm.start() < max_len < tm.end():
+                sliced = text[: tm.start()]
+                rewound_tag = True
+                break
+    prev_sliced = sliced
+    sliced = _DANGLING_TAG_TAIL_RE.sub("", sliced)
+    if rewound_tag or len(sliced) < len(prev_sliced):
+        sliced = re.sub(r"[（(]\s*(?:参考|见)?\s*$", "", sliced)
+    return sliced.rstrip()
+
+
+def _sub_outside_quotes(
+    pattern: str | re.Pattern[str],
+    repl: Callable[[re.Match[str]], str] | str,
+    text: str,
+) -> str:
+    if not text:
+        return text
+    compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+    quote_spans = [(qm.start(), qm.end()) for qm in _QUOTE_SPAN_RE.finditer(text)]
+    if not quote_spans:
+        return compiled.sub(repl, text)
+
+    def _guarded(m: re.Match[str]) -> str:
+        st = m.start()
+        if any(qs <= st < qe for qs, qe in quote_spans):
+            return m.group(0)
+        if callable(repl):
+            return repl(m)
+        return m.expand(repl)
+
+    return compiled.sub(_guarded, text)
+
+
+def _assemble_budgeted_media_prompt(
+    *,
+    body: str,
+    max_chars: int,
+    upstream_context: str = "",
+    anchor_specs: Sequence[tuple[str, str, str, str]] = (),
+    bible_style: str = "",
+    bible_neg: str = "",
+    mandatory_tail_blocks: Sequence[tuple[str, str]] = (),
+) -> str:
+    """Assemble final media prompt under `max_chars` without breaking control tags or brackets.
+
+    `anchor_specs` items are `(head, cdesc, img_ref_suffix, cneg)` producing
+    `[{head}：{cdesc}{img_ref_suffix}；禁止项：{cneg}]`.
+    Presentation order stays identical to legacy assembly (`body -> 参考上下文 -> 角色设定锚点 ->
+    全片视觉风格 -> 全片画面禁令 -> mandatory_tail_blocks`), while budget scarcity trims lowest-priority
+    optional enrichments (`参考上下文` -> `圣经` -> `冗长角色描述`) first and reserves mandatory
+    control blocks (`<bbox>`, `<point>`, `inpaint_cn_instruction`) unconditionally.
+    """
+    valid_tails = [(sep, blk) for sep, blk in mandatory_tail_blocks if blk]
+    tail_str = "".join(f"{sep}{blk}" for sep, blk in valid_tails)
+    tail_budget = len(tail_str)
+    if tail_budget >= max_chars:
+        return _trim_prompt_preserving_tags(tail_str.lstrip(), max_chars)
+
+    avail_for_body_and_opts = max_chars - tail_budget
+    if len(body) >= avail_for_body_and_opts:
+        trimmed_body = _trim_prompt_preserving_tags(body, avail_for_body_and_opts)
+        return f"{trimmed_body}{tail_str}"
+
+    rem = avail_for_body_and_opts - len(body)
+
+    def _fmt_anchor(
+        spec: tuple[str, str, str, str],
+        desc_cap: int | None = None,
+        neg_cap: int | None = None,
+    ) -> str:
+        head, cdesc, img_sfx, cneg = spec
+        d_use = cdesc if desc_cap is None else cdesc[: max(0, desc_cap)].rstrip("，,、；; ")
+        n_use = cneg if neg_cap is None else cneg[: max(0, neg_cap)].rstrip("，,、；; ")
+        inner = f"{head}：{d_use}" if d_use else head
+        if img_sfx:
+            inner = f"{inner}{img_sfx}"
+        if n_use:
+            inner = f"{inner}；禁止项：{n_use}"
+        return f"[{inner}]"
+
+    # 1. Priority-1 optional block: Character anchors
+    anchors_block = ""
+    if anchor_specs and rem >= 12:
+        full_lines = [_fmt_anchor(sp) for sp in anchor_specs]
+        cand_full = "\n\n" + "\n".join(full_lines)
+        if len(cand_full) <= rem:
+            anchors_block = cand_full
+            rem -= len(anchors_block)
+        else:
+            per_budget = max(0, (rem - 2) // max(1, len(anchor_specs)))
+            compact_lines: list[str] = []
+            used_len = 2
+            for sp in anchor_specs:
+                min_line = _fmt_anchor(sp, desc_cap=0, neg_cap=0)
+                if used_len + len(min_line) + (1 if compact_lines else 0) > rem:
+                    break
+                overhead = len(min_line) + (1 if compact_lines else 0)
+                extra_room = max(0, min(per_budget, rem - used_len) - overhead)
+                if extra_room >= 10:
+                    d_cap = int(extra_room * 0.72) if sp[3] else max(0, extra_room - 2)
+                    n_cap = max(0, extra_room - d_cap - 6) if sp[3] else 0
+                    line_s = _fmt_anchor(sp, desc_cap=d_cap, neg_cap=n_cap)
+                    if used_len + len(line_s) + (1 if compact_lines else 0) > rem:
+                        if not sp[2]:
+                            continue
+                        line_s = min_line
+                else:
+                    if not sp[2]:
+                        continue
+                    line_s = min_line
+                used_len += len(line_s) + (1 if compact_lines else 0)
+                compact_lines.append(line_s)
+            if compact_lines:
+                anchors_block = "\n\n" + "\n".join(compact_lines)
+                rem -= len(anchors_block)
+
+    # 2. Priority-2 optional block: ProductionBible visual_style & negative_constraints
+    clean_up = (upstream_context or "").strip()
+    probe_text = f"{body}\n{anchors_block}"
+    bible_style_block = ""
+    clean_bs = (bible_style or "").strip()
+    if clean_bs and clean_bs[:80] not in probe_text and rem >= 20:
+        bs_cap = min(160, rem - len("\n\n[全片视觉风格：]"))
+        if bs_cap >= 8:
+            bible_style_block = f"\n\n[全片视觉风格：{clean_bs[:bs_cap].rstrip()}]"
+            rem -= len(bible_style_block)
+            probe_text += bible_style_block
+
+    bible_neg_block = ""
+    clean_bn = (bible_neg or "").strip()
+    if clean_bn and clean_bn[:80] not in probe_text and rem >= 20:
+        bn_cap = min(160, rem - len("\n\n[全片画面禁令：]"))
+        if bn_cap >= 8:
+            bible_neg_block = f"\n\n[全片画面禁令：{clean_bn[:bn_cap].rstrip()}]"
+            rem -= len(bible_neg_block)
+
+    # 3. Priority-3 optional block: Upstream text context (placed immediately after body)
+    upstream_block = ""
+    if clean_up and rem >= len("\n\n参考上下文:\n") + 16:
+        up_cap = rem - len("\n\n参考上下文:\n")
+        upstream_block = f"\n\n参考上下文:\n{clean_up[:up_cap].rstrip()}"
+
+    return f"{body}{upstream_block}{anchors_block}{bible_style_block}{bible_neg_block}{tail_str}"
 
 
 def _closest_canonical_image_ratio(width: int | float, height: int | float) -> str | None:
@@ -2907,6 +3125,50 @@ async def fetch_upstream_nodes(
     return [by_id[sid] for sid in ordered_src_ids if sid in by_id]
 
 
+def _is_uploaded_media_node(nd: CanvasNode) -> bool:
+    """Return True iff `nd` represents an uploaded or extracted-frame media asset rather than native AI generation."""
+    out = dict(nd.output or {})
+    cfg = dict(nd.config or {})
+    cfg_params = dict(cfg.get("params") or {}) if isinstance(cfg.get("params"), dict) else {}
+    active_ver = out.get("active_version")
+    active_ver_entry: dict[str, Any] = {}
+    if isinstance(out.get("versions"), list) and active_ver is not None:
+        for v_it in out["versions"]:
+            if isinstance(v_it, dict) and v_it.get("version") == active_ver:
+                active_ver_entry = v_it
+                break
+    gen_prov = str(
+        active_ver_entry.get("generation_provider") or out.get("generation_provider") or ""
+    ).strip()
+    vtid = str(
+        active_ver_entry.get("vendor_task_id") or out.get("vendor_task_id") or ""
+    ).strip()
+    out_src = str(
+        active_ver_entry.get("source") or out.get("source") or ""
+    ).strip().lower()
+    if out_src == "generated" or gen_prov or vtid:
+        return False
+    cfg_src = str(cfg.get("source") or cfg_params.get("source") or "").strip().lower()
+    if (
+        _coerce_bool(cfg_params.get("is_uploaded"), False)
+        or _coerce_bool(cfg.get("is_uploaded"), False)
+        or _coerce_bool(out.get("is_uploaded"), False)
+        or _coerce_bool(active_ver_entry.get("is_uploaded"), False)
+        or out_src in ("upload", "uploaded", "video_frame", "extracted_frame")
+        or cfg_src in ("upload", "uploaded", "video_frame", "extracted_frame")
+    ):
+        return True
+    raw_cfg_prompt = str(cfg.get("prompt") or "").strip()
+    return bool(
+        nd.status == "done"
+        and str(out.get("url") or "").strip()
+        and not str(active_ver_entry.get("model_id") or out.get("model_id") or "").strip()
+        and raw_cfg_prompt.startswith(
+            ("本地上传", "上传素材", "粘贴上传", "Uploaded", "uploaded:")
+        )
+    )
+
+
 def _has_valid_media_caption(out: dict[str, Any]) -> bool:
     if not out.get("media_caption"):
         return False
@@ -3158,6 +3420,39 @@ async def _collect_slotted_upstream_context(
             if enc_url not in ctx.all_edge_images:
                 ctx.all_edge_images.append(enc_url)
             ctx.edge_image_entries.append((sn_title or "参考图", enc_url))
+            sn_params_meta = (
+                dict((sn.config or {}).get("params") or {})
+                if isinstance((sn.config or {}).get("params"), dict)
+                else {}
+            )
+            sn_is_uploaded = _is_uploaded_media_node(sn)
+            out_r = str(out.get("ratio") or "").strip().replace("：", ":")
+            if out_r in _CANONICAL_IMAGE_RATIO_SET:
+                sn_eff_ratio: Any = out_r
+            elif out.get("width") and out.get("height"):
+                sn_eff_ratio = (
+                    _closest_canonical_image_ratio(
+                        _safe_num(out.get("width"), 0.0),
+                        _safe_num(out.get("height"), 0.0),
+                    )
+                    or out_r
+                    or str(
+                        sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or ""
+                    )
+                    .strip()
+                    .replace("：", ":")
+                    or None
+                )
+            else:
+                sn_eff_ratio = (
+                    out_r
+                    or str(
+                        sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or ""
+                    )
+                    .strip()
+                    .replace("：", ":")
+                    or None
+                )
             ctx.upstream_image_meta.append(
                 {
                     "node_id": sn.id,
@@ -3166,6 +3461,8 @@ async def _collect_slotted_upstream_context(
                     "raw_url": url,
                     "width": out.get("width"),
                     "height": out.get("height"),
+                    "ratio": sn_eff_ratio,
+                    "is_uploaded": sn_is_uploaded,
                 }
             )
             if raw_slot == "first_frame":
@@ -4482,10 +4779,81 @@ async def execute_node_directly(
             if ignore_pb
             else str((production_bible or {}).get("default_ratio") or "").strip()
         )
-        ratio = explicit_ratio or bible_default_ratio or "16:9"
         transparent_bg = bool(
             _coerce_bool(params.get("transparent_bg"), False)
             or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
+        )
+        _pre_img_studio_mode = (
+            str(
+                params.get("studio_mode")
+                or params.get("image_process_mode")
+                or params.get("studio_action")
+                or params.get("action")
+                or params.get("mode")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        _pre_is_img_studio_op = node.node_type == "image" and bool(
+            transparent_bg
+            or _coerce_bool(params.get("cutout"), False)
+            or str(params.get("background") or "").strip().lower() == "transparent"
+            or str(params.get("annotated_ref_url") or "").strip()
+            or str(params.get("mask_url") or eff_inpaint.get("mask_url") or "").strip()
+            or isinstance(params.get("mask_bbox_pct") or eff_inpaint.get("mask_bbox_pct"), dict)
+            or _pre_img_studio_mode in _STUDIO_SKIP_BIBLE_MODES
+        )
+        _pre_is_outpaint = _pre_img_studio_mode == "outpaint"
+        _pre_lock_studio_src_ratio = _pre_is_img_studio_op and not _pre_is_outpaint
+        inferred_studio_src_ratio = ""
+        if node.node_type == "image" and not explicit_ratio and _pre_lock_studio_src_ratio:
+            prev_out_url_pre = str(prev_output.get("url") or "").strip()
+            raw_param_refs_pre: list[str] = []
+            if isinstance(params.get("reference_images"), list):
+                for r_tok_pre in params["reference_images"]:
+                    rs_pre = str(r_tok_pre or "").strip()
+                    if rs_pre:
+                        raw_param_refs_pre.append(rs_pre)
+            for single_rk_pre in ("reference_image_url", "image_url"):
+                rs_single_pre = str(params.get(single_rk_pre) or "").strip()
+                if rs_single_pre and rs_single_pre not in raw_param_refs_pre:
+                    raw_param_refs_pre.append(rs_single_pre)
+            first_param_ref_pre = raw_param_refs_pre[0] if raw_param_refs_pre else ""
+            has_external_param_ref = bool(
+                first_param_ref_pre
+                and (not prev_out_url_pre or first_param_ref_pre != prev_out_url_pre)
+            )
+            if slotted_ctx.upstream_image_meta:
+                um0 = slotted_ctx.upstream_image_meta[0]
+                um0_r = str(um0.get("ratio") or "").strip().replace("：", ":")
+                if um0.get("width") and um0.get("height"):
+                    inferred_studio_src_ratio = (
+                        _closest_canonical_image_ratio(
+                            _safe_num(um0.get("width"), 0.0),
+                            _safe_num(um0.get("height"), 0.0),
+                        )
+                        or (um0_r if um0_r in _CANONICAL_IMAGE_RATIO_SET else "")
+                    )
+                elif um0_r in _CANONICAL_IMAGE_RATIO_SET:
+                    inferred_studio_src_ratio = um0_r
+            elif not has_external_param_ref:
+                prev_r_cand = str(prev_output.get("ratio") or "").strip().replace("：", ":")
+                if prev_r_cand in _CANONICAL_IMAGE_RATIO_SET:
+                    inferred_studio_src_ratio = prev_r_cand
+                elif prev_output.get("width") and prev_output.get("height"):
+                    inferred_studio_src_ratio = (
+                        _closest_canonical_image_ratio(
+                            _safe_num(prev_output.get("width"), 0.0),
+                            _safe_num(prev_output.get("height"), 0.0),
+                        )
+                        or ""
+                    )
+        ratio = (
+            explicit_ratio
+            or inferred_studio_src_ratio
+            or ("" if _pre_lock_studio_src_ratio else bible_default_ratio)
+            or "16:9"
         )
         raw_wm = params.get("watermark")
         if raw_wm is not None and not isinstance(raw_wm, dict):
@@ -5538,13 +5906,8 @@ async def execute_node_directly(
                     else:
                         img_prompt_body = prompt_for_img
 
-                    effective_prompt = (
-                        f"{img_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
-                        if (inject_upstream_text and capped_upstream_text)
-                        else img_prompt_body
-                    )
+                    anchor_specs_img: list[tuple[str, str, str, str]] = []
                     if matched_cards:
-                        anchor_lines_img: list[str] = []
                         prompt_low_for_anchor = (prompt or "").lower()
                         for mc in matched_cards:
                             cname = str(mc.get("name") or "").strip().lstrip("@").strip()
@@ -5567,61 +5930,129 @@ async def execute_node_directly(
                                 alias_tag = ""
                             c_img_idx = img_char_first_idx.get(cname.lower())
                             head_img = f"角色设定锚点 · {cname}{alias_tag}"
-                            inner = f"{head_img}：{cdesc}" if cdesc else head_img
-                            if c_img_idx is not None:
-                                inner = f"{inner}（见图{c_img_idx}）"
-                            if cneg:
-                                inner = f"{inner}；禁止项：{cneg}"
-                            anchor_lines_img.append(f"[{inner}]")
-                        if anchor_lines_img:
-                            effective_prompt = f"{effective_prompt}\n\n" + "\n".join(anchor_lines_img)
+                            img_sfx = f"（见图{c_img_idx}）" if c_img_idx is not None else ""
+                            anchor_specs_img.append((head_img, cdesc, img_sfx, cneg))
 
-                    _img_studio_mode = str(
-                        params.get("studio_mode") or params.get("image_process_mode") or ""
-                    ).strip().lower()
+                    _img_studio_mode = (
+                        str(
+                            params.get("studio_mode")
+                            or params.get("image_process_mode")
+                            or params.get("studio_action")
+                            or params.get("action")
+                            or params.get("mode")
+                            or ""
+                        )
+                        .strip()
+                        .lower()
+                    )
                     _img_transparent = bool(
                         transparent_bg
                         or _coerce_bool(params.get("transparent_bg"), False)
                         or str(params.get("background") or "").strip().lower() == "transparent"
                     )
+                    _img_is_cutout = bool(
+                        _coerce_bool(params.get("cutout"), False) or _img_studio_mode == "cutout"
+                    )
+                    _img_has_annotated_ref = bool(str(params.get("annotated_ref_url") or "").strip())
                     _img_skip_bible = bool(
                         _coerce_bool(params.get("ignore_production_bible"), False)
                         or resolved_mask
                         or bbox_constraint_block
                         or point_tags
                         or _img_transparent
-                        or _img_studio_mode in ("erase", "cutout", "relight", "multi_angle")
-                        or re.search(r"<\s*(?:point|bbox)\b", effective_prompt, re.IGNORECASE)
+                        or _img_is_cutout
+                        or _img_has_annotated_ref
+                        or _img_studio_mode in _STUDIO_SKIP_BIBLE_MODES
+                        or re.search(r"<\s*(?:point|bbox)\b", img_prompt_body, re.IGNORECASE)
                     )
-                    if production_bible and not _img_skip_bible:
-                        bible_style = str(production_bible.get("visual_style") or "").strip()
-                        if bible_style and bible_style[:80] not in effective_prompt:
-                            effective_prompt = (
-                                f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:160]}]"
-                            )
-                        bible_neg = str(production_bible.get("negative_constraints") or "").strip()
-                        if bible_neg and bible_neg[:80] not in effective_prompt:
-                            effective_prompt = (
-                                f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:160]}]"
-                            )
 
+                    # Fallback dimension probe for unmasked studio edits lacking ratio/width/height metadata
+                    if (
+                        not explicit_ratio
+                        and not inferred_studio_src_ratio
+                        and _img_studio_mode != "outpaint"
+                        and not (resolved_mask or isinstance(raw_bbox, dict) or point_tags)
+                        and (
+                            _img_transparent
+                            or _img_is_cutout
+                            or _img_has_annotated_ref
+                            or _img_studio_mode in _STUDIO_SKIP_BIBLE_MODES
+                        )
+                    ):
+                        probe_src_u = str(
+                            params.get("annotated_ref_url")
+                            or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
+                            or params.get("reference_image_url")
+                            or params.get("image_url")
+                            or (
+                                slotted_ctx.raw_edge_image_urls[0]
+                                if slotted_ctx.raw_edge_image_urls
+                                else ""
+                            )
+                            or prev_output.get("url")
+                            or ""
+                        ).strip()
+                        if probe_src_u:
+                            probe_bytes = await _load_media_bytes_for_processing(
+                                probe_src_u,
+                                db=db,
+                                node=node,
+                                storage=storage,
+                                requester_user_id=owner_user_id,
+                            )
+                            await release_readonly_tx(db)
+                            if probe_bytes:
+                                probe_dims = await asyncio.to_thread(
+                                    _probe_image_dimensions_sync,
+                                    probe_bytes,
+                                )
+                                if probe_dims is not None:
+                                    probed_r = _closest_canonical_image_ratio(
+                                        probe_dims[0], probe_dims[1]
+                                    )
+                                    if probed_r:
+                                        ratio = probed_r
+
+                    img_mandatory_tails: list[tuple[str, str]] = []
                     if bbox_constraint_block:
-                        effective_prompt = f"{effective_prompt}\n\n{bbox_constraint_block}"
-
+                        img_mandatory_tails.append(("\n\n", bbox_constraint_block))
                     if point_tags and img_prov_name == "volcengine":
-                        missing_pts = [pt for pt in point_tags if pt not in effective_prompt]
+                        missing_pts = [pt for pt in point_tags if pt not in img_prompt_body]
                         if missing_pts:
-                            effective_prompt = (
-                                f"{effective_prompt}\n（定位点：{'、'.join(missing_pts)}）"
+                            img_mandatory_tails.append(
+                                ("\n", f"（定位点：{'、'.join(missing_pts)}）")
                             )
-
                     if resolved_mask:
                         inpaint_cn_instruction = (
                             "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
                             "黑色区域严禁改动，保持原构图与光影一致"
                         )
-                        if inpaint_cn_instruction not in effective_prompt:
-                            effective_prompt = f"{effective_prompt}\n\n{inpaint_cn_instruction}"
+                        if inpaint_cn_instruction not in img_prompt_body:
+                            img_mandatory_tails.append(("\n\n", inpaint_cn_instruction))
+
+                    img_bible_style = (
+                        str(production_bible.get("visual_style") or "").strip()
+                        if (production_bible and not _img_skip_bible)
+                        else ""
+                    )
+                    img_bible_neg = (
+                        str(production_bible.get("negative_constraints") or "").strip()
+                        if (production_bible and not _img_skip_bible)
+                        else ""
+                    )
+                    effective_prompt = _assemble_budgeted_media_prompt(
+                        body=img_prompt_body,
+                        max_chars=_image_vendor_prompt_max_chars(img_prov_name, model_id),
+                        upstream_context=(
+                            capped_upstream_text
+                            if (inject_upstream_text and capped_upstream_text)
+                            else ""
+                        ),
+                        anchor_specs=anchor_specs_img,
+                        bible_style=img_bible_style,
+                        bible_neg=img_bible_neg,
+                        mandatory_tail_blocks=img_mandatory_tails,
+                    )
 
                 _enforce_inline_payload_budget(
                     [*ref_imgs, resolved_mask],
@@ -5681,7 +6112,11 @@ async def execute_node_directly(
                     if params.get(allowed_key) is not None:
                         img_extra_params[allowed_key] = params[allowed_key]
                 raw_studio_act = str(
-                    params.get("studio_action") or params.get("action") or ""
+                    params.get("studio_action")
+                    or params.get("action")
+                    or params.get("studio_mode")
+                    or params.get("image_process_mode")
+                    or ""
                 ).strip().lower()
                 if raw_studio_act in ("inpaint", "outpaint", "relight", "upscale"):
                     img_action = raw_studio_act
@@ -6330,9 +6765,22 @@ async def execute_node_directly(
                             "或阿里云百炼万相 Wan 3.0（dashscope:wan3.0-video），或改用尾帧续接模式"
                         )
                     raw_vref_imgs = params.get("reference_images")
+                    raw_vref_imgs_list: list[Any] = (
+                        list(raw_vref_imgs)
+                        if isinstance(raw_vref_imgs, list)
+                        else (
+                            [raw_vref_imgs]
+                            if isinstance(raw_vref_imgs, str) and raw_vref_imgs.strip()
+                            else []
+                        )
+                    )
+                    for single_vrk in ("reference_image_url", "image_url"):
+                        single_vrv = str(params.get(single_vrk) or "").strip()
+                        if single_vrv and single_vrv not in raw_vref_imgs_list:
+                            raw_vref_imgs_list.append(single_vrv)
                     explicit_vref_img_pairs = (
                         await _resolve_ref_tokens_with_labels(
-                            raw_vref_imgs,
+                            raw_vref_imgs_list,
                             db=db,
                             canvas_id=canvas_id,
                             context_node=node,
@@ -6342,7 +6790,7 @@ async def execute_node_directly(
                             allow_tos_uri=False,
                             inline_budget=inline_budget,
                         )
-                        if isinstance(raw_vref_imgs, list) and raw_vref_imgs
+                        if raw_vref_imgs_list
                         else []
                     )
                     explicit_vref_imgs = [u for u, _ in explicit_vref_img_pairs]
@@ -7017,27 +7465,99 @@ async def execute_node_directly(
                                     else ""
                                 )
 
-                            vid_prompt_body = re.sub(r"@音频\s*\d+", "", vid_prompt_body)
-                            vid_prompt_body = re.sub(
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"@音频\s*\d+", "", vid_prompt_body
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
                                 r"<<<image_(\d+)>>>|@?图片\s*(\d+)|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和]))图\s*(\d+)",
                                 _repl_kling_img,
                                 vid_prompt_body,
                             )
-                            vid_prompt_body = re.sub(
+                            vid_prompt_body = _sub_outside_quotes(
                                 r"<<<video_(\d+)>>>|@视频\s*(\d+)|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和]))视频\s*(\d+)",
                                 _repl_kling_vid,
                                 vid_prompt_body,
                             )
-                            vid_prompt_body = re.sub(
+                            vid_prompt_body = _sub_outside_quotes(
                                 r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
                             )
                             vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                         elif is_dashscope_omni_dialect and vid_prompt_body:
-                            vid_prompt_body = re.sub(r"@图片\s*(\d+)", r"图\1", vid_prompt_body)
-                            vid_prompt_body = re.sub(r"@视频\s*(\d+)", r"视频\1", vid_prompt_body)
-                            vid_prompt_body = re.sub(r"@音频\s*(\d+)", r"音频\1", vid_prompt_body)
+                            n_ref_imgs_ds = len(ref_images)
+                            n_ref_vids_ds = len(ref_videos)
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"<<<image_(\d+)>>>",
+                                lambda m: (
+                                    f"图{int(m.group(1))}"
+                                    if 1 <= int(m.group(1)) <= n_ref_imgs_ds
+                                    else ""
+                                ),
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"<<<video_(\d+)>>>",
+                                lambda m: (
+                                    f"视频{int(m.group(1))}"
+                                    if 1 <= int(m.group(1)) <= n_ref_vids_ds
+                                    else ""
+                                ),
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"@图片\s*(\d+)", r"图\1", vid_prompt_body
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"@视频\s*(\d+)", r"视频\1", vid_prompt_body
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"@音频\s*(\d+)", r"音频\1", vid_prompt_body
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
+                            )
+                            vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
+                        elif is_seedance_provider and vid_prompt_body and "<<<" in vid_prompt_body:
+                            n_ref_imgs_sd = len(ref_images)
+                            n_ref_vids_sd = len(ref_videos)
+
+                            def _repl_sd_img(m: re.Match[str]) -> str:
+                                idx_n = int(m.group(1))
+                                if not (1 <= idx_n <= n_ref_imgs_sd):
+                                    return ""
+                                nxt = m.string[m.end() : m.end() + 1]
+                                return (
+                                    f"@图片{idx_n} "
+                                    if (nxt and nxt.isascii() and nxt.isdigit())
+                                    else f"@图片{idx_n}"
+                                )
+
+                            def _repl_sd_vid(m: re.Match[str]) -> str:
+                                idx_n = int(m.group(1))
+                                if not (1 <= idx_n <= n_ref_vids_sd):
+                                    return ""
+                                nxt = m.string[m.end() : m.end() + 1]
+                                return (
+                                    f"@视频{idx_n} "
+                                    if (nxt and nxt.isascii() and nxt.isdigit())
+                                    else f"@视频{idx_n}"
+                                )
+
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"<<<image_(\d+)>>>",
+                                _repl_sd_img,
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"<<<video_(\d+)>>>",
+                                _repl_sd_vid,
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
+                            )
+                            vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                     elif not is_seedance_provider and raw_vid_prompt:
-                        # Non-Seedance single/first-last I2V & MiniMax-H3: rewrite `@角色` -> clean name (no `@图片1`)
+                        # Non-Seedance I2V & MiniMax-H3: rewrite `@角色` -> clean name (no `@图片1` or `<<<image_1>>>`)
                         clean_name_map: dict[str, str] = {}
                         for mc in matched_cards or ():
                             if not isinstance(mc, dict):
@@ -7061,38 +7581,106 @@ async def execute_node_directly(
                             if clean_name_map
                             else raw_vid_prompt
                         )
-                        vid_prompt_body = re.sub(
-                            r"[（(]\s*@(?:图片|视频|音频)\s*\d+\s*[）)]",
+                        vid_prompt_body = _sub_outside_quotes(
+                            r"[（(]\s*(?:参考|见)?\s*(?:@?(?:图片?|视频|音频)\s*\d+|<<<(?:image|video)_\d+>>>)\s*[）)]",
                             "",
                             vid_prompt_body,
                         )
-                        vid_prompt_body = re.sub(
-                            r"@(?:图片|视频|音频)\s*\d+",
+                        vid_prompt_body = _sub_outside_quotes(
+                            r"<<<(?:image|video)_\d+>>>"
+                            r"|@(?:图片?|视频|音频)\s*\d+"
+                            r"|(?:图片|视频|音频)\s*\d+(?![0-9pPkK]|fps)"
+                            r"|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和在从按照像把将由对跟向]))图\s*\d+(?![0-9a-zA-Z])",
                             "",
                             vid_prompt_body,
+                        )
+                        vid_prompt_body = _sub_outside_quotes(
+                            r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
                         )
                         vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                     else:
-                        vid_prompt_body = raw_vid_prompt
-
-                    is_seedance_edit_or_extend = is_seedance_provider and raw_mode in ("edit", "extend")
-                    suppress_extra_vid_anchors = is_wan22_s2v and not vid_prompt_body.strip()
-                    effective_prompt = (
-                        f"{vid_prompt_body}\n\n参考上下文:\n{capped_upstream_text}"
-                        if (
-                            inject_upstream_text
-                            and capped_upstream_text
-                            and not is_seedance_edit_or_extend
-                            and not suppress_extra_vid_anchors
+                        clean_name_map_c: dict[str, str] = {}
+                        if raw_vid_prompt:
+                            for mc in matched_cards or ():
+                                if not isinstance(mc, dict):
+                                    continue
+                                cn_clean = str(mc.get("name") or "").strip().lstrip("@").strip()
+                                if cn_clean:
+                                    clean_name_map_c[cn_clean] = cn_clean
+                                    for al in _extract_card_clean_aliases(mc):
+                                        clean_name_map_c.setdefault(al, cn_clean)
+                            for nt_up in slotted_ctx.upstream_node_titles:
+                                nt_c = str(nt_up or "").strip().lstrip("@").strip()
+                                if nt_c:
+                                    clean_name_map_c.setdefault(nt_c, nt_c)
+                        vid_prompt_body = (
+                            _substitute_at_tokens_in_place(
+                                raw_vid_prompt,
+                                clean_name_map_c,
+                                preserve_tokens=preserve_vid_tokens,
+                                skip_quotes=True,
+                            )
+                            if (raw_vid_prompt and clean_name_map_c)
+                            else raw_vid_prompt
                         )
-                        else vid_prompt_body
-                    )
+                        if vid_prompt_body:
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"[（(]\s*(?:参考|见)?\s*<<<(?:image|video)_\d+>>>\s*[）)]",
+                                "",
+                                vid_prompt_body,
+                            )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"<<<(?:image|video)_\d+>>>",
+                                "",
+                                vid_prompt_body,
+                            )
+                            if not ref_images:
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"[（(]\s*(?:参考|见)?\s*@?图片?\s*\d+\s*[）)]",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"@图片?\s*\d+|图片\s*\d+(?![0-9pPkK]|fps)"
+                                    r"|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和在从按照像把将由对跟向]))图\s*\d+(?![0-9a-zA-Z])",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                            if not ref_videos:
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"[（(]\s*(?:参考|见)?\s*@?视频\s*\d+\s*[）)]",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"@视频\s*\d+|视频\s*\d+(?![0-9pPkK]|fps)",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                            if not ref_audios:
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"[（(]\s*(?:参考|见)?\s*@?音频\s*\d+\s*[）)]",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                                vid_prompt_body = _sub_outside_quotes(
+                                    r"@音频\s*\d+",
+                                    "",
+                                    vid_prompt_body,
+                                )
+                            vid_prompt_body = _sub_outside_quotes(
+                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
+                            )
+                            vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
+
+                    is_video_edit_or_extend = raw_mode in ("edit", "extend")
+                    suppress_extra_vid_anchors = is_wan22_s2v and not vid_prompt_body.strip()
+                    anchor_specs_vid: list[tuple[str, str, str, str]] = []
                     if matched_cards and not suppress_extra_vid_anchors:
-                        anchor_lines_vid: list[str] = []
                         allow_seedance_img_hint = (
                             is_seedance_provider
                             and not use_frame_roles
-                            and raw_mode not in ("edit", "extend")
+                            and not is_video_edit_or_extend
                         )
                         for mc in matched_cards:
                             cname = str(mc.get("name") or "").strip().lstrip("@").strip()
@@ -7107,7 +7695,11 @@ async def execute_node_directly(
                             c_idx = char_first_img_idx.get(cname.lower())
                             if allow_seedance_img_hint and c_idx is not None:
                                 already_explicit_img_ref = bool(
-                                    re.search(rf"@?图片\s*{c_idx}(?!\d)", raw_vid_prompt)
+                                    re.search(
+                                        rf"@?图片\s*{c_idx}(?!\d)|<<<image_{c_idx}>>>",
+                                        raw_vid_prompt,
+                                        re.IGNORECASE,
+                                    )
                                 )
                                 head = (
                                     f"角色设定锚点 · {cname}"
@@ -7117,48 +7709,235 @@ async def execute_node_directly(
                             elif is_kling_omni_dialect and c_idx is not None:
                                 head = (
                                     f"角色设定锚点 · {cname}"
-                                    if f"<<<image_{c_idx}>>>" in effective_prompt
+                                    if f"<<<image_{c_idx}>>>" in vid_prompt_body
                                     else f"角色设定锚点 · {cname}（<<<image_{c_idx}>>>）"
                                 )
                             elif is_dashscope_omni_dialect and c_idx is not None:
                                 head = (
                                     f"角色设定锚点 · {cname}"
-                                    if re.search(rf"图\s*{c_idx}(?!\d)", effective_prompt)
+                                    if re.search(rf"图\s*{c_idx}(?!\d)", vid_prompt_body)
                                     else f"角色设定锚点 · {cname}（见图{c_idx}）"
                                 )
                             else:
                                 head = f"角色设定锚点 · {cname}"
-                            inner = f"{head}：{cdesc}" if cdesc else head
-                            if cneg:
-                                inner = f"{inner}；禁止项：{cneg}"
-                            anchor_lines_vid.append(f"[{inner}]")
-                        if anchor_lines_vid:
-                            effective_prompt = f"{effective_prompt}\n\n" + "\n".join(
-                                anchor_lines_vid
-                            )
+                            anchor_specs_vid.append((head, cdesc, "", cneg))
+
                     _is_seedance_25_26 = is_seedance_provider and any(
                         tok in (model_id or "").lower() for tok in ("2-5", "2.5", "2-6", "2.6")
                     )
-                    if (
+                    _vid_allow_bible = bool(
                         production_bible
                         and not _coerce_bool(params.get("ignore_production_bible"), False)
-                        and not is_seedance_edit_or_extend
+                        and not is_video_edit_or_extend
                         and not suppress_extra_vid_anchors
-                    ):
-                        if not first_frame:
-                            bible_style = str(production_bible.get("visual_style") or "").strip()
-                            if bible_style and bible_style[:80] not in effective_prompt:
-                                effective_prompt = (
-                                    f"{effective_prompt}\n\n[全片视觉风格：{bible_style[:160]}]"
+                    )
+                    _vid_base_master_lock = bool(
+                        first_frame
+                        or last_frame
+                        or ref_videos
+                        or (slotted_ctx.has_slot_audio_drive and ref_images)
+                    )
+                    _vid_uploaded_ref_lock = False
+                    if _vid_allow_bible and not _vid_base_master_lock and ref_images:
+                        uploaded_prov_by_url: dict[str, bool] = {}
+                        for m_up in slotted_ctx.upstream_image_meta:
+                            is_up_m = bool(m_up.get("is_uploaded"))
+                            for uk_m in (m_up.get("url"), m_up.get("raw_url")):
+                                uk_s = str(uk_m or "").strip()
+                                if uk_s:
+                                    uploaded_prov_by_url[uk_s] = is_up_m
+
+                        need_canvas_prov_scan = any(
+                            u not in uploaded_prov_by_url for u in ref_images
+                        ) or bool(matched_cards)
+                        canvas_media_nodes_v: list[CanvasNode] = []
+                        if need_canvas_prov_scan:
+                            canvas_media_nodes_v = list(
+                                (
+                                    await db.scalars(
+                                        select(CanvasNode).where(
+                                            CanvasNode.canvas_id == canvas_id,
+                                            CanvasNode.node_type.in_(("image", "video")),
+                                        )
+                                    )
+                                ).all()
+                            )
+                            await release_readonly_tx(db)
+
+                        canvas_media_by_id_v = {cn.id: cn for cn in canvas_media_nodes_v}
+                        canvas_uploaded_by_url: dict[str, bool] = {}
+                        canvas_uploaded_by_obj_key: dict[str, bool] = {}
+                        canvas_uploaded_by_title_low: dict[str, bool] = {}
+                        for cn_v in canvas_media_nodes_v:
+                            cn_is_up = _is_uploaded_media_node(cn_v)
+                            cn_out = dict(cn_v.output or {})
+                            cn_title_s = str(cn_v.title or "").strip().lstrip("@").strip()
+                            if cn_title_s:
+                                canvas_uploaded_by_title_low.setdefault(
+                                    cn_title_s.lower(), cn_is_up
                                 )
-                        if not _is_seedance_25_26:
-                            bible_neg = str(
-                                production_bible.get("negative_constraints") or ""
-                            ).strip()
-                            if bible_neg and bible_neg[:80] not in effective_prompt:
-                                effective_prompt = (
-                                    f"{effective_prompt}\n\n[全片画面禁令：{bible_neg[:160]}]"
+                            for out_uk in ("url", "last_frame_url", "thumbnail_url"):
+                                raw_cu = str(cn_out.get(out_uk) or "").strip()
+                                if not raw_cu:
+                                    continue
+                                canvas_uploaded_by_url[raw_cu] = cn_is_up
+                                uploaded_prov_by_url.setdefault(raw_cu, cn_is_up)
+                                obj_k = extract_storage_object_key(raw_cu, storage=storage)
+                                if obj_k:
+                                    canvas_uploaded_by_obj_key[obj_k] = cn_is_up
+
+                        def _raw_token_is_uploaded(raw_tok_v: Any) -> bool | None:
+                            ts = str(raw_tok_v or "").strip()
+                            if not ts:
+                                return None
+                            if ts in uploaded_prov_by_url:
+                                return uploaded_prov_by_url[ts]
+                            if ts in canvas_uploaded_by_url:
+                                return canvas_uploaded_by_url[ts]
+                            obj_kv = extract_storage_object_key(ts, storage=storage)
+                            if obj_kv and obj_kv in canvas_uploaded_by_obj_key:
+                                return canvas_uploaded_by_obj_key[obj_kv]
+                            clean_ts = ts.lstrip("@").strip("[]「」【】").strip()
+                            if clean_ts in canvas_media_by_id_v:
+                                return _is_uploaded_media_node(canvas_media_by_id_v[clean_ts])
+                            if clean_ts.lower() in canvas_uploaded_by_title_low:
+                                return canvas_uploaded_by_title_low[clean_ts.lower()]
+                            return None
+
+                        if raw_vref_imgs_list and explicit_vref_img_pairs:
+                            if len(raw_vref_imgs_list) == len(explicit_vref_img_pairs):
+                                for r_tok_v, (enc_v, lbl_v) in zip(
+                                    raw_vref_imgs_list, explicit_vref_img_pairs, strict=True
+                                ):
+                                    if enc_v not in uploaded_prov_by_url:
+                                        det_up = _raw_token_is_uploaded(r_tok_v)
+                                        if det_up is None and lbl_v:
+                                            det_up = _raw_token_is_uploaded(lbl_v)
+                                        if det_up is not None:
+                                            uploaded_prov_by_url[enc_v] = det_up
+                            else:
+                                for r_tok_v in raw_vref_imgs_list:
+                                    det_up = _raw_token_is_uploaded(r_tok_v)
+                                    if det_up is None:
+                                        continue
+                                    res_one = await _resolve_ref_tokens_to_provider_urls(
+                                        [r_tok_v],
+                                        db=db,
+                                        canvas_id=canvas_id,
+                                        context_node=node,
+                                        storage=storage,
+                                        requester_user_id=owner_user_id,
+                                        allow_ark_asset=is_seedance_provider,
+                                        allow_tos_uri=False,
+                                    )
+                                    await release_readonly_tx(db)
+                                    if res_one:
+                                        uploaded_prov_by_url.setdefault(res_one[0], det_up)
+
+                        has_non_uploaded_visual_char_card = False
+                        char_entries_active = (
+                            character_ref_entries_seedance
+                            if is_seedance_provider
+                            else character_ref_entries_standard
+                        )
+                        card_status_by_name_low: dict[str, bool] = {}
+                        for mc_v in matched_cards or ():
+                            if not isinstance(mc_v, dict):
+                                continue
+                            mc_name_low = (
+                                str(mc_v.get("name") or "").strip().lstrip("@").strip().lower()
+                            )
+                            mc_sids = [
+                                str(s or "").strip()
+                                for s in list(mc_v.get("source_node_ids") or [])
+                                if str(s or "").strip()
+                            ]
+                            mc_rurls = [
+                                str(u or "").strip()
+                                for u in list(mc_v.get("reference_image_urls") or [])
+                                if str(u or "").strip()
+                            ]
+                            mc_ark = normalize_ark_asset_id(mc_v.get("ark_asset_id"))
+                            has_visual_anchor = bool(
+                                mc_sids
+                                or [
+                                    u
+                                    for u in mc_rurls
+                                    if is_seedance_provider
+                                    or not u.startswith(("asset://", "asset-"))
+                                ]
+                                or (is_seedance_provider and mc_ark)
+                            )
+                            if not has_visual_anchor:
+                                continue
+                            src_flags: list[bool] = []
+                            for sid_v in mc_sids:
+                                snd_v = canvas_media_by_id_v.get(sid_v)
+                                if snd_v is not None:
+                                    src_flags.append(_is_uploaded_media_node(snd_v))
+                            for ru_v in mc_rurls:
+                                det_ru = _raw_token_is_uploaded(ru_v)
+                                if det_ru is not None:
+                                    src_flags.append(det_ru)
+                            card_is_uploaded = bool(src_flags) and all(src_flags) and not (
+                                is_seedance_provider and mc_ark and not src_flags
+                            )
+                            if mc_name_low:
+                                card_status_by_name_low[mc_name_low] = card_is_uploaded
+                            if not card_is_uploaded:
+                                has_non_uploaded_visual_char_card = True
+
+                        for cu_v, _cnt_v, cc_name_v in char_entries_active:
+                            cc_low = str(cc_name_v or "").strip().lstrip("@").strip().lower()
+                            if cc_low and cc_low in card_status_by_name_low:
+                                uploaded_prov_by_url.setdefault(
+                                    cu_v, card_status_by_name_low[cc_low]
                                 )
+
+                        active_ref_uploaded_flags = [
+                            bool(uploaded_prov_by_url.get(u, False)) for u in ref_images
+                        ]
+                        _vid_uploaded_ref_lock = bool(
+                            any(active_ref_uploaded_flags)
+                            and (
+                                all(active_ref_uploaded_flags)
+                                or (
+                                    active_ref_uploaded_flags[0]
+                                    and not has_non_uploaded_visual_char_card
+                                )
+                            )
+                        )
+
+                    _vid_has_master_visual_lock = bool(
+                        _vid_base_master_lock or _vid_uploaded_ref_lock
+                    )
+                    vid_bible_style = (
+                        str(production_bible.get("visual_style") or "").strip()
+                        if (_vid_allow_bible and not _vid_has_master_visual_lock)
+                        else ""
+                    )
+                    vid_bible_neg = (
+                        str(production_bible.get("negative_constraints") or "").strip()
+                        if (_vid_allow_bible and not _is_seedance_25_26)
+                        else ""
+                    )
+                    effective_prompt = _assemble_budgeted_media_prompt(
+                        body=vid_prompt_body,
+                        max_chars=_video_vendor_prompt_max_chars(vid_prov_name, model_id),
+                        upstream_context=(
+                            capped_upstream_text
+                            if (
+                                inject_upstream_text
+                                and capped_upstream_text
+                                and not is_video_edit_or_extend
+                                and not suppress_extra_vid_anchors
+                            )
+                            else ""
+                        ),
+                        anchor_specs=anchor_specs_vid,
+                        bible_style=vid_bible_style,
+                        bible_neg=vid_bible_neg,
+                    )
 
                 vid_req_kwargs: dict[str, Any] = {
                     "model_id": model_id,

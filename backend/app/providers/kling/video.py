@@ -642,7 +642,9 @@ class KlingVideoProvider(VideoGenProvider):
 
             payload_omni: dict[str, Any] = {
                 "model_name": "kling-v3-omni",
-                "prompt": (request.prompt or "").strip(),
+                "prompt": re.sub(
+                    r"<{1,3}[A-Za-z0-9_]*>{0,2}$", "", (request.prompt or "").strip()[:2500]
+                ).rstrip(),
                 "aspect_ratio": aspect_ratio,
                 "duration": dur_str,
                 "mode": kling_mode,
@@ -655,7 +657,7 @@ class KlingVideoProvider(VideoGenProvider):
                     {"video_url": u, "refer_type": refer_type} for u in eff_ref_vids
                 ]
             if neg_prompt:
-                payload_omni["negative_prompt"] = neg_prompt
+                payload_omni["negative_prompt"] = neg_prompt[:2500]
             return "v1/videos/omni-video", payload_omni
 
         # 2. Image-to-Video (`v1/videos/image2video`)
@@ -674,13 +676,13 @@ class KlingVideoProvider(VideoGenProvider):
                 "mode": kling_mode,
                 "sound": sound,
             }
-            clean_prompt = (request.prompt or "").strip()
+            clean_prompt = (request.prompt or "").strip()[:2500]
             if clean_prompt:
                 payload_i2v["prompt"] = clean_prompt
             if clean_last:
                 payload_i2v["image_tail"] = _normalize_kling_image_input(clean_last)
             if neg_prompt:
-                payload_i2v["negative_prompt"] = neg_prompt
+                payload_i2v["negative_prompt"] = neg_prompt[:2500]
             if cfg_scale is not None:
                 payload_i2v["cfg_scale"] = cfg_scale
             return "v1/videos/image2video", payload_i2v
@@ -688,14 +690,14 @@ class KlingVideoProvider(VideoGenProvider):
         # 3. Pure Text-to-Video (`v1/videos/text2video`)
         payload_t2v: dict[str, Any] = {
             "model_name": wire_model,
-            "prompt": (request.prompt or "").strip(),
+            "prompt": (request.prompt or "").strip()[:2500],
             "aspect_ratio": aspect_ratio,
             "duration": dur_str,
             "mode": kling_mode,
             "sound": sound,
         }
         if neg_prompt:
-            payload_t2v["negative_prompt"] = neg_prompt
+            payload_t2v["negative_prompt"] = neg_prompt[:2500]
         if cfg_scale is not None:
             payload_t2v["cfg_scale"] = cfg_scale
         return "v1/videos/text2video", payload_t2v
@@ -732,7 +734,7 @@ class KlingVideoProvider(VideoGenProvider):
 
         if first_img or last_img or extra_imgs:
             contents: list[dict[str, Any]] = []
-            clean_prompt = (request.prompt or "").strip()
+            clean_prompt = (request.prompt or "").strip()[:2500]
             if clean_prompt:
                 contents.append({"type": "prompt", "text": clean_prompt})
             if first_img:
@@ -750,7 +752,7 @@ class KlingVideoProvider(VideoGenProvider):
         return (
             "/text-to-video/kling-4.5-preview",
             "v1/videos/text2video",
-            {"prompt": (request.prompt or "").strip(), "settings": settings_obj},
+            {"prompt": (request.prompt or "").strip()[:2500], "settings": settings_obj},
         )
 
     async def _post_with_concurrency_backoff(

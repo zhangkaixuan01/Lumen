@@ -41,6 +41,7 @@ import { isDerivedEdge } from '@/lib/connectionValidator';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import type { StreamingThreadState } from '@/store/useChatStreamStore';
 import {
+  buildFallbackStyleRefs,
   type NodeRuntimeInfo,
   type QueuedSteerItem,
   type SettingsSection,
@@ -62,6 +63,38 @@ const VALID_TERMINAL_NODE_STATUSES = new Set<NodeStatus>([
   'failed',
   'needs_review',
 ]);
+
+export function formatQueuedSteerLabel(
+  steer: Pick<QueuedSteerItem, 'content' | 'styleRefs' | 'styleTitles' | 'styleCardIds'>,
+): string {
+  const trimmed = (steer.content || '').trim();
+  if (trimmed) {
+    return `「${trimmed}」`;
+  }
+  const titles: string[] = [];
+  if (steer.styleRefs && steer.styleRefs.length > 0) {
+    for (const r of steer.styleRefs) {
+      const t = (r?.title || '').trim();
+      if (t && !titles.includes(t)) titles.push(t);
+    }
+  }
+  if (titles.length === 0 && steer.styleTitles && steer.styleTitles.length > 0) {
+    for (const rawT of steer.styleTitles) {
+      const t = (rawT || '').trim();
+      if (t && !titles.includes(t)) titles.push(t);
+    }
+  }
+  if (titles.length === 0 && steer.styleCardIds && steer.styleCardIds.length > 0) {
+    for (const r of buildFallbackStyleRefs(steer.styleCardIds, steer.styleTitles)) {
+      const t = (r.title || '').trim();
+      if (t && !titles.includes(t)) titles.push(t);
+    }
+  }
+  if (titles.length > 0) {
+    return `风格：${titles.join('、')}`;
+  }
+  return '附带参考素材';
+}
 
 function inferResetNodeStatusFromCanvas(nodeId: string): 'done' | 'idle' {
   const node = useCanvasStore
@@ -379,10 +412,13 @@ export function LiveStreamProgressCard({
     return deduped;
   }, [activeStream?.steps]);
 
-  const steerReplyText =
+  const latestVisibleSteer =
     visibleQueuedSteers.length > 0
-      ? visibleQueuedSteers[visibleQueuedSteers.length - 1].content
+      ? visibleQueuedSteers[visibleQueuedSteers.length - 1]
       : null;
+  const steerReplyText = latestVisibleSteer
+    ? latestVisibleSteer.content.trim() || formatQueuedSteerLabel(latestVisibleSteer)
+    : null;
   const activeRunningStep = visibleLiveSteps.length
     ? [...visibleLiveSteps].reverse().find((s) => s.status === 'running')
     : undefined;
@@ -701,7 +737,7 @@ export function LiveStreamProgressCard({
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <Clock className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />
                   <span className="shrink-0 font-medium text-fg-muted">已排队</span>
-                  <span className="truncate text-fg">「{steer.content}」</span>
+                  <span className="truncate text-fg">{formatQueuedSteerLabel(steer)}</span>
                 </div>
 
                 {!readOnly && (onRecallSteer || onRemoveSteer) && (
@@ -1578,13 +1614,15 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
         for (let j = assistantIdx + 1; j < list.length; j += 1) {
           const cand = list[j];
           if (cand.role === 'system_compacted' || cand.role === 'system_stopped') continue;
-          if (cand.role === 'user') return cand.content;
+          if (cand.role === 'user') {
+            return cand.content.trim() || formatQueuedSteerLabel(cand);
+          }
           break;
         }
       }
     }
     const steer = s.queuedSteers.find((q) => !q.threadId || q.threadId === tid);
-    return steer ? steer.content : null;
+    return steer ? steer.content.trim() || formatQueuedSteerLabel(steer) : null;
   });
 
   const resolvedNextMessageContent =

@@ -54,6 +54,7 @@ from app.agents.context import (
     _format_folded_assistant_message,
     _format_pending_assigned_comments_reminder,
     _format_user_history_message,
+    _has_renderable_history_content,
     _slice_after_covered,
     _split_by_keep_recent_tokens,
     build_canvas_blackboard_and_diff,
@@ -520,6 +521,7 @@ def _call_resolve_effort(
     is_wrapup_step: bool = False,
     has_spatial_annotations: bool = False,
     has_assigned_comments: bool = False,
+    has_style_cards: bool = False,
     selected_count: int = 0,
     canvas_node_count: int = 0,
     all_generations_succeeded: bool = False,
@@ -536,6 +538,7 @@ def _call_resolve_effort(
         "has_attachments": has_attachments,
         "has_spatial_annotations": bool(has_spatial_annotations or has_assigned_comments),
         "has_assigned_comments": has_assigned_comments,
+        "has_style_cards": has_style_cards,
         "selected_count": selected_count,
         "canvas_node_count": canvas_node_count,
         "all_generations_succeeded": all_generations_succeeded,
@@ -1727,7 +1730,7 @@ async def _finalize_thread_context_meter(
     valid_msgs = [
         m
         for m in all_msgs
-        if m.sender_role in ("user", "assistant") and (m.content or "").strip()
+        if m.sender_role in ("user", "assistant") and _has_renderable_history_content(m)
     ]
     canvas_obj = await db.scalar(
         select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
@@ -2621,11 +2624,20 @@ async def run_canvas_agent_session(
                 if str(cid or "").strip()
             )
         )
-        raw_style_seq = [
-            *list(state.get("explicit_style_card_ids") or []),
-            *list(run_cfg.get("style_card_ids") or []),
-            *list(msg_meta.get("style_card_ids") or []),
-        ]
+        if "explicit_style_card_ids" in state:
+            raw_style_seq = [
+                *list(state.get("explicit_style_card_ids") or []),
+                *(
+                    list(msg_meta.get("style_card_ids") or [])
+                    if resume_reason == "approval_replaced"
+                    else []
+                ),
+            ]
+        else:
+            raw_style_seq = [
+                *list(run_cfg.get("style_card_ids") or []),
+                *list(msg_meta.get("style_card_ids") or []),
+            ]
         explicit_style_card_ids: list[str] = []
         for raw_sid in raw_style_seq:
             clean_sid = str(raw_sid or "").strip()
@@ -3099,6 +3111,27 @@ async def run_canvas_agent_session(
             and prev_guidance_hash
             and prev_guidance_hash == cur_guidance_hash
         )
+        prev_injected_style_ids = (
+            [
+                str(x).strip()
+                for x in list(state.get("bb_injected_style_ids") or [])
+                if str(x or "").strip()
+            ]
+            if saved_messages_json
+            else []
+        )
+        repl_msg_has_new_style_cards = bool(
+            msg_meta.get("style_card_ids")
+            or any(s.get("style_card_ids") for s in queued_steers_now)
+        )
+        if not saved_messages_json:
+            bb_style_wake_mode = "full"
+        elif resume_reason == "generation_done":
+            bb_style_wake_mode = "critique"
+        elif resume_reason == "approval_replaced" and not repl_msg_has_new_style_cards:
+            bb_style_wake_mode = "suppress_unchanged"
+        else:
+            bb_style_wake_mode = "compact"
         history_prefix_len: int | None = (
             int(state["history_prefix_len"])
             if state.get("history_prefix_len") is not None
@@ -3106,8 +3139,12 @@ async def run_canvas_agent_session(
         )
         run_extra_state: dict[str, Any] = {
             "bb_guidance_hash": cur_guidance_hash,
+            "bb_injected_style_ids": list(
+                dict.fromkeys([*prev_injected_style_ids, *deps.explicit_style_card_ids])
+            ),
             "history_prefix_len": history_prefix_len,
         }
+        deps.bb_injected_style_ids = list(run_extra_state["bb_injected_style_ids"])
 
         bb_sig = inspect.signature(build_canvas_blackboard_and_diff)
         bb_kwargs: dict[str, Any] = {
@@ -3140,6 +3177,10 @@ async def run_canvas_agent_session(
             bb_kwargs["focused_node_ids"] = deps.focused_node_ids
         if "deps" in bb_sig.parameters:
             bb_kwargs["deps"] = deps
+        if "already_injected_style_card_ids" in bb_sig.parameters:
+            bb_kwargs["already_injected_style_card_ids"] = prev_injected_style_ids
+        if "style_wake_mode" in bb_sig.parameters:
+            bb_kwargs["style_wake_mode"] = bb_style_wake_mode
         blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(
             **bb_kwargs
         )
@@ -3156,6 +3197,7 @@ async def run_canvas_agent_session(
         turn_has_spatial_annotations = False
         turn_has_assigned_comments = False
         turn_new_attachments_present = False
+        turn_has_style_cards = bool(deps.explicit_style_card_ids)
         skip_perception_fast_path = False
         turn_intent: TurnIntent | None = None
         user_prompt_input: Any
@@ -3741,6 +3783,10 @@ async def run_canvas_agent_session(
                         seen_repl_ids.add(cand_n.id)
                         perceive_repl.append(cand_n)
                 repl_intent_text = "\n".join(p for p in [repl_prompt, *steer_txts] if p)
+                repl_turn_has_style_cards = bool(
+                    msg_meta.get("style_card_ids")
+                    or any(s.get("style_card_ids") for s in queued_steers_now)
+                )
                 turn_intent = classify_turn_intent(
                     repl_intent_text,
                     has_attachments=has_new_repl_atts,
@@ -3749,10 +3795,7 @@ async def run_canvas_agent_session(
                     selected_count=len(eff_sel_repl),
                     referenced_node_count=len(ref_nodes),
                     resume_reason=resume_reason,
-                    has_style_cards=bool(
-                        deps.explicit_style_card_ids
-                        or any(s.get("style_card_ids") for s in queued_steers_now)
-                    ),
+                    has_style_cards=repl_turn_has_style_cards,
                 )
                 turn_intent = await _apply_probe_followup_if_needed(
                     db,
@@ -3765,6 +3808,9 @@ async def run_canvas_agent_session(
                 if turn_intent is not None:
                     run_extra_state["turn_intent"] = turn_intent.to_dict()
                 turn_has_assigned_comments = bool(repl_comment_ids)
+                turn_has_style_cards = bool(
+                    repl_turn_has_style_cards or deps.explicit_style_card_ids
+                )
                 pre_repl_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=repl_prompt,
@@ -3773,6 +3819,7 @@ async def run_canvas_agent_session(
                     has_attachments=has_new_repl_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     has_assigned_comments=turn_has_assigned_comments,
+                    has_style_cards=repl_turn_has_style_cards,
                     selected_count=len(eff_sel_repl),
                     canvas_node_count=len(existing_nodes),
                 )
@@ -3783,6 +3830,7 @@ async def run_canvas_agent_session(
                         not has_new_repl_atts
                         and not turn_has_spatial_annotations
                         and not turn_has_assigned_comments
+                        and not repl_turn_has_style_cards
                         and (
                             pre_repl_effort == "none"
                             or (
@@ -4008,6 +4056,9 @@ async def run_canvas_agent_session(
                         seen_steer_ref_ids.add(cand_sn.id)
                         ordered_steer_refs.append(cand_sn)
                 steer_ref_nodes = ordered_steer_refs
+                steer_turn_has_style_cards = bool(
+                    any(s.get("style_card_ids") for s in queued_steers_now)
+                )
                 turn_intent = classify_turn_intent(
                     steer_prompt_joined,
                     has_attachments=has_steer_atts,
@@ -4016,10 +4067,7 @@ async def run_canvas_agent_session(
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     referenced_node_count=len(steer_ref_nodes),
                     resume_reason=resume_reason,
-                    has_style_cards=bool(
-                        deps.explicit_style_card_ids
-                        or any(s.get("style_card_ids") for s in queued_steers_now)
-                    ),
+                    has_style_cards=steer_turn_has_style_cards,
                 )
                 turn_intent = await _apply_probe_followup_if_needed(
                     db,
@@ -4032,6 +4080,7 @@ async def run_canvas_agent_session(
                 if turn_intent is not None:
                     run_extra_state["turn_intent"] = turn_intent.to_dict()
                 turn_has_assigned_comments = bool(steer_comment_ids_now)
+                turn_has_style_cards = steer_turn_has_style_cards
                 pre_steer_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=active_turn_goal,
@@ -4040,6 +4089,7 @@ async def run_canvas_agent_session(
                     has_attachments=has_steer_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     has_assigned_comments=turn_has_assigned_comments,
+                    has_style_cards=steer_turn_has_style_cards,
                     selected_count=len(steer_focus_ids or deps.selected_node_ids),
                     canvas_node_count=len(existing_nodes),
                 )
@@ -4050,6 +4100,7 @@ async def run_canvas_agent_session(
                         not has_steer_atts
                         and not turn_has_spatial_annotations
                         and not turn_has_assigned_comments
+                        and not steer_turn_has_style_cards
                         and (
                             pre_steer_effort == "none"
                             or (
@@ -4323,6 +4374,10 @@ async def run_canvas_agent_session(
             init_intent_text = "\n".join(
                 p for p in [active_turn_goal or run.goal or "", *steer_txts] if p
             )
+            init_turn_has_style_cards = bool(
+                deps.explicit_style_card_ids
+                or any(s.get("style_card_ids") for s in queued_steers_now)
+            )
             turn_intent = classify_turn_intent(
                 init_intent_text,
                 has_attachments=has_any_atts,
@@ -4331,10 +4386,7 @@ async def run_canvas_agent_session(
                 selected_count=len(eff_sel_init),
                 referenced_node_count=len(ref_nodes),
                 resume_reason=resume_reason,
-                has_style_cards=bool(
-                    deps.explicit_style_card_ids
-                    or any(s.get("style_card_ids") for s in queued_steers_now)
-                ),
+                has_style_cards=init_turn_has_style_cards,
             )
             turn_intent = await _apply_probe_followup_if_needed(
                 db,
@@ -4345,6 +4397,7 @@ async def run_canvas_agent_session(
             )
             if turn_intent is not None:
                 run_extra_state["turn_intent"] = turn_intent.to_dict()
+            turn_has_style_cards = init_turn_has_style_cards
             pre_init_effort = _call_resolve_effort(
                 thinking_effort,
                 goal=active_turn_goal,
@@ -4353,6 +4406,7 @@ async def run_canvas_agent_session(
                 has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 has_assigned_comments=turn_has_assigned_comments,
+                has_style_cards=init_turn_has_style_cards,
                 selected_count=len(eff_sel_init),
                 canvas_node_count=len(existing_nodes),
             )
@@ -4363,6 +4417,7 @@ async def run_canvas_agent_session(
                     not has_any_atts
                     and not turn_has_spatial_annotations
                     and not turn_has_assigned_comments
+                    and not init_turn_has_style_cards
                     and (
                         pre_init_effort == "none"
                         or (
@@ -4472,6 +4527,17 @@ async def run_canvas_agent_session(
             )
 
         is_internal_probe_turn = bool(turn_intent is not None and turn_intent.is_internal_probe)
+        deps.prior_turn_was_internal_probe = bool(
+            is_internal_probe_turn
+            or await _was_previous_turn_internal_probe(
+                db,
+                thread_id=run.thread_id,
+                current_run_id=run_id,
+                current_run_state=state if saved_messages_json else None,
+            )
+        )
+        if is_internal_probe_turn:
+            deps.mid_turn_internal_probe_blocked = True
         is_chitchat_turn = bool(turn_intent is not None and turn_intent.is_chitchat)
         # Adaptive routing only applies under `auto` effort (explicit user effort choices are respected);
         # internal_probe ALWAYS forces effort=none, cheap Flash model, low cap, and tool_choice=none.
@@ -4508,6 +4574,7 @@ async def run_canvas_agent_session(
                 has_attachments=turn_new_attachments_present,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 has_assigned_comments=turn_has_assigned_comments,
+                has_style_cards=turn_has_style_cards,
                 selected_count=len(deps.selected_node_ids),
                 canvas_node_count=len(existing_nodes),
                 all_generations_succeeded=all_gen_succeeded,
@@ -4938,10 +5005,16 @@ async def run_canvas_agent_session(
                 final_s, _ = _sanitize_reply_with_entity_links(raw_s.strip(), deps.aliases)
                 latency_ms = max(0, int((time.perf_counter() - wall_t0) * 1000))
                 ttft_ms = turn_audit.first_token_ms if turn_audit is not None else None
-                ti_snapshot = (
+                base_ti_snap = (
                     dict(run_extra_state["turn_intent"])
                     if isinstance(run_extra_state.get("turn_intent"), dict)
                     else (turn_intent.to_dict() if turn_intent is not None else None)
+                )
+                mid_ti_snap = getattr(deps, "mid_turn_guard_intent", None)
+                ti_snapshot = (
+                    {**(base_ti_snap or {}), **mid_ti_snap}
+                    if isinstance(mid_ti_snap, dict)
+                    else base_ti_snap
                 )
                 effective_override = (
                     override_messages
@@ -5135,7 +5208,11 @@ async def run_canvas_agent_session(
                                             tc_id_s = str(tc_part.tool_call_id or "")
                                             if tc_id_s:
                                                 async with deps.op_lock:
-                                                    if tc_id_s not in deps.active_tool_step_ids:
+                                                    if (
+                                                        tc_id_s not in deps.active_tool_step_ids
+                                                        and tc_id_s
+                                                        not in deps.completed_tool_step_ids
+                                                    ):
                                                         reused_ui_sid: int | None = None
                                                         if (
                                                             tc_part.tool_name == "ui_action"
@@ -5171,8 +5248,15 @@ async def run_canvas_agent_session(
                                                                     tc_part.tool_name
                                                                 ),
                                                                 status="running",
+                                                                tool_call_id=tc_id_s,
                                                             )
-                                                            deps.active_tool_step_ids[tc_id_s] = sid
+                                                            if (
+                                                                tc_id_s
+                                                                not in deps.completed_tool_step_ids
+                                                            ):
+                                                                deps.active_tool_step_ids.setdefault(
+                                                                    tc_id_s, sid
+                                                                )
                                 async with deps.op_lock:
                                     if deps.active_tool_step_ids:
                                         for leftover_sid in list(
@@ -5204,6 +5288,7 @@ async def run_canvas_agent_session(
                                                     step_id=leftover_sid,
                                                 )
                                         deps.active_tool_step_ids.clear()
+                                    deps.completed_tool_step_ids.clear()
                                     if isinstance(deps.steps, list) and len(deps.steps) > 1:
                                         _dedup_steps: list[dict[str, Any]] = []
                                         _dropped_running_ui: list[dict[str, Any]] = []
@@ -5514,6 +5599,7 @@ async def run_canvas_agent_session(
             except Exception as exc:
                 async def _cleanup_dangling_tool_steps(*, emit_error: bool = False) -> None:
                     async with deps.op_lock:
+                        deps.completed_tool_step_ids.clear()
                         if not deps.active_tool_step_ids:
                             return
                         dangling_sids = set(deps.active_tool_step_ids.values())

@@ -349,7 +349,7 @@ class DashScopeImageProvider(ImageGenProvider):
         ref_urls = ref_urls[:max_refs]
 
         content: list[dict[str, Any]] = [{"image": u} for u in ref_urls]
-        content.append({"text": (req.prompt or "").strip()})
+        content.append({"text": (req.prompt or "").strip()[:2000]})
 
         watermark_val = (
             _parse_bool(params["watermark"], default=False)
@@ -362,7 +362,7 @@ class DashScopeImageProvider(ImageGenProvider):
             "prompt_extend": _parse_bool(params.get("prompt_extend"), default=True),
         }
 
-        neg_prompt = str(params.get("negative_prompt") or "").strip()
+        neg_prompt = str(params.get("negative_prompt") or "").strip()[:500]
         if neg_prompt:
             parameters["negative_prompt"] = neg_prompt
 

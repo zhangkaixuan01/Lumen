@@ -282,6 +282,24 @@ _RAW_NOD_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])((?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])"
 )
 _BRACKETED_EDG_RE = re.compile(r"\[edg_[A-Za-z0-9_-]{4,64}\]")
+_STL_ID_BODY_PAT = (
+    r"(?:xxx|(?=[A-Za-z0-9_-]{4,56}(?![A-Za-z0-9_-]))[A-Za-z_-]{0,55}[0-9][A-Za-z0-9_-]{0,55})"
+)
+_PAREN_STL_ID_RE = re.compile(
+    r"[ \t]*[（(](?:"
+    rf"\s*(?:style_id\s*[:=]\s*)?`stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)`\s*"
+    rf"|\s*(?:style_id\s*[:=]\s*)?stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)\s*"
+    r")[）)]",
+    re.IGNORECASE,
+)
+_STANDALONE_STL_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_/:.?&=-])(?:"
+    rf"\[\s*stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)\s*\]"
+    rf"|`stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)`"
+    rf"|stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)(?![A-Za-z0-9_-])"
+    r")",
+    re.IGNORECASE,
+)
 _COMBINED_ENTITY_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])(?:"
     r"(?P<raw_id>(?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])"
@@ -373,6 +391,9 @@ def sanitize_reply_aliases_with_links(
         return text, []
 
     src = _BRACKETED_EDG_RE.sub("", text)
+    if "stl_" in src.lower():
+        src = _PAREN_STL_ID_RE.sub("", src)
+        src = _STANDALONE_STL_ID_RE.sub("该风格卡", src)
     out_parts: list[str] = []
     pass1_span_to_nid: dict[tuple[int, int], str] = {}
     cur_len = 0

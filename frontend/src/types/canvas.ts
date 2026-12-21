@@ -76,6 +76,8 @@ export interface MediaNodeData extends Record<string, unknown> {
     seed?: number | null;
     vendor_task_id?: string | null;
     ratio?: string;
+    width?: number;
+    height?: number;
     is_draft?: boolean;
     resolution?: string;
     track_type?: string;
@@ -738,6 +740,7 @@ export interface ReceptionMessage {
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
   characterIds?: string[];
+  styleRefs?: SelectedStyleRef[];
   styleCardIds?: string[];
   styleTitles?: string[];
   commentIds?: string[];

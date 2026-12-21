@@ -120,6 +120,7 @@ class AgentDeps:
     focused_node_ids: list[str] = field(default_factory=list)
     explicit_character_ids: list[str] = field(default_factory=list)
     explicit_style_card_ids: list[str] = field(default_factory=list)
+    bb_injected_style_ids: list[str] = field(default_factory=list)
     character_cards: list[dict[str, Any]] = field(default_factory=list)
     point_anchor: dict[str, float] | None = None
     spatial_annotations: list[dict[str, Any]] = field(default_factory=list)
@@ -152,11 +153,15 @@ class AgentDeps:
     turn_audio_voice_dispatches: int = 0
     approval_user_locked_models: dict[str, str] = field(default_factory=dict)
     pending_spec_confirmation: bool = False
+    prior_turn_was_internal_probe: bool = False
+    mid_turn_internal_probe_blocked: bool = False
+    mid_turn_guard_intent: dict[str, Any] | None = None
 
     # Control signals set by tools and read by agent_runner after CallToolsNode
     suspend_reason: str | None = None  # "waiting_generation" | "waiting_approval" | "budget_exhausted" | "cancelled"
     step_counter: int = 0
     active_tool_step_ids: dict[str, int] = field(default_factory=dict)
+    completed_tool_step_ids: dict[str, int] = field(default_factory=dict)
     recent_op_signatures: list[str] = field(default_factory=list)
     repeat_tool_key: str = ""
     repeat_tool_count: int = 0

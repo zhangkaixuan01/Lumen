@@ -2632,7 +2632,7 @@ async def revert_run_changeset(
                                 skipped.append(
                                     {
                                         "node_id": skip_key,
-                                        "title": "项目创作圣经 ProductionBible",
+                                        "title": "项目制片圣经",
                                         "reason": "当前无该项目文件夹编辑权限，已跳过",
                                     }
                                 )
@@ -2640,19 +2640,21 @@ async def revert_run_changeset(
                             continue
                     f_settings = dict(fld.settings or {})
                     cur_f_bible = f_settings.get("production_bible")
+                    if before_bible is None and cur_f_bible is None:
+                        continue
                     cur_f_ts = (
                         str(cur_f_bible.get("updated_at") or "").strip()
                         if isinstance(cur_f_bible, dict)
                         else ""
                     )
-                    if expected_after_ts and cur_f_ts and cur_f_ts != expected_after_ts:
+                    if expected_after_ts and cur_f_ts != expected_after_ts:
                         skip_key = f"production_bible:{fld.id}"
                         if skip_key not in skipped_recorded:
                             skipped_recorded.add(skip_key)
                             skipped.append(
                                 {
                                     "node_id": skip_key,
-                                    "title": "项目创作圣经 ProductionBible",
+                                    "title": "项目制片圣经",
                                     "reason": "之后被手动修改过，已跳过",
                                 }
                             )
@@ -2670,19 +2672,21 @@ async def revert_run_changeset(
             elif canvas is not None:
                 c_settings = dict(canvas.settings or {})
                 cur_c_bible = c_settings.get("production_bible")
+                if before_bible is None and cur_c_bible is None:
+                    continue
                 cur_c_ts = (
                     str(cur_c_bible.get("updated_at") or "").strip()
                     if isinstance(cur_c_bible, dict)
                     else ""
                 )
-                if expected_after_ts and cur_c_ts and cur_c_ts != expected_after_ts:
+                if expected_after_ts and cur_c_ts != expected_after_ts:
                     skip_key = f"production_bible:{canvas.id}"
                     if skip_key not in skipped_recorded:
                         skipped_recorded.add(skip_key)
                         skipped.append(
                             {
                                 "node_id": skip_key,
-                                "title": "创作圣经 ProductionBible",
+                                "title": "画布制片圣经",
                                 "reason": "之后被手动修改过，已跳过",
                             }
                         )
@@ -3314,14 +3318,18 @@ async def revert_run_changeset(
                             ),
                             None,
                         )
+                        if entry.get("before_card") is None and cur_match_f is None:
+                            continue
                         cur_ts_f = (
                             str(cur_match_f.get("updated_at") or "").strip()
                             if isinstance(cur_match_f, dict)
                             else ""
                         )
-                        if cur_match_f is not None and cur_ts_f and cur_ts_f != expected_card_ts_f:
+                        if (
+                            cur_match_f is None and isinstance(entry.get("before_card"), dict)
+                        ) or (cur_match_f is not None and cur_ts_f != expected_card_ts_f):
                             card_title = str(
-                                cur_match_f.get("name")
+                                (cur_match_f or {}).get("name")
                                 or (entry.get("before_card") or {}).get("name")
                                 or card_id_f
                                 or "角色卡"
@@ -3380,14 +3388,18 @@ async def revert_run_changeset(
                         ),
                         None,
                     )
+                    if entry.get("before_card") is None and cur_match_c is None:
+                        continue
                     cur_ts_c = (
                         str(cur_match_c.get("updated_at") or "").strip()
                         if isinstance(cur_match_c, dict)
                         else ""
                     )
-                    if cur_match_c is not None and cur_ts_c and cur_ts_c != expected_card_ts_c:
+                    if (
+                        cur_match_c is None and isinstance(entry.get("before_card"), dict)
+                    ) or (cur_match_c is not None and cur_ts_c != expected_card_ts_c):
                         card_title = str(
-                            cur_match_c.get("name")
+                            (cur_match_c or {}).get("name")
                             or (entry.get("before_card") or {}).get("name")
                             or card_id_c
                             or "角色卡"
