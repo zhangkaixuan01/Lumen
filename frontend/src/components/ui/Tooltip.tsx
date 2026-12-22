@@ -114,7 +114,7 @@ export function Tooltip({
     const top = Math.round(Math.min(Math.max(MARGIN, rawTop), maxTop));
 
     setPos({ left, top });
-  }, [open, label, shortcut, side, maxWidthClass]);
+  }, [open, pinnedByClick, label, shortcut, side, maxWidthClass]);
 
   const handleEnter = () => {
     if (disabled || !label) return;
@@ -157,7 +157,9 @@ export function Tooltip({
       lastTooltipClosedAt = Date.now();
       setOpen(false);
     } else {
-      setPos({ left: 12, top: 12 });
+      if (!open) {
+        setPos({ left: 12, top: 12 });
+      }
       setPinnedByClick(true);
       setOpen(true);
     }

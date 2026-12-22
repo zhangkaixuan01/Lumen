@@ -1061,6 +1061,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
             <input
               type="text"
               autoFocus
+              onFocus={(e) => e.currentTarget.select()}
               value={titleVal}
               onChange={(e) => {
                 const v = e.target.value;

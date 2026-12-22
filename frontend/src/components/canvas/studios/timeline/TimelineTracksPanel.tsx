@@ -67,6 +67,7 @@ import {
   TIMELINE_DND_MIME,
   useTimelineStudio,
 } from './TimelineStudioContext';
+import { renderSubtitleWithHighlights } from './PreviewStage';
 import {
   IMAGE_MOTION_OPTIONS,
   TIMELINE_LIMITS,
@@ -88,7 +89,7 @@ const T1_H = 34;
 const V1_H = 62;
 const A1_H = 44;
 const SFX_LANE_H = 28;
-const A2_H = SFX_LANE_H * TIMELINE_LIMITS.SFX_LANES;
+const SFX_SINGLE_ROW_H = 32;
 const A3_H = 40;
 
 /* ------------------------------------------------------------------ */
@@ -1148,6 +1149,18 @@ export function TimelineTracksPanel() {
   const voiceMarkers = useMemo(() => markers.filter((m) => m.role === 'voice'), [markers]);
   const bgmBeatMarkers = useMemo(() => markers.filter((m) => m.role === 'bgm' && m.kind === 'beat'), [markers]);
 
+  const a2LaneCount =
+    dropHover?.track === 'A2' || (dragPreview?.kind === 'audio' && dragPreview.track === 'sfx')
+      ? TIMELINE_LIMITS.SFX_LANES
+      : Math.max(
+          1,
+          Math.min(
+            TIMELINE_LIMITS.SFX_LANES,
+            spec.sfx_clips.reduce((m, c) => Math.max(m, (c.lane ?? 0) + 1), 1),
+          ),
+        );
+  const a2TrackHeight = a2LaneCount === 1 ? SFX_SINGLE_ROW_H : a2LaneCount * SFX_LANE_H;
+
   /* -------------------------- Track Renderers -------------------------- */
 
   const renderMixButtons = (trackId: 'V1' | 'A1' | 'A2' | 'A3') => {
@@ -1474,7 +1487,9 @@ export function TimelineTracksPanel() {
           left: leftPx,
           width: widthPx,
           ...(kind === 'sfx'
-            ? { top: lane * SFX_LANE_H + 2, height: SFX_LANE_H - 4 }
+            ? a2LaneCount === 1 && lane === 0
+              ? { top: 2, height: SFX_SINGLE_ROW_H - 4 }
+              : { top: lane * SFX_LANE_H + 2, height: SFX_LANE_H - 4 }
             : { top: 3, bottom: 3 }),
         }}
         onClick={(e) => {
@@ -1543,7 +1558,7 @@ export function TimelineTracksPanel() {
               {anchorShotLabel && widthPx >= 76 ? <span>{anchorShotLabel}</span> : null}
             </span>
           )}
-          <span className="truncate font-medium text-white drop-shadow">
+          <span className="min-w-0 truncate rounded bg-black/50 px-1.5 py-0.5 font-medium text-white shadow-xs">
             {clip.title || (kind === 'voice' ? '配音' : '音效')}
           </span>
           <div className="flex-1" />
@@ -1670,7 +1685,18 @@ export function TimelineTracksPanel() {
             <Link2 className="h-2.5 w-2.5" />
           </span>
         )}
-        <span className="truncate">{cue.text || '（空字幕）'}</span>
+        <span
+          title={cue.text ? cue.text.replace(/\*\*([^*\r\n]{1,200}?)\*\*/g, '$1') : undefined}
+          className="truncate"
+        >
+          {cue.text
+            ? renderSubtitleWithHighlights(
+                cue.text,
+                spec.subtitle?.style_preset ?? 'cinema_clean',
+                '#FCD34D',
+              )
+            : '（空字幕）'}
+        </span>
 
         <div
           title="拖动调整字幕入点"
@@ -1802,9 +1828,13 @@ export function TimelineTracksPanel() {
         ))}
 
         <div className="pointer-events-none relative z-[3] flex h-full items-center gap-1.5 px-2 text-[10px] text-white">
-          <Music className="h-3 w-3 shrink-0 text-sky-300" />
-          <span className="truncate font-medium drop-shadow">{bgm.title || '背景配乐'}</span>
-          <span className="text-white/70 tabular-nums">{bgm.volume_db}dB</span>
+          <span className="inline-flex min-w-0 items-center gap-1 rounded bg-black/50 px-1.5 py-0.5 font-medium text-white shadow-xs">
+            <Music className="h-3 w-3 shrink-0 text-sky-300" />
+            <span className="truncate">{bgm.title || '背景配乐'}</span>
+          </span>
+          <span className="shrink-0 rounded bg-black/45 px-1 py-0.5 text-white/80 tabular-nums">
+            {bgm.volume_db}dB
+          </span>
           {bgm.ducking && (
             <span className="rounded-[3px] bg-black/50 px-1 py-0.2 text-[9px] text-sky-200">
               闪避
@@ -2396,9 +2426,9 @@ export function TimelineTracksPanel() {
             </div>
           </div>
 
-          {/* Row 4: A2 SFX Track (4 lanes: 0..3) */}
+          {/* Row 4: A2 SFX Track (dynamic 1..4 lanes) */}
           <div
-            style={{ height: A2_H }}
+            style={{ height: a2TrackHeight }}
             className="flex border-b border-white/8"
             onDragOver={(e) => handleTrackDragOver(e, 'A2')}
             onDragLeave={() => setDropHover((p) => (p?.track === 'A2' ? null : p))}
@@ -2415,25 +2445,36 @@ export function TimelineTracksPanel() {
               </div>
               {renderMixButtons('A2')}
             </div>
-            <div ref={a2TrackRef} className="relative flex-1">
-              {[0, 1, 2, 3].map((ln) => (
+            <div ref={a2TrackRef} className="relative flex-1 overflow-hidden">
+              {Array.from({ length: a2LaneCount }, (_, ln) => (
                 <div
                   key={ln}
-                  style={{ top: ln * SFX_LANE_H, height: SFX_LANE_H }}
-                  className={`pointer-events-none absolute inset-x-0 border-b border-white/[0.04] transition-colors ${
+                  style={{
+                    top: ln * SFX_LANE_H,
+                    height: a2LaneCount === 1 ? SFX_SINGLE_ROW_H : SFX_LANE_H,
+                  }}
+                  className={`pointer-events-none absolute inset-x-0 ${
+                    ln < a2LaneCount - 1 ? 'border-b border-white/[0.04]' : ''
+                  } transition-colors ${
                     dropHover?.track === 'A2' && dropHover.lane === ln
                       ? 'bg-amber-500/18 ring-1 ring-inset ring-amber-400/50'
                       : ''
                   }`}
                 >
-                  <span className="absolute top-1 left-1.5 font-mono text-[9px] text-white/18">
-                    L{ln + 1}
-                  </span>
+                  {(a2LaneCount > 1 || spec.sfx_clips.length > 0) && (
+                    <span className="absolute top-1 left-1.5 font-mono text-[9px] text-white/18">
+                      L{ln + 1}
+                    </span>
+                  )}
                 </div>
               ))}
               {spec.sfx_clips.map((c) => renderAudioClipItem(c, 'sfx'))}
               {spec.sfx_clips.length === 0 && (
-                <div className="pointer-events-none flex h-full items-center pl-7 text-[10px] text-white/25">
+                <div
+                  className={`pointer-events-none flex h-full items-center text-[10px] text-white/25 ${
+                    a2LaneCount > 1 ? 'pl-7' : 'pl-3'
+                  }`}
+                >
                   从左侧「内置音效」或「画布音频」拖入音效卡点
                 </div>
               )}

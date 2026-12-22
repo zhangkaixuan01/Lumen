@@ -9,6 +9,7 @@ import {
   useContext,
   useInsertionEffect,
   useMemo,
+  useState,
 } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -160,24 +161,66 @@ function titleToFlexibleRegexPattern(title: string): string {
   return out;
 }
 
-function renderCharacterCardPill(card: CharacterCardItem, key: string): ReactNode {
-  const avatar = card.avatar_url || card.reference_image_urls?.[0] || '';
+function resolveCharacterCardAvatar(
+  card: CharacterCardItem,
+  liveNodesById: Map<string, LumenNode>,
+): string {
+  const direct = card.avatar_url?.trim() || card.reference_image_urls?.[0]?.trim() || '';
+  if (direct) return direct;
+  const sourceIds = card.source_node_ids;
+  if (!Array.isArray(sourceIds) || sourceIds.length === 0) return '';
+  for (const sid of sourceIds) {
+    if (!sid) continue;
+    const nd =
+      liveNodesById.get(sid) ??
+      useCanvasStore.getState().nodes.find((n) => !n.hidden && n.id === sid);
+    if (nd && nd.type === 'mediaNode') {
+      const thumb = (nd.data.output?.thumbnail_url || nd.data.output?.url || '').trim();
+      if (thumb) return thumb;
+    }
+  }
+  return '';
+}
+
+function CharacterCardPill({
+  card,
+  liveNodesById,
+}: {
+  card: CharacterCardItem;
+  liveNodesById: Map<string, LumenNode>;
+}) {
+  const avatar = resolveCharacterCardAvatar(card, liveNodesById);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showAvatar = Boolean(avatar) && failedSrc !== avatar;
+
   return (
     <button
-      key={key}
       type="button"
       title={`角色卡：${card.name}（点击打开角色卡管理）`}
       onClick={() => useRuntimeStore.getState().openCharacterModal(true)}
       className="mx-0.5 inline-flex h-[22px] items-center gap-1.5 rounded-[6px] border border-accent/30 bg-accent-soft/75 px-2 align-middle text-[12px] font-medium text-fg transition-colors hover:border-accent/55 hover:bg-accent-soft cursor-pointer"
     >
-      {avatar ? (
-        <img src={avatar} alt="" className="h-3.5 w-3.5 shrink-0 rounded-full object-cover" />
+      {showAvatar ? (
+        <img
+          src={avatar}
+          alt=""
+          onError={() => setFailedSrc(avatar)}
+          className="h-3.5 w-3.5 shrink-0 rounded-full object-cover"
+        />
       ) : (
         <UserRound className="h-3 w-3 shrink-0 text-accent" strokeWidth={1.85} />
       )}
       <span className="max-w-[140px] truncate">{card.name}</span>
     </button>
   );
+}
+
+function renderCharacterCardPill(
+  card: CharacterCardItem,
+  key: string,
+  liveNodesById: Map<string, LumenNode>,
+): ReactNode {
+  return <CharacterCardPill key={key} card={card} liveNodesById={liveNodesById} />;
 }
 
 function renderNodePill(
@@ -383,6 +426,7 @@ function renderStringWithPillsPure(
         renderCharacterCardPill(
           resolvedCharacterCard,
           `${keyPrefix}_cc_${resolvedCharacterCard.id || normTitle}_${segIdx}`,
+          liveNodesById,
         ),
       );
     } else {
@@ -839,8 +883,19 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
   const liveNodesById = useMemo(() => {
     if (nodesById !== undefined) return nodesById;
     void fallbackGraphMetaVersion;
-    if (!entityLinks || entityLinks.length === 0) return EMPTY_NODES_MAP;
-    const targetIds = new Set(entityLinks.map((l) => l.node_id).filter(Boolean));
+    const targetIds = new Set<string>();
+    if (entityLinks && entityLinks.length > 0) {
+      for (const l of entityLinks) {
+        if (l.node_id) targetIds.add(l.node_id);
+      }
+    }
+    for (const card of activeCharacterCards) {
+      if (Array.isArray(card.source_node_ids)) {
+        for (const sid of card.source_node_ids) {
+          if (sid) targetIds.add(sid);
+        }
+      }
+    }
     if (targetIds.size === 0) return EMPTY_NODES_MAP;
     const byId = new Map<string, LumenNode>();
     for (const n of useCanvasStore.getState().nodes) {
@@ -849,7 +904,7 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
       }
     }
     return byId;
-  }, [entityLinks, fallbackGraphMetaVersion, nodesById]);
+  }, [activeCharacterCards, entityLinks, fallbackGraphMetaVersion, nodesById]);
 
   const { linksByTitle, normalizedLinksByTitle } = useMemo(() => {
     if (!entityLinks || entityLinks.length === 0) {

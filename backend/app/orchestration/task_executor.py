@@ -570,7 +570,13 @@ async def _cascade_cancel_dependents_and_sync_cost(
             dnd = cascade_nodes_by_id.get(str(t.target_node_id))
             if dnd and dnd.status in ("queued", "needs_review"):
                 dnd.status = _reset_cancelled_node_status(dnd)
+                if dnd.status == "idle":
+                    dnd_cfg = dict(dnd.config or {})
+                    dnd_cfg["last_skip_reason"] = "cancelled"
+                    dnd.config = dnd_cfg
+                    flag_modified(dnd, "config")
                 cascade_reset_nodes.append(dnd)
+                dnd_skip_rsn = (dnd.config or {}).get("last_skip_reason")
                 pending_sse.append(
                     (
                         canvas_id,
@@ -583,6 +589,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
                                 "status": dnd.status,
                                 "progress": 0,
                                 "message": t.error_message,
+                                **({"last_skip_reason": dnd_skip_rsn} if dnd_skip_rsn else {}),
                             },
                         ),
                     )

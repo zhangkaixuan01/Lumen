@@ -733,6 +733,12 @@ export function StyleCardEditorModal({
       onSaved(saved);
       onClose();
     } catch (err) {
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        Boolean((err as { aborted?: boolean } | null)?.aborted)
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '保存风格卡失败';
       setErrorMsg(msg);
       showToast(msg, 'warning');
@@ -874,6 +880,9 @@ export function StyleCardEditorModal({
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
                   </div>
                 )}
+                <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/65 px-1 py-0.5 text-[9px] leading-tight text-white">
+                  {ref.name}
+                </span>
                 <button
                   type="button"
                   disabled={extracting || saving}
@@ -901,7 +910,7 @@ export function StyleCardEditorModal({
                     alt={found.title}
                     className="h-full w-full object-cover"
                   />
-                  <span className="pointer-events-none absolute bottom-0 inset-x-0 truncate bg-black/65 px-1 py-0.5 text-[9px] text-white">
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/65 px-1 py-0.5 text-[9px] leading-tight text-white">
                     {found.title}
                   </span>
                   <button
@@ -932,6 +941,7 @@ export function StyleCardEditorModal({
                   <button
                     key={nd.id}
                     type="button"
+                    title={nd.title}
                     onClick={() => handleToggleCanvasNode(nd.id)}
                     className={`group relative flex flex-col overflow-hidden rounded-[8px] border text-left transition-all cursor-pointer ${
                       picked
@@ -954,13 +964,16 @@ export function StyleCardEditorModal({
                     >
                       <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
                     </span>
-                    <div className="flex items-center gap-1 bg-panel px-1.5 py-1 text-[10px] text-fg">
+                    <div
+                      title={nd.title}
+                      className="flex min-w-0 items-center gap-1 bg-panel px-1.5 py-1 text-[10px] leading-tight text-fg"
+                    >
                       {nd.modality === 'video' ? (
                         <Video className="h-2.5 w-2.5 shrink-0 text-fg-faint" />
                       ) : (
                         <ImageIcon className="h-2.5 w-2.5 shrink-0 text-fg-faint" />
                       )}
-                      <span className="truncate">{nd.title}</span>
+                      <span className="min-w-0 flex-1 truncate">{nd.title}</span>
                     </div>
                   </button>
                 );
@@ -1197,13 +1210,13 @@ export function StyleCardEditorModal({
               </span>
             </div>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={136}
               disabled={saving || extracting}
               value={summaryL0}
               onChange={(e) => setSummaryL0(e.target.value)}
               placeholder="概括该风格最核心的色彩、光影与适用题材场景..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[72px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
 
@@ -1221,13 +1234,13 @@ export function StyleCardEditorModal({
               </span>
             </div>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={80}
               disabled={saving || extracting}
               value={bibleMediumAnchor}
               onChange={(e) => setBibleMediumAnchor(e.target.value.slice(0, 80))}
               placeholder="<=80字：跨镜头恒定的胶片/画材/渲染介质与全局色彩基调（设为画布基调时注入全片）"
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[72px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
         </div>
@@ -1245,7 +1258,7 @@ export function StyleCardEditorModal({
               value={opticalAndColor}
               onChange={(e) => setOpticalAndColor(e.target.value)}
               placeholder="如：70% 深曜黑底色 + 20% 暖琥珀侧逆轮廓光 + 10% 冷银高光，柔光箱漫射渐变..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[84px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
 
@@ -1260,7 +1273,7 @@ export function StyleCardEditorModal({
               value={cameraAndStaging}
               onChange={(e) => setCameraAndStaging(e.target.value)}
               placeholder="如：85mm~100mm 微距浅景深，前景虚化遮挡，单镜极慢速轨道横移或推近..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[84px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
         </div>
@@ -1272,13 +1285,13 @@ export function StyleCardEditorModal({
               剪辑节拍与声效配乐
             </label>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={240}
               disabled={saving || extracting}
               value={pacingAndSound}
               onChange={(e) => setPacingAndSound(e.target.value)}
               placeholder="如：单镜 3~5 秒呼吸感慢切，低频环境氛围音配合细腻物理材质同期声..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
 
@@ -1288,13 +1301,13 @@ export function StyleCardEditorModal({
               {kind === 'format' && <span className="text-danger">*</span>}
             </label>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={260}
               disabled={saving || extracting}
               value={safeZonesAndSpecs}
               onChange={(e) => setSafeZonesAndSpecs(e.target.value)}
               placeholder="纯几何构图重心与边缘柔焦净空留白规范（切勿写软件界面图标词）..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
         </div>
@@ -1306,13 +1319,13 @@ export function StyleCardEditorModal({
               单镜正向提示词组装公式
             </label>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={280}
               disabled={saving || extracting}
               value={shotPromptFormula}
               onChange={(e) => setShotPromptFormula(e.target.value)}
               placeholder="[景别焦段] + [主体材质与动作] + [主光与轮廓光几何] + [背景空间层次] + [单一运镜]"
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
 
@@ -1321,13 +1334,13 @@ export function StyleCardEditorModal({
               正向物理材质与护栏
             </label>
             <Textarea
-              rows={2}
+              rows={3}
               maxLength={220}
               disabled={saving || extracting}
               value={positiveGuardrails}
               onChange={(e) => setPositiveGuardrails(e.target.value)}
               placeholder="保持自然皮肤毛孔与真实织物纹理，高光平滑衰减不过曝，画面四周干净无杂乱字样..."
-              className="!px-3 !py-2 !text-[12px]"
+              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
         </div>

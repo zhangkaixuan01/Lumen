@@ -9,10 +9,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Globe,
   Image as ImageIcon,
   KeyRound,
   LayoutGrid,
@@ -45,6 +47,7 @@ import {
   IconButton,
   Input,
   Skeleton,
+  Switch,
 } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import {
@@ -52,6 +55,7 @@ import {
   createFolderApi,
   deleteCanvasApi,
   deleteFolderApi,
+  disableCanvasShareApi,
   enableCanvasShareApi,
   fetchCanvases,
   fetchFolderDetailApi,
@@ -75,6 +79,12 @@ type FilterKind = 'all' | 'folders' | 'canvases';
 
 function toCssCoverUrl(url: string): string {
   return `url("${url.trim().replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return Boolean((err as { aborted?: boolean }).aborted);
 }
 type ViewMode = 'grid' | 'list';
 type SortKey = 'updated_desc' | 'created_desc' | 'created_asc';
@@ -204,6 +214,11 @@ export function WorkspacePage() {
   const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renamingSubmitting, setRenamingSubmitting] = useState(false);
+  const [inlineRenamingFolderId, setInlineRenamingFolderId] = useState<string | null>(null);
+  const [inlineRenameValue, setInlineRenameValue] = useState('');
+  const [shareDialogCanvasId, setShareDialogCanvasId] = useState<string | null>(null);
+  const [togglingSharePublic, setTogglingSharePublic] = useState(false);
+  const [shareUrlCopied, setShareUrlCopied] = useState(false);
   const [moveModal, setMoveModal] = useState<MoveFolderModalState | null>(null);
   const [allSpaceFolders, setAllSpaceFolders] = useState<FolderItem[]>([]);
   const [newFolderInlineName, setNewFolderInlineName] = useState('');
@@ -228,6 +243,8 @@ export function WorkspacePage() {
   const loadSeqRef = useRef(0);
   const creatingFolderRef = useRef(false);
   const creatingProjectRef = useRef(false);
+  const inlineRenameSubmittingRef = useRef(false);
+  const inlineRenameCancelledRef = useRef(false);
 
   const showToast = useCallback(
     (msg: string, kind: 'info' | 'success' | 'warning' = 'info') => {
@@ -313,7 +330,7 @@ export function WorkspacePage() {
         setCanvases(cvsList);
       }
     } catch (err) {
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== loadSeqRef.current || isAbortError(err)) return;
       if (workspaceSpace === 'team') {
         void useTeamStore.getState().loadTeams().catch(() => {});
         if (workspaceFolder) {
@@ -482,6 +499,45 @@ export function WorkspacePage() {
     }
   };
 
+  const commitInlineFolderRename = async (folderId: string, originalName: string) => {
+    if (inlineRenameCancelledRef.current) {
+      inlineRenameCancelledRef.current = false;
+      setInlineRenamingFolderId(null);
+      return;
+    }
+    if (inlineRenameSubmittingRef.current) return;
+    const cleanName = inlineRenameValue.trim();
+    if (!cleanName || cleanName === originalName) {
+      setInlineRenamingFolderId(null);
+      return;
+    }
+    inlineRenameSubmittingRef.current = true;
+    setInlineRenamingFolderId(null);
+    setFolders((prev) =>
+      prev.map((f) => (f.id === folderId ? { ...f, name: cleanName } : f)),
+    );
+    setActiveFolderDetail((prev) =>
+      prev && prev.id === folderId ? { ...prev, name: cleanName } : prev,
+    );
+    syncRenamedFolder(folderId, cleanName);
+    try {
+      await renameFolderApi(folderId, cleanName);
+      showToast(t.workspace.toastRenameSuccess, 'success');
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setFolders((prev) =>
+        prev.map((f) => (f.id === folderId ? { ...f, name: originalName } : f)),
+      );
+      setActiveFolderDetail((prev) =>
+        prev && prev.id === folderId ? { ...prev, name: originalName } : prev,
+      );
+      syncRenamedFolder(folderId, originalName);
+      showToast(err instanceof Error ? err.message : t.workspace.toastRenameFailed, 'warning');
+    } finally {
+      inlineRenameSubmittingRef.current = false;
+    }
+  };
+
   const handleCreateFolder = async () => {
     if (creatingFolderRef.current) return;
     creatingFolderRef.current = true;
@@ -496,19 +552,31 @@ export function WorkspacePage() {
         }
         nextName = `${baseName} ${idx}`;
       }
-      const created = await createFolderApi(
-        nextName,
-        workspaceSpace,
-        workspaceSpace === 'team' ? effectiveTeamId : null,
-      );
+      const teamParam = workspaceSpace === 'team' ? effectiveTeamId : null;
+      const created = await createFolderApi(nextName, workspaceSpace, teamParam);
+      setFolders((prev) => (prev.some((f) => f.id === created.id) ? prev : [created, ...prev]));
+      if (filterKind === 'canvases') {
+        setFilterKind('all');
+      }
+      if (searchQuery) {
+        setSearchQuery('');
+      }
+      inlineRenameCancelledRef.current = false;
+      setInlineRenamingFolderId(created.id);
+      setInlineRenameValue(created.name);
       if (workspaceFolder) {
         setActiveFolderDetail(created);
         setWorkspaceFolder({ id: created.id, name: created.name });
       } else {
-        await loadWorkspaceData();
+        void fetchFolders(workspaceSpace, teamParam)
+          .then((list) => {
+            setFolders(list.some((f) => f.id === created.id) ? list : [created, ...list]);
+          })
+          .catch(() => {});
       }
       showToast(t.workspace.toastFolderCreated, 'success');
     } catch (err) {
+      if (isAbortError(err)) return;
       showToast(
         err instanceof Error ? err.message : t.workspace.toastFolderCreateFailed,
         'warning',
@@ -713,35 +781,69 @@ export function WorkspacePage() {
     }
   };
 
-  const handleShareCanvas = async (canvas: CanvasSummary) => {
+  const handleShareCanvas = (canvas: CanvasSummary) => {
     setOpenMenu(null);
     const canvasOwned = isItemOwned(canvas);
     if (!canvasOwned && !canvas.settings?.shared_public) {
       showToast(t.workspace.toastShareOwnerOnly, 'warning');
       return;
     }
-    if (canvasOwned) {
-      try {
+    setShareUrlCopied(false);
+    setShareDialogCanvasId(canvas.id);
+  };
+
+  const handleToggleWorkspaceCanvasShare = async (
+    canvas: CanvasSummary,
+    nextPublic: boolean,
+  ) => {
+    if (togglingSharePublic || !isItemOwned(canvas)) return;
+    setTogglingSharePublic(true);
+    setShareUrlCopied(false);
+    try {
+      if (nextPublic) {
         await enableCanvasShareApi(canvas.id);
-        setCanvases((prev) =>
-          prev.map((c) =>
-            c.id === canvas.id
-              ? { ...c, settings: { ...c.settings, shared_public: true } }
-              : c,
-          ),
-        );
-        getCanvasStoreState()?.syncCanvasSharedPublic(canvas.id);
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : t.workspace.toastShareEnableFailed,
-          'warning',
-        );
-        return;
+      } else {
+        await disableCanvasShareApi(canvas.id);
       }
+      setCanvases((prev) =>
+        prev.map((c) =>
+          c.id === canvas.id
+            ? { ...c, settings: { ...c.settings, shared_public: nextPublic } }
+            : c,
+        ),
+      );
+      const cs = getCanvasStoreState();
+      if (cs) {
+        (cs.syncCanvasSharedPublic as (id: string, shared?: boolean) => void)(
+          canvas.id,
+          nextPublic,
+        );
+      }
+      showToast(
+        nextPublic ? '已开启公开只读分享链接' : '已关闭公开只读分享链接',
+        nextPublic ? 'success' : 'info',
+      );
+    } catch (err) {
+      if (isAbortError(err)) return;
+      showToast(
+        err instanceof Error ? err.message : t.workspace.toastShareEnableFailed,
+        'warning',
+      );
+    } finally {
+      setTogglingSharePublic(false);
+    }
+  };
+
+  const handleCopyWorkspaceShareLink = async (canvas: CanvasSummary) => {
+    if (!canvas.settings?.shared_public) {
+      showToast('开启上方公开分享开关后即可复制外部分享链接', 'warning');
+      return;
     }
     const shareUrl = `${window.location.origin}${window.location.pathname}#share/${canvas.id}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
+      setShareUrlCopied(true);
+      window.setTimeout(() => setShareUrlCopied(false), 1800);
       showToast(t.workspace.toastLinkCopied, 'success');
     } catch {
       showToast(`${t.workspace.shareLink}: ${shareUrl}`, 'info');
@@ -1933,12 +2035,12 @@ export function WorkspacePage() {
             )}
 
             {/* Header & Toolbar */}
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5 lg:flex-nowrap">
               {/* Left: Mobile Rail Toggle + Breadcrumb + Read-Only Badge + Project Memory */}
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
                 <IconButton
                   size="md"
-                  className="border border-line bg-control md:hidden"
+                  className="shrink-0 border border-line bg-control md:hidden"
                   aria-label={t.workspace.spacesHeader}
                   onClick={() => setMobileRailOpen(true)}
                 >
@@ -1950,20 +2052,51 @@ export function WorkspacePage() {
                     <button
                       type="button"
                       onClick={() => setWorkspaceFolder(null)}
-                      className="max-w-[160px] truncate text-[14px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
+                      className="max-w-[120px] shrink-0 truncate text-[14px] font-medium text-fg-muted transition-colors hover:text-fg xl:max-w-[160px] cursor-pointer"
                     >
                       {workspaceSpace === 'personal' ? t.workspace.personal : activeTeamName}
                     </button>
                     <ChevronRight className="h-4 w-4 shrink-0 text-fg-faint" />
-                    <h1 className="max-w-[260px] truncate text-[16px] font-semibold text-fg">
-                      {workspaceFolder.name}
-                    </h1>
-                    <span className="text-[12px] text-fg-faint tabular-nums">
+                    {inlineRenamingFolderId === workspaceFolder.id ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={inlineRenameValue}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onChange={(e) => setInlineRenameValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.currentTarget.blur();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            inlineRenameCancelledRef.current = true;
+                            setInlineRenamingFolderId(null);
+                          }
+                        }}
+                        onBlur={() => {
+                          void commitInlineFolderRename(
+                            workspaceFolder.id,
+                            workspaceFolder.name,
+                          );
+                        }}
+                        className="h-7 w-44 max-w-[240px] rounded-[7px] border border-accent bg-panel px-2 text-[15px] font-semibold text-fg outline-none ring-2 ring-accent-ring"
+                      />
+                    ) : (
+                      <h1 className="max-w-[180px] truncate text-[16px] font-semibold text-fg xl:max-w-[260px]">
+                        {workspaceFolder.name}
+                      </h1>
+                    )}
+                    <span className="shrink-0 text-[12px] text-fg-faint tabular-nums">
                       ({canvases.length})
                     </span>
 
                     {!activeFolderCanEdit && (
-                      <Badge tone="warn">
+                      <Badge tone="warn" className="shrink-0">
                         <Lock className="h-3 w-3 shrink-0" />
                         <span>
                           {t.workspace.readOnly}
@@ -1985,11 +2118,11 @@ export function WorkspacePage() {
                           onClick={() => openSettingsModal(true, 'memory', 'project')}
                           title={t.workspace.projectMemoryTip}
                           icon={<Brain className="h-3.5 w-3.5 shrink-0 text-accent" />}
-                          className={
+                          className={`shrink-0 whitespace-nowrap ${
                             activeMemCount > 0
                               ? 'border-accent/30 bg-accent-soft text-accent hover:bg-accent-soft'
                               : ''
-                          }
+                          }`}
                         >
                           <span>{t.workspace.projectMemory}</span>
                           {activeMemCount > 0 && (
@@ -2007,7 +2140,7 @@ export function WorkspacePage() {
                       {workspaceSpace === 'personal' ? t.workspace.personal : activeTeamName}
                     </h1>
                     {workspaceSpace === 'team' && activeTeam && (
-                      <Badge tone={isActiveTeamOwner ? 'accent' : 'neutral'}>
+                      <Badge tone={isActiveTeamOwner ? 'accent' : 'neutral'} className="shrink-0">
                         {isActiveTeamOwner
                           ? t.workspace.roleOwner
                           : t.workspace.roleMemberCount(activeTeamMemberCount)}
@@ -2018,9 +2151,9 @@ export function WorkspacePage() {
               </div>
 
               {/* Right Controls: Search + Filter + Sort + Grid/List + New Project + New Canvas */}
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap xl:gap-2">
                 {/* Search Input */}
-                <div className="relative flex w-44 items-center sm:w-56">
+                <div className="relative flex w-36 items-center sm:w-44 xl:w-52">
                   <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-fg-faint" />
                   <Input
                     ref={searchInputRef}
@@ -2056,10 +2189,11 @@ export function WorkspacePage() {
 
                 {/* Filter Dropdown (Root only) */}
                 {!workspaceFolder && (
-                  <div data-popover-root className="relative">
+                  <div data-popover-root className="relative shrink-0">
                     <Button
                       variant="secondary"
                       size="md"
+                      className="whitespace-nowrap"
                       onClick={() => {
                         setSortMenuOpen(false);
                         setOpenMenu(null);
@@ -2106,10 +2240,11 @@ export function WorkspacePage() {
                 )}
 
                 {/* Sort Dropdown */}
-                <div data-popover-root className="relative">
+                <div data-popover-root className="relative shrink-0">
                   <Button
                     variant="secondary"
                     size="md"
+                    className="whitespace-nowrap"
                     onClick={() => {
                       setFilterMenuOpen(false);
                       setOpenMenu(null);
@@ -2157,7 +2292,7 @@ export function WorkspacePage() {
                 {/* Grid / List View Switcher */}
                 <div
                   role="tablist"
-                  className="inline-flex h-8 items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
+                  className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
                 >
                   <button
                     type="button"
@@ -2209,11 +2344,11 @@ export function WorkspacePage() {
                       setSelectionMode(true);
                     }
                   }}
-                  className={
+                  className={`shrink-0 whitespace-nowrap ${
                     selectionMode
                       ? '!border-accent/45 !bg-accent-soft !text-accent'
                       : ''
-                  }
+                  }`}
                 >
                   {selectionMode ? t.workspace.exitSelect : t.workspace.select}
                 </Button>
@@ -2225,6 +2360,7 @@ export function WorkspacePage() {
                     size="md"
                     icon={<FolderPlus className="h-3.5 w-3.5" />}
                     onClick={() => void handleCreateFolder()}
+                    className="shrink-0 whitespace-nowrap"
                   >
                     {t.workspace.newFolder}
                   </Button>
@@ -2233,7 +2369,7 @@ export function WorkspacePage() {
                 {/* Primary + New Canvas Button (or Read-Only Folder Request Action) */}
                 {workspaceFolder && !activeFolderCanEdit ? (
                   activeFolderPendingReqId ? (
-                    <Badge tone="warn" className="h-8 px-3 text-[12px]">
+                    <Badge tone="warn" className="h-8 shrink-0 whitespace-nowrap px-3 text-[12px]">
                       <Clock className="h-3.5 w-3.5 shrink-0" />
                       <span>{t.workspace.pendingApproval}</span>
                     </Badge>
@@ -2242,6 +2378,7 @@ export function WorkspacePage() {
                       variant="primary"
                       size="md"
                       icon={<Lock className="h-3.5 w-3.5" />}
+                      className="shrink-0 whitespace-nowrap"
                       onClick={() =>
                         handleOpenFolderRequestModal({
                           id: workspaceFolder.id,
@@ -2259,9 +2396,10 @@ export function WorkspacePage() {
                     size="md"
                     data-card-btn="true"
                     icon={<Plus className="h-4 w-4" />}
+                    className="shrink-0 whitespace-nowrap"
                     onClick={() => void handleCreateProject()}
                   >
-                    {t.workspace.newProject}
+                    {locale === 'zh-CN' ? '新建画布' : t.workspace.newProject}
                   </Button>
                 )}
               </div>
@@ -2399,8 +2537,24 @@ export function WorkspacePage() {
                 ) : (
                   <EmptyState
                     icon={<Folder className="h-5 w-5" />}
-                    title={t.workspace.emptyTitle}
-                    description={t.workspace.emptyDesc}
+                    title={
+                      workspaceFolder
+                        ? locale === 'en'
+                          ? 'No canvases in this project yet'
+                          : locale === 'zh-TW'
+                            ? '此專案中還沒有畫布'
+                            : '该项目下还没有画布'
+                        : t.workspace.emptyTitle
+                    }
+                    description={
+                      workspaceFolder
+                        ? locale === 'en'
+                          ? 'Create a blank canvas inside this project to automatically share project memory and character cards.'
+                          : locale === 'zh-TW'
+                            ? '在此專案內建立一張空白畫布，自動共享專案記憶與角色資產卡。'
+                            : '在该项目内新建一张空白画布，自动共享项目记忆与角色资产卡。'
+                        : t.workspace.emptyDesc
+                    }
                     action={
                       !workspaceFolder || activeFolderCanEdit ? (
                         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -2420,7 +2574,7 @@ export function WorkspacePage() {
                             icon={<Plus className="h-4 w-4" />}
                             onClick={() => void handleCreateProject()}
                           >
-                            {t.workspace.newProject}
+                            {locale === 'zh-CN' ? '新建画布' : t.workspace.newProject}
                           </Button>
                         </div>
                       ) : undefined
@@ -2466,6 +2620,7 @@ export function WorkspacePage() {
                         void handleDropCanvasOnFolder(folder.id);
                       }}
                       onClick={() => {
+                        if (inlineRenamingFolderId === folder.id) return;
                         if (selectionMode) {
                           if (folderOwned) toggleFolderSelection(folder.id);
                         } else {
@@ -2540,11 +2695,40 @@ export function WorkspacePage() {
                       {/* Project Footer */}
                       <div className="mt-2.5">
                         <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
-                            <span className="truncate text-[13px] font-medium text-fg">
-                              {folder.name}
-                            </span>
+                            {inlineRenamingFolderId === folder.id ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={inlineRenameValue}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onChange={(e) => setInlineRenameValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  e.stopPropagation();
+                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    e.currentTarget.blur();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    inlineRenameCancelledRef.current = true;
+                                    setInlineRenamingFolderId(null);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  void commitInlineFolderRename(folder.id, folder.name);
+                                }}
+                                className="h-6 min-w-0 flex-1 rounded-[6px] border border-accent bg-panel px-1.5 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
+                              />
+                            ) : (
+                              <span className="truncate text-[13px] font-medium text-fg">
+                                {folder.name}
+                              </span>
+                            )}
                             {folderReadOnly && (
                               <Badge tone="neutral" className="shrink-0">
                                 <Lock className="h-2.5 w-2.5" />
@@ -2807,6 +2991,7 @@ export function WorkspacePage() {
                         void handleDropCanvasOnFolder(folder.id);
                       }}
                       onClick={() => {
+                        if (inlineRenamingFolderId === folder.id) return;
                         if (selectionMode) {
                           if (folderOwned) toggleFolderSelection(folder.id);
                         } else {
@@ -2867,9 +3052,38 @@ export function WorkspacePage() {
                         </div>
 
                         <Folder className="h-4 w-4 shrink-0 text-accent" />
-                        <span className="truncate text-[13px] font-medium text-fg">
-                          {folder.name}
-                        </span>
+                        {inlineRenamingFolderId === folder.id ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={inlineRenameValue}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onChange={(e) => setInlineRenameValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.currentTarget.blur();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                inlineRenameCancelledRef.current = true;
+                                setInlineRenamingFolderId(null);
+                              }
+                            }}
+                            onBlur={() => {
+                              void commitInlineFolderRename(folder.id, folder.name);
+                            }}
+                            className="h-7 w-48 max-w-full rounded-[6px] border border-accent bg-panel px-2 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
+                          />
+                        ) : (
+                          <span className="truncate text-[13px] font-medium text-fg">
+                            {folder.name}
+                          </span>
+                        )}
 
                         {folderReadOnly && (
                           <Badge tone="neutral" className="shrink-0">
@@ -3330,6 +3544,104 @@ export function WorkspacePage() {
           }
         }}
       />
+
+      {/* Public Read-Only Share Dialog (Explicit Opt-In Switch) */}
+      {(() => {
+        const targetShareCanvas = shareDialogCanvasId
+          ? (canvases.find((c) => c.id === shareDialogCanvasId) ?? null)
+          : null;
+        const targetOwned = targetShareCanvas ? isItemOwned(targetShareCanvas) : false;
+        const targetPublicShared = Boolean(targetShareCanvas?.settings?.shared_public);
+        const shareLinkUrl = targetShareCanvas
+          ? `${window.location.origin}${window.location.pathname}#share/${targetShareCanvas.id}`
+          : '';
+
+        return (
+          <Dialog
+            open={Boolean(targetShareCanvas)}
+            onClose={() => {
+              if (!togglingSharePublic) {
+                setShareDialogCanvasId(null);
+                setShareUrlCopied(false);
+              }
+            }}
+            disableClose={togglingSharePublic}
+            title="分享只读与克隆链接"
+            maxWidthClass="max-w-[460px]"
+            zIndex={LAYERS.MODAL}
+          >
+            {targetShareCanvas && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2 rounded-[10px] border border-line bg-panel px-3 py-2.5">
+                  <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-fg">
+                    {targetShareCanvas.title || t.workspace.untitledCanvas}
+                  </span>
+                  {targetPublicShared ? (
+                    <Badge tone="ok">公开只读已开启</Badge>
+                  ) : (
+                    <Badge tone="neutral">私密未公开</Badge>
+                  )}
+                </div>
+
+                {targetOwned && (
+                  <div className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-panel p-3.5">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-fg-muted">
+                        <Globe className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-semibold text-fg">开启公开只读分享</div>
+                        <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
+                          {targetPublicShared
+                            ? '已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后立即失效。'
+                            : '当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。'}
+                        </p>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={targetPublicShared}
+                      disabled={togglingSharePublic}
+                      onChange={(next) =>
+                        void handleToggleWorkspaceCanvasShare(targetShareCanvas, next)
+                      }
+                      ariaLabel="开启公开只读分享"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
+                    <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                    <span className="flex-1 truncate font-mono text-[12px] text-fg-muted">
+                      {shareLinkUrl}
+                    </span>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!targetPublicShared || togglingSharePublic}
+                      icon={
+                        shareUrlCopied ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )
+                      }
+                      onClick={() => void handleCopyWorkspaceShareLink(targetShareCanvas)}
+                    >
+                      {shareUrlCopied ? '已复制链接' : '复制分享链接'}
+                    </Button>
+                  </div>
+                  {!targetPublicShared && (
+                    <p className="px-0.5 text-[11.5px] text-fg-faint">
+                      开启上方公开分享开关后即可复制外部分享链接
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+          </Dialog>
+        );
+      })()}
 
       {/* Team Members & Invite Code Dialog */}
       <TeamMembersModal

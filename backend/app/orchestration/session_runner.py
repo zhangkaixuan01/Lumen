@@ -1008,6 +1008,7 @@ async def _call_perceive_media_nodes(
     explicit_character_ids: list[str] | None = None,
     question: str | None = None,
     deps: Any = None,
+    on_item_done: Any = None,
 ) -> Any:
     sig = inspect.signature(perceive_media_nodes_for_agent)
     kwargs: dict[str, Any] = {
@@ -1025,6 +1026,7 @@ async def _call_perceive_media_nodes(
         "explicit_character_ids": explicit_character_ids,
         "question": question,
         "deps": deps,
+        "on_item_done": on_item_done,
     }
     accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -3564,14 +3566,31 @@ async def run_canvas_agent_session(
                     else None
                 )
                 perc_step_id: int | None = None
+                done_node_ids_gd = [dn.id for dn in done_nodes]
                 if done_nodes:
                     perc_step_id = await _emit_step(
                         deps,
                         tool="perceive",
                         summary=f"正在审看刚生成的 {len(done_nodes)} 项媒体结果...",
-                        node_ids=[dn.id for dn in done_nodes],
+                        node_ids=done_node_ids_gd,
                         status="running",
                     )
+
+                async def _on_gd_perc_item_done(
+                    nd_done: CanvasNode, done_cnt: int, total_cnt: int
+                ) -> None:
+                    if perc_step_id is None:
+                        return
+                    t_lbl = (nd_done.title or "未命名").strip() or "未命名"
+                    await _emit_step(
+                        deps,
+                        tool="perceive",
+                        summary=f"正在审看「{t_lbl}」({done_cnt}/{total_cnt})...",
+                        node_ids=done_node_ids_gd,
+                        status="running",
+                        step_id=perc_step_id,
+                    )
+
                 perception = await _call_perceive_media_nodes(
                     db=db,
                     nodes=perceive_gd,
@@ -3585,6 +3604,7 @@ async def run_canvas_agent_session(
                     explicit_character_ids=effective_gd_char_ids,
                     question=critique_question,
                     deps=deps,
+                    on_item_done=_on_gd_perc_item_done if perc_step_id is not None else None,
                 )
                 if perc_step_id is not None:
                     await _emit_step(

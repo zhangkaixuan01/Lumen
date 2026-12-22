@@ -313,12 +313,25 @@ def _short_step_title(raw_title: str, max_chars: int = 14) -> str:
     return f"{clipped}…" if clipped else f"{clean[:max_chars]}…"
 
 
+_LEGACY_SPOKEN_TITLE_START_RE = re.compile(
+    r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)"
+)
+
+
+def _heal_legacy_audio_purpose(raw_purpose: str, title: str | None) -> str:
+    p = str(raw_purpose or "").strip().lower()
+    if p == "music" and bool(_LEGACY_SPOKEN_TITLE_START_RE.match(str(title or ""))):
+        return "voice"
+    return p
+
+
 def _extract_audio_purpose_from_spec(sp: dict[str, Any] | None) -> str:
     if not isinstance(sp, dict):
         return ""
     cfg_p = ((sp.get("config") or {}).get("params") or {}) if isinstance(sp.get("config"), dict) else {}
     out_d = sp.get("output") if isinstance(sp.get("output"), dict) else {}
-    return str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+    raw_p = str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+    return _heal_legacy_audio_purpose(raw_p, str(sp.get("title") or ""))
 
 
 def _extract_audio_purpose_from_node(nd: CanvasNode | None) -> str:
@@ -327,7 +340,93 @@ def _extract_audio_purpose_from_node(nd: CanvasNode | None) -> str:
     cfg_d = nd.config if isinstance(nd.config, dict) else {}
     cfg_p = cfg_d.get("params") if isinstance(cfg_d.get("params"), dict) else {}
     out_d = nd.output if isinstance(nd.output, dict) else {}
-    return str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+    raw_p = str((cfg_p or {}).get("purpose") or (out_d or {}).get("purpose") or "").strip().lower()
+    return _heal_legacy_audio_purpose(raw_p, nd.title)
+
+
+def _infer_audio_node_purpose_from_text(
+    title: str | None,
+    prompt: str | None,
+    params: dict[str, Any],
+    *,
+    model_spec: str | None = None,
+    has_audio_ref: bool = False,
+    has_char_cards: bool = False,
+) -> str:
+    raw_task = str(params.get("audio_task_type") or "").strip().lower()
+    if raw_task in ("separate", "dubbing"):
+        return raw_task
+    m_low = str(model_spec or "").strip().lower()
+    if m_low.startswith("minimax:music-") or "music-3" in m_low:
+        return "music"
+    if (
+        m_low.startswith("minimax:speech-")
+        or m_low == "deepseek:deepseek-tts"
+        or any(
+            k in m_low
+            for k in ("cosyvoice", "qwen3-tts-vc", "qwen-tts-vc", "seed-icl")
+        )
+    ):
+        return "voice"
+    has_voice_param = bool(
+        str(
+            params.get("voice_id")
+            or params.get("voice_clone_id")
+            or params.get("speaker_id")
+            or params.get("voice_reference_audio_url")
+            or ""
+        ).strip()
+        or params.get("reference_audios")
+        or params.get("reference_audio_url")
+        or params.get("reference_audio_urls")
+        or _coerce_param_bool(params.get("subtitles"))
+    )
+    has_quote = bool(re.search(r"“[^”]+”|\"[^\"]+\"|「[^」]+」|『[^』]+』", prompt or ""))
+    combined_tp = f"{title or ''}\n{prompt or ''}"
+    clean_spoken_tp = re.sub(
+        r"(?:无|不含|不要|没有|禁|零)\s*(?:人声|配音|旁白|独白|台词|对白|说话|念白|口播)",
+        "",
+        combined_tp,
+    )
+    has_spoken_cue = bool(
+        re.search(
+            r"(?:配音|旁白|独白|台词|对白|人声|口播|念白|朗读|说道|轻声说|低声说)",
+            clean_spoken_tp,
+        )
+    )
+    if has_voice_param or has_audio_ref or has_char_cards or has_quote or has_spoken_cue:
+        return "voice"
+    clean_bgm_tp = re.sub(
+        r"(?:无|不含|不要|没有|禁|零)\s*(?:配乐|bgm|纯音乐|音乐|伴奏|旋律)",
+        "",
+        combined_tp,
+        flags=re.IGNORECASE,
+    )
+    has_sfx_cue = bool(
+        re.search(
+            r"(?:音效|拟音|环境音|雨声|雷声|脚步|刺啦|爆炸|风声|水滴|滴答|电流声|呼啸|\bsfx\b|\bfoley\b|\bambience\b)",
+            combined_tp,
+            flags=re.IGNORECASE,
+        )
+    )
+    has_bgm_cue = (
+        bool(
+            re.search(
+                r"(?:配乐|\bbgm\b|纯音乐|纯器乐|背景音乐|底乐|伴奏|旋律|主题曲|钢琴|弦乐|提琴|吉他|管弦|合成器|鼓点|曲风|\bmusic\b|\binstrumental\b|\bscore\b)",
+                clean_bgm_tp,
+                flags=re.IGNORECASE,
+            )
+        )
+        or bool(str(params.get("lyrics") or "").strip())
+        or params.get("is_instrumental") is not None
+    )
+    if has_sfx_cue and not has_bgm_cue:
+        return "sfx"
+    if has_bgm_cue:
+        return "music"
+    if not (title or "").strip() and not (prompt or "").strip():
+        return ""
+    return "music"
 
 
 def _normalize_rough_cut_explicit_cues(
@@ -1550,7 +1649,7 @@ def _build_image_studio_prompt_spec(
     target: CanvasNode,
     raw_op: dict[str, Any],
 ) -> tuple[str, str, dict[str, Any]]:
-    """Build `(node_title, prompt, params_patch)` for studio-grade `multi_angle`, `relight`, `erase`, `cutout`."""
+    """Build `(node_title, prompt, params_patch)` for studio `multi_angle`/`relight`/`erase`/`cutout`/`outpaint`."""
     base_title = str(target.title or "图片").strip()[:120]
     base_prompt = str((target.config or {}).get("prompt") or base_title).strip()
     extra = str(raw_op.get("prompt") or raw_op.get("extra_prompt") or "").strip()
@@ -1559,6 +1658,7 @@ def _build_image_studio_prompt_spec(
     explicit_op_ratio = (
         str(
             raw_op.get("ratio")
+            or raw_op.get("target_ratio")
             or (
                 (raw_op.get("params") or {}).get("ratio")
                 if isinstance(raw_op.get("params"), dict)
@@ -1573,12 +1673,16 @@ def _build_image_studio_prompt_spec(
     t_out_ratio_canon = t_out_ratio_raw if t_out_ratio_raw in canonical_studio_ratios else ""
     inherited_ratio = (
         explicit_op_ratio
-        or t_out_ratio_canon
-        or _infer_studio_source_ratio(t_out.get("width"), t_out.get("height"))
-        or t_out_ratio_raw
-        or str(t_params.get("ratio") or t_params.get("aspect_ratio") or "")
-        .strip()
-        .replace("：", ":")
+        if mode == "outpaint"
+        else (
+            explicit_op_ratio
+            or t_out_ratio_canon
+            or _infer_studio_source_ratio(t_out.get("width"), t_out.get("height"))
+            or t_out_ratio_raw
+            or str(t_params.get("ratio") or t_params.get("aspect_ratio") or "")
+            .strip()
+            .replace("：", ":")
+        )
     )
     params_patch: dict[str, Any] = {"studio_mode": mode}
     if mode == "relight":
@@ -1759,6 +1863,21 @@ def _build_image_studio_prompt_spec(
                     "w": round(x1_p - x0_p, 2),
                     "h": round(y1_p - y0_p, 2),
                 }
+        return title, prompt, params_patch
+
+    if mode == "outpaint":
+        eff_outpaint_ratio = str(params_patch.get("ratio") or explicit_op_ratio or "16:9").strip()
+        params_patch["ratio"] = eff_outpaint_ratio
+        if str(raw_op.get("mask_url") or "").strip():
+            params_patch["mask_url"] = str(raw_op["mask_url"]).strip()
+        if isinstance(raw_op.get("mask_bbox_pct"), dict):
+            params_patch["mask_bbox_pct"] = dict(raw_op["mask_bbox_pct"])
+        title = str(raw_op.get("title") or f"{base_title} · 扩图 {eff_outpaint_ratio}")[:200]
+        extra_s = f"，{extra}" if extra else ""
+        prompt = (
+            f"{base_prompt} · [智能扩图：保持原图主体、人物五官与核心构图细节不变，"
+            f"向四周自然延展补全至 {eff_outpaint_ratio} 画幅背景环境，边缘透视、光影与画风无缝衔接{extra_s}]"
+        )
         return title, prompt, params_patch
 
     # `cutout`
@@ -4076,13 +4195,14 @@ async def _stage_a_and_b_prepare_media(
                     "error": (
                         f"不支持的 image_process 模式: {mode_raw}；"
                         "有效模式为: split_grid（宫格切图）、crop（裁剪）、resize（缩放）、"
-                        "relight（2D/AI重打光）、multi_angle（多角度重拍）、erase（智能擦除）、cutout（透明抠图）。"
+                        "relight（2D/AI重打光）、multi_angle（多角度重拍）、erase（智能擦除）、"
+                        "cutout（透明抠图）、outpaint（智能扩图）。"
                         "如需风格迁移或大幅改图，请使用 create_node + connect(slot='reference') + generate。"
                     ),
                 }
                 continue
             is_prompt_studio_mode = (
-                mode_raw in ("multi_angle", "erase", "cutout")
+                mode_raw in ("multi_angle", "erase", "cutout", "outpaint")
                 or (
                     mode_raw == "relight"
                     and bool(raw_op.get("ai_relight", not bool(raw_op.get("deterministic", False))))
@@ -4637,6 +4757,70 @@ async def _stage_a_and_b_prepare_media(
                     continue
                 for sfx_it in raw_sfx_items:
                     it_type = str(sfx_it.get("type") or sfx_it.get("op") or "").strip()
+                    if bgm_spec is None and not bgm_url and it_type != "add_transition_sfx":
+                        raw_cand_tok = str(
+                            sfx_it.get("node_id")
+                            or sfx_it.get("target")
+                            or sfx_it.get("sfx_id")
+                            or ""
+                        ).strip()
+                        if raw_cand_tok and not raw_cand_tok.lower().startswith("sfx://"):
+                            cand_sp = _sim_resolve_spec(raw_cand_tok) or (
+                                _sim_resolve_spec(raw_cand_tok.lstrip("@").strip())
+                                if raw_cand_tok.startswith("@")
+                                else None
+                            )
+                            if (
+                                cand_sp is not None
+                                and not cand_sp.get("is_group")
+                                and cand_sp.get("node_type") == "audio"
+                            ):
+                                cand_purpose = _extract_audio_purpose_from_spec(cand_sp)
+                                cand_title = str(cand_sp.get("title") or "").strip()
+                                is_music_cand = (cand_purpose == "music") or bool(
+                                    re.match(
+                                        r"^\s*(?:【[^】]*】\s*)?(?:配乐|bgm)",
+                                        cand_title,
+                                        re.IGNORECASE,
+                                    )
+                                )
+                                raw_st_it = sfx_it.get("start_sec")
+                                st_is_zero = raw_st_it in (None, 0, 0.0) or (
+                                    isinstance(raw_st_it, (int, float))
+                                    and not isinstance(raw_st_it, bool)
+                                    and float(raw_st_it) == 0.0
+                                )
+                                raw_anc_it = sfx_it.get("anchor_clip_id")
+                                anc_is_t0 = raw_anc_it in (None, "", "v_01") or (
+                                    isinstance(raw_anc_it, str)
+                                    and raw_anc_it.strip() in ("", "v_01")
+                                )
+                                raw_off_it = sfx_it.get("anchor_offset_sec")
+                                off_is_zero = raw_off_it in (None, 0, 0.0) or (
+                                    isinstance(raw_off_it, (int, float))
+                                    and not isinstance(raw_off_it, bool)
+                                    and float(raw_off_it) == 0.0
+                                )
+                                if (
+                                    is_music_cand
+                                    and st_is_zero
+                                    and anc_is_t0
+                                    and off_is_zero
+                                    and await _verify_stage_a_spec_authorized(cand_sp) is None
+                                ):
+                                    bgm_spec = _clone_vspec(cand_sp)
+                                    if (
+                                        "bgm_volume_db" not in raw_op
+                                        and sfx_it.get("volume_db") is not None
+                                    ):
+                                        bgm_vol_req = _safe_float(
+                                            sfx_it.get("volume_db"), bgm_vol_req
+                                        )
+                                    per_clip_vo_specs = [
+                                        (None if (vs and vs.get("id") == bgm_spec["id"]) else vs)
+                                        for vs in per_clip_vo_specs
+                                    ]
+                                    continue
                     if it_type in ("add_sfx", "add_transition_sfx"):
                         sfx_ops_rc.append(dict(sfx_it))
                     else:
@@ -7822,6 +8006,26 @@ async def execute_canvas_ops_batch(
                             params_dict["_explicit_character_ids"] = list(_cids_cn)
                     else:
                         params_dict.pop("_explicit_character_ids", None)
+                if (
+                    modality == "audio"
+                    and not str(params_dict.get("purpose") or "").strip()
+                    and raw_op.get("attachment_index") is None
+                    and not direct_url
+                ):
+                    _has_aud_ref_cn = bool(
+                        any(u.node_type == "audio" for u in batch_ref_upstreams)
+                        or any(pm == "audio" for pm in planned_up_modalities)
+                    )
+                    inferred_aud_purpose = _infer_audio_node_purpose_from_text(
+                        title,
+                        prompt_str,
+                        params_dict,
+                        model_spec=model_str,
+                        has_audio_ref=_has_aud_ref_cn,
+                        has_char_cards=bool(_cids_cn),
+                    )
+                    if inferred_aud_purpose:
+                        params_dict["purpose"] = inferred_aud_purpose
                 if modality == "video" and model_str:
                     clamp_video_params_for_model(model_str, params_dict)
                 card_color = raw_op.get("card_color") or raw_op.get("color")
@@ -10685,7 +10889,8 @@ async def execute_canvas_ops_batch(
                 )
                 if not want_lock:
                     results_lines.append(
-                        f"#{idx + 1} unlock 拒绝: 用户锁定的节点需由用户在节点菜单中手动解锁"
+                        f"#{idx + 1} unlock 拒绝: 用户锁定的节点需由用户在节点右键菜单中手动解锁"
+                        "（Agent 无权解锁，严禁在回复或 suggest_replies 中提议帮用户解锁，可改用新建派生节点方案）"
                     )
                     continue
                 changed_n = 0
@@ -14415,7 +14620,10 @@ async def execute_canvas_ops_batch(
                         )
                         db.add(ast)
                         now_iso = datetime.now(UTC).isoformat()
-                        inherited_proc_purpose_c = _extract_audio_purpose_from_node(target)
+                        inherited_proc_purpose_c = _heal_legacy_audio_purpose(
+                            _extract_audio_purpose_from_node(target),
+                            a_title,
+                        )
                         base_out = {
                             "url": stored_a.public_url,
                             "object_key": stored_a.object_key,
@@ -14435,7 +14643,7 @@ async def execute_canvas_ops_batch(
                             "locked": False,
                         }
                         new_cfg_params = dict(aud_cfg_new.get("params") or {})
-                        if inherited_proc_purpose_c and not new_cfg_params.get("purpose"):
+                        if inherited_proc_purpose_c:
                             new_cfg_params["purpose"] = inherited_proc_purpose_c
                         aud_cfg_new["params"] = new_cfg_params
                         aud_ver_new: dict[str, Any] = {
@@ -14612,7 +14820,9 @@ async def execute_canvas_ops_batch(
 
                 # Studio image edits inherit source image aspect ratio and never get hijacked by global bible ratio
                 ps_w, ps_h = _estimate_node_dimensions(
-                    "image", studio_params, default_ratio=None
+                    "image",
+                    studio_params,
+                    default_ratio="16:9" if eff_ps_mode == "outpaint" else None,
                 )
                 px_ps, py_ps = _compute_semantic_position(
                     placement=placement_ps,
@@ -14673,6 +14883,7 @@ async def execute_canvas_ops_batch(
                     "relight": "AI 重打光",
                     "erase": "智能擦除",
                     "cutout": "透明抠图",
+                    "outpaint": "智能扩图",
                 }.get(eff_ps_mode, eff_ps_mode)
                 results_lines.append(
                     f"#{idx + 1} 已创建图像工坊[{mode_cn}]节点 {al_ps}「{studio_title}」"

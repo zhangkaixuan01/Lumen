@@ -48,7 +48,11 @@ import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { useCanvasStore } from '@/store/useCanvasStore';
-import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
+import {
+  type QueuedSteerItem,
+  type SettingsSection,
+  useRuntimeStore,
+} from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
   LumenNode,
@@ -104,6 +108,7 @@ export interface ChatMessageCardProps {
   onRevertRun: (runId: string) => void;
   onOpenSettings: (section: SettingsSection) => void;
   onClientAction: (act: AgentClientAction, key: string) => void;
+  onRecallSteer?: (steer: QueuedSteerItem) => void;
 }
 
 export const ChatMessageCard = memo(function ChatMessageCard({
@@ -137,8 +142,12 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onRevertRun,
   onOpenSettings,
   onClientAction,
+  onRecallSteer,
 }: ChatMessageCardProps) {
   const [compactionOpen, setCompactionOpen] = useState(false);
+  const queuedSteer = useRuntimeStore((s) =>
+    m.role === 'user' ? (s.queuedSteers.find((qs) => qs.id === m.id) ?? null) : null,
+  );
   const canExpandProcess =
     m.role === 'assistant' &&
     !m.isError &&
@@ -255,7 +264,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         )}
 
         <div className="group/umsg flex flex-col items-end">
-          <div className="flex max-w-[86%] flex-col items-start gap-2 rounded-[12px] rounded-br-[4px] border border-line bg-control px-3 py-2 text-fg">
+          <div
+            className={`flex max-w-[86%] flex-col items-start gap-2 rounded-[12px] rounded-br-[4px] border px-3 py-2 text-fg transition-colors ${
+              queuedSteer
+                ? 'border-dashed border-accent/45 bg-accent-soft/20'
+                : 'border-line bg-control'
+            }`}
+          >
             {(refNodes.length > 0 || fallbackAttachments.length > 0) && (
               <div className="flex flex-wrap gap-1.5">
                 {refNodes.map((rn) => {
@@ -433,6 +448,24 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         ? '审片评论'
                         : `${m.commentIds.length} 条审片评论`}
                     </span>
+                  </button>
+                )}
+              </div>
+            )}
+            {queuedSteer && (
+              <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-accent/20 pt-1.5">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-accent-soft/75 px-2.5 py-0.5 text-[11px] font-medium text-accent">
+                  <Clock className="h-3 w-3 shrink-0" strokeWidth={1.85} />
+                  <span>排队中 · 待当前步完成后采纳</span>
+                </span>
+                {!readOnly && onRecallSteer && (
+                  <button
+                    type="button"
+                    onClick={() => onRecallSteer(queuedSteer)}
+                    className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+                  >
+                    <Undo2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    <span>撤回编辑</span>
                   </button>
                 )}
               </div>

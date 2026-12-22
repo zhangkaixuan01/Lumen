@@ -1220,6 +1220,29 @@ async def inspect(
                 for n in resolved_nodes
                 if _format_node_color_meta(dict(n.config or {}))
             ]
+            img_insp_step_id = await emit_step(
+                deps,
+                tool="inspect",
+                summary=f"正在审看 {len(resolved_nodes)} 个媒体节点...",
+                node_ids=touched,
+                status="running",
+                tool_call_id=tc_id,
+            )
+
+            async def _on_img_inspect_item_done(
+                nd_done: CanvasNode, done_cnt: int, total_cnt: int
+            ) -> None:
+                t_lbl = (nd_done.title or "未命名").strip() or "未命名"
+                await emit_step(
+                    deps,
+                    tool="inspect",
+                    summary=f"正在审看「{t_lbl}」({done_cnt}/{total_cnt})...",
+                    node_ids=touched,
+                    status="running",
+                    step_id=img_insp_step_id,
+                    tool_call_id=tc_id,
+                )
+
             bundle = await perceive_media_nodes_for_agent(
                 db=db,
                 nodes=resolved_nodes,
@@ -1235,6 +1258,7 @@ async def inspect(
                 explicit_character_ids=eff_explicit_cids,
                 deps=deps,
                 skip_card_hydration=cards_prehydrated,
+                on_item_done=_on_img_inspect_item_done,
             )
             if resolved_nodes and all(n.node_type == "audio" for n in resolved_nodes):
                 img_step_summary = f"审听 {len(resolved_nodes)} 个音频节点" + (
@@ -1249,6 +1273,8 @@ async def inspect(
                 tool="inspect",
                 summary=img_step_summary,
                 node_ids=touched,
+                status="done",
+                step_id=img_insp_step_id,
                 tool_call_id=tc_id,
             )
             steer = await _drain_steers_suffix(deps)
@@ -1386,7 +1412,38 @@ async def inspect(
                     None,
                 )
 
-            kf_results = await asyncio.gather(*[_inspect_single_keyframes(sp) for sp in kf_specs])
+            kf_step_id = await emit_step(
+                deps,
+                tool="inspect",
+                summary=f"正在审看 {len(kf_specs)} 个视频关键帧...",
+                node_ids=touched,
+                status="running",
+                tool_call_id=tc_id,
+            )
+            kf_done_cnt = 0
+            kf_total_cnt = len(kf_specs)
+
+            async def _inspect_single_keyframes_tracked(
+                spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
+            ) -> tuple[str, BinaryContent | None]:
+                nonlocal kf_done_cnt
+                res_kf = await _inspect_single_keyframes(spec)
+                kf_done_cnt += 1
+                t_lbl = (spec[0].title or "未命名").strip() or "未命名"
+                await emit_step(
+                    deps,
+                    tool="inspect",
+                    summary=f"正在审看「{t_lbl}」({kf_done_cnt}/{kf_total_cnt})...",
+                    node_ids=touched,
+                    status="running",
+                    step_id=kf_step_id,
+                    tool_call_id=tc_id,
+                )
+                return res_kf
+
+            kf_results = await asyncio.gather(
+                *[_inspect_single_keyframes_tracked(sp) for sp in kf_specs]
+            )
             kf_lines: list[str] = []
             kf_binaries: list[BinaryContent] = []
             for line_txt, bin_img in kf_results:
@@ -1399,6 +1456,8 @@ async def inspect(
                 tool="inspect",
                 summary=f"提取 {len(resolved_nodes)} 个视频关键帧胶片",
                 node_ids=touched,
+                status="done",
+                step_id=kf_step_id,
                 tool_call_id=tc_id,
             )
             steer = await _drain_steers_suffix(deps)
@@ -1756,7 +1815,38 @@ async def inspect(
                     None,
                 )
 
-            va_results = await asyncio.gather(*[_inspect_single_video_audio(sp) for sp in va_specs])
+            va_step_id = await emit_step(
+                deps,
+                tool="inspect",
+                summary=f"正在审看 {len(va_specs)} 个音视频节点...",
+                node_ids=touched,
+                status="running",
+                tool_call_id=tc_id,
+            )
+            va_done_cnt = 0
+            va_total_cnt = len(va_specs)
+
+            async def _inspect_single_video_audio_tracked(
+                spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
+            ) -> tuple[str, BinaryContent | None]:
+                nonlocal va_done_cnt
+                res_va = await _inspect_single_video_audio(spec)
+                va_done_cnt += 1
+                t_lbl = (spec[0].title or "未命名").strip() or "未命名"
+                await emit_step(
+                    deps,
+                    tool="inspect",
+                    summary=f"正在审看「{t_lbl}」({va_done_cnt}/{va_total_cnt})...",
+                    node_ids=touched,
+                    status="running",
+                    step_id=va_step_id,
+                    tool_call_id=tc_id,
+                )
+                return res_va
+
+            va_results = await asyncio.gather(
+                *[_inspect_single_video_audio_tracked(sp) for sp in va_specs]
+            )
             va_lines: list[str] = []
             va_binaries: list[BinaryContent] = []
             for line_txt, bin_img in va_results:
@@ -1775,6 +1865,8 @@ async def inspect(
                 tool="inspect",
                 summary=va_step_summary,
                 node_ids=touched,
+                status="done",
+                step_id=va_step_id,
                 tool_call_id=tc_id,
             )
             steer = await _drain_steers_suffix(deps)

@@ -75,7 +75,7 @@ MEDIA_STUDIO_OPS: frozenset[str] = frozenset(
 )
 
 IMAGE_STUDIO_PROMPT_MODES: frozenset[str] = frozenset(
-    {"multi_angle", "relight", "erase", "cutout"}
+    {"multi_angle", "relight", "erase", "cutout", "outpaint"}
 )
 
 VALID_IMAGE_PROCESS_MODES: tuple[str, ...] = (
@@ -86,6 +86,7 @@ VALID_IMAGE_PROCESS_MODES: tuple[str, ...] = (
     "multi_angle",
     "erase",
     "cutout",
+    "outpaint",
 )
 
 CANVAS_SETTINGS_OPS: frozenset[str] = frozenset(

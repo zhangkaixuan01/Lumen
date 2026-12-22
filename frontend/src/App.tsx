@@ -39,6 +39,70 @@ const AuditPage = lazy(() =>
 );
 const AdminEvalsPage = lazy(() => import('@/components/evals/AdminEvalsPage'));
 
+function WorkspacePageSkeleton() {
+  return (
+    <div
+      aria-busy="true"
+      aria-label="加载工作空间"
+      className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg"
+    >
+      {/* Top Nav Skeleton */}
+      <div className="flex h-13 shrink-0 items-center justify-between border-b border-line bg-shell px-4">
+        <div className="flex items-center gap-3">
+          <div className="h-6 w-24 animate-pulse rounded-[7px] bg-control" />
+          <div className="hidden h-7 w-36 animate-pulse rounded-[8px] bg-control sm:block" />
+        </div>
+        <div className="flex items-center gap-2.5">
+          <div className="h-7 w-7 animate-pulse rounded-full bg-control" />
+          <div className="h-7 w-7 animate-pulse rounded-full bg-control" />
+        </div>
+      </div>
+
+      {/* Left Rail + Right Gallery Skeleton */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <aside className="hidden w-[224px] shrink-0 flex-col gap-3 border-r border-line bg-shell p-3 md:flex">
+          <div className="h-8 w-full animate-pulse rounded-[8px] bg-control" />
+          <div className="h-8 w-full animate-pulse rounded-[8px] bg-control/75" />
+          <div className="my-1 h-px bg-line" />
+          <div className="space-y-1.5">
+            {Array.from({ length: 5 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="h-7 w-full animate-pulse rounded-[8px] bg-control/60"
+              />
+            ))}
+          </div>
+        </aside>
+
+        <main className="min-w-0 flex-1 overflow-hidden bg-canvas px-5 pt-6 md:px-8">
+          <div className="mx-auto max-w-[1440px]">
+            <div className="mb-5 flex items-center justify-between gap-3">
+              <div className="h-6 w-32 animate-pulse rounded-[7px] bg-control" />
+              <div className="flex items-center gap-2">
+                <div className="h-8 w-44 animate-pulse rounded-full bg-panel border border-line" />
+                <div className="hidden h-8 w-24 animate-pulse rounded-[8px] bg-control sm:block" />
+                <div className="h-8 w-24 animate-pulse rounded-[8px] bg-control" />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-[16px] border border-line bg-panel p-3"
+                >
+                  <div className="aspect-[16/10] w-full animate-pulse rounded-[11px] bg-control" />
+                  <div className="mt-3 h-3.5 w-2/3 animate-pulse rounded-[5px] bg-control" />
+                  <div className="mt-2 h-3 w-1/3 animate-pulse rounded-[5px] bg-control/70" />
+                </div>
+              ))}
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
+
 function DeferredSettingsModal() {
   const settingsModalOpen = useRuntimeStore((s) => s.settingsModalOpen);
   const [everOpened, setEverOpened] = useState(settingsModalOpen);
@@ -214,7 +278,7 @@ export function App() {
     return (
       <>
         <ErrorBoundary variant="page" resetKeys={[currentView, isAuthenticated]}>
-          <Suspense fallback={null}>
+          <Suspense fallback={<WorkspacePageSkeleton />}>
             <WorkspacePage />
           </Suspense>
         </ErrorBoundary>

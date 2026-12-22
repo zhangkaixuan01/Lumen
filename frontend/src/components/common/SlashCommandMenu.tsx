@@ -192,7 +192,7 @@ export function SlashCommandMenu({
         e.stopPropagation();
       }}
       onClick={(e) => e.stopPropagation()}
-      className={`lumen-anim-popover-up-left max-h-72 w-72 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
+      className={`lumen-anim-popover-up-left max-h-72 w-80 min-w-[300px] overflow-y-auto rounded-[10px] border border-line-strong bg-elevated/98 p-1.5 text-fg shadow-lm-lg backdrop-blur-xl ${className}`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
         <span>导演快捷指令 (/)</span>

@@ -288,6 +288,9 @@ SKILL_CARDS: dict[str, str] = {
         "`custom_subtitle`(与 `glossaries` 互斥)；`subtitles:true` 派双语 SRT。\n"
         "- 通用参数与工坊：Seed Audio 生成参数 `format`(`wav|mp3|pcm|ogg_opus`)、"
         "`speed_ratio`/`volume_ratio`/`pitch`(-12~12)、`subtitles:true`；"
+        "多轨成片声音严格按三轨分工：**`A1 人声轨`**（对白/旁白）、"
+        "**`A2 音效轨`**（暴雨/厨房煎炸等强声学场景配克制 `-16~-20dB` 环境拟音/Foley）、"
+        "**`A3 配乐轨`**（`bgm_target` / `set_bgm` 承载背景音乐，严禁把整条配乐塞入 `sfx_items`）；"
         '零成本后期 `audio_clip` 支持 `mode:"extract_audio"`'
         "(从视频抽纯 WAV/MP3：`target:视频节点`/`start_sec`/`end_sec`/"
         "`volume_gain_db`/`normalize_loudness`/`output_format`)、"
@@ -331,6 +334,12 @@ SKILL_CARDS: dict[str, str] = {
         "自动注入锁脸参考与绑定音色（写实真人已授权资产可填 `ark_asset_id`）。\n"
         "- **文本分镜与无缝接戏**：\n"
         '  - 文本分镜节点由 `create_node(..., node_type:"text", text=...)` 写明景别、动作、单一主导运镜、台词与时长；\n'
+        "  - **≤15s 短篇叙事清晰度与散景防乱码铁律**：导演/作者风格卡（如王家卫等）"
+        "**仅控制画面光学、光影色温与机位调度**，**严禁**把台词写成无前因后果的伪诗意谜语！"
+        "首镜与对白必须**说自然人话，在 3 秒内立住具体人物关系与因果戏剧冲突**；"
+        "夜景/街景镜头须显式约束 "
+        "`背景远景招牌彻底虚化为柔焦散景光斑（bokeh lights only, zero legible background text）` "
+        "防远景伪造乱码字；\n"
         '  - 单场景连续声画优先 `extend_video(mode="native")`，'
         '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
@@ -389,7 +398,12 @@ SKILL_CARDS: dict[str, str] = {
         "`clear_bgm` / `set_subtitle`(`style_preset`,"
         "`srt`|`cues:[{start_sec,end_sec,text}]` 支持 `**重点词**`|`enabled`) / "
         "`set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
-        "- **导演声音审美克制五铁律**：\n"
+        "- **导演声音三轨分工与审美克制五铁律**：\n"
+        "  - **三轨标准分工**：**`A1 人声轨`**（`audio_target`/分镜配音/`add_voice` 承载角色对白与旁白）、"
+        "**`A2 音效轨`**（`sfx_items`/`add_sfx` 承载切镜点缀及暴雨雷夜、"
+        "滋滋煎炸厨房等强声学场景的克制 `-16~-20dB` 场景拟音/环境音）、"
+        "**`A3 配乐轨`**（`bgm_target`/`set_bgm` 承载 `purpose=\"music\"` 音乐配乐，"
+        "严禁把整首配乐塞进 `sfx_items`）；\n"
         "  1. 默认**每个切镜点最多放 1 个转场音效**，绝不密集堆砌廉价音效；\n"
         "  2. **不在对白/旁白正下方叠加非剧情音效**，确保台词清晰不被掩蔽；\n"
         "  3. 有对白/旁白时，**配乐音量压在 `-14` 到 `-18` dB** 并开启 `ducking:true`；\n"

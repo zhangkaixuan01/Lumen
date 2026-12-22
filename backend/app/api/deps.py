@@ -1206,6 +1206,11 @@ async def cancel_agent_run_in_tx(
                 "generating",
             ):
                 nd.status = _reset_cancelled_node_status(nd)
+                if nd.status == "idle":
+                    nd_cfg = dict(nd.config or {})
+                    nd_cfg["last_skip_reason"] = "cancelled"
+                    nd.config = nd_cfg
+                    flag_modified(nd, "config")
                 reset_nodes.append(nd)
                 seen_node_ids.add(nd.id)
     await db.flush()
@@ -1325,13 +1330,19 @@ async def cancel_agent_run_in_tx(
             )
         )
     for nd in reset_nodes:
+        nd_skip_rsn = (nd.config or {}).get("last_skip_reason")
         events.append(
             CanvasEvent(
                 type="node.status",
                 canvas_id=run.canvas_id,
                 run_id=run.id,
                 node_id=nd.id,
-                data={"status": nd.status, "progress": 0, "message": "已停止"},
+                data={
+                    "status": nd.status,
+                    "progress": 0,
+                    "message": "已停止",
+                    **({"last_skip_reason": nd_skip_rsn} if nd_skip_rsn else {}),
+                },
             )
         )
     for nd_land, land_prog in landing_node_events:

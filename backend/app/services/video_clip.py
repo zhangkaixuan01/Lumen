@@ -17,10 +17,15 @@ import imageio_ffmpeg
 from fastapi import HTTPException
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
-from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.canvas_ops import (
+    _compute_semantic_position,
+    serialize_edge_for_sse,
+    serialize_node_for_sse,
+)
 from app.agents.perception import (
     _extract_storage_object_key,
     _is_local_object_key_authorized,
@@ -816,6 +821,28 @@ async def execute_node_video_clip(
             await db.flush()
 
             if payload.save_to_canvas and new_audio_nid is not None:
+                all_cvs_nodes = list(
+                    (
+                        await db.scalars(
+                            select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
+                        )
+                    ).all()
+                )
+                if live_node is not None:
+                    aud_pos_x, aud_pos_y = _compute_semantic_position(
+                        placement="right_of",
+                        anchor_node=live_node,
+                        nodes=all_cvs_nodes,
+                        selected_ids=[],
+                        point_anchor=None,
+                        viewport_rect=None,
+                        node_w=300.0,
+                        node_h=200.0,
+                        modality="audio",
+                    )
+                else:
+                    aud_pos_x = round(node_pos_x + 360.0, 1)
+                    aud_pos_y = round(node_pos_y, 1)
                 audio_entry: dict[str, Any] = {
                     "url": stored_audio.public_url,
                     "thumbnail_url": stored_audio.public_url,
@@ -842,8 +869,8 @@ async def execute_node_video_clip(
                     title=audio_title,
                     status="done",
                     execution_mode="manual",
-                    position_x=round(node_pos_x + 360.0, 1),
-                    position_y=round(node_pos_y, 1),
+                    position_x=aud_pos_x,
+                    position_y=aud_pos_y,
                     width=300.0,
                     height=200.0,
                     config={
@@ -865,6 +892,7 @@ async def execute_node_video_clip(
                     version=1,
                 )
                 db.add(new_audio_nd)
+                all_cvs_nodes.append(new_audio_nd)
                 created_nodes.append(new_audio_nd)
 
                 if live_node is not None:
@@ -993,6 +1021,17 @@ async def execute_node_video_clip(
         live_sub_node = (
             await db.get(CanvasNode, sub_node_id) if sub_node_id is not None else None
         )
+        all_cvs_nodes_clip: list[CanvasNode] = (
+            list(
+                (
+                    await db.scalars(
+                        select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
+                    )
+                ).all()
+            )
+            if payload.save_to_canvas
+            else []
+        )
 
         for idx, (seg_title, stored_mp4, thumb_url, dur_sec) in enumerate(uploaded_clips):
             new_nid = generate_id("nod") if payload.save_to_canvas else None
@@ -1022,8 +1061,21 @@ async def execute_node_video_clip(
             await db.flush()
 
             if payload.save_to_canvas and new_nid is not None:
-                pos_x = round(node_pos_x + 360.0, 1)
-                pos_y = round(node_pos_y + idx * 240.0, 1)
+                if live_node is not None:
+                    pos_x, pos_y = _compute_semantic_position(
+                        placement="right_of",
+                        anchor_node=live_node,
+                        nodes=all_cvs_nodes_clip,
+                        selected_ids=[],
+                        point_anchor=None,
+                        viewport_rect=None,
+                        node_w=node_width,
+                        node_h=node_height,
+                        modality="video",
+                    )
+                else:
+                    pos_x = round(node_pos_x + 360.0, 1)
+                    pos_y = round(node_pos_y + idx * 240.0, 1)
                 base_entry: dict[str, Any] = {
                     "url": stored_mp4.public_url,
                     "thumbnail_url": thumb_url,
@@ -1073,6 +1125,7 @@ async def execute_node_video_clip(
                     version=1,
                 )
                 db.add(new_nd)
+                all_cvs_nodes_clip.append(new_nd)
                 created_nodes.append(new_nd)
 
                 edge_src_ids: list[str] = []

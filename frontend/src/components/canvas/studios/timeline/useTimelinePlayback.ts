@@ -148,6 +148,9 @@ export function useTimelinePlayback({
   const slotClipRef = useRef<[string | null, string | null]>([null, null]);
   const slotUrlRef = useRef<[string, string]>(['', '']);
   const slotKindRef = useRef<['video' | 'image' | null, 'video' | 'image' | null]>([null, null]);
+  const slotInitCleanupRef = useRef<[(() => void) | null, (() => void) | null]>([null, null]);
+  const slotSeekCleanupRef = useRef<[(() => void) | null, (() => void) | null]>([null, null]);
+  const pendingSeekRef = useRef<[number | null, number | null]>([null, null]);
   const lastCorrectionRef = useRef<[number, number]>([0, 0]);
   const scrubTimerRef = useRef<number | null>(null);
   const lastScrubSyncRef = useRef(0);
@@ -614,6 +617,72 @@ export function useTimelinePlayback({
 
   /* -------------------------- video / image sync -------------------------- */
 
+  const clearSlotListeners = useCallback((slot: 0 | 1) => {
+    slotInitCleanupRef.current[slot]?.();
+    slotInitCleanupRef.current[slot] = null;
+    slotSeekCleanupRef.current[slot]?.();
+    slotSeekCleanupRef.current[slot] = null;
+    pendingSeekRef.current[slot] = null;
+  }, []);
+
+  /**
+   * Coalesce rapid paused/scrub seeks on `<video>`:
+   * - If `el.readyState < 1`, store `pendingSeekSec` so the slot's metadata/data handler applies it once ready.
+   * - If `el.seeking` is still `true`, overwrite `pendingSeekSec` and apply it on `seeked` instead of aborting
+   *   in-flight HTTP MP4 Range requests (`net::ERR_ABORTED`).
+   */
+  const seekVideoSlot = useCallback((slot: 0 | 1, el: HTMLVideoElement, targetSec: number) => {
+    const safeTarget = targetSec > 0 ? targetSec : 0.001;
+    if (el.readyState < 1) {
+      pendingSeekRef.current[slot] = safeTarget;
+      return;
+    }
+    if (el.seeking) {
+      pendingSeekRef.current[slot] = safeTarget;
+      if (!slotSeekCleanupRef.current[slot]) {
+        let fallbackTimer: number | null = null;
+        const cleanup = () => {
+          el.removeEventListener('seeked', onSeekFinished);
+          el.removeEventListener('error', cleanup);
+          el.removeEventListener('emptied', cleanup);
+          if (fallbackTimer !== null) {
+            window.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          if (slotSeekCleanupRef.current[slot] === cleanup) {
+            slotSeekCleanupRef.current[slot] = null;
+          }
+        };
+        const onSeekFinished = () => {
+          cleanup();
+          const nextPending = pendingSeekRef.current[slot];
+          pendingSeekRef.current[slot] = null;
+          if (playingRef.current || nextPending === null) return;
+          if (Math.abs((el.currentTime || 0) - nextPending) > 0.015) {
+            seekVideoSlot(slot, el, nextPending);
+          }
+        };
+        el.addEventListener('seeked', onSeekFinished);
+        el.addEventListener('error', cleanup);
+        el.addEventListener('emptied', cleanup);
+        fallbackTimer = window.setTimeout(() => {
+          if (slotSeekCleanupRef.current[slot] === cleanup && !el.seeking) {
+            onSeekFinished();
+          }
+        }, 500);
+        slotSeekCleanupRef.current[slot] = cleanup;
+      }
+      return;
+    }
+    pendingSeekRef.current[slot] = null;
+    try {
+      el.currentTime = safeTarget;
+    } catch {
+      // ignore
+    }
+    lastCorrectionRef.current[slot] = performance.now();
+  }, []);
+
   const isImageClip = useCallback((clip: TimelineVideoClip | null): boolean => {
     if (!clip) return false;
     if (clip.media_type === 'image') return true;
@@ -638,6 +707,7 @@ export function useTimelinePlayback({
       ) {
         return;
       }
+      clearSlotListeners(slot);
       slotClipRef.current[slot] = id;
       slotUrlRef.current[slot] = url;
       slotKindRef.current[slot] = kind;
@@ -674,16 +744,39 @@ export function useTimelinePlayback({
         }
         return;
       }
+      const initialFrameSec = clip!.in_sec > 0 ? clip!.in_sec : 0.001;
       if (el.getAttribute('src') !== url) {
         el.src = url;
       }
-      try {
-        el.currentTime = clip!.in_sec;
-      } catch {
-        // will seek after metadata
+      if (el.readyState >= 1) {
+        seekVideoSlot(slot, el, initialFrameSec);
+      } else {
+        pendingSeekRef.current[slot] = initialFrameSec;
+        const detachInit = () => {
+          el.removeEventListener('loadedmetadata', onInitialReady);
+          el.removeEventListener('loadeddata', onInitialReady);
+          el.removeEventListener('error', detachInit);
+          if (slotInitCleanupRef.current[slot] === detachInit) {
+            slotInitCleanupRef.current[slot] = null;
+          }
+        };
+        const onInitialReady = () => {
+          if (el.readyState < 1) return;
+          detachInit();
+          if (slotClipRef.current[slot] !== id) return;
+          if (!playingRef.current) {
+            const targetSec = pendingSeekRef.current[slot] ?? initialFrameSec;
+            pendingSeekRef.current[slot] = null;
+            seekVideoSlot(slot, el, targetSec);
+          }
+        };
+        el.addEventListener('loadedmetadata', onInitialReady);
+        el.addEventListener('loadeddata', onInitialReady);
+        el.addEventListener('error', detachInit);
+        slotInitCleanupRef.current[slot] = detachInit;
       }
     },
-    [isImageClip],
+    [clearSlotListeners, isImageClip, seekVideoSlot],
   );
 
   const syncVideo = useCallback(
@@ -788,7 +881,8 @@ export function useTimelinePlayback({
         const drift = Math.abs((el.currentTime || 0) - effSrc);
         const canCorrect = force || now - lastCorrectionRef.current[slot] > CORRECTION_COOLDOWN_MS;
         if (shouldPlay) {
-          if ((drift > DRIFT_SEC && canCorrect) || el.ended) {
+          pendingSeekRef.current[slot] = null;
+          if (!el.seeking && ((drift > DRIFT_SEC && canCorrect) || el.ended)) {
             try {
               el.currentTime = effSrc;
             } catch {
@@ -799,14 +893,17 @@ export function useTimelinePlayback({
           if (el.paused) void el.play().catch(() => {});
         } else {
           if (!el.paused) el.pause();
+          const pausedTargetSrc = effSrc > 0 ? effSrc : 0.001;
+          const pausedDrift = Math.abs((el.currentTime || 0) - pausedTargetSrc);
           const alreadyParkedAtEnd = el.ended && atMediaEnd && drift <= 0.12;
-          if (!alreadyParkedAtEnd && (drift > 0.04 || (el.ended && !atMediaEnd)) && canCorrect) {
-            try {
-              el.currentTime = effSrc;
-            } catch {
-              // ignore
-            }
-            lastCorrectionRef.current[slot] = now;
+          if (el.readyState < 1) {
+            pendingSeekRef.current[slot] = pausedTargetSrc;
+          } else if (
+            !alreadyParkedAtEnd &&
+            (pausedDrift > 0.04 || (effSrc === 0 && el.currentTime === 0) || (el.ended && !atMediaEnd)) &&
+            canCorrect
+          ) {
+            seekVideoSlot(slot, el, pausedTargetSrc);
           }
         }
         const rawGain = clip.muted || !v1Audible ? 0 : dbToGain(clip.volume_db);
@@ -909,15 +1006,11 @@ export function useTimelinePlayback({
             secondClip &&
             !isImageClip(secondClip) &&
             el.readyState >= 1 &&
+            !el.seeking &&
             Math.abs(el.currentTime - secondClip.in_sec) > 0.1 &&
             now - lastCorrectionRef.current[otherSlot] > CORRECTION_COOLDOWN_MS
           ) {
-            try {
-              el.currentTime = secondClip.in_sec;
-            } catch {
-              // ignore
-            }
-            lastCorrectionRef.current[otherSlot] = now;
+            seekVideoSlot(otherSlot, el, secondClip.in_sec);
           }
         }
       }
@@ -934,6 +1027,7 @@ export function useTimelinePlayback({
       isImageClip,
       loadSlot,
       pauseFallbackPool,
+      seekVideoSlot,
       setClamp,
       syncFallbackAudio,
       videoARef,
@@ -1138,24 +1232,28 @@ export function useTimelinePlayback({
   useEffect(() => {
     if (!enabled) {
       pause();
+      clearSlotListeners(0);
+      clearSlotListeners(1);
       teardownAudioEngine();
       timeRef.current = 0;
       slotClipRef.current = [null, null];
       slotUrlRef.current = ['', ''];
       slotKindRef.current = [null, null];
     }
-  }, [enabled, pause, teardownAudioEngine]);
+  }, [clearSlotListeners, enabled, pause, teardownAudioEngine]);
 
   // Unmount cleanup
   useEffect(() => {
     return () => {
       playTokenRef.current += 1;
       playingRef.current = false;
+      clearSlotListeners(0);
+      clearSlotListeners(1);
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (scrubTimerRef.current !== null) window.clearTimeout(scrubTimerRef.current);
       teardownAudioEngine();
     };
-  }, [teardownAudioEngine]);
+  }, [clearSlotListeners, teardownAudioEngine]);
 
   return {
     isPlaying,

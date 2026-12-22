@@ -37,6 +37,7 @@ import {
   clampVideoResolutionForModel,
   estimateGenerationCostCny,
   getAudioModelCapabilities,
+  getImageModelCapabilities,
   getMissingProviderHintForNodeModel,
   getShortNodeModelLabel,
   getVoicePresetProvider,
@@ -56,6 +57,7 @@ import {
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
   isWan22S2vModel,
+  isWan27ImageProModel,
   isWan30VideoModel,
   resolveAudioPromptForModelSwitch,
   resolveCanonicalNodeModel,
@@ -94,6 +96,8 @@ export interface SelectiveApproveOptions {
   approvedTaskIds?: string[];
   skippedTaskIds?: string[];
   taskModels?: Record<string, string>;
+  taskParams?: Record<string, Record<string, unknown>>;
+  task_params?: Record<string, Record<string, unknown>>;
 }
 
 function focusAndSelectApprovalNode(nid: string): void {
@@ -446,6 +450,51 @@ function resolveImageTaskRefCount(
   return Math.max(edgeImgs, paramUrls.size);
 }
 
+function doesImageModelSupport4kForRefs(modelSpec: string, imageRefCount: number): boolean {
+  const caps = getImageModelCapabilities(modelSpec);
+  if (!caps.resolutions.includes('4K')) return false;
+  if (isWan27ImageProModel(modelSpec) && imageRefCount > 0) return false;
+  return true;
+}
+
+function resolveEffectiveImageResolutionTier(
+  mergedParams: Record<string, unknown>,
+): '1K' | '1.5K' | '2K' | '4K' {
+  const raw = String(mergedParams.resolution ?? mergedParams.size ?? '2K')
+    .trim()
+    .toUpperCase();
+  if (raw === '1K') return '1K';
+  if (raw === '1.5K') return '1.5K';
+  if (raw === '4K' || raw.includes('4K')) return '4K';
+  const m = raw.match(/^(\d+)\s*[xX×*]\s*(\d+)$/);
+  if (m) {
+    const pixels = Number.parseInt(m[1], 10) * Number.parseInt(m[2], 10);
+    if (Number.isFinite(pixels) && pixels > 4_624_220) return '4K';
+    if (Number.isFinite(pixels) && pixels <= 1_150_000) return '1K';
+  }
+  return '2K';
+}
+
+function buildClampedCandidateImageParams(
+  mergedParams: Record<string, unknown>,
+  candidateModelId: string,
+  refImageCount = 0,
+): Record<string, unknown> {
+  const curTier = resolveEffectiveImageResolutionTier(mergedParams);
+  let clampedCandRes = clampImageResolutionForModel(curTier, candidateModelId, '2K');
+  if (
+    clampedCandRes === '4K' &&
+    !doesImageModelSupport4kForRefs(candidateModelId, refImageCount)
+  ) {
+    clampedCandRes = '2K';
+  }
+  return {
+    ...mergedParams,
+    size: clampedCandRes,
+    resolution: clampedCandRes,
+  };
+}
+
 function resolveNextCompatibleImageModel(
   currentModel: string,
   refImageCount: number,
@@ -470,7 +519,7 @@ function resolveNextCompatibleImageModel(
     }
     const blockReason = getImageModelSwitchBlockReason(
       candidate.id,
-      mergedParams,
+      buildClampedCandidateImageParams(mergedParams, candidate.id, refImageCount),
       refImageCount,
       switchOpts,
     );
@@ -553,6 +602,14 @@ function applyTaskModelSwitch(
   modality: 'image' | 'video' | 'audio' | 'text',
   nextModel: string,
   mergedParams: Record<string, unknown>,
+  options?: {
+    imageRefCount?: number;
+    onRecordParamOverride?: (
+      taskId: string,
+      updates: Record<string, unknown>,
+      deletions?: string[],
+    ) => void;
+  },
 ) {
   const canonicalNext = resolveCanonicalNodeModel(modality, nextModel);
   const curNode = task.targetNodeId
@@ -571,17 +628,21 @@ function applyTaskModelSwitch(
     const rawSize = typeof mergedParams.size === 'string' ? mergedParams.size.trim() : '';
     const rawResolution =
       typeof mergedParams.resolution === 'string' ? mergedParams.resolution.trim() : '';
-    const rawRes = rawSize || rawResolution;
-    if (rawRes) {
-      const clampedRes = clampImageResolutionForModel(rawRes, canonicalNext);
+    if (rawSize || rawResolution) {
+      const curTier = resolveEffectiveImageResolutionTier(mergedParams);
+      let clampedRes = clampImageResolutionForModel(curTier, canonicalNext, '2K');
+      if (
+        clampedRes === '4K' &&
+        !doesImageModelSupport4kForRefs(canonicalNext, options?.imageRefCount ?? 0)
+      ) {
+        clampedRes = '2K';
+      }
       if (
         clampedRes &&
-        (clampedRes !== rawRes || (rawResolution && clampedRes !== rawResolution))
+        (rawSize !== clampedRes || rawResolution !== clampedRes)
       ) {
         paramUpdates.resolution = clampedRes;
-        if ('size' in mergedParams) {
-          paramUpdates.size = clampedRes;
-        }
+        paramUpdates.size = clampedRes;
       }
     }
   } else if (modality === 'video') {
@@ -821,6 +882,9 @@ function applyTaskModelSwitch(
       taskPatch.params = baseTaskParams;
     }
   }
+  if (hasParamAdjustments && options?.onRecordParamOverride) {
+    options.onRecordParamOverride(task.id, paramUpdates, paramDeletions);
+  }
   useRuntimeStore.getState().updateTaskBoardItem(task.id, taskPatch);
 
   if (task.targetNodeId) {
@@ -939,6 +1003,18 @@ interface ApprovalTaskItemCardProps {
   onToggleTask: (taskId: string) => void;
   onToggleSettings: (taskId: string) => void;
   onFocusNode?: (nodeId: string) => void;
+  onRecordParamOverride?: (
+    taskId: string,
+    updates: Record<string, unknown>,
+    deletions?: string[],
+  ) => void;
+  onPatchTaskParams?: (
+    task: TaskBoardItem,
+    modality: 'image' | 'video' | 'audio',
+    modelSpec: string,
+    mergedParams: Record<string, unknown>,
+    patch: Record<string, unknown>,
+  ) => void;
 }
 
 const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
@@ -966,6 +1042,8 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   onToggleTask,
   onToggleSettings,
   onFocusNode,
+  onRecordParamOverride,
+  onPatchTaskParams,
 }: ApprovalTaskItemCardProps) {
   const handleOpenMissingProviderSettings = (hint?: string | null) => {
     onToggleSettings(task.id);
@@ -1137,8 +1215,18 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
     const nextM =
       resolvedModality === 'image' ? imageCycleCheck?.nextModel : videoCycleCheck?.nextModel;
     if (!nextM) return;
-    applyTaskModelSwitch(task, resolvedModality, nextM, mergedParams);
+    applyTaskModelSwitch(task, resolvedModality, nextM, mergedParams, {
+      imageRefCount,
+      onRecordParamOverride,
+    });
   };
+
+  const supportsImage4kToggle =
+    resolvedModality === 'image' &&
+    doesImageModelSupport4kForRefs(effectiveModelSpec, imageRefCount);
+  const currentImageResTier =
+    resolvedModality === 'image' ? resolveEffectiveImageResolutionTier(mergedParams) : '2K';
+  const isImage4kActive = currentImageResTier === '4K';
 
   const canOpenSettings =
     !readOnly &&
@@ -1346,6 +1434,47 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
               </span>
             ))}
 
+          {supportsImage4kToggle && (
+            <div
+              role="group"
+              aria-label="图片分辨率切换"
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex items-center rounded-[5px] border border-line bg-control p-0.5 font-mono text-[10px] tabular-nums"
+            >
+              {(['2K', '4K'] as const).map((resOpt) => {
+                const active = resOpt === '4K' ? isImage4kActive : !isImage4kActive;
+                const toggleDisabled = readOnly || isBusy || isLocked;
+                return (
+                  <button
+                    key={resOpt}
+                    type="button"
+                    disabled={toggleDisabled}
+                    title={resOpt === '4K' ? '切换为 4K 超清生成' : '切换为 2K 标准高清生成'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (toggleDisabled || (resOpt === '4K') === isImage4kActive) return;
+                      const patch = { resolution: resOpt, size: resOpt };
+                      if (onPatchTaskParams) {
+                        onPatchTaskParams(task, 'image', effectiveModelSpec, mergedParams, patch);
+                      } else {
+                        applyTaskParamPatch(task, 'image', effectiveModelSpec, mergedParams, patch);
+                      }
+                    }}
+                    className={`rounded-[4px] px-1.5 py-0.2 transition-colors ${
+                      active
+                        ? resOpt === '4K'
+                          ? 'bg-accent-soft font-semibold text-accent shadow-2xs'
+                          : 'bg-panel font-semibold text-fg shadow-2xs'
+                        : 'text-fg-faint hover:text-fg'
+                    } ${toggleDisabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+                  >
+                    {resOpt}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {subtleAudioTag && (
             <span className="inline-flex items-center gap-1 rounded-[5px] border border-accent/25 bg-accent/8 px-1.5 py-0.5 text-[10px] font-medium text-accent">
               <Mic className="h-2.5 w-2.5 shrink-0" strokeWidth={1.85} />
@@ -1490,7 +1619,9 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         );
                         return;
                       }
-                      applyTaskModelSwitch(task, 'audio', opt.id, mergedParams);
+                      applyTaskModelSwitch(task, 'audio', opt.id, mergedParams, {
+                        onRecordParamOverride,
+                      });
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
@@ -1536,7 +1667,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                   ? null
                   : getImageModelSwitchBlockReason(
                       m.id,
-                      mergedParams,
+                      buildClampedCandidateImageParams(mergedParams, m.id, imageRefCount),
                       imageRefCount,
                       imageSwitchOpts,
                     );
@@ -1556,7 +1687,10 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         handleOpenMissingProviderSettings(missingHint);
                         return;
                       }
-                      applyTaskModelSwitch(task, 'image', m.id, mergedParams);
+                      applyTaskModelSwitch(task, 'image', m.id, mergedParams, {
+                        imageRefCount,
+                        onRecordParamOverride,
+                      });
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
@@ -1624,7 +1758,9 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         handleOpenMissingProviderSettings(missingHint);
                         return;
                       }
-                      applyTaskModelSwitch(task, 'video', m.id, mergedParams);
+                      applyTaskModelSwitch(task, 'video', m.id, mergedParams, {
+                        onRecordParamOverride,
+                      });
                     }}
                     className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
                       isSelected
@@ -1734,12 +1870,15 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
               <input
                 type="checkbox"
                 checked={includeVideoEnabled}
-                onChange={(e) => {
-                  const nextVal = e.target.checked;
-                  applyTaskParamPatch(task, 'audio', effectiveModelSpec, mergedParams, {
-                    include_video: nextVal,
-                  });
-                }}
+                  onChange={(e) => {
+                    const nextVal = e.target.checked;
+                    const patch = { include_video: nextVal };
+                    if (onPatchTaskParams) {
+                      onPatchTaskParams(task, 'audio', effectiveModelSpec, mergedParams, patch);
+                    } else {
+                      applyTaskParamPatch(task, 'audio', effectiveModelSpec, mergedParams, patch);
+                    }
+                  }}
                 className="h-3.5 w-3.5 shrink-0 accent-accent cursor-pointer"
               />
             </label>
@@ -1947,10 +2086,48 @@ function useWaitingApprovalBatchState(options: {
   }, [runId, sourceTasks]);
 
   const [uncheckedIds, setUncheckedIds] = useState<Set<string>>(() => new Set());
+  const [taskParamOverrides, setTaskParamOverrides] = useState<
+    Record<string, Record<string, unknown>>
+  >(() => ({}));
 
   useEffect(() => {
     setUncheckedIds(new Set());
+    setTaskParamOverrides({});
   }, [runId]);
+
+  const recordTaskParamOverride = (
+    taskId: string,
+    updates: Record<string, unknown>,
+    deletions?: string[],
+  ) => {
+    setTaskParamOverrides((prev) => {
+      const existing = prev[taskId] ? { ...prev[taskId] } : {};
+      Object.assign(existing, updates);
+      if (deletions) {
+        for (const dk of deletions) {
+          delete existing[dk];
+        }
+      }
+      if (Object.keys(existing).length === 0) {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      }
+      return { ...prev, [taskId]: existing };
+    });
+  };
+
+  const patchApprovalTaskParams = (
+    task: TaskBoardItem,
+    modality: 'image' | 'video' | 'audio',
+    modelSpec: string,
+    mergedParams: Record<string, unknown>,
+    patch: Record<string, unknown>,
+  ) => {
+    recordTaskParamOverride(task.id, patch);
+    applyTaskParamPatch(task, modality, modelSpec, mergedParams, patch);
+  };
 
   const providerStatus = useHydrateApprovalProviderStatus(pendingTasks.length > 0);
 
@@ -2010,7 +2187,12 @@ function useWaitingApprovalBatchState(options: {
           : 'image';
       const rawModel = nodeInfo?.model ?? task.modelSpec;
       const modelSpec = resolveCanonicalNodeModel(modality, rawModel);
-      const mergedParams = { ...(task.params ?? {}), ...(nodeInfo?.params ?? {}) };
+      const taskOverride = taskParamOverrides[task.id];
+      const mergedParams = {
+        ...(task.params ?? {}),
+        ...(nodeInfo?.params ?? {}),
+        ...(taskOverride ?? {}),
+      };
       const pricingParams =
         modality === 'audio' && nodeInfo?.prompt
           ? {
@@ -2024,8 +2206,10 @@ function useWaitingApprovalBatchState(options: {
           resolveCanonicalNodeModel(modality, nodeInfo.model) !==
             resolveCanonicalNodeModel(modality, task.modelSpec),
       );
+      const hasExplicitOverride = Boolean(taskOverride && Object.keys(taskOverride).length > 0);
       const paramsChanged =
-        Boolean(nodeInfo?.params) && haveParamsDiverged(mergedParams, task.params);
+        hasExplicitOverride ||
+        (Boolean(nodeInfo?.params) && haveParamsDiverged(mergedParams, task.params));
       const estimatedCny =
         (modality === 'image' || modality === 'video' || modality === 'audio') &&
         (modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
@@ -2090,7 +2274,7 @@ function useWaitingApprovalBatchState(options: {
       });
     }
     return map;
-  }, [nodeInfoById, pendingTasks, upstreamImageMimeByTargetId]);
+  }, [nodeInfoById, pendingTasks, taskParamOverrides, upstreamImageMimeByTargetId]);
 
   const unlockedSelectableTasks = pendingTasks.filter((t) => !lockedTaskIds.has(t.id));
   const allSelectableChecked =
@@ -2147,7 +2331,7 @@ function useWaitingApprovalBatchState(options: {
       );
       return getImageModelSwitchBlockReason(
         targetModel,
-        info.mergedParams,
+        buildClampedCandidateImageParams(info.mergedParams, targetModel, refImgCount),
         refImgCount,
         info.imageSwitchOpts,
       );
@@ -2220,7 +2404,19 @@ function useWaitingApprovalBatchState(options: {
     ) {
       return acc;
     }
-    const targetEst = estimateGenerationCostCny(info.modality, targetModel, info.mergedParams);
+    const targetParams =
+      info.modality === 'image'
+        ? buildClampedCandidateImageParams(
+            info.mergedParams,
+            targetModel,
+            resolveImageTaskRefCount(
+              t.targetNodeId,
+              info.mergedParams,
+              upstreamRefCountsByTargetId,
+            ),
+          )
+        : info.mergedParams;
+    const targetEst = estimateGenerationCostCny(info.modality, targetModel, targetParams);
     return acc + (targetEst - info.estimatedCny);
   }, 0);
 
@@ -2234,7 +2430,18 @@ function useWaitingApprovalBatchState(options: {
       if (getTierSwitchBlockReasonForTask(t, toTier)) {
         continue;
       }
-      applyTaskModelSwitch(t, info.modality, targetModel, info.mergedParams);
+      const refImgCount =
+        info.modality === 'image'
+          ? resolveImageTaskRefCount(
+              t.targetNodeId,
+              info.mergedParams,
+              upstreamRefCountsByTargetId,
+            )
+          : 0;
+      applyTaskModelSwitch(t, info.modality, targetModel, info.mergedParams, {
+        imageRefCount: refImgCount,
+        onRecordParamOverride: recordTaskParamOverride,
+      });
     }
   };
 
@@ -2278,6 +2485,17 @@ function useWaitingApprovalBatchState(options: {
     return taskModelsPayload;
   };
 
+  const collectApprovedTaskParams = (): Record<string, Record<string, unknown>> => {
+    const taskParamsPayload: Record<string, Record<string, unknown>> = {};
+    for (const t of approvedTasks) {
+      const over = taskParamOverrides[t.id];
+      if (over && Object.keys(over).length > 0) {
+        taskParamsPayload[t.id] = { ...over };
+      }
+    }
+    return taskParamsPayload;
+  };
+
   return {
     visiblePlanNote,
     pendingTasks,
@@ -2312,7 +2530,10 @@ function useWaitingApprovalBatchState(options: {
     batchTierDeltaCny,
     handleBatchSwitchTier,
     toggleTask,
+    recordTaskParamOverride,
+    patchApprovalTaskParams,
     collectApprovedTaskModels,
+    collectApprovedTaskParams,
   };
 }
 
@@ -2377,7 +2598,10 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     batchTierDeltaCny,
     handleBatchSwitchTier,
     toggleTask,
+    recordTaskParamOverride,
+    patchApprovalTaskParams,
     collectApprovedTaskModels,
+    collectApprovedTaskParams,
   } = useWaitingApprovalBatchState({
     runId,
     tasks,
@@ -2553,6 +2777,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 setOpenSettingsTaskId((cur) => (cur === tid ? null : tid))
               }
               onFocusNode={onFocusNode ?? focusAndSelectApprovalNode}
+              onRecordParamOverride={recordTaskParamOverride}
+              onPatchTaskParams={patchApprovalTaskParams}
             />
           );
         })}
@@ -2607,11 +2833,15 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                   return;
                 }
                 const taskModelsPayload = collectApprovedTaskModels();
+                const taskParamsPayload = collectApprovedTaskParams();
                 onApprove(runId, {
                   approvedTaskIds: approvedTasks.map((t) => t.id),
                   skippedTaskIds: skippedTasks.map((t) => t.id),
                   ...(Object.keys(taskModelsPayload).length > 0
                     ? { taskModels: taskModelsPayload }
+                    : {}),
+                  ...(Object.keys(taskParamsPayload).length > 0
+                    ? { task_params: taskParamsPayload, taskParams: taskParamsPayload }
                     : {}),
                 });
               }}
@@ -3327,7 +3557,10 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
     batchTierDeltaCny: floatingDeltaCny,
     handleBatchSwitchTier: handleFloatingBatchSwitch,
     toggleTask: toggleFloatingTask,
+    recordTaskParamOverride: floatingRecordTaskParamOverride,
+    patchApprovalTaskParams: floatingPatchApprovalTaskParams,
     collectApprovedTaskModels,
+    collectApprovedTaskParams,
   } = useWaitingApprovalBatchState({
     runId: approvalRunId,
     readOnly,
@@ -3433,6 +3666,8 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                   setOpenSettingsTaskId((cur) => (cur === tid ? null : tid))
                 }
                 onFocusNode={focusAndSelectApprovalNode}
+                onRecordParamOverride={floatingRecordTaskParamOverride}
+                onPatchTaskParams={floatingPatchApprovalTaskParams}
               />
             );
           })}
@@ -3549,17 +3784,26 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                   return;
                 }
                 const taskModelsPayload = collectApprovedTaskModels();
+                const taskParamsPayload = collectApprovedTaskParams();
+                const hasTaskModelsPayload = Object.keys(taskModelsPayload).length > 0;
+                const hasTaskParamsPayload = Object.keys(taskParamsPayload).length > 0;
                 const approveOpts: SelectiveApproveOptions | undefined =
                   pendingTasks.length > 0
                     ? {
                         approvedTaskIds: approvedTasks.map((t) => t.id),
                         skippedTaskIds: skippedTasks.map((t) => t.id),
-                        ...(Object.keys(taskModelsPayload).length > 0
-                          ? { taskModels: taskModelsPayload }
+                        ...(hasTaskModelsPayload ? { taskModels: taskModelsPayload } : {}),
+                        ...(hasTaskParamsPayload
+                          ? { task_params: taskParamsPayload, taskParams: taskParamsPayload }
                           : {}),
                       }
-                    : Object.keys(taskModelsPayload).length > 0
-                      ? { taskModels: taskModelsPayload }
+                    : hasTaskModelsPayload || hasTaskParamsPayload
+                      ? {
+                          ...(hasTaskModelsPayload ? { taskModels: taskModelsPayload } : {}),
+                          ...(hasTaskParamsPayload
+                            ? { task_params: taskParamsPayload, taskParams: taskParamsPayload }
+                            : {}),
+                        }
                       : undefined;
                 onApprove(approvalRunId, approveOpts);
               }}

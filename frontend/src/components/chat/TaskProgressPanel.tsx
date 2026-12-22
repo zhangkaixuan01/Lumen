@@ -121,6 +121,14 @@ function parseIsoMs(raw?: string): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function normalizeEllipsis(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/\.+…/g, '…')
+    .replace(/…+\.+/g, '…')
+    .replace(/…{2,}/g, '…');
+}
+
 function resolveStageText(
   task: TaskBoardItem,
   nodeRt: NodeRuntimeInfo | undefined,
@@ -133,7 +141,10 @@ function resolveStageText(
     (isNodeLive ? nodeRt?.stage?.trim() || nodeRt?.message?.trim() : '') ||
     '';
   if (raw) {
-    return raw.length > 18 ? `${raw.slice(0, 18)}…` : raw;
+    const cleaned = normalizeEllipsis(raw);
+    return cleaned.length > 18
+      ? `${cleaned.slice(0, 18).replace(/[.…]+$/g, '')}…`
+      : cleaned;
   }
   if (task.status === 'ready') return '排队中';
   if (task.status === 'running') {
@@ -601,7 +612,7 @@ export function LiveStreamProgressCard({
                       isRunning ? 'font-medium text-fg' : 'text-fg-muted'
                     }`}
                   >
-                    {st.summary}
+                    {normalizeEllipsis(st.summary)}
                   </span>
                 </div>
                 {st.nodeIds.length > 0 && (
@@ -626,7 +637,10 @@ export function LiveStreamProgressCard({
           <div className="flex items-center gap-2 rounded-[8px] border border-warn/25 bg-warn/10 px-3 py-2 text-[11px] text-fg-muted">
             <Clock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warn" strokeWidth={1.75} />
             <span className="min-w-0 flex-1 truncate">
-              进行中：{activeStream.waitingGeneration.titles.join('、')}
+              进行中：
+              {activeStream.waitingGeneration.titles
+                .map((t) => normalizeEllipsis(t.trim() || '生成任务'))
+                .join('、')}
             </span>
           </div>
         )}
@@ -996,6 +1010,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                 stage: undefined,
                 startedAt: undefined,
                 message: '',
+                lastSkipReason: nextStatus === 'idle' ? 'cancelled' : undefined,
               });
             }
           }
@@ -1064,13 +1079,15 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
               stage: undefined,
               startedAt: undefined,
               message: '',
+              lastSkipReason: nextStatus === 'idle' ? 'cancelled' : undefined,
             });
           }
         }
+        const safeTaskTitle = normalizeEllipsis(task.title?.trim() || '生成任务');
         rt.showToast(
           res.already_terminal && resolvedTaskStatus === 'completed'
-            ? `「${task.title}」刚刚已完成生成`
-            : `已放弃「${task.title}」的生成任务`,
+            ? `「${safeTaskTitle}」刚刚已完成生成`
+            : `已放弃「${safeTaskTitle}」的生成任务`,
           res.already_terminal && resolvedTaskStatus === 'completed' ? 'success' : 'info',
         );
       } catch (err) {
@@ -1113,10 +1130,12 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
       Boolean(effectiveCanvasId && task.runId) &&
       (isRunning || isReady || isGracefulLanding);
     const isCancelling = Boolean(cancellingIds[task.id]);
-    const showSwitchEngine =
-      !readOnly && isLive && elapsedSec >= 180 && isVideoTaskItem(task);
+    const isVideoTask = isVideoTaskItem(task);
+    const isSlowTask = isLive && elapsedSec >= 90;
+    const showSwitchEngine = !readOnly && isSlowTask;
     const heavyVideoDurationHint = isLive ? resolveHeavyVideoDurationHint(task) : null;
     const taskModelShortLabel = resolveTaskShortModelLabel(task);
+    const displayTaskTitle = normalizeEllipsis(task.title?.trim() || '生成任务');
 
     return (
       <div
@@ -1152,8 +1171,8 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             <span
               title={
                 taskModelShortLabel
-                  ? `${task.title} · ${taskModelShortLabel}`
-                  : task.title
+                  ? `${displayTaskTitle} · ${taskModelShortLabel}`
+                  : displayTaskTitle
               }
               className={`truncate ${
                 isLive
@@ -1163,7 +1182,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                     : 'text-fg-faint'
               }`}
             >
-              {task.title}
+              {displayTaskTitle}
             </span>
             {taskModelShortLabel && (
               <span className="hidden shrink-0 rounded-[4px] border border-line/80 bg-control/60 px-1 py-0.2 text-[9.5px] font-normal text-fg-faint sm:inline-block">
@@ -1217,26 +1236,44 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           </div>
         </div>
 
-        {(isGracefulLanding || canAbandon || showSwitchEngine) && (
+        {(isGracefulLanding || canAbandon || showSwitchEngine || isSlowTask) && (
           <div className="flex flex-wrap items-center justify-end gap-1.5 pl-5.5">
-            {isGracefulLanding && !isInBgSection && (
+            {isGracefulLanding && !isInBgSection ? (
               <span className="mr-auto rounded-[5px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn">
                 收尾落盘中
               </span>
-            )}
+            ) : isSlowTask ? (
+              <span className="mr-auto truncate text-[10px] text-warn">
+                {effectiveProgress <= 25
+                  ? '排队较久 · 可切引擎或放弃重试'
+                  : '耗时较长 · 可切引擎或放弃重试'}
+              </span>
+            ) : null}
             {showSwitchEngine && (
               <button
                 type="button"
-                title="排队或渲染已超过 3 分钟，可定位节点切换备用视频引擎重试"
+                title={
+                  isVideoTask
+                    ? '排队或渲染已超过 90 秒，可定位节点切换备用视频引擎重试'
+                    : '排队或生成已超过 90 秒，可定位节点切换备用模型或放弃后重试'
+                }
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (onSwitchEngineRetry) {
+                  if (isVideoTask && onSwitchEngineRetry) {
                     onSwitchEngineRetry(task);
                   } else {
                     onSelectTask(task);
+                    if (task.targetNodeId) {
+                      const rt = useRuntimeStore.getState();
+                      rt.addComposerRefNodes([task.targetNodeId]);
+                      rt.showToast(
+                        '已定位到节点，可先点「放弃」并在画布节点上切换备用模型重试',
+                        'info',
+                      );
+                    }
                   }
                 }}
-                className="inline-flex h-5 items-center gap-1 rounded-[5px] border border-accent/35 bg-accent-soft px-1.5 text-[10.5px] font-medium text-accent transition-colors hover:bg-accent/18 cursor-pointer"
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-accent/35 bg-accent-soft px-1.5 text-[10.5px] font-medium whitespace-nowrap text-accent transition-colors hover:bg-accent/18 cursor-pointer"
               >
                 <RefreshCw className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
                 <span>切引擎重试</span>
@@ -1251,10 +1288,10 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                   e.stopPropagation();
                   void handleAbandonTask(task);
                 }}
-                className="inline-flex h-5 items-center gap-1 rounded-[5px] border border-danger/30 bg-danger/8 px-1.5 text-[10.5px] font-medium text-danger transition-colors hover:bg-danger/16 disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-danger/30 bg-danger/8 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-danger transition-colors hover:bg-danger/16 disabled:opacity-50 cursor-pointer"
               >
                 {isCancelling ? (
-                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
                 ) : (
                   <X className="h-2.5 w-2.5 shrink-0" strokeWidth={2.2} />
                 )}
@@ -1311,30 +1348,44 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   }
 
   const hasActiveSection = progressListTasks.length > 0 || (isWaitingApproval && Boolean(threadRunId));
+  const isPostGenSummarizing =
+    isRunBusy &&
+    !isWaitingApproval &&
+    headerProgressStats.denom > 0 &&
+    headerProgressStats.completed >= headerProgressStats.denom;
 
   return (
     <div className="lumen-anim-msg rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
       {hasActiveSection && (
         <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="text-[12px] font-semibold text-fg">{title}</span>
-            {headerProgressStats.label && (
-              <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.2 text-[10.5px] font-medium text-fg-muted">
-                {headerProgressStats.label}
+          {isPostGenSummarizing ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold text-fg">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              <span className="truncate tabular-nums">
+                已完成生成 ({headerProgressStats.completed}/{headerProgressStats.denom}) · Agent 正在审片总结…
               </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            {headerProgressStats.denom > 0 && (
+            </div>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="text-[12px] font-semibold text-fg">{normalizeEllipsis(title)}</span>
+              {headerProgressStats.label && (
+                <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.2 text-[10.5px] font-medium text-fg-muted">
+                  {headerProgressStats.label}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {!isPostGenSummarizing && headerProgressStats.denom > 0 && (
               <span className="font-mono text-[12px] text-fg-faint tabular-nums">
                 {headerProgressStats.completed} / {headerProgressStats.denom}
               </span>
             )}
-            {isRunBusy && !readOnly && (
+            {isRunBusy && !isPostGenSummarizing && !readOnly && (
               <button
                 type="button"
                 onClick={onStopRun}
-                className="inline-flex h-6 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 text-[11px] font-medium whitespace-nowrap text-fg transition-colors hover:border-line-strong hover:bg-hover cursor-pointer"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
                 <span>停止</span>
@@ -1463,7 +1514,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                   e.stopPropagation();
                   void handleForceAbandonAllBg();
                 }}
-                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-danger/35 bg-danger/10 px-1.5 text-[10.5px] font-medium text-danger transition-colors hover:bg-danger/18 disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-danger/35 bg-danger/10 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-danger transition-colors hover:bg-danger/18 disabled:opacity-50 cursor-pointer"
               >
                 {forceStoppingBg ? (
                   <Loader2 className="h-2.5 w-2.5 animate-spin" />
@@ -1521,7 +1572,7 @@ export const FloatingRunProgressPill = memo(function FloatingRunProgressPill({
           </span>
         )}
         <span className="min-w-0 flex-1 truncate font-medium text-fg">
-          {liveProgressText}
+          {normalizeEllipsis(liveProgressText)}
         </span>
       </button>
 

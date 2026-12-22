@@ -528,6 +528,8 @@ export async function uploadAssetFile(
     spaceType?: SpaceType;
     folder?: string | null;
     teamId?: string | null;
+    ephemeral?: boolean;
+    canvasId?: string | null;
     onProgress?: (pct: number) => void;
     signal?: AbortSignal;
   },
@@ -541,6 +543,8 @@ export async function uploadAssetFile(
         content_type: file.type || '',
         file_size: file.size,
         space_type: opts?.spaceType ?? 'personal',
+        ephemeral: Boolean(opts?.ephemeral),
+        canvas_id: opts?.canvasId || undefined,
         ...(opts?.teamId ? { team_id: opts.teamId } : {}),
         ...(opts?.folder ? { folder: opts.folder } : {}),
       }),
@@ -590,6 +594,8 @@ export async function uploadAssetFile(
   if (opts?.spaceType) form.append('space_type', opts.spaceType);
   if (opts?.folder) form.append('folder', opts.folder);
   if (opts?.teamId) form.append('team_id', opts.teamId);
+  if (opts?.ephemeral) form.append('ephemeral', 'true');
+  if (opts?.canvasId) form.append('canvas_id', opts.canvasId);
   const res = await fetch(`${API_BASE}/assets/upload`, {
     method: 'POST',
     headers: authHeaders(),

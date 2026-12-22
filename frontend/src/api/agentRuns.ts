@@ -364,25 +364,33 @@ export async function stopReceptionRunApi(
   }
 }
 
+export interface ApproveRunBatchOptions {
+  approvedTaskIds?: string[];
+  skippedTaskIds?: string[];
+  taskModels?: Record<string, string>;
+  taskParams?: Record<string, Record<string, unknown>>;
+  task_params?: Record<string, Record<string, unknown>>;
+}
+
 export async function approveRunGenerationsApi(
   canvasId: string,
   runId: string,
-  options?: {
-    approvedTaskIds?: string[];
-    skippedTaskIds?: string[];
-    taskModels?: Record<string, string>;
-  },
+  options?: ApproveRunBatchOptions,
 ): Promise<{
   status: string;
   run_id: string;
   approved_task_ids?: string[];
   skipped_task_ids?: string[];
 }> {
+  const resolvedTaskParams = options?.task_params ?? options?.taskParams;
   const hasTaskModels = Boolean(
     options?.taskModels && Object.keys(options.taskModels).length > 0,
   );
+  const hasTaskParams = Boolean(
+    resolvedTaskParams && Object.keys(resolvedTaskParams).length > 0,
+  );
   const hasBody = Boolean(
-    options?.approvedTaskIds || options?.skippedTaskIds || hasTaskModels,
+    options?.approvedTaskIds || options?.skippedTaskIds || hasTaskModels || hasTaskParams,
   );
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/approve`, {
     method: 'POST',
@@ -393,6 +401,7 @@ export async function approveRunGenerationsApi(
             ...(options?.approvedTaskIds ? { approved_task_ids: options.approvedTaskIds } : {}),
             ...(options?.skippedTaskIds ? { skipped_task_ids: options.skippedTaskIds } : {}),
             ...(hasTaskModels ? { task_models: options?.taskModels } : {}),
+            ...(hasTaskParams ? { task_params: resolvedTaskParams } : {}),
           }),
         }
       : {}),
@@ -400,6 +409,8 @@ export async function approveRunGenerationsApi(
   if (!res.ok) throw new Error(await parseErrorMessage(res, '确认继续生成失败'));
   return res.json();
 }
+
+export const approveRunBatchApi = approveRunGenerationsApi;
 
 export async function rejectRunGenerationsApi(
   canvasId: string,

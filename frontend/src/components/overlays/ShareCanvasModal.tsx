@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Link2, Users } from 'lucide-react';
-import { batchCanvasesApi, enableCanvasShareApi } from '@/api';
+import { Check, Copy, Globe, Link2, Users } from 'lucide-react';
+import { batchCanvasesApi, disableCanvasShareApi, enableCanvasShareApi } from '@/api';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
-import { Badge, Button, Dialog, SegmentedControl } from '@/components/ui';
+import { Badge, Button, Dialog, SegmentedControl, Switch } from '@/components/ui';
 import { getCanvasCoverGradient } from '@/lib/formatTime';
 import { LAYERS } from '@/lib/layers';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
@@ -43,6 +43,7 @@ export function ShareCanvasModal() {
 
   const [scope, setScope] = useState<ShareScope>('share_ro');
   const [copied, setCopied] = useState(false);
+  const [togglingPublicShare, setTogglingPublicShare] = useState(false);
   const [movedToast, setMovedToast] = useState(false);
   const [confirmMoveSpaceOpen, setConfirmMoveSpaceOpen] = useState(false);
   const [movingSpace, setMovingSpace] = useState(false);
@@ -50,6 +51,7 @@ export function ShareCanvasModal() {
   useEffect(() => {
     if (!open) {
       setConfirmMoveSpaceOpen(false);
+      setTogglingPublicShare(false);
       return;
     }
     setCopied(false);
@@ -113,6 +115,44 @@ export function ShareCanvasModal() {
         : '请先在画布中选中一个节点，未选中时默认定位至当前对话视图。'
       : null;
 
+  const handleTogglePublicShare = async (next: boolean) => {
+    if (!activeCanvasId || !isOwner || togglingPublicShare) return;
+    setTogglingPublicShare(true);
+    setCopied(false);
+    try {
+      if (next) {
+        await enableCanvasShareApi(activeCanvasId);
+      } else {
+        await disableCanvasShareApi(activeCanvasId);
+      }
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          canvasSettings: { ...s.canvasSettings, shared_public: next },
+          canvases: s.canvases.map((c) =>
+            c.id === activeCanvasId
+              ? { ...c, settings: { ...c.settings, shared_public: next } }
+              : c,
+          ),
+        }));
+      });
+      showToast(
+        next ? '已开启公开只读分享链接' : '已关闭公开只读分享链接',
+        next ? 'success' : 'info',
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : next
+            ? '开启公开分享链接失败'
+            : '关闭公开分享链接失败',
+        'warning',
+      );
+    } finally {
+      setTogglingPublicShare(false);
+    }
+  };
+
   const handleCopy = async () => {
     if (!activeCanvasId) return;
     if (effectiveScope === 'share_ro') {
@@ -120,25 +160,9 @@ export function ShareCanvasModal() {
         showToast('仅画布创建者可开启公开外部分享链接', 'warning');
         return;
       }
-      if (isOwner) {
-        try {
-          await enableCanvasShareApi(activeCanvasId);
-          runWithoutTemporalHistory(() => {
-            useCanvasStore.setState((s) => ({
-              canvasSettings: { ...s.canvasSettings, shared_public: true },
-              canvases: s.canvases.map((c) =>
-                c.id === activeCanvasId
-                  ? { ...c, settings: { ...c.settings, shared_public: true } }
-                  : c,
-              ),
-            }));
-          });
-        } catch (err) {
-          useRuntimeStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : '开启分享链接失败', 'warning');
-          return;
-        }
+      if (!isPublicShared) {
+        showToast('开启上方公开分享开关后即可复制外部分享链接', 'warning');
+        return;
       }
     }
     try {
@@ -195,9 +219,9 @@ export function ShareCanvasModal() {
       <Dialog
         open={open}
         onClose={() => {
-          if (!movingSpace) setOpen(false);
+          if (!movingSpace && !togglingPublicShare) setOpen(false);
         }}
-        disableClose={movingSpace}
+        disableClose={movingSpace || togglingPublicShare}
         zIndex={LAYERS.MODAL}
         maxWidthClass="max-w-[480px]"
         title="分享、克隆与团队协作"
@@ -257,24 +281,55 @@ export function ShareCanvasModal() {
             <p className="text-[12px] leading-relaxed text-fg-muted">{scopeHint}</p>
           )}
 
+          {/* Explicit Public Share Toggle (Owner Only in share_ro scope) */}
+          {effectiveScope === 'share_ro' && isOwner && (
+            <div className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-panel p-3.5">
+              <div className="flex min-w-0 items-start gap-3">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-fg-muted">
+                  <Globe className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold text-fg">开启公开只读分享</div>
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
+                    {isPublicShared
+                      ? '已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后立即失效。'
+                      : '当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。'}
+                  </p>
+                </div>
+              </div>
+              <Switch
+                checked={isPublicShared}
+                disabled={togglingPublicShare}
+                onChange={(next) => void handleTogglePublicShare(next)}
+                ariaLabel="开启公开只读分享"
+              />
+            </div>
+          )}
+
           {/* Monospace URL Copy Box */}
-          <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
-            <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-            <span className="flex-1 truncate font-mono text-[12px] text-fg-muted">
-              {shareUrl}
-            </span>
-            <Button
-              variant="primary"
-              size="sm"
-              icon={copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              onClick={() => void handleCopy()}
-            >
-              {copied
-                ? effectiveScope === 'share_ro' && isOwner
-                  ? '已开启并复制'
-                  : '已复制链接'
-                : '复制分享链接'}
-            </Button>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+              <span className="flex-1 truncate font-mono text-[12px] text-fg-muted">
+                {shareUrl}
+              </span>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={(effectiveScope === 'share_ro' && !isPublicShared) || togglingPublicShare}
+                icon={
+                  copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />
+                }
+                onClick={() => void handleCopy()}
+              >
+                {copied ? '已复制链接' : '复制分享链接'}
+              </Button>
+            </div>
+            {effectiveScope === 'share_ro' && !isPublicShared && (
+              <p className="px-0.5 text-[11.5px] text-fg-faint">
+                开启上方公开分享开关后即可复制外部分享链接
+              </p>
+            )}
           </div>
 
           {/* Team Transfer Card */}

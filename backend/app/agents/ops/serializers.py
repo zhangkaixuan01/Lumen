@@ -3436,7 +3436,11 @@ async def _check_node_writable(
 
     cfg = dict(node.config or {})
     if cfg.get("locked"):
-        return f"节点「{node.title or node.id}」已锁定，拒绝修改（如需修改请提示用户在节点菜单中解锁）"
+        return (
+            f"节点「{node.title or node.id}」已锁定，拒绝修改"
+            "（Agent 无权解锁，严禁在 suggest_replies 中提议解锁该节点；"
+            "请提示用户自行在节点右键菜单解锁，或新建派生节点修改）"
+        )
     if node.id in deps.active_node_ids:
         return f"节点「{node.title or node.id}」正由用户拖拽或编辑中，暂不可修改"
     if node.status in ("generating", "queued") or await _ops_facade.is_node_locked(node.id):

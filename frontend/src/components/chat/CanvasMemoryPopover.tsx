@@ -14,15 +14,23 @@ import {
   Check,
   ChevronDown,
   FolderOpen,
+  Palette,
   Pencil,
   Plus,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
 import { HelpTip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
-import { fetchFolderDetailApi } from '@/lib/api';
+import { fetchFolderDetailApi, updateFolderSettingsApi } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
+import {
+  buildUpdatedProductionBible,
+  countActiveProductionBibleFields,
+  hasActiveProductionBible,
+  PRODUCTION_BIBLE_RATIO_OPTIONS,
+} from '@/lib/productionBible';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import {
@@ -38,6 +46,7 @@ import type {
   CanvasMemoryItem,
   MemoryCategory,
   MemoryScope,
+  ProductionBibleData,
 } from '@/types/canvas';
 
 export { applyUserMemoriesUpdate, bumpUserMemSeq, type MemoryListUpdater };
@@ -619,8 +628,12 @@ export function MemoryTierListEditor({
                     <button
                       type="button"
                       title="编辑"
-                      onClick={() => startEdit(item)}
-                      className="rounded-[6px] p-1 text-fg-muted opacity-0 transition-opacity group-hover/mem:opacity-100 group-focus-within/mem:opacity-100 focus-visible:opacity-100 hover:bg-control hover:text-fg cursor-pointer"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startEdit(item);
+                      }}
+                      className="rounded-[6px] p-1 text-fg-muted opacity-70 transition-opacity sm:opacity-0 group-hover/mem:opacity-100 group-focus-within/mem:opacity-100 focus-visible:opacity-100 hover:bg-control hover:text-fg cursor-pointer"
                     >
                       <Pencil className="h-3 w-3" strokeWidth={1.75} />
                     </button>
@@ -631,8 +644,12 @@ export function MemoryTierListEditor({
                     <button
                       type="button"
                       title="删除"
-                      onClick={() => void handleDelete(item.id)}
-                      className="rounded-[6px] p-1 text-fg-muted opacity-0 transition-opacity group-hover/mem:opacity-100 group-focus-within/mem:opacity-100 focus-visible:opacity-100 hover:bg-danger/12 hover:text-danger cursor-pointer"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDelete(item.id);
+                      }}
+                      className="rounded-[6px] p-1 text-fg-muted opacity-70 transition-opacity sm:opacity-0 group-hover/mem:opacity-100 group-focus-within/mem:opacity-100 focus-visible:opacity-100 hover:bg-danger/12 hover:text-danger cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </button>
@@ -741,11 +758,305 @@ export function MemoryTierListEditor({
 
 const EMPTY_MEMORIES: CanvasMemoryItem[] = [];
 
+type MemoryPopoverTab = 'bible' | MemoryScope;
+
+interface BibleDraftFields {
+  default_ratio: string;
+  visual_style: string;
+  color_palette: string;
+  lighting: string;
+  camera_language: string;
+  audio_pacing: string;
+  negative_constraints: string;
+}
+
+function toBibleDraftFields(bible?: ProductionBibleData | null): BibleDraftFields {
+  return {
+    default_ratio: (bible?.default_ratio ?? '').trim(),
+    visual_style: bible?.visual_style ?? '',
+    color_palette: bible?.color_palette ?? '',
+    lighting: bible?.lighting ?? '',
+    camera_language: bible?.camera_language ?? '',
+    audio_pacing: bible?.audio_pacing ?? '',
+    negative_constraints: bible?.negative_constraints ?? '',
+  };
+}
+
+const BIBLE_TEXT_FIELD_META: {
+  key: Exclude<keyof BibleDraftFields, 'default_ratio'>;
+  label: string;
+  placeholder: string;
+}[] = [
+  {
+    key: 'visual_style',
+    label: '画面风格基调',
+    placeholder: '如：35mm 胶片质感、赛博霓虹写实、手绘水彩动画…',
+  },
+  {
+    key: 'color_palette',
+    label: '色彩方案',
+    placeholder: '如：青橙冷暖对撞、低饱和莫兰迪色系…',
+  },
+  {
+    key: 'lighting',
+    label: '光影氛围',
+    placeholder: '如：雨夜潮湿反光与体积雾、柔和伦勃朗侧逆光…',
+  },
+  {
+    key: 'camera_language',
+    label: '镜头与运镜语言',
+    placeholder: '如：中近景浅景深为主、缓慢推轨与呼吸感手持…',
+  },
+  {
+    key: 'audio_pacing',
+    label: '声音与节奏',
+    placeholder: '如：克制钢琴氛围配乐、环境雨声垫底、快切卡点…',
+  },
+  {
+    key: 'negative_constraints',
+    label: '画面全局禁令',
+    placeholder: '如：禁止现代电子屏、禁止过曝高饱和塑料感…',
+  },
+];
+
+type SaveBibleOutcome = 'saved' | 'cleared' | 'inherited_readonly' | 'failed';
+
+function CanvasBibleToneEditor({
+  bible,
+  readOnly,
+  onSaveBible,
+  onOpenStyleLibrary,
+}: {
+  bible?: ProductionBibleData | null;
+  readOnly: boolean;
+  onSaveBible: (nextBible: ProductionBibleData | null) => Promise<SaveBibleOutcome>;
+  onOpenStyleLibrary: () => void;
+}) {
+  const [draft, setDraft] = useState<BibleDraftFields>(() => toBibleDraftFields(bible));
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(toBibleDraftFields(bible));
+  }, [bible]);
+
+  const serverSnap = useMemo(() => toBibleDraftFields(bible), [bible]);
+  const isDirty =
+    draft.default_ratio.trim() !== serverSnap.default_ratio.trim() ||
+    draft.visual_style.trim() !== serverSnap.visual_style.trim() ||
+    draft.color_palette.trim() !== serverSnap.color_palette.trim() ||
+    draft.lighting.trim() !== serverSnap.lighting.trim() ||
+    draft.camera_language.trim() !== serverSnap.camera_language.trim() ||
+    draft.audio_pacing.trim() !== serverSnap.audio_pacing.trim() ||
+    draft.negative_constraints.trim() !== serverSnap.negative_constraints.trim();
+
+  const hasActive = hasActiveProductionBible(bible);
+  const presetTitles = [bible?.preset_style_title, bible?.preset_format_title]
+    .map((t) => (typeof t === 'string' ? t.trim() : ''))
+    .filter(Boolean);
+
+  const handleSave = async (overrideDraft?: BibleDraftFields) => {
+    if (readOnly || saving) return;
+    const effectiveDraft = overrideDraft ?? draft;
+    setSaving(true);
+    try {
+      const nextPayload = buildUpdatedProductionBible(effectiveDraft, bible);
+      const outcome = await onSaveBible(nextPayload);
+      if (outcome === 'saved') {
+        useRuntimeStore.getState().showToast('画布基调已保存', 'success');
+      } else if (outcome === 'cleared') {
+        setDraft(toBibleDraftFields(null));
+        useRuntimeStore.getState().showToast('已清空画布基调', 'info');
+      } else if (outcome === 'inherited_readonly') {
+        useRuntimeStore
+          .getState()
+          .showToast('已清除本画布覆盖项，当前显示继承自所属项目的基调', 'info');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClearBible = async () => {
+    if (readOnly || saving) return;
+    setSaving(true);
+    try {
+      const outcome = await onSaveBible(null);
+      if (outcome === 'cleared') {
+        setDraft(toBibleDraftFields(null));
+        useRuntimeStore.getState().showToast('已清空画布基调', 'info');
+      } else if (outcome === 'inherited_readonly') {
+        useRuntimeStore
+          .getState()
+          .showToast('已清除本画布覆盖项，当前显示继承自所属项目的基调', 'info');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const ratioChoices: readonly string[] = PRODUCTION_BIBLE_RATIO_OPTIONS;
+  const customActiveRatio =
+    draft.default_ratio && !ratioChoices.includes(draft.default_ratio)
+      ? draft.default_ratio
+      : null;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-control/55 px-2.5 py-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-medium text-fg">
+            {presetTitles.length > 0
+              ? `当前预设：${presetTitles.join(' + ')}`
+              : '全画布统一视觉、画幅与声音基调'}
+          </div>
+          <div className="mt-0.5 text-[11px] text-fg-faint">
+            Agent 规划分镜与出片时将自动遵循以下画布基调
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenStyleLibrary}
+          className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-panel px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:border-accent/40 hover:bg-accent-soft cursor-pointer"
+        >
+          <Palette className="h-3 w-3" strokeWidth={1.75} />
+          <span>从风格库选</span>
+        </button>
+      </div>
+
+      {/* 默认画幅 */}
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[11px] font-medium text-fg-muted">默认画幅</span>
+          {draft.default_ratio && (
+            <span className="font-mono text-[11px] text-accent">{draft.default_ratio}</span>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          <button
+            type="button"
+            disabled={readOnly || saving}
+            onClick={() => {
+              const nextDraft = { ...draft, default_ratio: '' };
+              setDraft(nextDraft);
+            }}
+            className={`rounded-[6px] border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${
+              !draft.default_ratio
+                ? 'border-accent/45 bg-accent-soft text-accent'
+                : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+            }`}
+          >
+            不锁定
+          </button>
+          {ratioChoices.map((ratio) => {
+            const active = draft.default_ratio === ratio;
+            return (
+              <button
+                key={ratio}
+                type="button"
+                disabled={readOnly || saving}
+                onClick={() => {
+                  const nextDraft = { ...draft, default_ratio: ratio };
+                  setDraft(nextDraft);
+                }}
+                className={`rounded-[6px] border px-2 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${
+                  active
+                    ? 'border-accent/45 bg-accent-soft text-accent'
+                    : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
+                }`}
+              >
+                {ratio}
+              </button>
+            );
+          })}
+          {customActiveRatio && (
+            <span className="rounded-[6px] border border-accent/45 bg-accent-soft px-2 py-1 font-mono text-[11px] font-medium text-accent">
+              {customActiveRatio}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Structured Tone Text Fields */}
+      <div className="max-h-[272px] space-y-2.5 overflow-y-auto pr-1">
+        {BIBLE_TEXT_FIELD_META.map((field) => (
+          <div key={field.key}>
+            <label className="mb-1 block text-[11px] font-medium text-fg-muted">
+              {field.label}
+            </label>
+            <textarea
+              rows={2}
+              disabled={readOnly || saving}
+              value={draft[field.key]}
+              placeholder={field.placeholder}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  [field.key]: e.target.value,
+                }))
+              }
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSave();
+                }
+              }}
+              className="w-full resize-y rounded-[8px] border border-line bg-control/75 px-2.5 py-1.5 text-[12px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring disabled:opacity-55"
+            />
+          </div>
+        ))}
+      </div>
+
+      {/* Footer Actions */}
+      {readOnly ? (
+        <div className="rounded-[8px] border border-line bg-control px-3 py-2 text-[11px] text-fg-muted">
+          当前画布为只读模式，无法修改画布基调
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2 border-t border-line pt-2.5">
+          <button
+            type="button"
+            disabled={saving || (!hasActive && !isDirty)}
+            onClick={() => void handleClearBible()}
+            className="inline-flex h-8 items-center gap-1 rounded-[8px] px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-danger/12 hover:text-danger disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>清空画布基调</span>
+          </button>
+
+          <div className="flex items-center gap-1.5">
+            {isDirty && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setDraft(toBibleDraftFields(bible))}
+                title="还原未保存修改"
+                className="inline-flex h-8 items-center gap-1 rounded-[8px] px-2 text-[12px] text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                <span>还原</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={saving || !isDirty}
+              onClick={() => void handleSave()}
+              className="lm-press inline-flex h-8 items-center justify-center gap-1 rounded-full bg-cta px-3.5 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+            >
+              <Check className="h-3.5 w-3.5" strokeWidth={2} />
+              <span>{saving ? '保存中…' : '保存基调'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
   readOnly,
 }: { readOnly?: boolean } = {}) {
   const [open, setOpen] = useState(false);
-  const [activeScope, setActiveScope] = useState<MemoryScope>('canvas');
+  const [activeTab, setActiveTab] = useState<MemoryPopoverTab>('canvas');
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({
     top: 52,
     left: 16,
@@ -763,6 +1074,8 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
   const effectiveProjectReadOnly =
     Boolean(readOnly) || !canEditActiveCanvas || !activeFolderCanEdit;
   const canvasMemories = useCanvasStore((s) => s.canvasSettings.memories ?? EMPTY_MEMORIES);
+  const productionBible = useCanvasStore((s) => s.canvasSettings.production_bible);
+  const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
   const updateCanvasMemories = useCanvasStore((s) => s.updateCanvasMemories);
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
   const activeFolderName = useCanvasStore((s) => s.activeFolderName);
@@ -775,6 +1088,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
   const sidebarWidth = useRuntimeStore((s) => (open ? s.sidebarWidth : 0));
   const receptionWidth = useRuntimeStore((s) => (open ? s.receptionWidth : 0));
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
+  const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
 
   const folderMemories = useMemo(
     () => (activeFolderId ? (folderMemoriesById[activeFolderId] ?? EMPTY_MEMORIES) : EMPTY_MEMORIES),
@@ -783,6 +1097,11 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
 
   const { userMemories, updateUserMemories } = useUserMemoriesUpdater();
 
+  const bibleActive = useMemo(() => hasActiveProductionBible(productionBible), [productionBible]);
+  const bibleFieldCount = useMemo(
+    () => countActiveProductionBibleFields(productionBible),
+    [productionBible],
+  );
   const canvasActiveCount = useMemo(
     () => canvasMemories.filter((m) => m.enabled !== false).length,
     [canvasMemories],
@@ -798,13 +1117,14 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
     () => userMemories.filter((m) => m.enabled !== false).length,
     [userMemories],
   );
-  const totalActiveCount = canvasActiveCount + projectActiveCount + userActiveCount;
+  const totalActiveCount =
+    canvasActiveCount + projectActiveCount + userActiveCount + (bibleActive ? 1 : 0);
 
   const updateAnchorPosition = useCallback(() => {
     const btn = triggerRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const popWidth = Math.min(396, window.innerWidth - 24);
+    const popWidth = Math.min(424, window.innerWidth - 24);
     const maxLeft = Math.max(12, window.innerWidth - popWidth - 12);
     const left = Math.min(Math.max(12, rect.right - popWidth), maxLeft);
     const top = Math.max(12, Math.min(window.innerHeight - 80, rect.bottom + 6));
@@ -858,7 +1178,13 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
       ? 'bg-accent-soft text-accent hover:opacity-90'
       : 'text-fg-muted hover:bg-control hover:text-fg';
 
-  const scopeTabs: { id: MemoryScope; label: string; count?: number }[] = [
+  const scopeTabs: { id: MemoryPopoverTab; label: string; count?: number; dot?: boolean }[] = [
+    {
+      id: 'bible',
+      label: '画布基调',
+      count: bibleFieldCount > 0 ? bibleFieldCount : undefined,
+      dot: bibleActive,
+    },
     { id: 'canvas', label: '本画布', count: canvasMemories.length },
     {
       id: 'project',
@@ -868,6 +1194,33 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
     { id: 'user', label: '个人全局', count: userMemories.length },
   ];
 
+  const handleSaveProductionBible = useCallback(
+    async (nextBible: ProductionBibleData | null): Promise<SaveBibleOutcome> => {
+      const ok = await updateCanvasSettings({ production_bible: nextBible });
+      if (!ok) return 'failed';
+      if (nextBible !== null) return 'saved';
+      const stillInherited = hasActiveProductionBible(
+        useCanvasStore.getState().canvasSettings?.production_bible,
+      );
+      if (!stillInherited) return 'cleared';
+      if (activeFolderId && !effectiveProjectReadOnly) {
+        try {
+          await updateFolderSettingsApi(activeFolderId, { production_bible: null });
+          await updateCanvasSettings({ production_bible: null });
+          return hasActiveProductionBible(
+            useCanvasStore.getState().canvasSettings?.production_bible,
+          )
+            ? 'inherited_readonly'
+            : 'cleared';
+        } catch {
+          return 'inherited_readonly';
+        }
+      }
+      return 'inherited_readonly';
+    },
+    [activeFolderId, effectiveProjectReadOnly, updateCanvasSettings],
+  );
+
   return (
     <>
       <button
@@ -875,19 +1228,31 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={totalActiveCount > 0 ? `画布与个人记忆（已启用 ${totalActiveCount} 条）` : '画布与个人记忆'}
+        title={
+          totalActiveCount > 0
+            ? `画布基调与记忆（已启用 ${totalActiveCount} 项${bibleActive ? ' · 含画布基调' : ''}）`
+            : '画布基调与记忆'
+        }
         onClick={() => {
           setOpen((prev) => {
-            if (!prev) setActiveScope('canvas');
+            if (!prev) {
+              setActiveTab(hasActiveProductionBible(productionBible) ? 'bible' : 'canvas');
+            }
             return !prev;
           });
         }}
-        className={`inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[8px] text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+        className={`relative inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[8px] text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
           totalActiveCount > 0 ? 'px-2' : 'w-7 px-0'
         } ${triggerToneClass}`}
       >
         <Brain className="h-4 w-4 shrink-0" strokeWidth={1.75} />
         {totalActiveCount > 0 && <span className="font-mono">{totalActiveCount}</span>}
+        {bibleActive && (
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+          />
+        )}
       </button>
 
       {open &&
@@ -897,28 +1262,32 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
             ref={popoverRef}
             data-lumen-memory-popover="true"
             role="dialog"
-            aria-label="记忆与设定"
+            aria-label="画布基调与记忆设定"
             onKeyDown={(e) => {
               if (e.key !== 'Escape') e.stopPropagation();
             }}
             style={{ top: popoverPos.top, left: popoverPos.left, zIndex: LAYERS.SETTINGS }}
-            className="lumen-anim-popover-tr fixed max-h-[calc(100vh-64px)] w-[396px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
+            className="lumen-anim-popover-tr fixed max-h-[calc(100vh-64px)] w-[424px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg"
           >
             {/* Header */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Brain className="h-4 w-4 text-accent" strokeWidth={1.75} />
-                <span className="text-[13px] font-semibold text-fg">记忆与设定</span>
+                <span className="text-[13px] font-semibold text-fg">画布基调与记忆</span>
                 <HelpTip
-                  label="生效优先级：当轮指令 > 本画布 > 所属项目 > 个人全局"
-                  ariaLabel="记忆生效优先级说明"
+                  label="生效优先级：当轮指令 > 画布基调 / 本画布 > 所属项目 > 个人全局"
+                  ariaLabel="生效优先级说明"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => {
                   setOpen(false);
-                  openSettingsModal(true, 'memory', activeScope);
+                  openSettingsModal(
+                    true,
+                    'memory',
+                    activeTab === 'bible' ? 'canvas' : activeTab,
+                  );
                 }}
                 className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
               >
@@ -928,20 +1297,26 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
             </div>
 
             {/* Segmented Scope Tabs */}
-            <div className="mt-3 mb-2.5 grid grid-cols-3 gap-0.5 rounded-[8px] border border-line bg-control p-0.5">
+            <div className="mt-3 mb-2.5 grid grid-cols-4 gap-0.5 rounded-[8px] border border-line bg-control p-0.5">
               {scopeTabs.map((tab) => {
-                const active = activeScope === tab.id;
+                const active = activeTab === tab.id;
                 return (
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveScope(tab.id)}
-                    className={`inline-flex h-7 items-center justify-center gap-1 rounded-[6px] px-2 text-[12px] font-medium transition-colors cursor-pointer ${
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`inline-flex h-7 items-center justify-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium transition-colors cursor-pointer ${
                       active
                         ? 'bg-panel text-fg shadow-lm-sm'
                         : 'text-fg-muted hover:text-fg'
                     }`}
                   >
+                    {tab.dot && (
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+                      />
+                    )}
                     <span className="truncate">{tab.label}</span>
                     {tab.count !== undefined && (
                       <span className="font-mono text-[11px] opacity-75 tabular-nums">
@@ -954,7 +1329,19 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
             </div>
 
             {/* Scope Content */}
-            {activeScope === 'canvas' && (
+            {activeTab === 'bible' && (
+              <CanvasBibleToneEditor
+                bible={productionBible}
+                readOnly={effectiveCanvasReadOnly}
+                onSaveBible={handleSaveProductionBible}
+                onOpenStyleLibrary={() => {
+                  setOpen(false);
+                  openLibraryDrawer(true, 'styles');
+                }}
+              />
+            )}
+
+            {activeTab === 'canvas' && (
               <div>
                 <MemoryTierListEditor
                   compact
@@ -967,7 +1354,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
               </div>
             )}
 
-            {activeScope === 'project' && (
+            {activeTab === 'project' && (
               <div>
                 {activeFolderId ? (
                   <>
@@ -997,7 +1384,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
               </div>
             )}
 
-            {activeScope === 'user' && (
+            {activeTab === 'user' && (
               <div>
                 <MemoryTierListEditor
                   compact

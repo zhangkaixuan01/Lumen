@@ -100,6 +100,90 @@ function formatTimecode(sec: number): string {
   return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
 }
 
+const CAPTURED_FRAME_RATIOS: ReadonlyArray<readonly [string, number]> = [
+  ['16:9', 16 / 9],
+  ['9:16', 9 / 16],
+  ['1:1', 1],
+  ['4:3', 4 / 3],
+  ['3:4', 3 / 4],
+  ['21:9', 21 / 9],
+] as const;
+
+function inferCapturedFrameCanonicalRatio(width?: number | null, height?: number | null): string | null {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  const ar = w / h;
+  let best = '16:9';
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const [label, targetAr] of CAPTURED_FRAME_RATIOS) {
+    const dist = Math.abs(Math.log(ar / targetAr));
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = label;
+    }
+  }
+  return best;
+}
+
+async function decodeImageFileDims(file: File): Promise<{ w: number; h: number } | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file);
+      const w = Math.round(bmp.width);
+      const h = Math.round(bmp.height);
+      bmp.close?.();
+      if (w > 0 && h > 0) return { w, h };
+    } catch {
+      // fall back to HTMLImageElement below
+    }
+  }
+  if (typeof Image === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+    return null;
+  }
+  const objUrl = URL.createObjectURL(file);
+  try {
+    return await new Promise<{ w: number; h: number } | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = Math.round(img.naturalWidth || img.width || 0);
+        const h = Math.round(img.naturalHeight || img.height || 0);
+        resolve(w > 0 && h > 0 ? { w, h } : null);
+      };
+      img.onerror = () => resolve(null);
+      img.src = objUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+function normalizeStudioVideoDuration(rawDur: number, declaredDur?: number | null): number {
+  if (!Number.isFinite(rawDur) || rawDur <= 0) return 5;
+  const decl = Number(declaredDur ?? 0);
+  if (Number.isFinite(decl) && decl > 0 && Math.abs(rawDur - decl) <= 0.14) {
+    return Math.max(0.5, Math.round(decl * 10) / 10);
+  }
+  const nearestInt = Math.round(rawDur);
+  if (nearestInt >= 1 && Math.abs(rawDur - nearestInt) <= 0.09) {
+    return nearestInt;
+  }
+  return Math.max(0.5, Math.round(rawDur * 10) / 10);
+}
+
+type VideoStudioBusyAction =
+  | 'capture:first'
+  | 'capture:current'
+  | 'capture:last'
+  | 'trim'
+  | 'extract_audio'
+  | 'split'
+  | 'burn_subtitles'
+  | 'extend_last_frame'
+  | 'breakdown_analyze'
+  | 'breakdown_apply'
+  | null;
+
 function isSubtitleLikeNode(n: LumenMediaNode): boolean {
   const title = (n.data.title || '').trim();
   const body = (n.data.output?.text || n.data.prompt || '').trim();
@@ -146,8 +230,9 @@ export function VideoStudioModal() {
   const previewStopAtRef = useRef<number | null>(null);
   const bdReqSeqRef = useRef<number>(0);
 
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<VideoStudioBusyAction>(null);
   const [busyMessage, setBusyMessage] = useState('');
+  const busy = busyAction !== null;
 
   // Trim / Split / Subtitle Burn state
   const [videoDuration, setVideoDuration] = useState(15);
@@ -234,12 +319,12 @@ export function VideoStudioModal() {
         (n): n is LumenMediaNode =>
           n.id === nodeId && n.type === 'mediaNode' && n.data.modality === 'video',
       );
-    const fallbackDur = Math.max(
-      1,
-      Number(curNode?.data.output?.duration ?? curNode?.data.params?.duration ?? 5),
+    const rawDeclaredDur = Number(
+      curNode?.data.output?.duration ?? curNode?.data.params?.duration ?? 5,
     );
-    const roundedDur = Math.max(0.5, Math.round(fallbackDur * 10) / 10);
-    setBusy(false);
+    const fallbackDur = Math.max(1, Number.isFinite(rawDeclaredDur) ? rawDeclaredDur : 5);
+    const roundedDur = normalizeStudioVideoDuration(fallbackDur);
+    setBusyAction(null);
     setBusyMessage('');
     setVideoDuration(roundedDur);
     setInSec(0);
@@ -391,14 +476,13 @@ export function VideoStudioModal() {
 
     const successText = customSuccessText || '零模型消耗 · 已无损导出剪辑视频节点';
     showToast(successText, 'success');
-    setComposerBanner({ kind: 'delivered', agentText: successText });
   };
 
   // Capture current, first, or last frame into a connected canvas image node
   const handleCaptureFrame = async (mode: 'current' | 'first' | 'last') => {
     if (!guardWritable() || busy) return;
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
-    setBusy(true);
+    setBusyAction(`capture:${mode}`);
     setBusyMessage('正在提取高清视频帧...');
     try {
       const label = mode === 'first' ? '首帧截图' : mode === 'last' ? '尾帧截图' : '当前帧截图';
@@ -410,23 +494,61 @@ export function VideoStudioModal() {
         { canvasId: originCanvasId, nodeId: activeNode.id },
       );
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+      const [uploaded, decodedDims] = await Promise.all([
+        uploadAssetFile(file, resolveActiveCanvasUploadSpace()),
+        decodeImageFileDims(file),
+      ]);
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+
+      const vidW = Math.round(videoRef.current?.videoWidth || 0);
+      const vidH = Math.round(videoRef.current?.videoHeight || 0);
+      const upW =
+        typeof uploaded.width === 'number' && Number.isFinite(uploaded.width) && uploaded.width > 0
+          ? Math.round(uploaded.width)
+          : 0;
+      const upH =
+        typeof uploaded.height === 'number' &&
+        Number.isFinite(uploaded.height) &&
+        uploaded.height > 0
+          ? Math.round(uploaded.height)
+          : 0;
+      const frameW = upW || decodedDims?.w || vidW || Number(activeNode.data.output?.width) || 0;
+      const frameH = upH || decodedDims?.h || vidH || Number(activeNode.data.output?.height) || 0;
+      const ratio =
+        inferCapturedFrameCanonicalRatio(frameW, frameH) ||
+        (CAPTURED_FRAME_RATIOS.some(([r]) => r === specRatio) ? specRatio : null);
+
+      const targetCardW = 256;
+      const targetCardH =
+        frameW > 0 && frameH > 0
+          ? Math.max(150, Math.min(480, Math.round(targetCardW * (frameH / frameW))))
+          : 240;
+
       const curNodes = useCanvasStore.getState().nodes;
       const srcW = activeNode.measured?.width ?? activeNode.data.cardWidth ?? 336;
       const pos = findNonOverlappingPosition(
         { x: activeNode.position.x + srcW + 64, y: activeNode.position.y },
         curNodes,
+        { w: targetCardW, h: targetCardH },
       );
       const nid = addNode('image', pos, {
         title: `${activeNode.data.title} · ${label}`,
         executionMode: 'manual',
         prompt: `来自视频「${activeNode.data.title}」的${label}`,
+        params: {
+          is_uploaded: true,
+          source: 'video_frame',
+          ...(ratio ? { ratio } : {}),
+        },
         output: {
           asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
           mime_type: file.type || 'image/png',
+          source: 'upload',
+          is_uploaded: true,
+          ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
+          ...(ratio ? { ratio } : {}),
           active_version: 1,
           versions: [
             {
@@ -436,6 +558,9 @@ export function VideoStudioModal() {
               url: uploaded.url,
               thumbnail_url: uploaded.thumbnail_url,
               mime_type: file.type || 'image/png',
+              source: 'upload',
+              ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
+              ...(ratio ? { ratio } : {}),
             },
           ],
         },
@@ -503,7 +628,6 @@ export function VideoStudioModal() {
       }
       openVideoStudio(null);
       showToast('已抓拍当前帧到画布', 'success');
-      setComposerBanner({ kind: 'delivered', agentText: `已提取「${label}」为右侧新图片节点` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '截取视频帧失败';
       showToast(msg, 'warning');
@@ -512,7 +636,7 @@ export function VideoStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
@@ -548,7 +672,7 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy) return;
     const safeStart = Math.max(0, Math.min(inSec, Math.max(0, videoDuration - 0.2)));
     const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
-    setBusy(true);
+    setBusyAction('trim');
     setBusyMessage(
       selectedSubtitleNodeId
         ? '正在无损修剪片段并压制画布字幕...'
@@ -568,7 +692,7 @@ export function VideoStudioModal() {
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
@@ -577,7 +701,7 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy) return;
     const safeStart = Math.max(0, Math.min(inSec, Math.max(0, videoDuration - 0.2)));
     const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
-    setBusy(true);
+    setBusyAction('extract_audio');
     setBusyMessage('正在无损提取选段纯音轨 (WAV)...');
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
@@ -596,14 +720,14 @@ export function VideoStudioModal() {
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
 
   const handleSmartSceneSplit = async () => {
     if (!guardWritable() || busy) return;
-    setBusy(true);
+    setBusyAction('split');
     setBusyMessage(`正在无损切分为 ${splitCount} 段分镜节点...`);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
@@ -617,14 +741,14 @@ export function VideoStudioModal() {
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
 
   const handleBurnSubtitlesOnly = async () => {
     if (!guardWritable() || busy || !selectedSubtitleNodeId) return;
-    setBusy(true);
+    setBusyAction('burn_subtitles');
     setBusyMessage('正在将画布字幕压制烧录为成片...');
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
@@ -638,7 +762,7 @@ export function VideoStudioModal() {
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
@@ -738,7 +862,7 @@ export function VideoStudioModal() {
 
   const handleForwardExtendViaLastFrame = async (continuationModel: string) => {
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
-    setBusy(true);
+    setBusyAction('extend_last_frame');
     setBusyMessage('正在提取原视频尾帧作为续拍首帧...');
     try {
       const isStaticImageFrameUrl = (cand?: string | null): boolean => {
@@ -861,7 +985,7 @@ export function VideoStudioModal() {
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       setBusyMessage('');
     }
   };
@@ -1133,7 +1257,7 @@ export function VideoStudioModal() {
     const reqSeq = ++bdReqSeqRef.current;
     const reqNodeId = activeNode.id;
     const reqCanvasId = useCanvasStore.getState().activeCanvasId;
-    setBusy(true);
+    setBusyAction('breakdown_analyze');
     setBusyMessage('AI 导演语义切镜与 FFmpeg 毫秒级磁吸抽帧中...');
     try {
       const res = await analyzeVideoBreakdownApi(reqNodeId, {
@@ -1161,7 +1285,7 @@ export function VideoStudioModal() {
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
       if (bdReqSeqRef.current === reqSeq) {
-        setBusy(false);
+        setBusyAction(null);
         setBusyMessage('');
       }
     }
@@ -1195,7 +1319,7 @@ export function VideoStudioModal() {
     const reqSeq = ++bdReqSeqRef.current;
     const reqNodeId = activeNode.id;
     const reqCanvasId = useCanvasStore.getState().activeCanvasId;
-    setBusy(true);
+    setBusyAction('breakdown_apply');
     setBusyMessage(
       bdExtractClips
         ? `正在无损切分 ${chosenBdShots.length} 段原片并铺入分镜拉片工作流...`
@@ -1255,7 +1379,6 @@ export function VideoStudioModal() {
         ? `已铺入 ${chosenBdShots.length} 镜拉片首帧、脚本与待生成复刻骨架`
         : `已铺入 ${chosenBdShots.length} 镜拉片首帧与拆解脚本`;
       showToast(msg, 'success');
-      setComposerBanner({ kind: 'delivered', agentText: msg });
     } catch (err) {
       if (bdReqSeqRef.current !== reqSeq) return;
       const msg = err instanceof Error ? err.message : '铺入分镜拉片失败';
@@ -1263,7 +1386,7 @@ export function VideoStudioModal() {
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
       if (bdReqSeqRef.current === reqSeq) {
-        setBusy(false);
+        setBusyAction(null);
         setBusyMessage('');
       }
     }
@@ -1272,7 +1395,13 @@ export function VideoStudioModal() {
   const syncVideoDurationElement = (el: HTMLVideoElement) => {
     const rawDur = el.duration;
     if (Number.isFinite(rawDur) && rawDur > 0) {
-      const accurateDur = Math.max(0.5, Math.round(rawDur * 10) / 10);
+      const declaredDur = Number(
+        activeNode.data.output?.duration ?? activeNode.data.params?.duration ?? 0,
+      );
+      const accurateDur = normalizeStudioVideoDuration(
+        rawDur,
+        Number.isFinite(declaredDur) && declaredDur > 0 ? declaredDur : null,
+      );
       setVideoDuration(accurateDur);
       if (metadataLoadedNodeRef.current !== activeNode.id) {
         metadataLoadedNodeRef.current = activeNode.id;
@@ -1336,7 +1465,7 @@ export function VideoStudioModal() {
             </span>
             <Badge className="tabular-nums">
               {specRatio ? `${specRatio} · ` : ''}
-              {videoDuration.toFixed(1)}s
+              {`${Math.max(1, Math.round(videoDuration))}s`}
             </Badge>
           </div>
 
@@ -1462,22 +1591,25 @@ export function VideoStudioModal() {
                   { id: 'current', label: '截取当前帧' },
                   { id: 'last', label: '截取尾帧' },
                 ] as const
-              ).map((fc) => (
-                <button
-                  key={fc.id}
-                  type="button"
-                  disabled={busy || !canEditActiveCanvas}
-                  onClick={() => void handleCaptureFrame(fc.id)}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-white/14 bg-white/[0.06] px-2.5 text-[12px] font-medium text-white/90 transition-colors hover:bg-white/[0.12] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
-                >
-                  {busy ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <ImagePlus className="h-3 w-3 text-white/75" />
-                  )}
-                  <span>{fc.label}</span>
-                </button>
-              ))}
+              ).map((fc) => {
+                const isCapturingThis = busyAction === `capture:${fc.id}`;
+                return (
+                  <button
+                    key={fc.id}
+                    type="button"
+                    disabled={busy || !canEditActiveCanvas}
+                    onClick={() => void handleCaptureFrame(fc.id)}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-white/14 bg-white/[0.06] px-2.5 text-[12px] font-medium text-white/90 transition-colors hover:bg-white/[0.12] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                  >
+                    {isCapturingThis ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <ImagePlus className="h-3 w-3 text-white/75" />
+                    )}
+                    <span>{fc.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -1916,6 +2048,7 @@ export function VideoStudioModal() {
                     <Button
                       variant="secondary"
                       size="sm"
+                      loading={busyAction === 'extract_audio'}
                       disabled={busy || !canEditActiveCanvas || !isRealVideo}
                       onClick={() => void handleExtractAudioTrack()}
                       icon={<AudioLines className="h-3.5 w-3.5" />}
@@ -1946,6 +2079,7 @@ export function VideoStudioModal() {
                   <Button
                     variant="secondary"
                     size="sm"
+                    loading={busyAction === 'split'}
                     disabled={busy || !canEditActiveCanvas}
                     onClick={() => void handleSmartSceneSplit()}
                     icon={<Film className="h-3.5 w-3.5" />}
@@ -1980,6 +2114,7 @@ export function VideoStudioModal() {
                   <Button
                     variant="secondary"
                     size="sm"
+                    loading={busyAction === 'burn_subtitles'}
                     disabled={busy || !canEditActiveCanvas || !selectedSubtitleNodeId}
                     onClick={() => void handleBurnSubtitlesOnly()}
                     icon={<Captions className="h-3.5 w-3.5" />}
@@ -2180,8 +2315,8 @@ export function VideoStudioModal() {
               {activeTool === 'breakdown' && !bdResult && (
                 <Button
                   variant="primary"
-                  loading={busy}
-                  disabled={!canEditActiveCanvas || !isRealVideo}
+                  loading={busyAction === 'breakdown_analyze'}
+                  disabled={busy || !canEditActiveCanvas || !isRealVideo}
                   onClick={() => void handleAnalyzeVideoBreakdown()}
                   icon={<Clapperboard className="h-3.5 w-3.5" />}
                   className="w-full"
@@ -2193,8 +2328,8 @@ export function VideoStudioModal() {
               {activeTool === 'breakdown' && bdResult && (
                 <Button
                   variant="primary"
-                  loading={busy}
-                  disabled={!canEditActiveCanvas || chosenBdShots.length === 0}
+                  loading={busyAction === 'breakdown_apply'}
+                  disabled={busy || !canEditActiveCanvas || chosenBdShots.length === 0}
                   onClick={() => void handleApplyVideoBreakdown()}
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full tabular-nums"
@@ -2206,8 +2341,8 @@ export function VideoStudioModal() {
               {activeTool === 'trim' && (
                 <Button
                   variant="primary"
-                  loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  loading={busyAction === 'trim'}
+                  disabled={busy || !canEditActiveCanvas}
                   onClick={() => void handleExportTrimmed()}
                   icon={<Scissors className="h-3.5 w-3.5" />}
                   className="w-full"

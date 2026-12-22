@@ -1,12 +1,25 @@
 import type { CanvasSummary } from '@/types/canvas';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
-export async function enableCanvasShareApi(canvasId: string): Promise<{ canvas_id: string }> {
-  const res = await fetch(`${API_BASE}/canvases/${canvasId}/share`, {
+export async function enableCanvasShareApi(
+  canvasId: string,
+): Promise<{ canvas_id: string; shared_public?: boolean }> {
+  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/share`, {
     method: 'POST',
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '开启分享链接失败'));
+  return res.json();
+}
+
+export async function disableCanvasShareApi(
+  canvasId: string,
+): Promise<{ canvas_id: string; shared_public?: boolean }> {
+  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/share`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '关闭公开分享失败'));
   return res.json();
 }
 

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
 from app.agents.character_cards import (
+    classify_image_studio_char_card_policy,
     match_character_cards_in_prompt,
     merge_character_cards,
     merge_production_bible,
@@ -1176,11 +1177,39 @@ async def polish_node_prompt_endpoint(
             ]
         )
     )
-    matched_cards = match_character_cards_in_prompt(
-        clean_prompt,
-        all_cards,
-        raw_cids_list or None,
-        order_by_appearance=True,
+    _pol_studio_mode = (
+        str(
+            eff_params.get("studio_mode")
+            or eff_params.get("image_process_mode")
+            or eff_params.get("studio_action")
+            or eff_params.get("action")
+            or eff_params.get("mode")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    _pol_inpaint_meta = (
+        eff_params.get("_ephemeral_inpaint")
+        if isinstance(eff_params.get("_ephemeral_inpaint"), dict)
+        else {}
+    )
+    if eff_modality == "image":
+        _pol_skip_char_cards, _pol_require_at_char = classify_image_studio_char_card_policy(
+            clean_prompt, eff_params, _pol_inpaint_meta
+        )
+    else:
+        _pol_skip_char_cards, _pol_require_at_char = False, False
+    matched_cards = (
+        []
+        if _pol_skip_char_cards
+        else match_character_cards_in_prompt(
+            clean_prompt,
+            all_cards,
+            None if _pol_require_at_char else (raw_cids_list or None),
+            order_by_appearance=True,
+            require_at_prefix=_pol_require_at_char,
+        )
     )
 
     upstream_img_nodes = [sn for sn in src_nodes if sn.node_type == "image"]
@@ -2099,21 +2128,26 @@ async def execute_node_direct_endpoint(
             )
         else:
             matched_char_img_cnt = 0
-            if node.node_type in ("video", "image") and not (
-                node.node_type == "image"
-                and _coerce_param_bool(merged_direct_params.get("layer_decomposition"))
-            ):
-                matched_cards_direct = match_character_cards_in_prompt(
-                    effective_direct_prompt,
-                    all_cards_direct,
-                    explicit_cids or None,
-                    order_by_appearance=True,
-                )
-                matched_char_img_cnt = _count_matched_card_visual_refs(
-                    matched_cards_direct,
-                    upstream_img_nodes=up_img_nodes_direct,
-                    ark_enabled=ark_ok,
-                )
+            if node.node_type in ("video", "image"):
+                if node.node_type == "image":
+                    _dir_skip_cc, _dir_req_at_cc = classify_image_studio_char_card_policy(
+                        effective_direct_prompt, merged_direct_params
+                    )
+                else:
+                    _dir_skip_cc, _dir_req_at_cc = False, False
+                if not _dir_skip_cc:
+                    matched_cards_direct = match_character_cards_in_prompt(
+                        effective_direct_prompt,
+                        all_cards_direct,
+                        None if _dir_req_at_cc else (explicit_cids or None),
+                        order_by_appearance=True,
+                        require_at_prefix=_dir_req_at_cc,
+                    )
+                    matched_char_img_cnt = _count_matched_card_visual_refs(
+                        matched_cards_direct,
+                        upstream_img_nodes=up_img_nodes_direct,
+                        ark_enabled=ark_ok,
+                    )
             smart_m = resolve_smart_default_node_model(
                 node.node_type,
                 title=node.title or "",

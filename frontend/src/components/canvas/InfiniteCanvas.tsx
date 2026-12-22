@@ -2149,6 +2149,7 @@ function CanvasInner() {
       event: globalThis.MouseEvent | TouchEvent,
       edge: LumenEdge,
       handleType: 'source' | 'target',
+      connectionState?: { isValid?: boolean | null; toNode?: unknown },
     ) => {
       reconnectingEdgeIdRef.current = null;
       useRuntimeStore.getState().setWireDragSession(null);
@@ -2156,6 +2157,8 @@ function CanvasInner() {
         reconnectHandledRef.current = false;
         return;
       }
+      if (!useCanvasStore.getState().canEditActiveCanvas) return;
+      if (connectionState?.isValid && connectionState?.toNode) return;
       const coords = getPointerClientCoords(event);
       if (!coords) return;
       const hitMediaNodeId = findMediaNodeIdAtScreenPoint(coords.x, coords.y);
@@ -2697,7 +2700,8 @@ function CanvasInner() {
   const agentModel = usePreferencesStore((s) => s.agentModel);
   const snapToGrid = Boolean(canvasSettings.snap_to_grid);
   const savedComments = canvasSettings.comments ?? [];
-  const activeComment = savedComments.find((c) => c.id === activeCommentId) ?? null;
+  const unresolvedGlobalComments = savedComments.filter((c) => !c.resolved && !c.node_id);
+  const activeComment = unresolvedGlobalComments.find((c) => c.id === activeCommentId) ?? null;
 
   return (
     <main
@@ -2806,54 +2810,38 @@ function CanvasInner() {
 
       <WireDragCursorFeedback />
 
-      {/* Saved Comment Pins & Threaded Discussion Popover (shifted to left-16 clearing CanvasCreationRail) */}
-      {savedComments.length > 0 && (
+      {/* Unresolved Canvas-Global Comment Pins & Threaded Discussion Popover (node-scoped comments render on NodeHeaderBar) */}
+      {unresolvedGlobalComments.length > 0 && (
         <div
           data-canvas-popover="true"
           style={{ zIndex: activeComment ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
           className="pointer-events-auto absolute top-14 left-16 flex max-w-[280px] flex-col gap-1.5"
         >
-          {[
-            ...savedComments.filter((c) => !c.resolved).slice(-5),
-            ...savedComments.filter((c) => c.resolved).slice(-5),
-          ]
-            .slice(0, 5)
-            .map((cmt) => (
-              <div
-                key={cmt.id}
-                onClick={() => {
-                  if (cmt.node_id) {
-                    focusNodeSmooth(cmt.node_id);
-                  } else if (cmt.x !== 0 || cmt.y !== 0) {
-                    void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
-                  }
-                  setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
-                }}
-                className={`group flex items-center justify-between gap-2 rounded-[8px] border bg-elevated/95 px-2.5 py-1.5 text-[12px] shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer ${
-                  cmt.resolved
-                    ? 'border-line/70 text-fg-faint opacity-75'
-                    : 'border-line text-fg'
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-1.5 truncate">
-                  {cmt.resolved && (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
-                  )}
-                  <div className="min-w-0 truncate">
-                    <span className="font-medium text-fg">{cmt.author}：</span>
-                    <span className={cmt.resolved ? 'line-through text-fg-faint' : 'text-fg-muted'}>
-                      {cmt.text}
+          {unresolvedGlobalComments.slice(-5).map((cmt) => (
+            <div
+              key={cmt.id}
+              onClick={() => {
+                if (cmt.x !== 0 || cmt.y !== 0) {
+                  void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
+                }
+                setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
+              }}
+              className="group flex items-center justify-between gap-2 rounded-[8px] border border-line bg-elevated/95 px-2.5 py-1.5 text-[12px] text-fg shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer"
+            >
+              <div className="flex min-w-0 items-center gap-1.5 truncate">
+                <div className="min-w-0 truncate">
+                  <span className="font-medium text-fg">{cmt.author}：</span>
+                  <span className="text-fg-muted">{cmt.text}</span>
+                  {(cmt.replies?.length ?? 0) > 0 && (
+                    <span className="ml-1 text-[11px] text-fg-faint tabular-nums">
+                      ({cmt.replies!.length} 回复)
                     </span>
-                    {(cmt.replies?.length ?? 0) > 0 && (
-                      <span className="ml-1 text-[11px] text-fg-faint tabular-nums">
-                        ({cmt.replies!.length} 回复)
-                      </span>
-                    )}
-                  </div>
+                  )}
                 </div>
-                <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
               </div>
-            ))}
+              <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+            </div>
+          ))}
 
           {activeComment && (
             <div className="lumen-anim-popover-tl mt-1 w-72 rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg">

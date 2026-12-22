@@ -944,7 +944,14 @@ export function CircleToAgentOverlay({
               `region_mask_${m.id}.png`,
             );
             bboxByMarkId.set(m.id, bboxPct);
-            const uploaded = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
+            const uploaded = await uploadAssetFile(maskFile, {
+              ...resolveActiveCanvasUploadSpace(),
+              ephemeral: true,
+              canvasId: originCanvasId,
+            } as Parameters<typeof uploadAssetFile>[1] & {
+              ephemeral?: boolean;
+              canvasId?: string | null;
+            });
             if (uploaded?.url) {
               maskUrlsByMarkId.set(m.id, uploaded.url);
             }
@@ -1570,6 +1577,30 @@ export function CircleToAgentOverlay({
         spacePanning ? '' : 'cursor-crosshair'
       }`}
     >
+      {/* Top Guide Bar with High-Contrast Instructions */}
+      <div
+        data-annotate-ui="true"
+        className="lumen-anim-popover pointer-events-auto absolute top-14 left-1/2 z-30 flex max-w-[calc(var(--lumen-stage-w,100vw)-32px)] -translate-x-1/2 items-center gap-2 rounded-full border border-accent/45 bg-elevated/96 px-3.5 py-1.5 text-[12px] font-medium text-fg shadow-lm-md backdrop-blur-md select-none"
+      >
+        <span
+          style={{ backgroundColor: brushColor }}
+          className="h-2.5 w-2.5 shrink-0 rounded-full ring-2 ring-accent/35"
+        />
+        <span className="shrink-0 font-semibold text-fg">圈选批注</span>
+        <span className="shrink-0 text-fg-faint">·</span>
+        <span className="truncate text-fg/90">
+          圈选画面局部 · 绘制指向箭头 · 点击节点添加说明（按 Enter 发送）
+        </span>
+        <button
+          type="button"
+          onClick={handleCloseMode}
+          aria-label="退出圈选批注"
+          className="ml-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
       {/* 1. Shared (0,0) Flow-Anchored SVG Layer (Node Highlights + Strokes) */}
       <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
         <g transform={`translate(${tx}, ${ty}) scale(${zoom})`}>
@@ -1982,7 +2013,7 @@ export function CircleToAgentOverlay({
                   ? '框选画面局部、绘制指向箭头，或点击节点添加修改说明'
                   : '补充整体修改说明（可选，按 Enter 直接发送）…'
               }
-              className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[13px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
+              className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[13px] text-fg placeholder:text-fg-muted outline-none focus:border-accent focus:bg-panel"
             />
 
             <Tooltip label="语音输入">

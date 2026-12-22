@@ -42,8 +42,8 @@ export function NodeBranchMenus({
           className="nodrag nopan"
         >
           <div
-            data-lumen-popover="left-branch"
-            data-lumen-popover-node={nodeId}
+            data-lumen-branch-btn="left"
+            data-lumen-branch-node={nodeId}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             className="lumen-anim-popover-left w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
@@ -91,8 +91,8 @@ export function NodeBranchMenus({
           className="nodrag nopan"
         >
           <div
-            data-lumen-popover="right-branch"
-            data-lumen-popover-node={nodeId}
+            data-lumen-branch-btn="right"
+            data-lumen-branch-node={nodeId}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             className="lumen-anim-popover-side w-[220px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
@@ -291,8 +291,8 @@ export function NodeSideBranchButtons({
       >
         {canLeftConnect && (
           <div
-            data-lumen-popover="left-branch"
-            data-lumen-popover-node={nodeId}
+            data-lumen-branch-btn="left"
+            data-lumen-branch-node={nodeId}
             title={leftTitle}
             onPointerDown={(e) => {
               downPtRef.current = { x: e.clientX, y: e.clientY };
@@ -360,8 +360,8 @@ export function NodeSideBranchButtons({
       >
         {canConnect && (
           <div
-            data-lumen-popover="right-branch"
-            data-lumen-popover-node={nodeId}
+            data-lumen-branch-btn="right"
+            data-lumen-branch-node={nodeId}
             title={rightTitle}
             onPointerDown={(e) => {
               downPtRef.current = { x: e.clientX, y: e.clientY };

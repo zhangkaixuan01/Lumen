@@ -398,7 +398,7 @@ export function AtMentionMenu({
         e.stopPropagation();
       }}
       onClick={(e) => e.stopPropagation()}
-      className={`lumen-anim-popover-up-left max-h-60 w-80 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1.5 text-fg shadow-lm-lg ${className}`}
+      className={`lumen-anim-popover-up-left max-h-60 w-80 overflow-y-auto rounded-[10px] border border-line-strong bg-elevated/98 p-1.5 text-fg shadow-lm-lg backdrop-blur-xl ${className}`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
         <span>{hasCharacters ? '引用角色卡或画布节点 (@)' : '引用画布节点 (@)'}</span>
@@ -438,20 +438,29 @@ export function AtMentionMenu({
                     <img
                       src={avatarSrc}
                       alt={card.name}
+                      onError={(ev) => {
+                        ev.currentTarget.style.display = 'none';
+                        const fallback = ev.currentTarget.nextElementSibling as HTMLElement | null;
+                        if (fallback) fallback.style.display = 'inline-flex';
+                      }}
                       className="h-full w-full object-cover"
                     />
-                  ) : (
+                  ) : null}
+                  <span
+                    style={{ display: avatarSrc ? 'none' : 'inline-flex' }}
+                    className="items-center justify-center"
+                  >
                     <UserRound className="h-3.5 w-3.5" />
-                  )}
+                  </span>
                 </div>
 
                 <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
-                  <span className="truncate font-medium text-fg">
+                  <span className="max-w-[65%] shrink-0 truncate font-medium text-fg">
                     <span className="mr-1 text-accent">@</span>
                     {renderHighlightedMatch(card.name, normQuery)}
                   </span>
                   {displayedAliases.length > 0 && (
-                    <span className="truncate text-[11px] font-normal text-fg-faint">
+                    <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-fg-faint">
                       (
                       {displayedAliases.map((alias, aIdx) => (
                         <span key={`${item.id}_al_${aIdx}`}>
@@ -464,7 +473,9 @@ export function AtMentionMenu({
                   )}
                 </span>
 
-                <Badge tone="accent">{card.role_tag || '角色卡'}</Badge>
+                <Badge tone="accent" className="shrink-0">
+                  {card.role_tag || '角色卡'}
+                </Badge>
               </button>
             );
           }

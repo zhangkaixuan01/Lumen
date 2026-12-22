@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import unquote
@@ -742,6 +742,69 @@ def merge_production_bible(
     return sanitize_production_bible(merged)
 
 
+def _param_flag_true(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def classify_image_studio_char_card_policy(
+    prompt: str | None,
+    params: Mapping[str, Any] | None,
+    ephemeral_inpaint: Mapping[str, Any] | None = None,
+) -> tuple[bool, bool]:
+    """Return `(skip_char_cards, require_at_prefix)` for an image generation / studio task.
+
+    - `skip_char_cards=True`: Pure studio transforms (`layer_decomposition`, `transparent_bg`,
+      `cutout`, `erase`, `relight`, `multi_angle`, `upscale`, `outpaint`) MUST NOT match or
+      inject any character card sheets, even when prompt/title mentions a character name.
+    - `require_at_prefix=True`: Masked/annotated local edits (`inpaint`, `annotate`, `mask_url`,
+      `mask_bbox_pct`, `annotated_ref_url`, `point_tags`, `<point>`/`<bbox>`) match ONLY explicit
+      `@角色名` / `@别名` mentions in `prompt`, ignoring bare names and stale inherited `explicit_ids`.
+    """
+    p = params if isinstance(params, Mapping) else {}
+    ep_raw = ephemeral_inpaint
+    if not isinstance(ep_raw, Mapping):
+        cand_ep = p.get("_ephemeral_inpaint")
+        ep_raw = cand_ep if isinstance(cand_ep, Mapping) else {}
+    clean_p = prompt or ""
+    studio_mode = (
+        str(
+            p.get("studio_mode")
+            or p.get("image_process_mode")
+            or p.get("studio_action")
+            or p.get("action")
+            or p.get("mode")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    skip_char_cards = bool(
+        _param_flag_true(p.get("layer_decomposition"))
+        or _param_flag_true(p.get("transparent_bg"))
+        or _param_flag_true(p.get("cutout"))
+        or str(p.get("background") or "").strip().lower() == "transparent"
+        or ("抠图" in clean_p and "不要抠图" not in clean_p and "勿抠图" not in clean_p)
+        or studio_mode in ("cutout", "erase", "relight", "multi_angle", "upscale", "outpaint")
+    )
+    if skip_char_cards:
+        return True, False
+    require_at_prefix = bool(
+        studio_mode in ("inpaint", "annotate")
+        or str(p.get("mask_url") or ep_raw.get("mask_url") or "").strip()
+        or isinstance(p.get("mask_bbox_pct") or ep_raw.get("mask_bbox_pct"), Mapping)
+        or str(p.get("annotated_ref_url") or "").strip()
+        or ep_raw.get("point_tags")
+        or re.search(r"<\s*(?:point|bbox)\b", clean_p, re.IGNORECASE)
+    )
+    return False, require_at_prefix
+
+
 def match_character_cards_in_prompt(
     prompt: str,
     cards: Sequence[dict[str, Any]] | None,
@@ -749,12 +812,15 @@ def match_character_cards_in_prompt(
     *,
     explicit_card_ids: Sequence[str] | None = None,
     order_by_appearance: bool = True,
+    require_at_prefix: bool = False,
 ) -> list[dict[str, Any]]:
     """Match cards longest-first with a claimed span mask so `@林晚父亲` never false-triggers `@林晚`.
 
     When `order_by_appearance=True`, matched cards appearing in `prompt` are sorted by earliest
     character index (tie-break by original card order), aligning with Seedance's anti-face-swap
     first-appearance ordering rule.
+    When `require_at_prefix=True`, only explicit `@角色名` / `@别名` mentions (plus `explicit_ids`)
+    are matched, ignoring bare names and bracketed names (`「角色名」` / `[角色名]` / `【角色名】`).
     """
     if not cards:
         return []
@@ -803,11 +869,15 @@ def match_character_cards_in_prompt(
     if text_low:
         for term, term_low, _orig_idx, dedup_key in term_candidates:
             esc_term = re.escape(term_low)
-            delim_patterns = (
-                rf"@{esc_term}(?![0-9a-z_])",
-                rf"\[{esc_term}\]",
-                rf"「{esc_term}」",
-                rf"【{esc_term}】",
+            delim_patterns: tuple[str, ...] = (
+                (rf"@{esc_term}(?![0-9a-z_])",)
+                if require_at_prefix
+                else (
+                    rf"@{esc_term}(?![0-9a-z_])",
+                    rf"\[{esc_term}\]",
+                    rf"「{esc_term}」",
+                    rf"【{esc_term}】",
+                )
             )
             for pat in delim_patterns:
                 for m in re.finditer(pat, text_low):
@@ -819,10 +889,13 @@ def match_character_cards_in_prompt(
                         if prev_p is None or s < prev_p:
                             earliest_pos_by_key[dedup_key] = s
 
-            allow_bare = len(term) > 2 or (
-                len(term) == 2
-                and bool(_CJK_CHAR_RE.search(term))
-                and term not in _GENERIC_TWO_CHAR_CJK_WORDS
+            allow_bare = (not require_at_prefix) and (
+                len(term) > 2
+                or (
+                    len(term) == 2
+                    and bool(_CJK_CHAR_RE.search(term))
+                    and term not in _GENERIC_TWO_CHAR_CJK_WORDS
+                )
             )
             if allow_bare:
                 for m in re.finditer(rf"(?<![0-9a-z_]){esc_term}(?![0-9a-z_])", text_low):

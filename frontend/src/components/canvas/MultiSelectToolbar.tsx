@@ -347,9 +347,9 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
             type="button"
             onClick={handleSaveSelectionTemplate}
             aria-label="存为模板"
-            className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
           >
-            <LayoutTemplate className="h-3.5 w-3.5" />
+            <LayoutTemplate className="h-3.5 w-3.5 shrink-0" />
             <span>存为模板</span>
           </button>
         </Tooltip>
@@ -368,21 +368,21 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
           {(canCopy || canGroup || canSaveTemplate || canDelete) && (
             <div className="mx-0.5 h-4 w-px bg-line" />
           )}
-          <div ref={fanInRef} className="relative">
+          <div ref={fanInRef} className="relative shrink-0">
             <button
               type="button"
               onClick={() => setFanInOpen((v) => !v)}
               aria-expanded={fanInOpen}
-              className={`inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium cursor-pointer ${
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium whitespace-nowrap cursor-pointer ${
                 fanInOpen
                   ? 'border-accent/40 bg-accent-soft text-accent'
                   : 'border-line bg-control text-fg hover:border-line-strong hover:bg-hover'
               }`}
             >
-              <GitMerge className="h-3.5 w-3.5 text-accent" />
+              <GitMerge className="h-3.5 w-3.5 shrink-0 text-accent" />
               <span>汇总衍生</span>
               <ChevronDown
-                className={`h-3 w-3 text-fg-faint transition-transform duration-150 ${
+                className={`h-3 w-3 shrink-0 text-fg-faint transition-transform duration-150 ${
                   fanInOpen ? 'rotate-180' : ''
                 }`}
               />
@@ -391,7 +391,11 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
             {fanInOpen && (
               <div
                 style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                className="lumen-anim-popover-tr absolute top-full right-0 mt-1.5 w-[152px] rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
+                className={` absolute right-0 w-[152px] rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg ${
+                  typeof window !== 'undefined' && pillTop + 210 > window.innerHeight - 16
+                    ? 'lumen-anim-popover-up bottom-full mb-1.5'
+                    : 'lumen-anim-popover-tr top-full mt-1.5'
+                }`}
               >
                 {FAN_IN_ITEMS.map((it) => {
                   const Icon = it.icon;

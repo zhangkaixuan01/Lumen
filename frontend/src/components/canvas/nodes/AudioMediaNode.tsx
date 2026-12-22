@@ -82,7 +82,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, SegmentedControl, Slider, Switch } from '@/components/ui';
@@ -201,7 +201,11 @@ const WAVEFORM_BAR_HEIGHTS: readonly number[] = [
 ];
 
 function formatAudioTime(rawSec: number): string {
-  if (!Number.isFinite(rawSec) || rawSec < 0) return '00:00';
+  if (!Number.isFinite(rawSec) || rawSec <= 0) return '00:00';
+  if (rawSec < 1) {
+    const tenths = Math.max(1, Math.round(rawSec * 10));
+    return tenths >= 10 ? '1.0s' : `0.${tenths}s`;
+  }
   const total = Math.floor(rawSec);
   const mins = Math.floor(total / 60);
   const secs = total % 60;
@@ -278,9 +282,74 @@ function resolveAudioEmotionFromParams(params?: Record<string, unknown>): Minima
   return matched ? matched.id : 'auto';
 }
 
+function normalizeExplicitAudioPurposeToken(rawVal: unknown): AudioPurpose | null {
+  if (typeof rawVal !== 'string') return null;
+  const v = rawVal.trim().toLowerCase();
+  if (!v) return null;
+  if (v === 'music' || v === 'bgm' || v === 'instrumental') return 'music';
+  if (v === 'sfx' || v === 'foley' || v === 'sound_effect' || v === 'sound_effects') return 'sfx';
+  if (
+    v === 'voice' ||
+    v === 'vocal' ||
+    v === 'vocals' ||
+    v === 'speaker' ||
+    v === 'tts' ||
+    v === 'speech' ||
+    v === 'voiceover'
+  ) {
+    return 'voice';
+  }
+  if (v === 'separate' || v === 'split' || v === 'stem' || v === 'stems') return 'separate';
+  if (v === 'dubbing' || v === 'dub' || v === 'translate_dub') return 'dubbing';
+  return null;
+}
+
+function inferAudioPurposeFromKeywords(title?: string | null, prompt?: string | null): AudioPurpose | null {
+  const combined = `${title ?? ''} ${prompt ?? ''}`.trim();
+  if (!combined) return null;
+  if (/配乐|BGM|背景音乐|伴奏|纯音乐/i.test(combined)) return 'music';
+  if (/音效|拟音|环境音|雨声|脚步|刺啦|SFX|Foley/i.test(combined)) return 'sfx';
+  if (/配音|旁白|独白|台词|对白|人声/i.test(combined)) return 'voice';
+  return null;
+}
+
+function resolveSemanticAudioPurposeHint(meta?: {
+  output?: Record<string, unknown> | null;
+  params?: Record<string, unknown> | null;
+  title?: string | null;
+  prompt?: string | null;
+}): AudioPurpose | null {
+  if (!meta) return null;
+  const out = meta.output;
+  const activeVerNum = typeof out?.active_version === 'number' ? out.active_version : undefined;
+  const outVersions = Array.isArray(out?.versions) ? (out.versions as Record<string, unknown>[]) : [];
+  const activeVer =
+    (activeVerNum !== undefined ? outVersions.find((v) => v?.version === activeVerNum) : null) ??
+    outVersions[outVersions.length - 1] ??
+    null;
+  const candidates: unknown[] = [
+    activeVer?.purpose,
+    out?.purpose,
+    activeVer?.track_type,
+    out?.track_type,
+    meta.params?.purpose,
+    meta.params?.source_purpose,
+  ];
+  for (const c of candidates) {
+    const parsed = normalizeExplicitAudioPurposeToken(c);
+    if (parsed) return parsed;
+  }
+  return inferAudioPurposeFromKeywords(meta.title, meta.prompt);
+}
+
 function resolveAudioPurposeFromParams(
   params?: Record<string, unknown>,
   model?: unknown,
+  extraMeta?: {
+    output?: Record<string, unknown> | null;
+    title?: string | null;
+    prompt?: string | null;
+  },
 ): AudioPurpose {
   const canonical = resolveCanonicalNodeModel('audio', model);
   if (isVoiceCloneAudioModel(canonical)) {
@@ -325,6 +394,17 @@ function resolveAudioPurposeFromParams(
       }
     }
   }
+
+  const semanticHint = resolveSemanticAudioPurposeHint({
+    output: extraMeta?.output ?? null,
+    params: params ?? null,
+    title: extraMeta?.title,
+    prompt: extraMeta?.prompt,
+  });
+  if (semanticHint && isPurposeSupportedByAudioCaps(semanticHint, caps)) {
+    return semanticHint;
+  }
+
   if (AUDIO_PURPOSE_OPTIONS.some((p) => p.id === rawPurpose)) {
     const candidate = rawPurpose as AudioPurpose;
     if (isPurposeSupportedByAudioCaps(candidate, caps)) {
@@ -801,7 +881,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     resolveCanonicalNodeModel('audio', data.model),
   );
   const [purpose, setPurpose] = useState<AudioPurpose>(() =>
-    resolveAudioPurposeFromParams(data.params, data.model),
+    resolveAudioPurposeFromParams(data.params, data.model, {
+      output: (data.output as Record<string, unknown> | undefined) ?? null,
+      title: data.title,
+      prompt: data.prompt,
+    }),
   );
   const [voiceId, setVoiceId] = useState<string>(() => {
     const raw = resolveAudioVoiceFromParams(data.params);
@@ -977,7 +1061,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [data.model]);
 
   useEffect(() => {
-    const nextPurpose = resolveAudioPurposeFromParams(data.params, data.model);
+    const nextPurpose = resolveAudioPurposeFromParams(data.params, data.model, {
+      output: (data.output as Record<string, unknown> | undefined) ?? null,
+      title: data.title,
+      prompt: data.prompt,
+    });
     const canonM = resolveCanonicalNodeModel('audio', data.model);
     const rawVoice = resolveAudioVoiceFromParams(data.params);
     setPurpose(nextPurpose);
@@ -1096,8 +1184,14 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         return;
       }
       const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
-      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
-      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const branchBtnEl = target.closest?.('[data-lumen-branch-btn]') as HTMLElement | null;
+      const branchSide = branchBtnEl?.getAttribute('data-lumen-branch-btn');
+      const insideKey =
+        popEl?.getAttribute('data-lumen-popover') ??
+        (branchSide ? `${branchSide}-branch` : null);
+      const popNode =
+        popEl?.getAttribute('data-lumen-popover-node') ??
+        branchBtnEl?.getAttribute('data-lumen-branch-node');
       const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'purpose') setPurposeMenuOpen(false);
@@ -1162,10 +1256,46 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     160,
   );
   const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarClampX = useClampedToolbarOffset(
+  const toolbarLayout = useToolbarViewportLayout(
     bottomComposerPresence.mounted && !dragging,
     bottomToolbarRef,
   );
+  const menuPopDirectionCls =
+    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
+      ? 'lumen-anim-popover-tl top-full mt-1.5'
+      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
+
+  const plannedAudioPromptText = (localPrompt || data.prompt || '').trim();
+  const rawAudioDataRec = data as unknown as Record<string, unknown>;
+  const rawAudioCfgRec =
+    rawAudioDataRec.config && typeof rawAudioDataRec.config === 'object'
+      ? (rawAudioDataRec.config as Record<string, unknown>)
+      : null;
+  const audioSkipReason = String(
+    runtime?.lastSkipReason ??
+      rawAudioCfgRec?.last_skip_reason ??
+      rawAudioDataRec.last_skip_reason ??
+      data.params?.last_skip_reason ??
+      '',
+  ).trim();
+  const audioSkipReasonTip =
+    audioSkipReason === 'cancelled'
+      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      : audioSkipReason === 'skipped'
+        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        : audioSkipReason || undefined;
+  const isAudioExplicitSkipped =
+    Boolean(audioSkipReason) ||
+    (runtime?.status as string) === 'skipped' ||
+    Boolean(runtime?.message && runtime.message.includes('跳过'));
+  const isPlannedOrSkippedEmptyAudio =
+    !hasAudio &&
+    !isBusy &&
+    Boolean(plannedAudioPromptText) &&
+    (isAudioExplicitSkipped ||
+      data.executionMode !== 'manual' ||
+      Boolean(data.agentName) ||
+      Boolean(data.params?.planned_by_agent));
 
   useEffect(() => {
     if (!canEditAudioDictation || isLowDetail) {
@@ -1258,6 +1388,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const activePurposeMeta =
     availablePurposeOptions.find((p) => p.id === purpose) ?? availablePurposeOptions[0];
   const ActivePurposeIcon = activePurposeMeta.Icon;
+
+  const displayAudioPurpose: AudioPurpose =
+    resolveSemanticAudioPurposeHint({
+      output: rawOutRec,
+      params: data.params ?? null,
+      title: data.title,
+      prompt: localPrompt || data.prompt,
+    }) ?? purpose;
+  const displayPurposeMeta =
+    AUDIO_PURPOSE_OPTIONS.find((p) => p.id === displayAudioPurpose) ?? activePurposeMeta;
   const activeLangMeta =
     AUDIO_DUBBING_LANGUAGES.find((l) => l.code === targetLanguage) ?? AUDIO_DUBBING_LANGUAGES[0];
   const activeEmotionMeta =
@@ -2625,7 +2765,42 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   }, [bindCharMenuOpen, activeCharacterCards.length, rfStore]);
 
   // Low-zoom LOD card (hoisted audio playback continues uninterrupted!)
+  // Color-coded semantic LOD: voice (indigo/blue), music (amber/orange), sfx (emerald)
   if (shouldRenderLowDetail) {
+    const lodTheme =
+      displayAudioPurpose === 'music'
+        ? {
+            bandCls:
+              'bg-amber-500/20 border-b border-amber-500/35 text-amber-700 dark:text-amber-300',
+            borderCls: 'border-amber-500/40',
+            barCls: 'bg-amber-500/80 dark:bg-amber-400/85',
+            badgeLabel: '配乐 BGM',
+            BadgeIcon: Music,
+          }
+        : displayAudioPurpose === 'sfx'
+          ? {
+              bandCls:
+                'bg-emerald-500/20 border-b border-emerald-500/35 text-emerald-700 dark:text-emerald-300',
+              borderCls: 'border-emerald-500/40',
+              barCls: 'bg-emerald-500/80 dark:bg-emerald-400/85',
+              badgeLabel: '音效 SFX',
+              BadgeIcon: Volume2,
+            }
+          : {
+              bandCls:
+                'bg-indigo-500/20 border-b border-indigo-500/35 text-indigo-700 dark:text-indigo-300',
+              borderCls: 'border-indigo-500/40',
+              barCls: 'bg-indigo-500/80 dark:bg-indigo-400/85',
+              badgeLabel:
+                displayAudioPurpose === 'dubbing'
+                  ? '视频翻配'
+                  : displayAudioPurpose === 'separate'
+                    ? '智能分轨'
+                    : '配音人声',
+              BadgeIcon: Mic,
+            };
+    const LodPurposeIcon = lodTheme.BadgeIcon;
+    const lodDurSec = Number(data.output?.duration ?? 0) || 0;
     return (
       <div
         ref={nodeRootRef}
@@ -2636,21 +2811,53 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           if (refPick.active) return;
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
-        className={`lumen-node-card relative flex flex-col items-center justify-center rounded-[12px] border border-line bg-panel shadow-lm-sm ${
+        className={`lumen-node-card relative flex flex-col justify-between overflow-hidden rounded-[12px] border bg-panel shadow-lm-sm ${lodTheme.borderCls} ${
           refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
         }`}
       >
         <NodeFlowHandles />
         <NodeLowDetailHeader
-          Icon={Music}
+          Icon={LodPurposeIcon}
           modality="audio"
           title={data.title}
           defaultTitle="Audio"
         />
-        <Music className="mb-2 h-6 w-6 text-fg-faint" strokeWidth={1.75} />
-        <span className="max-w-[80%] truncate text-[12px] font-medium text-fg-muted">
-          {data.title || 'Audio'}
-        </span>
+
+        {/* Color-coded top header band */}
+        <div
+          className={`flex w-full items-center justify-between gap-2 px-3.5 py-2 ${lodTheme.bandCls}`}
+        >
+          <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold tracking-wide">
+            <LodPurposeIcon className="h-4 w-4 shrink-0" strokeWidth={2.2} />
+            <span>{lodTheme.badgeLabel}</span>
+          </span>
+          {lodDurSec > 0 && (
+            <span className="font-mono text-[12px] font-bold tabular-nums opacity-90">
+              {formatAudioTime(lodDurSec)}
+            </span>
+          )}
+        </div>
+
+        {/* Bold readable title */}
+        <div className="w-full px-3.5 pt-1.5 text-left">
+          <div className="truncate text-[15px] font-bold leading-snug text-fg">
+            {data.title || 'Audio'}
+          </div>
+        </div>
+
+        {/* High-contrast decorative waveform bars */}
+        <div className="flex h-12 w-full items-end justify-between gap-1.5 px-3.5 pb-3">
+          {WAVEFORM_BAR_HEIGHTS.slice(0, 18).map((barH, i) => (
+            <span
+              key={i}
+              style={{ height: `${Math.max(24, barH)}%` }}
+              className={`flex-1 rounded-full ${
+                hasAudio ? lodTheme.barCls : 'bg-fg-faint/35'
+              }`}
+            />
+          ))}
+        </div>
+
         <NodeRefPickOverlay state={refPick} />
         {ctxMenuPortal}
       </div>
@@ -2989,7 +3196,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             e.stopPropagation();
             if (hasAudio) {
               openFullscreenNode(id, false);
-            } else if (canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy) {
+            } else if (
+              !isPlannedOrSkippedEmptyAudio &&
+              canEditActiveCanvas &&
+              !data.locked &&
+              !lockedByAgent &&
+              !isBusy
+            ) {
               fileUploadInputRef.current?.click();
             }
           }}
@@ -3024,7 +3237,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     {data.title || 'Audio'}
                   </span>
                   <span className="shrink-0 text-[11px] font-medium text-fg-faint">
-                    {activePurposeMeta.label} · {displayAudioFormatLabel}
+                    {displayPurposeMeta.label} · {displayAudioFormatLabel}
                   </span>
                 </div>
                 {transcriptPreview ? (
@@ -3116,6 +3329,59 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 progress={progress}
               />
             </div>
+          ) : isPlannedOrSkippedEmptyAudio ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 py-2.5 text-center select-none">
+              <span
+                title={audioSkipReasonTip}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                  isAudioExplicitSkipped
+                    ? 'border-warn/35 bg-warn/12 text-amber-800 dark:text-warn'
+                    : 'border-accent/35 bg-accent-soft text-accent'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isAudioExplicitSkipped ? 'bg-warn' : 'bg-accent'
+                  }`}
+                />
+                <span>
+                  {isAudioExplicitSkipped
+                    ? `已跳过 · 待生成${displayPurposeMeta.label}`
+                    : `待生成${displayPurposeMeta.label}`}
+                </span>
+              </span>
+
+              <p
+                title={plannedAudioPromptText}
+                className="line-clamp-2 max-w-full text-[11.5px] leading-relaxed text-fg-muted"
+              >
+                {plannedAudioPromptText}
+              </p>
+
+              {canMutateNode && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="nodrag flex items-center gap-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleRunGenerate()}
+                    className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3.5 text-[12px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
+                    <span>立即生成</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileUploadInputRef.current?.click()}
+                    className="text-[11px] text-fg-faint transition-colors hover:text-fg-muted hover:underline cursor-pointer"
+                  >
+                    或上传音频
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">
@@ -3159,8 +3425,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               message={runtime?.message || data.output?.error || '生成失败'}
               canRetry={canMutateNode}
               onRetry={() => void handleRunGenerate()}
-              className="nodrag absolute inset-x-2.5 bottom-2.5 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/25 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm"
-              retryClassName="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:underline cursor-pointer"
             />
           )}
         </div>
@@ -3248,10 +3512,23 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         >
         <div
           ref={bottomToolbarRef}
-          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
+          style={
+            toolbarLayout.offsetX !== 0 ||
+            toolbarLayout.offsetY !== 0 ||
+            toolbarLayout.isCompactZoom
+              ? {
+                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
+                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
+                  }`,
+                  transformOrigin: 'top center',
+                }
+              : undefined
+          }
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${
+          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
+            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
+          } text-fg shadow-lm-lg transition-[opacity,translate] ${
             bottomComposerPresence.active
               ? 'translate-y-0 opacity-100 duration-180'
               : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
@@ -3438,7 +3715,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     void handleRunGenerate();
                   }
                 }}
-                rows={promptExpanded ? 10 : 3}
+                rows={promptExpanded ? 10 : toolbarLayout.isCompactZoom ? 2 : 3}
                 readOnly={isDubbingMode}
                 placeholder={
                   isMiniMaxMusic
@@ -3577,7 +3854,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 {modelMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                    className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}
                   >
                     {AUDIO_MODELS.map((m, idx) => {
                       const isSel = m.id === selectedModel;
@@ -3805,7 +4082,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   {purposeMenuOpen && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 w-[240px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                      className={`${menuPopDirectionCls} absolute left-0 w-[240px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}
                     >
                       {availablePurposeOptions.map((opt) => {
                         const isSel = opt.id === purpose;
@@ -3922,7 +4199,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   {langMenuOpen && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[240px] w-[224px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                      className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[240px] w-[224px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}
                     >
                       {AUDIO_DUBBING_LANGUAGES.map((lang) => {
                         const isSel = lang.code === targetLanguage;
@@ -4008,7 +4285,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   {voiceMenuOpen && !isVoiceLockedByImage && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                      className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}
                     >
                       {isVoiceClone ? (
                         <>
@@ -4650,7 +4927,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   {emotionMenuOpen && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                      className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 w-[212px] rounded-[12px] border border-line-strong bg-elevated p-2 shadow-lm-lg"
+                      className={`${menuPopDirectionCls} nodrag nopan absolute left-0 w-[212px] rounded-[12px] border border-line-strong bg-elevated p-2 shadow-lm-lg`}
                     >
                       <div className="mb-1.5 px-1 text-[11px] font-medium text-fg-faint">
                         配音情绪 (Emotion)
@@ -4732,7 +5009,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 {settingsMenuOpen && (
                   <div
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[min(360px,calc(var(--lumen-stage-h,100vh)-180px))] w-[268px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 shadow-lm-lg"
+                    className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[min(360px,calc(var(--lumen-stage-h,100vh)-180px))] w-[268px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 shadow-lm-lg`}
                   >
                     {supportsFormatSelect ? (
                       <div>
@@ -5025,7 +5302,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         localPromptRef.current = polished;
                         setLocalPrompt(polished);
                         void updateNodeData(id, { prompt: polished });
-                        showToast('已扩写润色音频提示词，可点击「撤回」恢复原文', 'success');
+                        showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
                         requestAnimationFrame(() => promptInputRef.current?.focus());
                       }
                     })

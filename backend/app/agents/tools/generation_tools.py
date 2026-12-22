@@ -22,7 +22,11 @@ from app.agents.canvas_ops import (
     serialize_edge_for_sse,
     serialize_node_for_sse,
 )
-from app.agents.character_cards import match_character_cards_in_prompt, merge_character_cards
+from app.agents.character_cards import (
+    classify_image_studio_char_card_policy,
+    match_character_cards_in_prompt,
+    merge_character_cards,
+)
 from app.agents.deps import AgentDeps, normalize_generation_mode
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
@@ -339,14 +343,23 @@ def _resolve_item_character_ids(
     )
     aud_purpose = str(params_val.get("purpose") or "").strip().lower()
     is_bgm_or_sfx = nd.node_type == "audio" and aud_purpose in ("music", "sfx")
+    if nd.node_type == "image":
+        _item_skip_cc, _item_req_at_cc = classify_image_studio_char_card_policy(
+            prompt_val, params_val
+        )
+    else:
+        _item_skip_cc, _item_req_at_cc = False, False
+    if _item_skip_cc:
+        return []
 
-    raw_item_cid_tokens = _as_str_list(raw_item.get("character_ids")) + _as_str_list(
-        params_val.get("character_ids")
+    explicit_item_tokens = _as_str_list(raw_item.get("character_ids"))
+    raw_item_cid_tokens = explicit_item_tokens + (
+        [] if _item_req_at_cc else _as_str_list(params_val.get("character_ids"))
     )
     raw_item_cids = [
         _normalize_item_cid(tok) for tok in raw_item_cid_tokens if tok.strip()
     ]
-    if not raw_item_cid_tokens and persisted_cids and not is_bgm_or_sfx:
+    if not raw_item_cid_tokens and persisted_cids and not is_bgm_or_sfx and not _item_req_at_cc:
         has_override_prompt = bool(str(raw_item.get("prompt") or "").strip())
         override_matched = (
             match_character_cards_in_prompt(prompt_val, cards, explicit_ids=[])
@@ -363,8 +376,19 @@ def _resolve_item_character_ids(
             raw_item_cids = [
                 _normalize_item_cid(tok) for tok in persisted_cids if str(tok or "").strip()
             ]
+    elif not raw_item_cid_tokens and _item_req_at_cc:
+        at_matched = match_character_cards_in_prompt(
+            prompt_val, cards, explicit_ids=None, require_at_prefix=True
+        )
+        raw_item_cids = [
+            str(c.get("id") or "").strip()
+            for c in at_matched
+            if isinstance(c, dict) and str(c.get("id") or "").strip()
+        ]
     item_explicit: list[str] = list(dict.fromkeys(c for c in raw_item_cids if c))
 
+    if _item_req_at_cc:
+        return item_explicit
     if batch_len == 1 and not is_bgm_or_sfx:
         return list(dict.fromkeys([*item_explicit, *norm_explicit_cids]))
 
@@ -961,7 +985,10 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 errors.append(f"节点「{nd.title}」在同一批次中重复指定，已去重跳过")
                 continue
             if dict(nd.config or {}).get("locked"):
-                errors.append(f"节点「{nd.title}」已锁定，不可生成")
+                errors.append(
+                    f"节点「{nd.title}」已锁定，不可生成"
+                    "（Agent 无权解锁，严禁提议帮用户解锁；请建议新建派生节点或请用户自行在节点菜单解锁）"
+                )
                 continue
             if nd.id in deps.active_node_ids:
                 errors.append(f"节点「{nd.title}」正由用户编辑中，暂不可生成")
@@ -1158,19 +1185,23 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
             eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
             matched_char_ref_cnt = 0
-            if (
-                nd_it.node_type == "image"
-                and eff_char_cards
-                and not bool(merged_p_it.get("layer_decomposition"))
-            ):
+            if nd_it.node_type == "image" and eff_char_cards:
                 eff_char_prompt = _compute_effective_prompt(
                     raw_it, nd_it, eff_params=merged_p_it
                 )
-                matched_ccs_m = match_character_cards_in_prompt(
-                    eff_char_prompt,
-                    eff_char_cards,
-                    explicit_ids=explicit_char_ids or None,
-                    order_by_appearance=True,
+                _cnt_skip_cc, _cnt_req_at_cc = classify_image_studio_char_card_policy(
+                    eff_char_prompt, merged_p_it
+                )
+                matched_ccs_m = (
+                    []
+                    if _cnt_skip_cc
+                    else match_character_cards_in_prompt(
+                        eff_char_prompt,
+                        eff_char_cards,
+                        explicit_ids=None if _cnt_req_at_cc else (explicit_char_ids or None),
+                        order_by_appearance=True,
+                        require_at_prefix=_cnt_req_at_cc,
+                    )
                 )
                 seen_cc_urls: set[str] = set()
                 seen_cc_sids: set[str] = set()
@@ -2754,17 +2785,23 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 # so the user always sees explicit WYSIWYG reference lines on the canvas, while
                 # recording in `created_edge_ids` + `create_edge` changeset for atomic rollback.
                 is_self_inpaint = ep_inpaint is not None and bool((nd.output or {}).get("url"))
+                _edge_skip_cc, _edge_req_at_cc = (
+                    classify_image_studio_char_card_policy(prompt_val, params_val, ep_inpaint)
+                    if nd.node_type == "image"
+                    else (False, False)
+                )
                 if (
                     nd.node_type == "image"
                     and eff_char_cards
-                    and not bool(params_val.get("layer_decomposition"))
+                    and not _edge_skip_cc
                     and not is_self_inpaint
                 ):
                     matched_char_cards = match_character_cards_in_prompt(
                         prompt_val,
                         eff_char_cards,
-                        explicit_ids=item_cids or None,
+                        explicit_ids=None if _edge_req_at_cc else (item_cids or None),
                         order_by_appearance=True,
+                        require_at_prefix=_edge_req_at_cc,
                     )
                     if matched_char_cards:
                         if canvas_nodes_for_val is None:

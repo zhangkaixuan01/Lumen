@@ -1014,27 +1014,70 @@ class VolcengineAudioProvider(AudioProvider):
             "Accept": "application/json",
         }
 
+        status_label = {
+            "separate": "音频分轨",
+            "dubbing": "视频翻配",
+        }.get(task_type, "音频生成")
         if on_progress:
-            status_label = {
-                "separate": "音频分轨",
-                "dubbing": "视频翻配",
-            }.get(task_type, "音频生成")
             await on_progress(20, f"正在调用火山方舟 Seed Audio 1.5 ({status_label})...")
 
-        req_timeout = httpx.Timeout(900.0 if task_type == "dubbing" else 360.0, connect=20.0)
+        read_timeout_sec = (
+            95.0 if task_type == "generate" else (900.0 if task_type == "dubbing" else 360.0)
+        )
+        req_timeout = httpx.Timeout(read_timeout_sec, connect=20.0)
+        max_attempts = 2 if task_type == "generate" else 1
         is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
         async with self._borrow_http_client(timeout=req_timeout) as client:
             is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
+            progress_ticker_task: asyncio.Task[None] | None = None
+            if on_progress is not None:
+
+                async def _tick_sa15_progress() -> None:
+                    for pct_tick in (28, 40, 52, 64, 74):
+                        await asyncio.sleep(8.0)
+                        with contextlib.suppress(Exception):
+                            await on_progress(
+                                pct_tick,
+                                f"正在合成 Seed Audio 1.5 ({status_label} · {pct_tick}%)...",
+                            )
+
+                progress_ticker_task = asyncio.create_task(_tick_sa15_progress())
+
             try:
-                if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
-                    resp = await client.post(
-                        create_url, headers=headers, json=payload, timeout=req_timeout
-                    )
-                else:
-                    resp = await client.post(create_url, headers=headers, json=payload)
-            except httpx.HTTPError as exc:
-                err_str = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                raise RuntimeError(f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}") from exc
+                resp: httpx.Response | None = None
+                for attempt_idx in range(max_attempts):
+                    try:
+                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
+                            resp = await client.post(
+                                create_url, headers=headers, json=payload, timeout=req_timeout
+                            )
+                        else:
+                            resp = await client.post(create_url, headers=headers, json=payload)
+                        break
+                    except (httpx.ReadTimeout, httpx.ConnectTimeout) as timeout_exc:
+                        if attempt_idx + 1 < max_attempts:
+                            if on_progress is not None:
+                                with contextlib.suppress(Exception):
+                                    await on_progress(
+                                        28,
+                                        f"Seed Audio 1.5 ({status_label}) 响应超时，正在自动重试...",
+                                    )
+                            continue
+                        err_str = f"{type(timeout_exc).__name__}: {timeout_exc}".rstrip(": ")
+                        raise RuntimeError(
+                            f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}"
+                        ) from timeout_exc
+                    except httpx.HTTPError as exc:
+                        err_str = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                        raise RuntimeError(
+                            f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}"
+                        ) from exc
+                assert resp is not None
+            finally:
+                if progress_ticker_task is not None:
+                    progress_ticker_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await progress_ticker_task
 
             try:
                 body: Any = resp.json()

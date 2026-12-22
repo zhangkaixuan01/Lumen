@@ -43,6 +43,7 @@ import {
   grantEditPermissionApi,
   resolveEditRequestApi,
   revokeEditPermissionApi,
+  updateCanvasApi,
 } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -239,6 +240,11 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   const [teamMembers, setTeamMembers] = useState<TeamMemberItem[]>([]);
   const [grantPickerOpen, setGrantPickerOpen] = useState(false);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [renamingCanvasTitle, setRenamingCanvasTitle] = useState(false);
+  const [canvasTitleDraft, setCanvasTitleDraft] = useState(activeCanvasTitle);
+  const cancellingCanvasRenameRef = useRef(false);
+  const canvasTitleDraftRef = useRef(activeCanvasTitle);
+  canvasTitleDraftRef.current = canvasTitleDraft;
 
   const pinWrapRef = useRef<HTMLDivElement | null>(null);
   const pinBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -280,7 +286,57 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     setGrantPickerOpen(false);
     setOpenPinGroup(null);
     setCollabOpen(false);
+    cancellingCanvasRenameRef.current = false;
+    setRenamingCanvasTitle(false);
   }, [activeCanvasId]);
+
+  useEffect(() => {
+    if (!renamingCanvasTitle) {
+      setCanvasTitleDraft(activeCanvasTitle);
+    }
+  }, [activeCanvasTitle, renamingCanvasTitle]);
+
+  useEffect(() => {
+    if (renamingCanvasTitle && !canEditActiveCanvas) {
+      cancellingCanvasRenameRef.current = true;
+      setCanvasTitleDraft(activeCanvasTitle);
+      setRenamingCanvasTitle(false);
+    }
+  }, [activeCanvasTitle, canEditActiveCanvas, renamingCanvasTitle]);
+
+  const handleCancelCanvasTitleRename = useCallback(() => {
+    cancellingCanvasRenameRef.current = true;
+    setCanvasTitleDraft(activeCanvasTitle);
+    setRenamingCanvasTitle(false);
+    return true;
+  }, [activeCanvasTitle]);
+
+  useEscapeLayer(renamingCanvasTitle, handleCancelCanvasTitleRename, LAYERS.CONTEXT_PORTAL);
+
+  const handleCommitCanvasTitleRename = useCallback(async () => {
+    const cid = activeCanvasId;
+    const prevTitle = activeCanvasTitle;
+    const clean = canvasTitleDraftRef.current.trim();
+    setRenamingCanvasTitle(false);
+    if (!cid || !canEditActiveCanvas || !clean || clean === prevTitle) {
+      setCanvasTitleDraft(prevTitle);
+      return;
+    }
+    setCanvasTitleDraft(clean);
+    useCanvasStore.getState().applyServerCanvasRename({ canvasId: cid, title: clean });
+    try {
+      await updateCanvasApi(cid, { title: clean });
+    } catch (err) {
+      if (useCanvasStore.getState().activeCanvasId === cid) {
+        useCanvasStore.getState().applyServerCanvasRename({ canvasId: cid, title: prevTitle });
+        setCanvasTitleDraft(prevTitle);
+      }
+      showToast(err instanceof Error ? err.message : '重命名画布失败', 'warning');
+    }
+  }, [activeCanvasId, activeCanvasTitle, canEditActiveCanvas, showToast]);
+
+  const breadcrumbProjectName =
+    activeFolderName?.trim() || (activeSpaceType === 'team' ? '团队项目' : '个人空间');
 
   const shouldSyncOwnerTeamPerms =
     activeCanvasAccessRole === 'owner' && activeSpaceType === 'team';
@@ -539,8 +595,83 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         sidebarCollapsed ? 'pl-56' : 'pl-3'
       }`}
     >
-      {/* Left Cluster: Read-Only Status Badge + Pin Color Filter Chips */}
-      <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+      {/* Left Cluster: Project / Canvas Breadcrumb + Read-Only Status Badge + Pin Color Filter Chips */}
+      <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex h-8.5 max-w-[min(360px,46vw)] items-center gap-1.5 rounded-full border border-line-strong/70 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl select-none">
+          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+          <span
+            title={breadcrumbProjectName}
+            className="max-w-[132px] truncate font-medium text-fg-muted"
+          >
+            {breadcrumbProjectName}
+          </span>
+          <span className="shrink-0 text-fg-faint">/</span>
+          {renamingCanvasTitle && canEditActiveCanvas ? (
+            <input
+              type="text"
+              autoFocus
+              onFocus={(e) => e.currentTarget.select()}
+              value={canvasTitleDraft}
+              onChange={(e) => {
+                const v = e.target.value;
+                canvasTitleDraftRef.current = v;
+                setCanvasTitleDraft(v);
+              }}
+              onBlur={() => {
+                if (cancellingCanvasRenameRef.current) {
+                  cancellingCanvasRenameRef.current = false;
+                  return;
+                }
+                void handleCommitCanvasTitleRename();
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void handleCommitCanvasTitleRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleCancelCanvasTitleRename();
+                }
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="h-6 min-w-[84px] w-36 max-w-[180px] rounded-[6px] border border-accent bg-panel px-1.5 text-[12px] font-semibold text-fg outline-none"
+            />
+          ) : (
+            <button
+              type="button"
+              disabled={!canEditActiveCanvas}
+              onClick={() => {
+                if (!canEditActiveCanvas) return;
+                cancellingCanvasRenameRef.current = false;
+                canvasTitleDraftRef.current = activeCanvasTitle;
+                setCanvasTitleDraft(activeCanvasTitle);
+                setRenamingCanvasTitle(true);
+              }}
+              onDoubleClick={() => {
+                if (!canEditActiveCanvas) return;
+                cancellingCanvasRenameRef.current = false;
+                canvasTitleDraftRef.current = activeCanvasTitle;
+                setCanvasTitleDraft(activeCanvasTitle);
+                setRenamingCanvasTitle(true);
+              }}
+              title={
+                canEditActiveCanvas
+                  ? `${activeCanvasTitle}（点击重命名画布）`
+                  : activeCanvasTitle
+              }
+              className={`min-w-0 max-w-[172px] truncate rounded-[6px] px-1 py-0.5 font-semibold text-fg transition-colors ${
+                canEditActiveCanvas
+                  ? 'hover:bg-control cursor-pointer'
+                  : 'cursor-default'
+              }`}
+            >
+              {activeCanvasTitle}
+            </button>
+          )}
+        </div>
         {!canEditActiveCanvas && (
           <div className="flex h-8.5 items-center gap-2 rounded-full border border-warn/35 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl">
             {activeCanvasPendingRequestId ? (

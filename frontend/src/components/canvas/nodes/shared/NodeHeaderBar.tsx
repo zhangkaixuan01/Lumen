@@ -294,6 +294,7 @@ export function NodeHeaderBar({
         {titleEditing ? (
           <input
             autoFocus
+            onFocus={(e) => e.currentTarget.select()}
             value={localTitle}
             onChange={(e) => {
               const v = e.target.value;
@@ -335,7 +336,7 @@ export function NodeHeaderBar({
               setTitleEditing(true);
             }}
             title={!canEditActiveCanvas || locked || lockedByAgent ? title || defaultTitle : `${title || defaultTitle}（双击重命名）`}
-            className="min-w-0 max-w-[180px] truncate font-medium select-none"
+            className="min-w-[68px] max-w-[180px] flex-1 truncate font-medium select-none"
           >
             {title || defaultTitle}
           </span>
@@ -423,14 +424,14 @@ export function NodeHeaderBar({
           </span>
         )}
         {!isCompactZoom && agentName && (
-          <span className="shrink-0">
+          <span className="min-w-0 shrink overflow-hidden">
             <NodeHeaderAgentBadge agentName={agentName} agentColor={agentColor} />
           </span>
         )}
       </div>
 
       {showRightBadges && (
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden">
           {!isCompactZoom && editingCollabLabel && (
             <span className="inline-flex items-center gap-1 rounded-[6px] border border-info/25 bg-info/12 px-1.5 py-0.5 text-[11px] font-medium text-info">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-info animate-pulse" />

@@ -599,7 +599,7 @@ export function ClipInspectorPanel({
         </div>
         {isAnchored && (
           <div className="grid grid-cols-2 gap-2 pt-0.5">
-            <div>
+            <div className="min-w-0">
               <FieldLabel label="目标镜头" />
               <select
                 value={item.anchor_clip_id ?? ''}
@@ -614,16 +614,29 @@ export function ClipInspectorPanel({
                   onUpdateAnchor({ anchor_clip_id: targetId, anchor_offset_sec: nextOffset });
                 }}
                 aria-label="锚定目标镜头"
-                className="h-7 w-full rounded-[8px] border border-line bg-control/65 px-2 text-[12px] text-fg outline-none focus:border-accent/65"
+                title={(() => {
+                  const idx = spec.video_clips.findIndex(
+                    (vc) => vc.clip_id === item.anchor_clip_id,
+                  );
+                  if (idx < 0) return undefined;
+                  const vc = spec.video_clips[idx];
+                  return `#${String(idx + 1).padStart(2, '0')} · ${vc.title || `镜头 ${idx + 1}`}`;
+                })()}
+                className="block h-7 w-full max-w-full min-w-0 truncate rounded-[8px] border border-line bg-control/65 px-2 text-[12px] text-fg outline-none focus:border-accent/65"
               >
-                {spec.video_clips.map((vc, idx) => (
-                  <option key={vc.clip_id} value={vc.clip_id}>
-                    #{String(idx + 1).padStart(2, '0')} · {vc.title || `镜头 ${idx + 1}`}
-                  </option>
-                ))}
+                {spec.video_clips.map((vc, idx) => {
+                  const fullTitle = (vc.title || `镜头 ${idx + 1}`).trim();
+                  const optionTitle =
+                    fullTitle.length > 16 ? `${fullTitle.slice(0, 16)}…` : fullTitle;
+                  return (
+                    <option key={vc.clip_id} value={vc.clip_id} title={fullTitle}>
+                      #{String(idx + 1).padStart(2, '0')} · {optionTitle}
+                    </option>
+                  );
+                })}
               </select>
             </div>
-            <div>
+            <div className="min-w-0">
               <FieldLabel label="相对偏移" />
               <NumericField
                 value={item.anchor_offset_sec}

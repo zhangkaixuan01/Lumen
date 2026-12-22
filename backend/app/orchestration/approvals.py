@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -112,6 +113,133 @@ _MINIMAX_ONLY_VOICE_EXACT = frozenset(
     }
 )
 _BAILIAN_ONLY_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
+
+_APPROVAL_WHITELISTED_PARAM_KEYS: frozenset[str] = frozenset(
+    {"size", "resolution", "ratio", "duration"}
+)
+_EXPLICIT_4K_DIM_RE = re.compile(r"^\s*(\d+)\s*[xX*×]\s*(\d+)\s*$")
+
+
+def sanitize_approval_task_params(
+    raw_task_params: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Sanitize per-task approval overrides to whitelisted `size`, `resolution`, `ratio`, `duration`."""
+    if not isinstance(raw_task_params, dict):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for raw_tid, raw_map in raw_task_params.items():
+        tid = str(raw_tid or "").strip()
+        if not tid or not isinstance(raw_map, dict):
+            continue
+        item_out: dict[str, Any] = {}
+        for raw_k, raw_v in raw_map.items():
+            k = str(raw_k or "").strip()
+            if k not in _APPROVAL_WHITELISTED_PARAM_KEYS or raw_v is None or isinstance(raw_v, bool):
+                continue
+            if k == "duration":
+                try:
+                    d_str = (
+                        str(raw_v).strip().rstrip("sS")
+                        if isinstance(raw_v, str)
+                        else raw_v
+                    )
+                    d_val = float(d_str)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(d_val):
+                    continue
+                if d_val != -1.0 and d_val <= 0.0:
+                    continue
+                item_out[k] = int(d_val) if d_val.is_integer() else round(d_val, 2)
+            else:
+                v_str = str(raw_v).strip()
+                if v_str:
+                    if k == "ratio":
+                        v_str = v_str.replace("：", ":")
+                    item_out[k] = v_str
+        if item_out:
+            cleaned[tid] = item_out
+    return cleaned
+
+
+def normalize_modality_approval_param_patch(
+    modality: str | None,
+    param_patch: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Keep `size` & `resolution` synchronized when overriding image params on approval cards."""
+    if not isinstance(param_patch, dict) or not param_patch:
+        return {}
+    out = dict(param_patch)
+    if str(modality or "").strip().lower() == "image":
+        if "size" in out and "resolution" not in out:
+            out["resolution"] = out["size"]
+        elif "resolution" in out and "size" not in out:
+            out["size"] = out["resolution"]
+    return out
+
+
+def should_clamp_image_4k_to_2k_for_override(
+    target_model: str | None,
+    *,
+    has_reference_images: bool = False,
+) -> bool:
+    """Return True if `target_model` is a 2K-max image model (including `wan2.7-image*` with refs)."""
+    t_low = str(target_model or "").strip().lower().replace("_", "-")
+    if not t_low:
+        return False
+    if (
+        "seedream-5-0-pro" in t_low
+        or "seedream-5.0-pro" in t_low
+        or "seedream-5-0-flash" in t_low
+        or "seedream-5.0-flash" in t_low
+        or "qwen-image" in t_low
+        or "qwenimage" in t_low
+    ):
+        return True
+    if has_reference_images and (
+        "wan2.7-image" in t_low
+        or "wan-2.7-image" in t_low
+        or "wan2-7-image" in t_low
+    ):
+        return True
+    return False
+
+
+def clamp_image_4k_params_in_place(params_dict: dict[str, Any]) -> bool:
+    """Auto-clamp `size='4K'` / `resolution='4K'` (or >2K `W*H`) down to `'2K'` in place."""
+    changed = False
+    for key in ("size", "resolution"):
+        raw_val = params_dict.get(key)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        val_s = str(raw_val).strip()
+        if not val_s:
+            continue
+        if val_s.upper() == "4K":
+            params_dict[key] = "2K"
+            changed = True
+            continue
+        m_dim = _EXPLICIT_4K_DIM_RE.match(val_s)
+        if m_dim and int(m_dim.group(1)) * int(m_dim.group(2)) > 4_194_304:
+            params_dict[key] = "2K"
+            changed = True
+    return changed
+
+
+def stamp_node_skip_reason(
+    nd: CanvasNode,
+    reason: Literal["skipped", "cancelled"],
+) -> bool:
+    """Stamp `config.last_skip_reason` on an ungenerated (`idle`) node."""
+    if nd.status != "idle":
+        return False
+    cfg = dict(nd.config or {})
+    if cfg.get("last_skip_reason") == reason:
+        return False
+    cfg["last_skip_reason"] = reason
+    nd.config = cfg
+    flag_modified(nd, "config")
+    return True
 
 
 def requires_high_cost_approval(estimated_cny: float | int | None) -> bool:
@@ -341,6 +469,7 @@ async def approve_run_pending_generations(
     approved_task_ids: list[str] | None = None,
     skipped_task_ids: list[str] | None = None,
     task_models: dict[str, str] | None = None,
+    task_params: dict[str, dict[str, Any]] | None = None,
     current_user: User | None = None,
 ) -> list[str]:
     """Atomically approve selected `waiting_approval` tasks, cascade-skip locked/deselected tasks, & reset quota."""
@@ -502,6 +631,59 @@ async def approve_run_pending_generations(
         for k, v in (task_models or {}).items()
         if str(k or "").strip() and str(v or "").strip()
     }
+    clean_task_params = sanitize_approval_task_params(task_params)
+
+    # Preload incoming image edges when any approved image task might override/switch to `wan2.7-image*`
+    img_override_node_ids = [
+        str(pt.target_node_id)
+        for pt in to_approve
+        if pt.target_node_id
+        and (
+            (
+                nodes_by_id.get(pt.target_node_id).node_type  # type: ignore[union-attr]
+                if nodes_by_id.get(pt.target_node_id) is not None
+                else str((pt.result_payload or {}).get("modality") or "image")
+            )
+            == "image"
+        )
+    ]
+    nodes_with_incoming_img_edge: set[str] = set()
+    if img_override_node_ids:
+        in_edges_img = list(
+            (
+                await db.scalars(
+                    select(CanvasEdge).where(
+                        CanvasEdge.canvas_id == locked_run.canvas_id,
+                        CanvasEdge.target_node_id.in_(img_override_node_ids),
+                    )
+                )
+            ).all()
+        )
+        src_ids_img = [
+            e.source_node_id
+            for e in in_edges_img
+            if e.source_node_id
+            and str((e.edge_meta or {}).get("relation") or "").strip().lower() != "derived"
+        ]
+        if src_ids_img:
+            src_img_ids = set(
+                (
+                    await db.scalars(
+                        select(CanvasNode.id).where(
+                            CanvasNode.id.in_(src_ids_img),
+                            CanvasNode.node_type == "image",
+                        )
+                    )
+                ).all()
+            )
+            for e in in_edges_img:
+                if (
+                    e.source_node_id in src_img_ids
+                    and str((e.edge_meta or {}).get("relation") or "").strip().lower()
+                    != "derived"
+                ):
+                    nodes_with_incoming_img_edge.add(e.target_node_id)
+
     for pt in to_approve:
         nd_ov = nodes_by_id.get(pt.target_node_id or "")
         eff_mod = (
@@ -510,6 +692,9 @@ async def approve_run_pending_generations(
             else str((pt.result_payload or {}).get("modality") or "image")
         )
         override_raw = clean_task_models.get(pt.id)
+        param_patch_ov = normalize_modality_approval_param_patch(
+            eff_mod, clean_task_params.get(pt.id)
+        )
         if override_raw:
             prev_m_raw = (
                 str((pt.result_payload or {}).get("model_spec") or "").strip()
@@ -524,28 +709,40 @@ async def approve_run_pending_generations(
             if m_err is not None or not norm_m:
                 raise ValueError(m_err or f"无效的模型规格: {override_raw}")
         else:
-            if nd_ov is None:
-                continue
-            raw_node_m = str((nd_ov.config or {}).get("model") or "").strip()
-            if not raw_node_m:
-                continue
-            norm_node_m, node_m_err = normalize_node_model_spec(eff_mod, raw_node_m)
-            if not norm_node_m or node_m_err is not None:
-                continue
+            raw_node_m = (
+                str((nd_ov.config or {}).get("model") or "").strip()
+                if nd_ov is not None
+                else ""
+            )
+            norm_node_m, node_m_err = (
+                normalize_node_model_spec(eff_mod, raw_node_m)
+                if raw_node_m
+                else (None, None)
+            )
             raw_pl_m = str((pt.result_payload or {}).get("model_spec") or "").strip()
             norm_pl_m = (
                 (normalize_node_model_spec(eff_mod, raw_pl_m)[0] or raw_pl_m)
                 if raw_pl_m
                 else ""
             )
-            if norm_node_m == norm_pl_m:
-                continue
-            prev_m = norm_pl_m
-            norm_m = norm_node_m
+            if param_patch_ov:
+                eff_existing_m = (
+                    norm_node_m if (norm_node_m and node_m_err is None) else norm_pl_m
+                )
+                prev_m = norm_pl_m or eff_existing_m
+                norm_m = eff_existing_m
+            else:
+                if nd_ov is None or not raw_node_m or not norm_node_m or node_m_err is not None:
+                    continue
+                if norm_node_m == norm_pl_m:
+                    continue
+                prev_m = norm_pl_m
+                norm_m = norm_node_m
 
         pl_ov = dict(pt.result_payload or {})
-        pl_ov["model_spec"] = norm_m
-        if norm_m != prev_m:
+        if norm_m:
+            pl_ov["model_spec"] = norm_m
+        if norm_m and norm_m != prev_m:
             pl_ov["user_overrode_model"] = norm_m
             pl_ov["previous_model_spec"] = prev_m
             if nd_ov is not None:
@@ -553,19 +750,64 @@ async def approve_run_pending_generations(
                 locked_models[nd_ov.id] = norm_m
                 state["approval_user_locked_models"] = locked_models
 
+        if param_patch_ov:
+            pl_p_patch = dict(pl_ov.get("params") or {})
+            pl_p_patch.update(param_patch_ov)
+            pl_ov["params"] = pl_p_patch
+
         if eff_mod == "audio" and isinstance(pl_ov.get("params"), dict):
             pl_p_ov = dict(pl_ov["params"])
             if _is_cross_provider_incompatible_voice_id(pl_p_ov.get("voice_id"), norm_m):
                 pl_p_ov.pop("voice_id", None)
                 pl_ov["params"] = pl_p_ov
 
+        nd_existing_params = dict(
+            ((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {}
+        )
+        if param_patch_ov:
+            nd_existing_params.update(param_patch_ov)
         pre_combined_p_ov = {
             **dict(pl_ov.get("params") or {}),
-            **dict(((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {}),
+            **nd_existing_params,
         }
+
+        did_clamp_img_4k = False
+        if eff_mod == "image" and bool(override_raw or (norm_m and norm_m != prev_m)):
+            has_img_refs_pt = bool(
+                (nd_ov is not None and nd_ov.id in nodes_with_incoming_img_edge)
+                or pre_combined_p_ov.get("reference_images")
+                or str(
+                    pre_combined_p_ov.get("reference_image_url")
+                    or pre_combined_p_ov.get("image_url")
+                    or pre_combined_p_ov.get("mask_url")
+                    or pre_combined_p_ov.get("annotated_ref_url")
+                    or ""
+                ).strip()
+                or (
+                    isinstance(pre_combined_p_ov.get("_ephemeral_inpaint"), dict)
+                    and pre_combined_p_ov["_ephemeral_inpaint"].get("mask_url")
+                )
+                or (
+                    isinstance(pl_ov.get("ephemeral_inpaint"), dict)
+                    and pl_ov["ephemeral_inpaint"].get("mask_url")
+                )
+            )
+            if should_clamp_image_4k_to_2k_for_override(
+                norm_m, has_reference_images=has_img_refs_pt
+            ):
+                if clamp_image_4k_params_in_place(pre_combined_p_ov):
+                    did_clamp_img_4k = True
+                pl_p_img = dict(pl_ov.get("params") or {})
+                if clamp_image_4k_params_in_place(pl_p_img) or did_clamp_img_4k:
+                    for k_sz in ("size", "resolution"):
+                        if k_sz in pre_combined_p_ov and pre_combined_p_ov[k_sz] == "2K":
+                            if k_sz in pl_p_img or k_sz == "size":
+                                pl_p_img[k_sz] = "2K"
+                    pl_ov["params"] = pl_p_img
+
         clamped_combined_p_ov = (
             clamp_video_params_for_model(norm_m, dict(pre_combined_p_ov))
-            if eff_mod == "video"
+            if (eff_mod == "video" and norm_m)
             else pre_combined_p_ov
         )
         if eff_mod == "video" and (
@@ -623,14 +865,33 @@ async def approve_run_pending_generations(
         if nd_ov is not None and not bool((nd_ov.config or {}).get("locked")):
             ncfg_ov = dict(nd_ov.config or {})
             cfg_changed = False
-            if norm_m != prev_m:
-                if ncfg_ov.get("model") != norm_m or ncfg_ov.get("model_source") != "user":
+            if norm_m:
+                if norm_m != prev_m:
+                    if ncfg_ov.get("model") != norm_m or ncfg_ov.get("model_source") != "user":
+                        ncfg_ov["model"] = norm_m
+                        ncfg_ov["model_source"] = "user"
+                        cfg_changed = True
+                elif ncfg_ov.get("model") != norm_m:
                     ncfg_ov["model"] = norm_m
-                    ncfg_ov["model_source"] = "user"
                     cfg_changed = True
-            elif ncfg_ov.get("model") != norm_m:
-                ncfg_ov["model"] = norm_m
-                cfg_changed = True
+
+            if param_patch_ov:
+                nd_p_patch = dict(ncfg_ov.get("params") or {})
+                before_nd_p_patch = dict(nd_p_patch)
+                nd_p_patch.update(param_patch_ov)
+                if nd_p_patch != before_nd_p_patch:
+                    ncfg_ov["params"] = nd_p_patch
+                    cfg_changed = True
+
+            if eff_mod == "image" and did_clamp_img_4k:
+                nd_p_img = dict(ncfg_ov.get("params") or {})
+                before_nd_p_img = dict(nd_p_img)
+                clamp_image_4k_params_in_place(nd_p_img)
+                if "size" not in nd_p_img and "resolution" not in nd_p_img:
+                    nd_p_img["size"] = "2K"
+                if nd_p_img != before_nd_p_img:
+                    ncfg_ov["params"] = nd_p_img
+                    cfg_changed = True
 
             if eff_mod == "video" and (
                 isinstance(ncfg_ov.get("params"), dict)
@@ -779,6 +1040,19 @@ async def approve_run_pending_generations(
                 )
             else:
                 est = float(pl.get("estimated_cny") or 0.0)
+                if eff_mod_none and pt.id in clean_task_params:
+                    merged_p_none = dict(pl.get("params") or {})
+                    pricing_p_none = (
+                        {
+                            **merged_p_none,
+                            "prompt": str(pl.get("prompt") or pt.instruction or ""),
+                        }
+                        if eff_mod_none == "audio" and "prompt" not in merged_p_none
+                        else merged_p_none
+                    )
+                    est, _ = estimate_generation_cost_cny(
+                        eff_mod_none, pl.get("model_spec"), pricing_p_none
+                    )
         recomputed_ests.append(est)
         est_approved += est
 
@@ -811,6 +1085,8 @@ async def approve_run_pending_generations(
             nd = nodes_by_id.get(pt.target_node_id)
             if nd is not None and nd.status in ("needs_review", "queued"):
                 nd.status = _reset_cancelled_node_status(nd)
+                if nd.status == "idle":
+                    stamp_node_skip_reason(nd, "skipped")
                 reset_nodes.append((nd, reason_msg))
     if voice_dispatch_refunds > 0:
         cur_vd = int(state.get("turn_audio_voice_dispatches") or 0)
@@ -942,6 +1218,7 @@ async def approve_run_pending_generations(
                 ),
             )
         for nd, msg in reset_nodes:
+            skip_rsn = (nd.config or {}).get("last_skip_reason")
             await _safe_publish(
                 locked_run.canvas_id,
                 CanvasEvent(
@@ -949,7 +1226,12 @@ async def approve_run_pending_generations(
                     canvas_id=locked_run.canvas_id,
                     run_id=locked_run.id,
                     node_id=nd.id,
-                    data={"status": nd.status, "progress": 0, "message": msg},
+                    data={
+                        "status": nd.status,
+                        "progress": 0,
+                        "message": msg,
+                        **({"last_skip_reason": skip_rsn} if skip_rsn else {}),
+                    },
                 ),
             )
         await _safe_publish(
@@ -1118,6 +1400,7 @@ async def approve_run_pending_generations(
             ),
         )
     for nd, msg in reset_nodes:
+        part_skip_rsn = (nd.config or {}).get("last_skip_reason")
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(
@@ -1125,7 +1408,12 @@ async def approve_run_pending_generations(
                 canvas_id=locked_run.canvas_id,
                 run_id=locked_run.id,
                 node_id=nd.id,
-                data={"status": nd.status, "progress": 0, "message": msg},
+                data={
+                    "status": nd.status,
+                    "progress": 0,
+                    "message": msg,
+                    **({"last_skip_reason": part_skip_rsn} if part_skip_rsn else {}),
+                },
             ),
         )
     for nd in queued_nodes:
@@ -1284,6 +1572,8 @@ async def reject_run_pending_generations(
             nd = scoped_nodes_by_id.get(str(pt.target_node_id))
             if nd is not None and nd.status in ("needs_review", "queued"):
                 nd.status = _reset_cancelled_node_status(nd)
+                if nd.status == "idle":
+                    stamp_node_skip_reason(nd, "skipped")
                 reset_nodes.append(nd)
     await db.flush()
 
@@ -1395,6 +1685,7 @@ async def reject_run_pending_generations(
             ),
         )
     for nd in reset_nodes:
+        rej_skip_rsn = (nd.config or {}).get("last_skip_reason")
         await _safe_publish(
             locked_run.canvas_id,
             CanvasEvent(
@@ -1402,7 +1693,12 @@ async def reject_run_pending_generations(
                 canvas_id=locked_run.canvas_id,
                 run_id=locked_run.id,
                 node_id=nd.id,
-                data={"status": nd.status, "progress": 0, "message": "已跳过本批自动生成"},
+                data={
+                    "status": nd.status,
+                    "progress": 0,
+                    "message": "已跳过本批自动生成",
+                    **({"last_skip_reason": rej_skip_rsn} if rej_skip_rsn else {}),
+                },
             ),
         )
     await _safe_publish(

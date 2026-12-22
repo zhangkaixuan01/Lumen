@@ -861,6 +861,63 @@ export function FullscreenMediaModal() {
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
 
+      let bmpW = 0;
+      let bmpH = 0;
+      if (typeof createImageBitmap === 'function') {
+        try {
+          const bmp = await createImageBitmap(file);
+          bmpW = Math.round(bmp.width);
+          bmpH = Math.round(bmp.height);
+          bmp.close?.();
+        } catch {
+          // fall back to video element / node output dimensions
+        }
+      }
+      const vidW = Math.round(mainVideoRef.current?.videoWidth || 0);
+      const vidH = Math.round(mainVideoRef.current?.videoHeight || 0);
+      const upW =
+        typeof uploaded.width === 'number' && Number.isFinite(uploaded.width) && uploaded.width > 0
+          ? Math.round(uploaded.width)
+          : 0;
+      const upH =
+        typeof uploaded.height === 'number' &&
+        Number.isFinite(uploaded.height) &&
+        uploaded.height > 0
+          ? Math.round(uploaded.height)
+          : 0;
+      const frameW = upW || bmpW || vidW || Number(node.data.output?.width) || 0;
+      const frameH = upH || bmpH || vidH || Number(node.data.output?.height) || 0;
+      let ratio: string | null = null;
+      if (frameW > 0 && frameH > 0) {
+        const ar = frameW / frameH;
+        const candidates: ReadonlyArray<readonly [string, number]> = [
+          ['16:9', 16 / 9],
+          ['9:16', 9 / 16],
+          ['1:1', 1],
+          ['4:3', 4 / 3],
+          ['3:4', 3 / 4],
+          ['21:9', 21 / 9],
+        ];
+        let best = '16:9';
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const [lbl, targetAr] of candidates) {
+          const dist = Math.abs(Math.log(ar / targetAr));
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = lbl;
+          }
+        }
+        ratio = best;
+      } else if (typeof node.data.output?.ratio === 'string' && node.data.output.ratio.trim()) {
+        ratio = node.data.output.ratio.trim();
+      }
+
+      const targetCardW = 256;
+      const targetCardH =
+        frameW > 0 && frameH > 0
+          ? Math.max(150, Math.min(480, Math.round(targetCardW * (frameH / frameW))))
+          : 240;
+
       const curNodes = useCanvasStore.getState().nodes;
       const latestSrc = curNodes.find((n) => n.id === node.id) ?? node;
       const srcW =
@@ -869,6 +926,7 @@ export function FullscreenMediaModal() {
       const pos = findNonOverlappingPosition(
         { x: latestSrc.position.x + srcW + 64, y: latestSrc.position.y },
         curNodes,
+        { w: targetCardW, h: targetCardH },
       );
       const frameTitle = `${node.data.title || '视频'} · 抓拍帧 (${timeLabel})`;
       const framePrompt = `来自视频「${node.data.title || '视频'}」(${timeLabel}) 的当前帧抓拍`;
@@ -876,11 +934,20 @@ export function FullscreenMediaModal() {
         title: frameTitle,
         executionMode: 'manual',
         prompt: framePrompt,
+        params: {
+          is_uploaded: true,
+          source: 'video_frame',
+          ...(ratio ? { ratio } : {}),
+        },
         output: {
           asset_id: uploaded.id,
           url: uploaded.url,
           thumbnail_url: uploaded.thumbnail_url,
           mime_type: file.type || 'image/png',
+          source: 'upload',
+          is_uploaded: true,
+          ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
+          ...(ratio ? { ratio } : {}),
           active_version: 1,
           versions: [
             {
@@ -890,6 +957,10 @@ export function FullscreenMediaModal() {
               url: uploaded.url,
               thumbnail_url: uploaded.thumbnail_url,
               mime_type: file.type || 'image/png',
+              source: 'upload',
+              is_uploaded: true,
+              ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
+              ...(ratio ? { ratio } : {}),
             },
           ],
         },
@@ -901,10 +972,6 @@ export function FullscreenMediaModal() {
         useRuntimeStore.getState().pulseHighlightNode(newId);
       }
       showToast('已抓拍当前帧到画布', 'success');
-      setComposerBanner({
-        kind: 'delivered',
-        agentText: `已将 ${timeLabel} 处高清帧抓拍到画布右侧并建立衍生连线`,
-      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '抓拍当前帧失败';
       showToast(msg, 'warning');

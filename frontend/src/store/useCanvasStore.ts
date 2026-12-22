@@ -179,6 +179,118 @@ function defaultModalityCardWidth(modality: NodeModality): number {
   return 248;
 }
 
+function parseAspectRatioValue(rawRatio?: unknown): number | null {
+  if (typeof rawRatio !== 'string') return null;
+  const trimmed = rawRatio.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  return Math.min(4, Math.max(0.25, w / h));
+}
+
+function resolveNodeAspectRatioHint(
+  node: LumenNode | undefined,
+  fallbackRatio?: string | null,
+): number | null {
+  if (node && node.type === 'mediaNode') {
+    const out = node.data.output;
+    if (
+      typeof out?.width === 'number' &&
+      typeof out?.height === 'number' &&
+      out.width > 0 &&
+      out.height > 0
+    ) {
+      return Math.min(4, Math.max(0.25, out.width / out.height));
+    }
+    const fromOutRatio = parseAspectRatioValue(out?.ratio);
+    if (fromOutRatio) return fromOutRatio;
+    const fromParamRatio = parseAspectRatioValue(node.data.params?.ratio);
+    if (fromParamRatio) return fromParamRatio;
+  }
+  return parseAspectRatioValue(fallbackRatio);
+}
+
+function resolveAspectAwareTargetDimensions(
+  modality: NodeModality,
+  aspectHint: number | null,
+): { width: number; height: number } {
+  if (modality === 'text') {
+    return { width: 248, height: 240 };
+  }
+  if (modality === 'audio') {
+    return { width: 336, height: 232 };
+  }
+  const defaultAspect = modality === 'video' ? 16 / 9 : 1;
+  const aspect = aspectHint && Number.isFinite(aspectHint) && aspectHint > 0 ? aspectHint : defaultAspect;
+  const width =
+    modality === 'video'
+      ? aspect < 0.8
+        ? 256
+        : 336
+      : aspect >= 1.5
+        ? 280
+        : aspect <= 0.78
+          ? 236
+          : 256;
+  const mediaHeight = Math.round(width / aspect);
+  const chromeHeight = 88;
+  const height = Math.min(540, Math.max(210, mediaHeight + chromeHeight));
+  return { width, height };
+}
+
+type FindNonOverlappingWithSize = (
+  basePos: { x: number; y: number },
+  existingNodes: LumenNode[],
+  indexOffset?: number,
+  targetSize?: { width?: number; height?: number },
+) => { x: number; y: number };
+
+function findAspectAwareBranchPosition(
+  basePos: { x: number; y: number },
+  existingNodes: LumenNode[],
+  targetSize: { width: number; height: number },
+): { x: number; y: number } {
+  const initial = (findNonOverlappingPosition as FindNonOverlappingWithSize)(
+    basePos,
+    existingNodes,
+    0,
+    targetSize,
+  );
+  if (findNonOverlappingPosition.length >= 4) {
+    return initial;
+  }
+  const contentNodes = existingNodes.filter((n) => !n.hidden && n.type !== 'groupNode');
+  const pad = 24;
+  let candidate = initial;
+  for (let attempt = 0; attempt < 18; attempt += 1) {
+    const overlaps = contentNodes.some((n) => {
+      const nw =
+        n.measured?.width ??
+        (n.type === 'mediaNode'
+          ? (n.data.cardWidth ?? defaultModalityCardWidth(n.data.modality))
+          : 280);
+      const nh =
+        n.measured?.height ??
+        (n.type === 'mediaNode' ? (n.data.cardHeight ?? 250) : 250);
+      return (
+        candidate.x < n.position.x + nw + pad &&
+        candidate.x + targetSize.width + pad > n.position.x &&
+        candidate.y < n.position.y + nh + pad &&
+        candidate.y + targetSize.height + pad > n.position.y
+      );
+    });
+    if (!overlaps) return candidate;
+    candidate = {
+      x: candidate.x,
+      y: Math.round(candidate.y + Math.max(80, Math.round(targetSize.height * 0.45))),
+    };
+  }
+  return candidate;
+}
+
 function stripEdgeMetaForApi(
   raw?: LumenEdgeData | Record<string, unknown> | null,
 ): Record<string, unknown> {
@@ -394,6 +506,11 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       agentName: cfg.agent_name as string | undefined,
       agentColor: cfg.agent_color as string | undefined,
       agentRole: cfg.agent_role as string | undefined,
+      ...(typeof cfg.last_skip_reason === 'string' &&
+      cfg.last_skip_reason.trim() &&
+      !(r.output && typeof (r.output as { url?: unknown }).url === 'string' && (r.output as { url: string }).url.trim())
+        ? { last_skip_reason: cfg.last_skip_reason.trim() }
+        : {}),
       ...(typeof r.created_at === 'string' && r.created_at ? { created_at: r.created_at } : {}),
       ...(cfg.timeline_spec && typeof cfg.timeline_spec === 'object'
         ? { timelineSpec: cfg.timeline_spec as Record<string, unknown> }
@@ -1368,11 +1485,13 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         });
       },
 
-      setActiveThreadId: (threadId) =>
+      setActiveThreadId: (threadId) => {
         set((state) => {
           state.activeThreadId = threadId;
           state.receptionOpen = true;
-        }),
+        });
+        useRuntimeStore.getState().syncComposerActiveThread(threadId);
+      },
 
       createNewThreadInActiveCanvas: async () => {
         if (!get().canEditActiveCanvas) return null;
@@ -1389,6 +1508,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             state.activeThreadId = created.id;
             state.receptionOpen = true;
           });
+          useRuntimeStore.getState().syncComposerActiveThread(created.id);
           usePreferencesStore.getState().resetAgentComposerDefaults();
           useRuntimeStore.getState().triggerComposerExpand();
           return created;
@@ -1471,6 +1591,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         try {
           await deleteCanvasThreadApi(cid, threadId);
           if (gen !== getSessionGeneration() || get().activeCanvasId !== cid) return;
+          let nextActiveThreadId = get().activeThreadId;
           runWithoutTemporalHistory(() => {
             set((state) => {
               if (state.activeCanvasId !== cid) return;
@@ -1480,8 +1601,12 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   state.threads.find((t) => t.role === 'reception_desk') ?? state.threads[0];
                 state.activeThreadId = fallback?.id ?? '';
               }
+              nextActiveThreadId = state.activeThreadId;
             });
           });
+          if (nextActiveThreadId) {
+            useRuntimeStore.getState().syncComposerActiveThread(nextActiveThreadId);
+          }
           useRuntimeStore.getState().removeThreadMessages(threadId);
         } catch (err) {
           if (gen !== getSessionGeneration() || get().activeCanvasId !== cid) return;
@@ -1776,6 +1901,10 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         } else {
           useRuntimeStore.getState().resetRuntime();
         }
+        const initialActiveTid = get().activeThreadId;
+        if (initialActiveTid) {
+          useRuntimeStore.getState().syncComposerActiveThread(initialActiveTid);
+        }
 
         // Hydrate sibling canvases & any missing auxiliary metadata asynchronously without blocking entry
         if (detail.folder_id) {
@@ -1852,11 +1981,13 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (!targetNodeId && !targetThreadId) return;
 
         let matchedNodeExists = false;
+        let switchedThreadId = '';
         runWithoutTemporalHistory(() => {
           set((state) => {
             if (targetThreadId && state.threads.some((t) => t.id === targetThreadId)) {
               state.activeThreadId = targetThreadId;
               state.receptionOpen = true;
+              switchedThreadId = targetThreadId;
             }
             if (targetNodeId && state.nodes.some((n) => n.id === targetNodeId)) {
               matchedNodeExists = true;
@@ -1867,6 +1998,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             }
           });
         });
+        if (switchedThreadId) {
+          useRuntimeStore.getState().syncComposerActiveThread(switchedThreadId);
+        }
         if (matchedNodeExists) {
           useRuntimeStore.getState().pulseHighlightNode(targetNodeId);
           useRuntimeStore
@@ -1966,6 +2100,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         useNavigationStore.getState().commitCanvasOpened(created.id);
         usePreferencesStore.getState().resetAgentComposerDefaults();
         useRuntimeStore.getState().resetRuntime();
+        if (created.threads?.[0]?.id) {
+          useRuntimeStore.getState().syncComposerActiveThread(created.threads[0].id);
+        }
         if (created.folder_id) {
           const targetFolderId = created.folder_id;
           const createdTitle = created.title;
@@ -3998,6 +4135,11 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (!get().canEditActiveCanvas) return '';
         const curNodes = get().nodes;
         const src = curNodes.find((n) => n.id === sourceNodeId);
+        const bibleDefaultRatio = get().canvasSettings.production_bible?.default_ratio ?? null;
+        const explicitPatchRatio = parseAspectRatioValue(extraPatch?.params?.ratio);
+        const aspectHint =
+          explicitPatchRatio ?? resolveNodeAspectRatioHint(src, bibleDefaultRatio);
+        const targetDims = resolveAspectAwareTargetDimensions(modality, aspectHint);
         const srcW = src
           ? (src.measured?.width ??
               (src.type === 'mediaNode'
@@ -4008,7 +4150,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const rawPos = src
           ? { x: src.position.x + srcW + 64, y: src.position.y }
           : { x: 420, y: 200 };
-        const pos = findNonOverlappingPosition(rawPos, curNodes);
+        const pos = findAspectAwareBranchPosition(rawPos, curNodes, targetDims);
         let initialPatch: Partial<MediaNodeData> | undefined;
         if (
           modality === 'video' &&
@@ -4143,11 +4285,14 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (!get().canEditActiveCanvas) return '';
         const curNodes = get().nodes;
         const tgt = curNodes.find((n) => n.id === targetNodeId);
-        const newW = defaultModalityCardWidth(modality);
+        const bibleDefaultRatio = get().canvasSettings.production_bible?.default_ratio ?? null;
+        const aspectHint = resolveNodeAspectRatioHint(tgt, bibleDefaultRatio);
+        const targetDims = resolveAspectAwareTargetDimensions(modality, aspectHint);
+        const newW = targetDims.width;
         const rawPos = tgt
           ? { x: tgt.position.x - newW - 64, y: tgt.position.y }
           : { x: 120, y: 200 };
-        const pos = findNonOverlappingPosition(rawPos, curNodes);
+        const pos = findAspectAwareBranchPosition(rawPos, curNodes, targetDims);
         const newNodeId = get().addNode(modality, pos);
         runWithoutTemporalHistory(() => {
           get().onConnect({
@@ -4743,6 +4888,17 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   const timelineSpecChanged =
                     'timeline_spec' in cfg &&
                     !isJsonValueEqual(prev.data.timelineSpec ?? null, nextTimelineSpec ?? null);
+                  const effectiveHasUrl = Boolean(
+                    (incomingOutput !== undefined ? incomingOutput?.url : prev.data.output?.url)?.trim(),
+                  );
+                  const nextLastSkipReason = effectiveHasUrl
+                    ? undefined
+                    : 'last_skip_reason' in cfg
+                      ? typeof cfg.last_skip_reason === 'string' && cfg.last_skip_reason.trim()
+                        ? cfg.last_skip_reason.trim()
+                        : undefined
+                      : prev.data.last_skip_reason;
+                  const lastSkipReasonChanged = nextLastSkipReason !== prev.data.last_skip_reason;
 
                   const dataChanged =
                     effModality !== prev.data.modality ||
@@ -4761,7 +4917,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                     nextAgentRole !== prev.data.agentRole ||
                     nextCreatedAt !== prev.data.created_at ||
                     outputChanged ||
-                    timelineSpecChanged;
+                    timelineSpecChanged ||
+                    lastSkipReasonChanged;
 
                   if (dataChanged) {
                     prev.data = {
@@ -4782,6 +4939,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                       agentName: nextAgentName,
                       agentColor: nextAgentColor,
                       agentRole: nextAgentRole,
+                      last_skip_reason: nextLastSkipReason,
                       ...(nextCreatedAt !== undefined ? { created_at: nextCreatedAt } : {}),
                       ...(outputChanged ? { output: incomingOutput } : {}),
                       ...(timelineSpecChanged ? { timelineSpec: nextTimelineSpec } : {}),
@@ -4820,6 +4978,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                       agentName: cfg.agent_name as string | undefined,
                       agentColor: cfg.agent_color as string | undefined,
                       agentRole: cfg.agent_role as string | undefined,
+                      ...(typeof cfg.last_skip_reason === 'string' && cfg.last_skip_reason.trim()
+                        ? { last_skip_reason: cfg.last_skip_reason.trim() }
+                        : {}),
                       ...(typeof rn.created_at === 'string' && rn.created_at
                         ? { created_at: rn.created_at }
                         : {}),
@@ -4859,6 +5020,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                     agentName: cfg.agent_name as string | undefined,
                     agentColor: cfg.agent_color as string | undefined,
                     agentRole: cfg.agent_role as string | undefined,
+                    ...(typeof cfg.last_skip_reason === 'string' && cfg.last_skip_reason.trim()
+                      ? { last_skip_reason: cfg.last_skip_reason.trim() }
+                      : {}),
                     ...(typeof rn.created_at === 'string' && rn.created_at
                       ? { created_at: rn.created_at }
                       : {}),
@@ -6628,12 +6792,16 @@ function syncActiveFolderFromWorkspace(folderDetail: FolderItem): void {
   });
 }
 
-function syncCanvasSharedPublic(canvasId: string): void {
-  if (useCanvasStore.getState().activeCanvasId !== canvasId) return;
+function syncCanvasSharedPublic(canvasId: string, sharedPublic = true): void {
   runWithoutTemporalHistory(() => {
     useCanvasStore.setState((state) => {
-      if (state.activeCanvasId !== canvasId) return;
-      state.canvasSettings = { ...state.canvasSettings, shared_public: true };
+      const target = state.canvases.find((c) => c.id === canvasId);
+      if (target) {
+        target.settings = { ...target.settings, shared_public: sharedPublic };
+      }
+      if (state.activeCanvasId === canvasId) {
+        state.canvasSettings = { ...state.canvasSettings, shared_public: sharedPublic };
+      }
     });
   });
 }

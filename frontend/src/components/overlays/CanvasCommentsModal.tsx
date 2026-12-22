@@ -344,9 +344,7 @@ export function CanvasCommentsModal({
       scopeLabel,
       onStart: () => {
         setBusyKey('agent_fix');
-        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-          openCommentsModal(false);
-        }
+        openCommentsModal(false);
       },
       onFinish: () => {
         setBusyKey(null);

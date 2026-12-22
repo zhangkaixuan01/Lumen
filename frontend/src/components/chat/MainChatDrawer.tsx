@@ -113,6 +113,14 @@ import {
   SlashCommandMenu,
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
+import {
+  detectHashStyleAtCursor,
+  type HashStyleMatch,
+  spliceHashStyleQuery,
+  StyleMentionMenu,
+  type StyleMentionMenuHandle,
+  warmStyleMentionCache,
+} from '@/components/common/StyleMentionMenu';
 import { Button, IconButton, Tooltip } from '@/components/ui';
 import {
   DEFAULT_GENERATION_MODE,
@@ -174,6 +182,7 @@ import {
   type NodeModality,
   type ReceptionMessage,
   type SelectedStyleRef,
+  type StyleCardItem,
   type TaskBoardItem,
 } from '@/types/canvas';
 
@@ -847,6 +856,7 @@ const DrawerComposer = memo(function DrawerComposer({
   const [compactSettingsOpen, setCompactSettingsOpen] = useState(false);
   const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [hashMatch, setHashMatch] = useState<HashStyleMatch | null>(null);
   const [slashDismissedForInput, setSlashDismissedForInput] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [composerCharacterIds, setComposerCharacterIds] = useState<string[]>([]);
@@ -856,6 +866,7 @@ const DrawerComposer = memo(function DrawerComposer({
 
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const styleMenuRef = useRef<StyleMentionMenuHandle | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const agentModelMenuRef = useRef<HTMLDivElement | null>(null);
   const agentThinkingMenuRef = useRef<HTMLDivElement | null>(null);
@@ -902,6 +913,7 @@ const DrawerComposer = memo(function DrawerComposer({
     (nextText: string) => {
       setInput(nextText);
       setAtMatch(null);
+      setHashMatch(null);
       setSlashDismissedForInput(nextText || null);
     },
     [setInput],
@@ -949,6 +961,10 @@ const DrawerComposer = memo(function DrawerComposer({
   }, [isCollapsedToSettingsPill]);
 
   useEffect(() => {
+    warmStyleMentionCache();
+  }, []);
+
+  useEffect(() => {
     if (!receptionOpen) {
       stopDictation();
       resetPromptHistory();
@@ -959,6 +975,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setGenModeMenuOpen(false);
       setCompactSettingsOpen(false);
       setAtMatch(null);
+      setHashMatch(null);
     }
   }, [receptionOpen, resetPromptHistory, stopDictation]);
 
@@ -1169,14 +1186,17 @@ const DrawerComposer = memo(function DrawerComposer({
     slashDismissedForInput !== null && slashDismissedForInput === input;
 
   const slashQuery = useMemo(() => {
-    if (!receptionOpen || !canEditActiveCanvas || atMatch || isSlashDismissed) return null;
+    if (!receptionOpen || !canEditActiveCanvas || atMatch || hashMatch || isSlashDismissed) {
+      return null;
+    }
     return detectSlashCommandQuery(input);
-  }, [atMatch, canEditActiveCanvas, input, isSlashDismissed, receptionOpen]);
+  }, [atMatch, canEditActiveCanvas, hashMatch, input, isSlashDismissed, receptionOpen]);
 
   const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
 
-  // Dismiss @mention / /slash menu on outside click — track open boolean only so typing never rebinds listener
-  const isMentionOrSlashOpen = receptionOpen && (Boolean(atMatch) || slashCandidates.length > 0);
+  // Dismiss @mention / #style / /slash menu on outside click — track open boolean only so typing never rebinds listener
+  const isMentionOrSlashOpen =
+    receptionOpen && (Boolean(atMatch) || Boolean(hashMatch) || slashCandidates.length > 0);
   const hasSlashMenuRef = useRef(false);
   hasSlashMenuRef.current = slashCandidates.length > 0;
 
@@ -1186,6 +1206,7 @@ const DrawerComposer = memo(function DrawerComposer({
       const tgt = e.target as Node | null;
       if (composerBoxRef.current && tgt && !composerBoxRef.current.contains(tgt)) {
         setAtMatch(null);
+        setHashMatch(null);
         if (hasSlashMenuRef.current) {
           setSlashDismissedForInput(useRuntimeStore.getState().composerDraft);
         }
@@ -1195,10 +1216,43 @@ const DrawerComposer = memo(function DrawerComposer({
     return () => window.removeEventListener('pointerdown', onDown, true);
   }, [isMentionOrSlashOpen]);
 
+  const handleSelectHashStyle = useCallback(
+    (card: StyleCardItem) => {
+      const res = useRuntimeStore.getState().attachComposerStyleRef({
+        style_id: card.style_id,
+        title: card.title,
+        kind: card.kind,
+        space_type: card.space_type,
+        default_ratio: card.default_ratio ?? null,
+      });
+      if (res === 'limit') {
+        showToast('单轮最多挂载 3 张风格/体裁参考卡', 'warning');
+        return;
+      }
+      if (hashMatch) {
+        const curDraft = useRuntimeStore.getState().composerDraft;
+        const { nextText, nextCaret } = spliceHashStyleQuery(curDraft, hashMatch);
+        setInput(nextText);
+        setHashMatch(null);
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      } else {
+        setHashMatch(null);
+      }
+    },
+    [hashMatch, setInput, showToast],
+  );
+
   const handleSelectSlashCommand = (item: SlashCommandItem) => {
     setSlashDismissedForInput(null);
     setSlashActiveIdx(0);
     setAtMatch(null);
+    setHashMatch(null);
     applySlashDirectorCommand(item, {
       setText: setInput,
       focusInput: () => {
@@ -1293,9 +1347,13 @@ const DrawerComposer = memo(function DrawerComposer({
   }, [ambientSelectedIds, composerRefNodeIds, setComposerRefNodes]);
 
   const handleDismissAmbientSelection = useCallback(() => {
+    if (ambientSelectedIds.length === 0) return;
     for (const id of ambientSelectedIds) {
       excludeSelectedNodeId(id);
     }
+    useCanvasStore.getState().onNodesChange(
+      ambientSelectedIds.map((id) => ({ id, type: 'select' as const, selected: false })),
+    );
   }, [ambientSelectedIds, excludeSelectedNodeId]);
 
   const firstAmbientTitle = useMemo(() => {
@@ -1303,6 +1361,26 @@ const DrawerComposer = memo(function DrawerComposer({
     const nd = nodesById.get(ambientSelectedIds[0]);
     return nd?.data.title?.trim() || '画布节点';
   }, [ambientSelectedIds, nodesById]);
+
+  const ambientSummaryLabel = useMemo(() => {
+    const total = ambientSelectedIds.length;
+    if (total === 0) return '';
+    if (total === 1) return `已选 1 项：${firstAmbientTitle}`;
+    const counts = { text: 0, image: 0, video: 0, audio: 0, group: 0 };
+    for (const id of ambientSelectedIds) {
+      const nd = nodesById.get(id);
+      if (!nd) continue;
+      if (nd.type === 'groupNode') counts.group += 1;
+      else counts[nd.data.modality] = (counts[nd.data.modality] ?? 0) + 1;
+    }
+    const parts: string[] = [];
+    if (counts.text > 0) parts.push(`${counts.text}文本`);
+    if (counts.image > 0) parts.push(`${counts.image}图片`);
+    if (counts.video > 0) parts.push(`${counts.video}视频`);
+    if (counts.audio > 0) parts.push(`${counts.audio}音频`);
+    if (counts.group > 0) parts.push(`${counts.group}编组`);
+    return parts.length > 0 ? `已选 ${total} 项（${parts.join(' · ')}）` : `已选 ${total} 项`;
+  }, [ambientSelectedIds, firstAmbientTitle, nodesById]);
 
   const hasComposerClearable =
     input.length > 0 ||
@@ -1333,6 +1411,7 @@ const DrawerComposer = memo(function DrawerComposer({
     mentionedNodeIdsRef.current.clear();
     setPointAnchor(null);
     setAtMatch(null);
+    setHashMatch(null);
     setSlashDismissedForInput(null);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
@@ -1447,6 +1526,7 @@ const DrawerComposer = memo(function DrawerComposer({
       setGenModeMenuOpen(false);
       setCompactSettingsOpen(false);
       setAtMatch(null);
+      setHashMatch(null);
       uploadPromisesRef.current.clear();
       if (attachedFilesRef.current.length > 0) {
         for (const item of attachedFilesRef.current) {
@@ -1466,9 +1546,9 @@ const DrawerComposer = memo(function DrawerComposer({
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
-          setAtMatch(
-            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
-          );
+          const m = detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current);
+          setAtMatch(m);
+          setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
         const activeEl = document.activeElement;
         if (
@@ -1576,6 +1656,7 @@ const DrawerComposer = memo(function DrawerComposer({
       resetPromptHistory();
       setInput('');
       setAtMatch(null);
+      setHashMatch(null);
       setPointAnchor(null);
       clearExcludedSelectedIds();
       setComposerCharacterIds([]);
@@ -1750,6 +1831,16 @@ const DrawerComposer = memo(function DrawerComposer({
               onDismiss={() => setAtMatch(null)}
               className="absolute bottom-full left-0 mb-2 max-w-full"
             />
+          ) : receptionOpen && hashMatch ? (
+            <StyleMentionMenu
+              ref={styleMenuRef}
+              open
+              query={hashMatch.query}
+              selectedStyleIds={composerStyleRefs.map((r) => r.style_id)}
+              onSelect={handleSelectHashStyle}
+              onDismiss={() => setHashMatch(null)}
+              className="absolute bottom-full left-0 mb-2 max-w-full"
+            />
           ) : receptionOpen && slashCandidates.length > 0 ? (
             <SlashCommandMenu
               commands={slashCandidates}
@@ -1771,8 +1862,8 @@ const DrawerComposer = memo(function DrawerComposer({
                   className="inline-flex min-w-0 items-center gap-1 hover:text-fg cursor-pointer"
                 >
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                  <span className="max-w-[165px] truncate">
-                    已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                  <span className="max-w-[185px] truncate">
+                    {ambientSummaryLabel}
                   </span>
                 </button>
                 <button
@@ -1859,13 +1950,13 @@ const DrawerComposer = memo(function DrawerComposer({
               setInput(v);
               setSlashDismissedForInput(null);
               setSlashActiveIdx(0);
-              setAtMatch(
-                detectAtMentionAtCursor(v, e.target.selectionStart, {
-                  nodes: allMentionableNodes,
-                  characterCards: mergedCharacterCards,
-                }),
-              );
+              const m = detectAtMentionAtCursor(v, e.target.selectionStart, {
+                nodes: allMentionableNodes,
+                characterCards: mergedCharacterCards,
+              });
+              setAtMatch(m);
               setAtActiveIdx(0);
+              setHashMatch(m ? null : detectHashStyleAtCursor(v, e.target.selectionStart));
             }}
             onKeyUp={(e) => {
               if (
@@ -1874,15 +1965,22 @@ const DrawerComposer = memo(function DrawerComposer({
                 e.key === 'Home' ||
                 e.key === 'End'
               ) {
-                setAtMatch(
-                  detectAtMentionAtCursor(
-                    e.currentTarget.value,
-                    e.currentTarget.selectionStart,
-                    {
-                      nodes: allMentionableNodes,
-                      characterCards: mergedCharacterCards,
-                    },
-                  ),
+                const m = detectAtMentionAtCursor(
+                  e.currentTarget.value,
+                  e.currentTarget.selectionStart,
+                  {
+                    nodes: allMentionableNodes,
+                    characterCards: mergedCharacterCards,
+                  },
+                );
+                setAtMatch(m);
+                setHashMatch(
+                  m
+                    ? null
+                    : detectHashStyleAtCursor(
+                        e.currentTarget.value,
+                        e.currentTarget.selectionStart,
+                      ),
                 );
               }
             }}
@@ -1918,6 +2016,13 @@ const DrawerComposer = memo(function DrawerComposer({
                   e.preventDefault();
                   e.stopPropagation();
                   setAtMatch(null);
+                  return;
+                }
+              }
+
+              if (!atMatch && hashMatch) {
+                if (styleMenuRef.current?.handleKeyDown(e)) {
+                  e.stopPropagation();
                   return;
                 }
               }
@@ -1968,7 +2073,7 @@ const DrawerComposer = memo(function DrawerComposer({
                 ? '待确认生成中，直接发消息可取消上版并按新指令调整...'
                 : isRunBusy
                   ? '运行中，可输入插话补充指令...'
-                  : '继续描述，输入 / 调用技能，@ 引用节点'
+                  : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格'
             }
             className={`min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
               hasComposerClearable ? 'pr-7' : ''
@@ -2727,6 +2832,12 @@ export function MainChatDrawer({
   currentThreadIdRef.current = currentThreadId;
   const receptionOpenRef = useRef(receptionOpen);
   receptionOpenRef.current = receptionOpen;
+
+  useEffect(() => {
+    if (currentThreadId) {
+      useRuntimeStore.getState().syncComposerActiveThread(currentThreadId);
+    }
+  }, [currentThreadId]);
 
   const messages = useRuntimeStore((s) =>
     currentThreadId ? (s.messagesByThread[currentThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
@@ -4479,6 +4590,7 @@ export function MainChatDrawer({
         ? `基于参考素材「${firstFileName}」进行画布分析与创作`
         : '');
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
+    const originComposerThreadId = currentThread?.id ?? receptionThread?.id ?? '';
     if (!text || !originCanvasId) return false;
 
     const baseNodeIds =
@@ -4705,14 +4817,19 @@ export function MainChatDrawer({
     const ambientFocusedIds = rawAmbientSelectedIds.filter((id) => !boundSet.has(id));
 
     if (fromComposer) {
-      bridge?.resetAfterComposerSend();
-      if (submittedStyleRefs.length > 0) {
-        useRuntimeStore.getState().clearComposerStyleRefs();
+      const liveComposerThreadId = useRuntimeStore.getState().activeComposerThreadId;
+      if (!originComposerThreadId || !liveComposerThreadId || liveComposerThreadId === originComposerThreadId) {
+        bridge?.resetAfterComposerSend();
+        if (submittedStyleRefs.length > 0) {
+          useRuntimeStore.getState().clearComposerStyleRefs();
+        }
+      } else {
+        useRuntimeStore.getState().clearComposerDraftForThread(originComposerThreadId);
       }
     }
     scrollFeedToBottom('auto');
 
-    const targetThreadId = currentThread?.id ?? receptionThread?.id ?? '';
+    const targetThreadId = originComposerThreadId || currentThread?.id || receptionThread?.id || '';
     const launchId = `launch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const launchKey = targetThreadId || '__default__';
     pendingLaunchByThreadRef.current.set(launchKey, launchId);
@@ -5250,6 +5367,7 @@ export function MainChatDrawer({
         onRevertRun={handleCardRevertRun}
         onOpenSettings={handleOpenSettings}
         onClientAction={handleCardClientAction}
+        onRecallSteer={stableRecallSteer}
       />
     );
   };

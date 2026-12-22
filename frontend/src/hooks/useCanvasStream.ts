@@ -1694,10 +1694,17 @@ export function useCanvasStream(canvasId: string) {
                   (st === 'generating' ? evt.timestamp || new Date().toISOString() : undefined))
                 : undefined;
 
+          const rawSkipReason =
+            typeof evt.data.last_skip_reason === 'string' && evt.data.last_skip_reason.trim()
+              ? evt.data.last_skip_reason.trim()
+              : undefined;
+
           runtime.setNodeRuntime(evt.node_id, {
             status: st,
             progress: progressNum,
             message: rawMsg,
+            lastSkipReason:
+              st === 'idle' ? (rawSkipReason ?? prevNodeRt?.lastSkipReason) : undefined,
             ...(isNodeLive
               ? {
                   ...(rawStage ? { stage: rawStage } : {}),

@@ -34,6 +34,7 @@ from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.character_cards import (
     VOICE_PRESET_MAP,
     _is_video_url_or_same_as_video,
+    classify_image_studio_char_card_policy,
     match_character_cards_in_prompt,
     merge_character_cards,
     merge_production_bible,
@@ -2470,9 +2471,42 @@ _SA15_DIALOGUE_HEADER_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SA15_TIMESTAMP_PREFIX_RE = re.compile(
-    r"^\s*\[\s*\d+(?:\.\d+)?s?(?:\s*[-:~：]\s*\d+(?:\.\d+)?s?)?\s*\]\s*",
+    r"^\s*(?:\[\s*(?:spk\d+|说话人[^\]]{0,16})\s*\]\s*)?"
+    r"\[\s*\d+(?:\.\d+)?s?(?:\s*[-:~：]\s*\d+(?:\.\d+)?s?)?\s*\]\s*",
     re.IGNORECASE,
 )
+_AUDIO_SPOKEN_TITLE_CUE_RE = re.compile(r"(?:配音|旁白|独白|台词|对白|人声)")
+_AUDIO_NEGATED_SPOKEN_RE = re.compile(r"(?:无|不含|不要|没有|禁|零)\s*(?:人声|配音|旁白|独白|台词|对白)")
+_AUDIO_NEGATED_BGM_RE = re.compile(
+    r"(?:无|不含|不要|没有|禁|零)\s*(?:配乐|bgm|纯音乐|音乐|伴奏|旋律)",
+    re.IGNORECASE,
+)
+_AUDIO_SFX_CUE_RE = re.compile(
+    r"(?:音效|拟音|环境音|雨声|雷声|脚步|刺啦|爆炸|\bsfx\b|\bfoley\b|\bambience\b)",
+    re.IGNORECASE,
+)
+_AUDIO_BGM_CUE_RE = re.compile(
+    r"(?:配乐|\bbgm\b|纯音乐|伴奏|旋律)",
+    re.IGNORECASE,
+)
+
+
+def _infer_audio_purpose_when_empty(
+    *,
+    node_title: str | None,
+    prompt_text: str | None,
+    has_voice_signal: bool,
+) -> str:
+    clean_title = _AUDIO_NEGATED_SPOKEN_RE.sub("", str(node_title or ""))
+    if has_voice_signal or bool(_AUDIO_SPOKEN_TITLE_CUE_RE.search(clean_title)):
+        return "voice"
+    combined_tp = f"{node_title or ''}\n{prompt_text or ''}"
+    clean_tp_bgm = _AUDIO_NEGATED_BGM_RE.sub("", combined_tp)
+    if bool(_AUDIO_SFX_CUE_RE.search(combined_tp)) and not bool(
+        _AUDIO_BGM_CUE_RE.search(clean_tp_bgm)
+    ):
+        return "sfx"
+    return "music"
 _SA15_SPEAKER_PREFIX_RE = re.compile(
     r"^\s*(?:@?[^\s：:（(]{1,24})(?:\s*[（(][^）)]{1,40}[）)])?\s*[：:]\s*"
 )
@@ -4064,6 +4098,7 @@ async def execute_node_directly(
     popped_mask_url = params.pop("mask_url", None)
     popped_mask_bbox = params.pop("mask_bbox_pct", None)
     popped_draft_task_id = params.pop("draft_task_id", None)
+    params.pop("last_skip_reason", None)
     confirm_overwrite_flag = _coerce_bool(params.pop("confirm_overwrite", False), False)
     eff_inpaint: dict[str, Any] = {}
     if isinstance(transient_inpaint, dict):
@@ -4555,11 +4590,37 @@ async def execute_node_directly(
         is_image_layer_decomp = node.node_type == "image" and _coerce_bool(
             params.get("layer_decomposition"), False
         )
+        transparent_bg = bool(
+            _coerce_bool(params.get("transparent_bg"), False)
+            or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
+        )
+        _pre_img_studio_mode = (
+            str(
+                params.get("studio_mode")
+                or params.get("image_process_mode")
+                or params.get("studio_action")
+                or params.get("action")
+                or params.get("mode")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if node.node_type == "image":
+            _skip_img_char_cards, _require_at_img_char_cards = (
+                classify_image_studio_char_card_policy(prompt, params, eff_inpaint)
+            )
+        else:
+            _skip_img_char_cards, _require_at_img_char_cards = False, False
         matched_cards = (
             []
-            if is_image_layer_decomp
+            if _skip_img_char_cards
             else match_character_cards_in_prompt(
-                prompt, all_cards, explicit_char_ids, order_by_appearance=True
+                prompt,
+                all_cards,
+                None if _require_at_img_char_cards else explicit_char_ids,
+                order_by_appearance=True,
+                require_at_prefix=_require_at_img_char_cards,
             )
         )
 
@@ -4758,7 +4819,9 @@ async def execute_node_directly(
         )
         node.status = "generating"
         node.execution_mode = execution_mode
-        new_cfg = {**dict(node.config or {}), "prompt": prompt, "params": params}
+        base_cfg_clean = dict(node.config or {})
+        base_cfg_clean.pop("last_skip_reason", None)
+        new_cfg = {**base_cfg_clean, "prompt": prompt, "params": params}
         if model_spec:
             new_cfg["model"] = model_spec
         node.config = new_cfg
@@ -4778,22 +4841,6 @@ async def execute_node_directly(
             ""
             if ignore_pb
             else str((production_bible or {}).get("default_ratio") or "").strip()
-        )
-        transparent_bg = bool(
-            _coerce_bool(params.get("transparent_bg"), False)
-            or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
-        )
-        _pre_img_studio_mode = (
-            str(
-                params.get("studio_mode")
-                or params.get("image_process_mode")
-                or params.get("studio_action")
-                or params.get("action")
-                or params.get("mode")
-                or ""
-            )
-            .strip()
-            .lower()
         )
         _pre_is_img_studio_op = node.node_type == "image" and bool(
             transparent_bg
@@ -5224,10 +5271,26 @@ async def execute_node_directly(
                     or params.get("voice")
                 )
                 sb_enable_sub = _coerce_bool(params.get("subtitles"), default=False)
-                sb_purpose = str(
-                    params.get("purpose")
-                    or ("voice" if (sb_voice or sb_enable_sub) else "music")
-                ).strip().lower()
+                sb_raw_purpose = str(params.get("purpose") or "").strip().lower()
+                sb_has_audio_refs = bool(
+                    slotted_ctx.edge_audio_entries
+                    or params.get("reference_audios")
+                    or params.get("reference_audio_url")
+                    or params.get("reference_audio_urls")
+                    or params.get("voice_reference_audio_url")
+                )
+                sb_has_quoted = bool(_SA15_QUOTED_DIALOGUE_RE.search(prompt or ""))
+                sb_purpose = (
+                    sb_raw_purpose
+                    if sb_raw_purpose
+                    else _infer_audio_purpose_when_empty(
+                        node_title=node.title,
+                        prompt_text=prompt,
+                        has_voice_signal=bool(
+                            sb_voice or sb_has_audio_refs or sb_enable_sub or sb_has_quoted
+                        ),
+                    )
+                )
                 if eff_audio_task_pre in ("separate", "dubbing"):
                     sb_purpose = eff_audio_task_pre
                     if eff_audio_task_pre == "separate" or (
@@ -5241,6 +5304,8 @@ async def execute_node_directly(
                         )
                     ):
                         suppress_audio_subtitle_fallback = True
+                elif not sb_raw_purpose:
+                    params["purpose"] = sb_purpose
                 if sb_purpose in ("music", "sfx") and not (
                     _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
                 ):
@@ -5688,9 +5753,17 @@ async def execute_node_directly(
                         )
                         bbox_postprocess_pct = (x0_f, y0_f, x1_f, y1_f)
 
+                    _omit_outpaint_edge_imgs = bool(
+                        _pre_img_studio_mode == "outpaint"
+                        and resolved_mask
+                        and explicit_ref_pairs
+                    )
+                    _eff_edge_img_entries = (
+                        [] if _omit_outpaint_edge_imgs else slotted_ctx.edge_image_entries
+                    )
                     base_img_entries_ordered: list[tuple[str, str | None, str | None]] = [
                         *((u, lbl, None) for u, lbl in explicit_ref_pairs),
-                        *((u, lbl, None) for lbl, u in slotted_ctx.edge_image_entries),
+                        *((u, lbl, None) for lbl, u in _eff_edge_img_entries),
                         *character_ref_entries_standard,
                     ]
                     if resolved_mask or isinstance(raw_bbox, dict) or point_tags:
@@ -5720,7 +5793,7 @@ async def execute_node_directly(
                                 base_img_entries_ordered = [
                                     (base_provider_pairs[0][0], base_provider_pairs[0][1], None),
                                     *((u, lbl, None) for u, lbl in explicit_ref_pairs),
-                                    *((u, lbl, None) for lbl, u in slotted_ctx.edge_image_entries),
+                                    *((u, lbl, None) for lbl, u in _eff_edge_img_entries),
                                     *character_ref_entries_standard,
                                 ]
                             if not explicit_ratio:
@@ -6023,10 +6096,16 @@ async def execute_node_directly(
                                 ("\n", f"（定位点：{'、'.join(missing_pts)}）")
                             )
                     if resolved_mask:
-                        inpaint_cn_instruction = (
-                            "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
-                            "黑色区域严禁改动，保持原构图与光影一致"
-                        )
+                        if _img_studio_mode == "outpaint":
+                            inpaint_cn_instruction = (
+                                "参考图1中央清晰区域为原画面，参考图2白色区域为需要向外自然延展补全的画幅区域，"
+                                "黑色区域严格保持原图主体与细节不变，边缘透视、光影与画风无缝衔接。"
+                            )
+                        else:
+                            inpaint_cn_instruction = (
+                                "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
+                                "黑色区域严禁改动，保持原构图与光影一致"
+                            )
                         if inpaint_cn_instruction not in img_prompt_body:
                             img_mandatory_tails.append(("\n\n", inpaint_cn_instruction))
 
@@ -9239,22 +9318,33 @@ async def execute_node_directly(
                 elif raw_purpose_param:
                     purpose_val = raw_purpose_param
                 elif is_sa15:
-                    purpose_val = "voice" if (voice_id_val or enable_subtitle) else "music"
+                    purpose_val = _infer_audio_purpose_when_empty(
+                        node_title=node.title,
+                        prompt_text=prompt,
+                        has_voice_signal=bool(
+                            voice_id_val
+                            or merged_audio_refs
+                            or enable_subtitle
+                            or has_quoted_dialogue_pre
+                        ),
+                    )
                 else:
-                    purpose_val = (
-                        "voice"
-                        if (
+                    purpose_val = _infer_audio_purpose_when_empty(
+                        node_title=node.title,
+                        prompt_text=prompt,
+                        has_voice_signal=bool(
                             voice_id_val
                             or had_voice_before_clear
                             or merged_audio_refs
                             or enable_subtitle
                             or has_quoted_dialogue_pre
                             or aud_prov_name == "deepseek"
-                        )
-                        else "music"
+                        ),
                     )
                 if audio_task_type in ("separate", "dubbing"):
                     purpose_val = audio_task_type
+                elif not raw_purpose_param:
+                    params["purpose"] = purpose_val
                 is_voice_purpose = purpose_val in (
                     "voice",
                     "tts",
@@ -9964,6 +10054,9 @@ async def execute_node_directly(
             fresh_cfg.pop("is_uploaded", None)
             fresh_cfg.pop("source", None)
             cfg_cleaned = True
+        if "last_skip_reason" in fresh_cfg:
+            fresh_cfg.pop("last_skip_reason", None)
+            cfg_cleaned = True
         fresh_params = (
             dict(fresh_cfg["params"]) if isinstance(fresh_cfg.get("params"), dict) else {}
         )
@@ -9972,10 +10065,19 @@ async def execute_node_directly(
             "is_uploaded" in fresh_params
             or "source" in fresh_params
             or "confirm_overwrite" in fresh_params
+            or "last_skip_reason" in fresh_params
         ):
             fresh_params.pop("is_uploaded", None)
             fresh_params.pop("source", None)
             fresh_params.pop("confirm_overwrite", None)
+            fresh_params.pop("last_skip_reason", None)
+            params_mutated = True
+        if (
+            node.node_type == "audio"
+            and params.get("purpose")
+            and not str(fresh_params.get("purpose") or "").strip()
+        ):
+            fresh_params["purpose"] = str(params["purpose"])
             params_mutated = True
         if is_vc_model and resolved_voice_clone_id:
             cur_param_vcl = str(fresh_params.get("voice_clone_id") or "").strip()

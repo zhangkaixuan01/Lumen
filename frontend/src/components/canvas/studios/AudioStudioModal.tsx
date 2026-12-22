@@ -317,7 +317,6 @@ export function AudioStudioModal() {
     }
 
     showToast(toastText, 'success');
-    setComposerBanner({ kind: 'delivered', agentText: toastText });
   };
 
   const handleExportProcessedAudio = async () => {
@@ -389,7 +388,6 @@ export function AudioStudioModal() {
       const cacheNote = rec.cache_hit ? '（命中缓存 · 免重复扣费）' : '';
       const okMsg = `已复刻音色「${rec.name || trimmedName}」${cacheNote}，可在音频节点或角色卡中选用`;
       showToast(okMsg, 'success');
-      setComposerBanner({ kind: 'delivered', agentText: okMsg });
     } catch (err) {
       if (err instanceof VoiceCloneOverwriteConfirmError) {
         setCloneOverwriteInfo(err.info);
@@ -530,7 +528,7 @@ export function AudioStudioModal() {
                   <div className="truncate text-[13px] font-semibold text-white">
                     {activeNode.data.title || '音频片段'}
                   </div>
-                  <div className="mt-0.5 truncate text-[11px] text-white/55 tabular-nums">
+                  <div className="mt-0.5 truncate text-[11px] text-white/65 tabular-nums">
                     总时长 {audioDuration.toFixed(1)}s · 已选 {selectedSegmentDur.toFixed(1)}s
                   </div>
                 </div>
@@ -674,14 +672,14 @@ export function AudioStudioModal() {
               />
 
               <div className="flex items-center justify-between text-[11px] text-white/65">
-                <span className="tabular-nums">
+                <span className="text-white/65 tabular-nums">
                   选段：{startSec.toFixed(1)}s – {endSec.toFixed(1)}s
                 </span>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handlePreviewSegment}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-white/15 bg-white/[0.08] px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-white/[0.14] disabled:opacity-45 cursor-pointer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-white/15 bg-white/[0.08] px-2.5 text-[12px] font-medium text-white/90 transition-colors hover:bg-white/[0.14] hover:text-white disabled:pointer-events-none disabled:border-white/12 disabled:bg-white/[0.06] disabled:text-white/65 cursor-pointer"
                 >
                   {previewingSegment ? (
                     <>

@@ -38,6 +38,11 @@ export interface NodeVersionItem {
   track_type?: string;
   track_description?: string;
   dubbed_video_url?: string;
+  source?: string;
+  is_uploaded?: boolean;
+  width?: number;
+  height?: number;
+  ratio?: string;
 }
 
 export interface MediaNodeData extends Record<string, unknown> {
@@ -55,6 +60,8 @@ export interface MediaNodeData extends Record<string, unknown> {
   locked?: boolean;
   agentName?: string;
   agentColor?: string;
+  agentRole?: string;
+  last_skip_reason?: string;
   created_at?: string;
   /**
    * Raw `config.timeline_spec` (TimelineSpec v1) of a Timeline Studio video node.
@@ -78,6 +85,8 @@ export interface MediaNodeData extends Record<string, unknown> {
     ratio?: string;
     width?: number;
     height?: number;
+    source?: string;
+    is_uploaded?: boolean;
     is_draft?: boolean;
     resolution?: string;
     track_type?: string;

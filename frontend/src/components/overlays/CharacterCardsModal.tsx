@@ -43,6 +43,7 @@ import {
   SegmentedControl,
   Skeleton,
   Textarea,
+  Tooltip,
 } from '@/components/ui';
 import {
   ALL_AUDIO_VOICE_OPTIONS,
@@ -272,6 +273,8 @@ export function CharacterCardsModal() {
   draftRef.current = draft;
   const editingKeyRef = useRef<string | null>(editingKey);
   editingKeyRef.current = editingKey;
+  const scopeRef = useRef<CardScopeTab>(scope);
+  scopeRef.current = scope;
   const openRef = useRef(open);
   openRef.current = open;
   const permissionsRef = useRef({ activeFolderCanEdit, canEditActiveCanvas });
@@ -408,12 +411,19 @@ export function CharacterCardsModal() {
       activeFolderCanEdit: latestFolderCanEdit,
       canEditActiveCanvas: latestCanvasCanEdit,
     } = permissionsRef.current;
+    const storeSnap = useCanvasStore.getState();
+    const shouldAutoSwitchToCanvas =
+      Boolean(activeFolderId) &&
+      storeSnap.folderCharacterCards.length === 0 &&
+      storeSnap.canvasCharacterCards.length > 0;
     const preferredScope: CardScopeTab = activeFolderId
-      ? latestFolderCanEdit
-        ? 'project'
-        : latestCanvasCanEdit
-          ? 'canvas'
-          : 'project'
+      ? shouldAutoSwitchToCanvas
+        ? 'canvas'
+        : latestFolderCanEdit
+          ? 'project'
+          : latestCanvasCanEdit
+            ? 'canvas'
+            : 'project'
       : 'canvas';
     setScope(preferredScope);
 
@@ -464,7 +474,21 @@ export function CharacterCardsModal() {
         }
       }),
     ]).finally(() => {
-      if (!cancelled) setLoading(false);
+      if (cancelled) return;
+      if (
+        activeFolderId &&
+        scopeRef.current === 'project' &&
+        editingKeyRef.current === null
+      ) {
+        const latestSnap = useCanvasStore.getState();
+        if (
+          latestSnap.folderCharacterCards.length === 0 &&
+          latestSnap.canvasCharacterCards.length > 0
+        ) {
+          setScope('canvas');
+        }
+      }
+      setLoading(false);
     });
     return () => {
       cancelled = true;
@@ -1047,6 +1071,18 @@ export function CharacterCardsModal() {
                     icon={<UserRound className="h-5 w-5" />}
                     title={`暂无${scope === 'project' ? '项目共享' : '当前画布'}角色卡`}
                     description="新建角色或在任意图片节点上右键「存为角色资产卡」，即可锁定人物外观与配音。"
+                    action={
+                      canEditCurrentTab ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={<Plus className="h-3.5 w-3.5" />}
+                          onClick={handleStartNew}
+                        >
+                          新建角色资产卡
+                        </Button>
+                      ) : undefined
+                    }
                     className="py-8"
                   />
                 </div>
@@ -1691,28 +1727,31 @@ export function CharacterCardsModal() {
                             )}
                         </select>
 
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={!draftAuditionUrl}
-                          title={
+                        <Tooltip
+                          label={
                             draftAuditionUrl
                               ? isDraftAuditionPlaying
                                 ? '停止试听参考音色'
                                 : '试听该复刻音色参考音频'
                               : '选择带有参考音频的复刻音色后可试听'
                           }
-                          onClick={() => toggleAuditionUrl(draftAuditionUrl)}
-                          icon={
-                            isDraftAuditionPlaying ? (
-                              <Pause className="h-3.5 w-3.5" />
-                            ) : (
-                              <Play className="h-3.5 w-3.5 fill-current" />
-                            )
-                          }
                         >
-                          {isDraftAuditionPlaying ? '停止' : '试听'}
-                        </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={!draftAuditionUrl}
+                            onClick={() => toggleAuditionUrl(draftAuditionUrl)}
+                            icon={
+                              isDraftAuditionPlaying ? (
+                                <Pause className="h-3.5 w-3.5" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5 fill-current" />
+                              )
+                            }
+                          >
+                            {isDraftAuditionPlaying ? '停止' : '试听'}
+                          </Button>
+                        </Tooltip>
                       </div>
 
                       {draft.voice_clone_id ? (
@@ -1963,7 +2002,7 @@ export function CharacterCardsModal() {
 
                 {/* Editor Footer */}
                 {canEditCurrentTab && (
-                  <div className="mt-5 flex items-center justify-end gap-2 border-t border-line pt-4">
+                  <div className="sticky bottom-0 z-10 -mx-6 -mb-6 mt-5 flex items-center justify-end gap-2 border-t border-line bg-panel/95 px-6 py-3.5 backdrop-blur">
                     <Button
                       variant="secondary"
                       disabled={saving}

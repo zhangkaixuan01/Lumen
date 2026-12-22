@@ -18,6 +18,7 @@ import {
   Image as ImageIcon,
   Layers,
   Maximize,
+  Maximize2,
   Paintbrush,
   RotateCcw,
   Sparkles,
@@ -43,8 +44,13 @@ import {
   clampImageResolutionForModel,
   getMissingProviderHintForNodeModel,
   getShortNodeModelLabel,
+  IMAGE_MODELS,
   isDashScopeImageModel,
   isNodeModelProviderConfigured,
+  isQwenImage30ProModel,
+  isSeedream50FlashModel,
+  isSeedream50ProModel,
+  isWan27ImageProModel,
   resolveCanonicalNodeModel,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -56,10 +62,12 @@ import {
   compositeMaskOverlayToFile,
   cropImageToFile,
   exportBinaryMaskAndBboxFromCanvas,
+  loadImageElement,
   relightImageToFile,
   resizeImageToFile,
   splitGridImageToFiles,
 } from '@/lib/mediaTools';
+import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import { type ImageStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, MediaNodeData, NodeVersionItem } from '@/types/canvas';
@@ -72,8 +80,25 @@ const WAN_27_IMAGE_PRO_MODEL_ID = 'dashscope:wan2.7-image-pro';
 const ARK_CUTOUT_EXCLUSIVE_HINT =
   '透明抠图与图层拆分为火山 Seedream 5.5 专属能力，请先配置火山方舟 API Key';
 
-const STUDIO_TOOL_OPTIONS: SegmentedOption<ImageStudioTool>[] = [
+type StudioToolId = ImageStudioTool | 'outpaint';
+type OutpaintRatioPreset = '16:9' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9';
+type StudioOutputSize = '2K' | '4K';
+
+const OUTPAINT_RATIO_PRESETS: readonly OutpaintRatioPreset[] = [
+  '16:9',
+  '9:16',
+  '1:1',
+  '4:3',
+  '3:4',
+  '21:9',
+] as const;
+
+const OUTPAINT_DEFAULT_PROMPT =
+  '自然无缝向外延展画面环境与背景，保持透视、光影色温与画风材质浑然一体';
+
+const STUDIO_TOOL_OPTIONS: SegmentedOption<StudioToolId>[] = [
   { value: 'crop', label: '裁剪', icon: <Crop className="h-3.5 w-3.5" /> },
+  { value: 'outpaint', label: '扩图', icon: <Maximize2 className="h-3.5 w-3.5" /> },
   { value: 'split', label: '宫格切分', icon: <Grid className="h-3.5 w-3.5" /> },
   { value: 'cutout', label: '抠图拆层', icon: <Layers className="h-3.5 w-3.5" /> },
   { value: 'relight', label: '打光', icon: <Sun className="h-3.5 w-3.5" /> },
@@ -97,6 +122,272 @@ const STUDIO_CANONICAL_RATIOS: Array<[string, number]> = [
   ['2:3', 2 / 3],
   ['21:9', 21 / 9],
 ];
+
+function parseAspectRatioNumber(ratioStr: string): number {
+  const [rw, rh] = ratioStr.split(':').map(Number);
+  if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) return 16 / 9;
+  return rw / rh;
+}
+
+function computeAspectCropRect(
+  preset: string,
+  imgW: number,
+  imgH: number,
+): { x: number; y: number; w: number; h: number } {
+  if (preset === 'free') {
+    return { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
+  }
+  const [rw, rh] = preset.split(':').map(Number);
+  if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) {
+    return { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
+  }
+  const desired = rw / rh;
+  const safeW = Math.max(1, imgW);
+  const safeH = Math.max(1, imgH);
+  const imgAspect = safeW / safeH;
+  if (imgAspect >= desired) {
+    const ch = 0.9;
+    const cw = Math.max(0.05, Math.min(1, ch * (desired / imgAspect)));
+    return { x: (1 - cw) / 2, y: (1 - ch) / 2, w: cw, h: ch };
+  }
+  const cw = 0.9;
+  const ch = Math.max(0.05, Math.min(1, cw * (imgAspect / desired)));
+  return { x: (1 - cw) / 2, y: (1 - ch) / 2, w: cw, h: ch };
+}
+
+function resolveKnownNodeImageDims(
+  targetNode: LumenMediaNode | null | undefined,
+  imgEl: HTMLImageElement | null,
+  expectedUrl?: string,
+): { w: number; h: number; known: boolean } {
+  const out = targetNode?.data.output;
+  if (out) {
+    const activeVerNum = out.active_version ?? 1;
+    const ver = out.versions?.find((v) => v.version === activeVerNum) as
+      | (NodeVersionItem & { width?: unknown; height?: unknown })
+      | undefined;
+    const vw = Number(ver?.width ?? 0);
+    const vh = Number(ver?.height ?? 0);
+    if (Number.isFinite(vw) && Number.isFinite(vh) && vw > 0 && vh > 0) {
+      return { w: Math.round(vw), h: Math.round(vh), known: true };
+    }
+    const ow = Number(out.width ?? 0);
+    const oh = Number(out.height ?? 0);
+    if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
+      return { w: Math.round(ow), h: Math.round(oh), known: true };
+    }
+  }
+  if (
+    imgEl &&
+    imgEl.complete &&
+    imgEl.naturalWidth > 0 &&
+    imgEl.naturalHeight > 0 &&
+    (!expectedUrl ||
+      imgEl.getAttribute('src') === expectedUrl ||
+      imgEl.currentSrc === expectedUrl)
+  ) {
+    return {
+      w: Math.round(imgEl.naturalWidth),
+      h: Math.round(imgEl.naturalHeight),
+      known: true,
+    };
+  }
+  return { w: 1024, h: 1024, known: false };
+}
+
+function isStudioRefModelCappedAt2K(rawModel?: unknown): boolean {
+  return (
+    isWan27ImageProModel(rawModel) ||
+    isQwenImage30ProModel(rawModel) ||
+    isDashScopeImageModel(rawModel) ||
+    isSeedream50ProModel(rawModel) ||
+    isSeedream50FlashModel(rawModel)
+  );
+}
+
+function computeDefaultOutpaintScale(
+  srcW: number,
+  srcH: number,
+  targetRatio: OutpaintRatioPreset,
+): number {
+  const srcAspect = Math.max(1, srcW) / Math.max(1, srcH);
+  const targetAspect = parseAspectRatioNumber(targetRatio);
+  return Math.abs(Math.log(srcAspect / targetAspect)) < 0.14 ? 0.72 : 0.88;
+}
+
+function computeOutpaintFrameGeometry(
+  srcW: number,
+  srcH: number,
+  targetRatio: OutpaintRatioPreset,
+  scale: number,
+  posX: number,
+  posY: number,
+): {
+  canvasW: number;
+  canvasH: number;
+  innerX: number;
+  innerY: number;
+  innerW: number;
+  innerH: number;
+  targetAspect: number;
+} {
+  const targetAspect = parseAspectRatioNumber(targetRatio);
+  const MAX_SIDE = 1536;
+  const canvasW =
+    targetAspect >= 1
+      ? MAX_SIDE
+      : Math.max(256, Math.round((MAX_SIDE * targetAspect) / 8) * 8);
+  const canvasH =
+    targetAspect >= 1
+      ? Math.max(256, Math.round(MAX_SIDE / targetAspect / 8) * 8)
+      : MAX_SIDE;
+
+  const safeSrcW = Math.max(1, srcW);
+  const safeSrcH = Math.max(1, srcH);
+  const srcAspect = safeSrcW / safeSrcH;
+
+  const maxFitW = srcAspect >= targetAspect ? canvasW : canvasH * srcAspect;
+  const maxFitH = srcAspect >= targetAspect ? canvasW / srcAspect : canvasH;
+  const clampedScale = Math.max(0.35, Math.min(0.92, scale));
+
+  const innerW = Math.max(64, Math.min(canvasW - 16, Math.round(maxFitW * clampedScale)));
+  const innerH = Math.max(64, Math.min(canvasH - 16, Math.round(maxFitH * clampedScale)));
+  const clampedPosX = Math.max(0, Math.min(1, posX));
+  const clampedPosY = Math.max(0, Math.min(1, posY));
+  const innerX = Math.round((canvasW - innerW) * clampedPosX);
+  const innerY = Math.round((canvasH - innerH) * clampedPosY);
+
+  return {
+    canvasW,
+    canvasH,
+    innerX,
+    innerY,
+    innerW,
+    innerH,
+    targetAspect,
+  };
+}
+
+function canvasToPngFileLocal(canvas: HTMLCanvasElement, filename: string): Promise<File> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('生成扩图画布图像失败'));
+        return;
+      }
+      resolve(
+        new File([blob], filename.endsWith('.png') ? filename : `${filename}.png`, {
+          type: 'image/png',
+        }),
+      );
+    }, 'image/png');
+  });
+}
+
+async function renderOutpaintPaddedBaseAndMaskFiles(
+  imageUrl: string,
+  targetRatio: OutpaintRatioPreset,
+  scale: number,
+  posX: number,
+  posY: number,
+  filePrefix: string,
+): Promise<{
+  paddedBaseFile: File;
+  outpaintMaskFile: File;
+  canvasW: number;
+  canvasH: number;
+}> {
+  const img = await loadImageElement(imageUrl);
+  const natW = Math.max(1, img.naturalWidth || img.width || 1024);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1024);
+  const { canvasW, canvasH, innerX, innerY, innerW, innerH } = computeOutpaintFrameGeometry(
+    natW,
+    natH,
+    targetRatio,
+    scale,
+    posX,
+    posY,
+  );
+
+  // 1. Edge-clamped blurred-fill padded base PNG (NEVER black bars!)
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = canvasW;
+  baseCanvas.height = canvasH;
+  const bctx = baseCanvas.getContext('2d');
+  if (!bctx) throw new Error('浏览器不支持 2D Canvas');
+
+  bctx.drawImage(img, 0, 0, natW, natH, 0, 0, canvasW, canvasH);
+
+  bctx.save();
+  bctx.filter = 'blur(42px)';
+  bctx.drawImage(img, 0, 0, natW, natH, -72, -72, canvasW + 144, canvasH + 144);
+  bctx.restore();
+
+  const edgeStripW = Math.max(1, Math.round(natW * 0.06));
+  const edgeStripH = Math.max(1, Math.round(natH * 0.06));
+  bctx.save();
+  bctx.filter = 'blur(20px)';
+  if (innerX > 0) {
+    bctx.drawImage(img, 0, 0, edgeStripW, natH, -24, innerY - 16, innerX + 36, innerH + 32);
+  }
+  if (innerX + innerW < canvasW) {
+    bctx.drawImage(
+      img,
+      natW - edgeStripW,
+      0,
+      edgeStripW,
+      natH,
+      innerX + innerW - 12,
+      innerY - 16,
+      canvasW - (innerX + innerW) + 36,
+      innerH + 32,
+    );
+  }
+  if (innerY > 0) {
+    bctx.drawImage(img, 0, 0, natW, edgeStripH, innerX - 16, -24, innerW + 32, innerY + 36);
+  }
+  if (innerY + innerH < canvasH) {
+    bctx.drawImage(
+      img,
+      0,
+      natH - edgeStripH,
+      natW,
+      edgeStripH,
+      innerX - 16,
+      innerY + innerH - 12,
+      innerW + 32,
+      canvasH - (innerY + innerH) + 36,
+    );
+  }
+  bctx.restore();
+
+  bctx.filter = 'none';
+  bctx.drawImage(img, 0, 0, natW, natH, innerX, innerY, innerW, innerH);
+
+  // 2. Matching target-aspect binary outpaint mask PNG
+  // Inner original rect = #000000 black (preserve 100%), outer expansion region = #FFFFFF white (generate)
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = canvasW;
+  maskCanvas.height = canvasH;
+  const mctx = maskCanvas.getContext('2d');
+  if (!mctx) throw new Error('浏览器不支持 2D Canvas');
+  mctx.fillStyle = '#FFFFFF';
+  mctx.fillRect(0, 0, canvasW, canvasH);
+  mctx.fillStyle = '#000000';
+  mctx.fillRect(innerX, innerY, innerW, innerH);
+
+  const [paddedBaseFile, outpaintMaskFile] = await Promise.all([
+    canvasToPngFileLocal(baseCanvas, `${filePrefix}_outpaint_base.png`),
+    canvasToPngFileLocal(maskCanvas, `${filePrefix}_outpaint_mask.png`),
+  ]);
+
+  return {
+    paddedBaseFile,
+    outpaintMaskFile,
+    canvasW,
+    canvasH,
+  };
+}
 
 function inferCanonicalImageRatio(width?: number | null, height?: number | null): string | null {
   const w = Number(width);
@@ -209,7 +500,8 @@ function buildCleanStudioBaseParams(
 
 export function ImageStudioModal() {
   const nodeId = useRuntimeStore((s) => s.imageStudioNodeId);
-  const activeTool = useRuntimeStore((s) => s.imageStudioTool);
+  const rawActiveTool = useRuntimeStore((s) => s.imageStudioTool);
+  const activeTool = rawActiveTool as StudioToolId;
   const openImageStudio = useRuntimeStore((s) => s.openImageStudio);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
@@ -243,6 +535,7 @@ export function ImageStudioModal() {
 
   const [busy, setBusy] = useState(false);
   const backdropPointerDownRef = useRef(false);
+  const cancelRef = useRef(0);
 
   // 1. Crop state
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
@@ -283,15 +576,17 @@ export function ImageStudioModal() {
   const [brushColor, setBrushColor] = useState('#ffffff');
   const [editPrompt, setEditPrompt] = useState('');
 
-  // 5. Multi-angle state
-  const [yaw, setYaw] = useState(35);
+  // 5. Multi-angle state (yaw divisible by step=15)
+  const [yaw, setYaw] = useState(30);
   const [pitch, setPitch] = useState<'俯拍' | '平视' | '仰拍'>('平视');
   const [shotZoom, setShotZoom] = useState<'特写' | '中景' | '广角'>('中景');
 
-  // 6. Resize & intrinsic size state
-  const [origSize, setOrigSize] = useState({ w: 1024, h: 1024 });
-  const [targetW, setTargetW] = useState(1024);
-  const [targetH, setTargetH] = useState(1024);
+  // 6. Resize & intrinsic size state (initialize synchronously from node output/version when known!)
+  const initialKnownDims = resolveKnownNodeImageDims(node, null, imgUrl);
+  const [origSize, setOrigSize] = useState({ w: initialKnownDims.w, h: initialKnownDims.h });
+  const [origSizeKnown, setOrigSizeKnown] = useState(initialKnownDims.known);
+  const [targetW, setTargetW] = useState(initialKnownDims.w);
+  const [targetH, setTargetH] = useState(initialKnownDims.h);
   const [lockAspect, setLockAspect] = useState(true);
 
   // 7. Cutout & Layer decomposition state (Seedream 5.5)
@@ -300,10 +595,38 @@ export function ImageStudioModal() {
   const [layerMaxImages, setLayerMaxImages] = useState(15);
   const [layerTextRecognition, setLayerTextRecognition] = useState(false);
 
+  // 8. Outpaint (扩图) state
+  const [outpaintRatio, setOutpaintRatio] = useState<OutpaintRatioPreset>('16:9');
+  const [outpaintScale, setOutpaintScale] = useState<number>(0.82);
+  const [outpaintPosX, setOutpaintPosX] = useState<number>(0.5);
+  const [outpaintPosY, setOutpaintPosY] = useState<number>(0.5);
+  const [outpaintPrompt, setOutpaintPrompt] = useState<string>('');
+  const outpaintDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startPosX: number;
+    startPosY: number;
+    freeRatioX: number;
+    freeRatioY: number;
+  } | null>(null);
+  const outpaintStageBoxRef = useRef<HTMLDivElement | null>(null);
+  const [draggingOutpaint, setDraggingOutpaint] = useState(false);
+
+  // 9. Studio AI Model & Output Resolution ('2K' | '4K') state
+  const [studioModel, setStudioModel] = useState<string>(SEEDREAM_55_MODEL_ID);
+  const [studioSize, setStudioSize] = useState<StudioOutputSize>('2K');
+
+  const handleForceCloseStudio = () => {
+    cancelRef.current += 1;
+    setBusy(false);
+    openImageStudio(null);
+  };
+
   useEscapeLayer(
     isOpen,
     () => {
-      if (!busy) openImageStudio(null);
+      handleForceCloseStudio();
       return true;
     },
     LAYERS.STUDIO,
@@ -356,7 +679,7 @@ export function ImageStudioModal() {
     setBrushWarning(null);
     setBrushColor('#ffffff');
     setEditPrompt('');
-    setYaw(35);
+    setYaw(30);
     setPitch('平视');
     setShotZoom('中景');
     setLockAspect(true);
@@ -364,19 +687,59 @@ export function ImageStudioModal() {
     setLayerPrompt('');
     setLayerMaxImages(15);
     setLayerTextRecognition(false);
-    const loadedImg = stageImgRef.current;
-    const curNodeImgUrl = useCanvasStore
+    outpaintDragRef.current = null;
+    setDraggingOutpaint(false);
+    setOutpaintPrompt('');
+    setOutpaintPosX(0.5);
+    setOutpaintPosY(0.5);
+
+    const curNode = useCanvasStore
       .getState()
-      .nodes.find((n): n is LumenMediaNode => n.id === nodeId && n.type === 'mediaNode')?.data
-      .output?.url;
-    const readyNatural =
-      Boolean(loadedImg && loadedImg.complete && loadedImg.naturalWidth > 0) &&
-      (!curNodeImgUrl || loadedImg?.getAttribute('src') === curNodeImgUrl);
-    const initW = readyNatural ? loadedImg!.naturalWidth : 1024;
-    const initH = readyNatural ? loadedImg!.naturalHeight || 1024 : 1024;
-    setOrigSize({ w: initW, h: initH });
-    setTargetW(initW);
-    setTargetH(initH);
+      .nodes.find((n): n is LumenMediaNode => n.id === nodeId && n.type === 'mediaNode');
+    const curNodeImgUrl = curNode?.data.output?.url || curNode?.data.output?.thumbnail_url || '';
+    const knownDims = resolveKnownNodeImageDims(curNode, stageImgRef.current, curNodeImgUrl);
+    setOrigSize({ w: knownDims.w, h: knownDims.h });
+    setOrigSizeKnown(knownDims.known);
+    setTargetW(knownDims.w);
+    setTargetH(knownDims.h);
+
+    const initialOutpaintRatio: OutpaintRatioPreset =
+      knownDims.known && knownDims.w / Math.max(1, knownDims.h) > 1.65 ? '21:9' : '16:9';
+    setOutpaintRatio(initialOutpaintRatio);
+    setOutpaintScale(
+      computeDefaultOutpaintScale(knownDims.w, knownDims.h, initialOutpaintRatio),
+    );
+
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    const rawModel = typeof curNode?.data.model === 'string' ? curNode.data.model.trim() : '';
+    const isUp = Boolean(curNode?.data.params?.is_uploaded);
+    let initStudioModel = SEEDREAM_55_MODEL_ID;
+    if (rawModel && !isUp) {
+      const canonical = resolveCanonicalNodeModel('image', rawModel);
+      if (!curStatus.loaded || isNodeModelProviderConfigured('image', canonical, curStatus)) {
+        initStudioModel = canonical;
+      } else if (curStatus.arkEnabled) {
+        initStudioModel = SEEDREAM_55_MODEL_ID;
+      } else if (curStatus.dashscopeKeyEnabled) {
+        initStudioModel = WAN_27_IMAGE_PRO_MODEL_ID;
+      }
+    } else if (curStatus.loaded) {
+      if (curStatus.arkEnabled) {
+        initStudioModel = SEEDREAM_55_MODEL_ID;
+      } else if (curStatus.dashscopeKeyEnabled) {
+        initStudioModel = WAN_27_IMAGE_PRO_MODEL_ID;
+      }
+    }
+    setStudioModel(initStudioModel);
+    const rawNodeRes = String(
+      curNode?.data.params?.size ?? curNode?.data.params?.resolution ?? '2K',
+    )
+      .trim()
+      .toUpperCase();
+    setStudioSize(
+      rawNodeRes === '4K' && !isStudioRefModelCappedAt2K(initStudioModel) ? '4K' : '2K',
+    );
+
     undoStackRef.current = [];
     setUndoCount(0);
     lastPtRef.current = null;
@@ -386,6 +749,38 @@ export function ImageStudioModal() {
       cvs.getContext('2d')?.clearRect(0, 0, cvs.width, cvs.height);
     }
   }, [open, nodeId]);
+
+  // Immediately sync dimensions whenever active node version / output dimensions update
+  useEffect(() => {
+    if (!open || !node) return;
+    const known = resolveKnownNodeImageDims(node, stageImgRef.current, imgUrl);
+    if (known.known && (!origSizeKnown || known.w !== origSize.w || known.h !== origSize.h)) {
+      setOrigSize({ w: known.w, h: known.h });
+      setOrigSizeKnown(true);
+      setTargetW(known.w);
+      setTargetH(known.h);
+      if (activeTool === 'crop' && cropPreset !== 'free') {
+        setCropRect(computeAspectCropRect(cropPreset, known.w, known.h));
+      }
+    }
+  }, [
+    open,
+    node,
+    imgUrl,
+    origSizeKnown,
+    origSize.w,
+    origSize.h,
+    activeTool,
+    cropPreset,
+  ]);
+
+  const isCurrentStudioModelCapped2K = isStudioRefModelCappedAt2K(studioModel);
+  useEffect(() => {
+    if (isCurrentStudioModelCapped2K && studioSize === '4K') {
+      setStudioSize('2K');
+    }
+  }, [isCurrentStudioModelCapped2K, studioSize]);
+  const effectiveStudioSize: StudioOutputSize = isCurrentStudioModelCapped2K ? '2K' : studioSize;
 
   useLayoutEffect(() => {
     undoStackRef.current = [];
@@ -472,9 +867,17 @@ export function ImageStudioModal() {
       active_version: 1,
       versions: [versionEntry],
     };
+    const targetCardW = 256;
+    const targetCardH =
+      w > 0 && h > 0 ? Math.max(150, Math.min(480, Math.round(targetCardW * (h / w)))) : 256;
+    const targetPos = findNonOverlappingPosition(
+      { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
+      useCanvasStore.getState().nodes,
+      { w: targetCardW, h: targetCardH },
+    );
     const nid = addNode(
       'image',
-      { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
+      targetPos,
       {
         title: `${activeNode.data.title} · ${titleSuffix}`,
         executionMode: 'manual',
@@ -494,33 +897,30 @@ export function ImageStudioModal() {
 
   const applyAspectPreset = (preset: string) => {
     setCropPreset(preset);
-    if (preset === 'free') {
-      setCropRect({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
-      return;
-    }
-    const [rw, rh] = preset.split(':').map(Number);
-    const desired = rw / rh;
-    const imgAspect = origSize.w / Math.max(1, origSize.h);
-    const nw = desired / imgAspect;
-    const nh = imgAspect / desired;
-    if (nw < nh) {
-      const cw = Math.max(0.05, Math.min(1, nw * 0.9));
-      setCropRect({ x: (1 - cw) / 2, y: 0.05, w: cw, h: 0.9 });
-    } else {
-      const ch = Math.max(0.05, Math.min(1, nh * 0.9));
-      setCropRect({ x: 0.05, y: (1 - ch) / 2, w: 0.9, h: ch });
-    }
+    const liveW =
+      stageImgRef.current && stageImgRef.current.naturalWidth > 0
+        ? stageImgRef.current.naturalWidth
+        : origSize.w;
+    const liveH =
+      stageImgRef.current && stageImgRef.current.naturalHeight > 0
+        ? stageImgRef.current.naturalHeight
+        : origSize.h;
+    setCropRect(computeAspectCropRect(preset, liveW, liveH));
   };
 
   const handleConfirmCrop = async () => {
     if (!canEditActiveCanvas) return;
+    const opToken = cancelRef.current;
     setBusy(true);
     try {
       const file = await cropImageToFile(activeImgUrl, cropRect, `${activeNode.id}_crop.png`);
+      if (cancelRef.current !== opToken) return;
       await spawnUploadedImageNode(file, '裁剪');
+      if (cancelRef.current !== opToken) return;
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已裁剪并在右侧生成相连的新图片节点' });
     } catch (err) {
+      if (cancelRef.current !== opToken) return;
       const msg = err instanceof Error ? err.message : '裁剪导出失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -528,12 +928,13 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      if (cancelRef.current === opToken) setBusy(false);
     }
   };
 
   const handleConfirmGridSplit = async () => {
     if (!canEditActiveCanvas) return;
+    const opToken = cancelRef.current;
     setBusy(true);
     try {
       const slices = await splitGridImageToFiles(
@@ -542,18 +943,22 @@ export function ImageStudioModal() {
         gridDim,
         activeNode.data.title,
       );
+      if (cancelRef.current !== opToken) return;
       for (const sl of slices) {
+        if (cancelRef.current !== opToken) return;
         await spawnUploadedImageNode(sl.file, `#${sl.row * gridDim + sl.col + 1}`, {
           dx: 340 + sl.col * 290,
           dy: (sl.row - Math.floor(gridDim / 2)) * 270,
         });
       }
+      if (cancelRef.current !== opToken) return;
       openImageStudio(null);
       setComposerBanner({
         kind: 'delivered',
         agentText: `已按 ${gridDim}×${gridDim} 宫格切分为 ${slices.length} 个独立图片节点`,
       });
     } catch (err) {
+      if (cancelRef.current !== opToken) return;
       const msg = err instanceof Error ? err.message : '宫格切分失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -561,12 +966,13 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      if (cancelRef.current === opToken) setBusy(false);
     }
   };
 
   const handleRelightExport = async () => {
     if (!canEditActiveCanvas) return;
+    const opToken = cancelRef.current;
     setBusy(true);
     try {
       const file = await relightImageToFile(
@@ -574,10 +980,13 @@ export function ImageStudioModal() {
         { lightX: lightPos.x, lightY: lightPos.y, brightness, warmth, rimLight },
         `${activeNode.id}_relight.png`,
       );
+      if (cancelRef.current !== opToken) return;
       await spawnUploadedImageNode(file, '光影导出');
+      if (cancelRef.current !== opToken) return;
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已将打光效果直接导出为新图片节点' });
     } catch (err) {
+      if (cancelRef.current !== opToken) return;
       const msg = err instanceof Error ? err.message : '打光导出失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -585,7 +994,7 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      if (cancelRef.current === opToken) setBusy(false);
     }
   };
 
@@ -638,9 +1047,112 @@ export function ImageStudioModal() {
     return null;
   };
 
+  const buildEphemeralStudioUploadOptions = () => {
+    const activeCanvasId = useCanvasStore.getState().activeCanvasId;
+    return {
+      ...resolveActiveCanvasUploadSpace(),
+      ephemeral: true,
+      canvasId: activeCanvasId,
+    } as Parameters<typeof uploadAssetFile>[1] & {
+      ephemeral?: boolean;
+      canvasId?: string | null;
+    };
+  };
+
+  const resolveSelectedStudioAiModel = (): string => {
+    const chosen = studioModel ? resolveCanonicalNodeModel('image', studioModel) : '';
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (chosen && (!curStatus.loaded || isNodeModelProviderConfigured('image', chosen, curStatus))) {
+      return chosen;
+    }
+    return resolveEffectiveStudioImageModel(chosen || activeNode.data.model);
+  };
+
+  const handleOutpaintGenerate = async () => {
+    if (!canEditActiveCanvas || busy) return;
+    const effectiveModel = resolveSelectedStudioAiModel();
+    if (!guardConfiguredStudioImageModel(effectiveModel)) return;
+
+    const opToken = cancelRef.current;
+    setBusy(true);
+    try {
+      const { paddedBaseFile, outpaintMaskFile } = await renderOutpaintPaddedBaseAndMaskFiles(
+        activeImgUrl,
+        outpaintRatio,
+        outpaintScale,
+        outpaintPosX,
+        outpaintPosY,
+        activeNode.id,
+      );
+      if (cancelRef.current !== opToken) return;
+
+      const ephemeralOpts = buildEphemeralStudioUploadOptions();
+      const [paddedBase, outpaintMask] = await Promise.all([
+        uploadAssetFile(paddedBaseFile, ephemeralOpts),
+        uploadAssetFile(outpaintMaskFile, ephemeralOpts),
+      ]);
+      if (cancelRef.current !== opToken) return;
+
+      const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
+      const cleanUserPrompt = outpaintPrompt.trim();
+      const prompt = cleanUserPrompt || OUTPAINT_DEFAULT_PROMPT;
+      const baseParams = buildCleanStudioBaseParams(
+        activeNode.data.params,
+        effectiveModel,
+        outpaintRatio,
+      );
+      const nextParams: Record<string, unknown> = {
+        ...baseParams,
+        size: effectiveStudioSize,
+        resolution: effectiveStudioSize,
+        studio_mode: 'outpaint',
+        studio_action: 'outpaint',
+        ratio: outpaintRatio,
+        reference_images: [paddedBase.url],
+        mask_url: outpaintMask.url,
+      };
+
+      const newId = branchDownstreamNode(activeNode.id, 'image');
+      if (!newId) return;
+      setNodeRuntime(newId, {
+        status: 'generating',
+        progress: 20,
+        message: `${modelShortLabel} · 扩图延展生成中...`,
+      });
+      openImageStudio(null);
+      setComposerBanner({
+        kind: 'delivered',
+        agentText: `正在右侧新节点使用 ${modelShortLabel} 执行 ${outpaintRatio} 智能扩图`,
+      });
+      void (async () => {
+        try {
+          await updateNodeData(newId, {
+            title: `${activeNode.data.title} · 扩图 ${outpaintRatio}`,
+            prompt,
+            model: effectiveModel,
+            params: nextParams,
+          });
+          await flushPendingNodeMutations([newId]);
+          await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '扩图生成失败';
+          setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
+          setComposerBanner({ kind: 'error', text: msg });
+        }
+      })();
+    } catch (err) {
+      if (cancelRef.current !== opToken) return;
+      const msg = err instanceof Error ? err.message : '生成扩图底图或遮罩失败';
+      showToast(msg, 'warning');
+      setComposerBanner({ kind: 'error', text: msg });
+    } finally {
+      if (cancelRef.current === opToken) setBusy(false);
+    }
+  };
+
   const handleRelightAiGenerate = () => {
     if (!canEditActiveCanvas) return;
-    const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+    const effectiveModel = resolveSelectedStudioAiModel();
     if (!guardConfiguredStudioImageModel(effectiveModel)) return;
     const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
     const dirDesc = `${lightPos.x < 0.4 ? '左侧' : lightPos.x > 0.6 ? '右侧' : '正面'}${lightPos.y < 0.4 ? '顶光' : '柔光'}`;
@@ -652,6 +1164,8 @@ export function ImageStudioModal() {
         effectiveModel,
         resolveSourceNodeRatio(),
       ),
+      size: effectiveStudioSize,
+      resolution: effectiveStudioSize,
       studio_mode: 'relight',
       studio_action: 'relight',
       reference_images: [activeImgUrl],
@@ -795,6 +1309,7 @@ export function ImageStudioModal() {
 
   const handleSubmitBrushTask = async () => {
     if (!canEditActiveCanvas || !maskCanvasRef.current) return;
+    const opToken = cancelRef.current;
     setBrushWarning(null);
     setBusy(true);
     try {
@@ -802,6 +1317,7 @@ export function ImageStudioModal() {
         maskCanvasRef.current,
         `${activeNode.id}_${activeTool}_mask.png`,
       );
+      if (cancelRef.current !== opToken) return;
       if (!hasPixels) {
         const warnText = '请先在图片上涂抹需要重绘或擦除的区域';
         setBrushWarning(warnText);
@@ -810,7 +1326,7 @@ export function ImageStudioModal() {
         return;
       }
 
-      const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+      const effectiveModel = resolveSelectedStudioAiModel();
       const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
       const baseParams = buildCleanStudioBaseParams(
         activeNode.data.params,
@@ -824,9 +1340,11 @@ export function ImageStudioModal() {
           maskCanvasRef.current,
           `${activeNode.id}_${activeTool}.png`,
         );
+        if (cancelRef.current !== opToken) return;
         const trimmedEditPrompt = editPrompt.trim();
         if (!trimmedEditPrompt) {
           await spawnUploadedImageNode(compFile, '画笔标注');
+          if (cancelRef.current !== opToken) return;
           openImageStudio(null);
           setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
           return;
@@ -835,11 +1353,14 @@ export function ImageStudioModal() {
           setBusy(false);
           return;
         }
-        const uploadedRef = await uploadAssetFile(compFile, resolveActiveCanvasUploadSpace());
+        const uploadedRef = await uploadAssetFile(compFile, buildEphemeralStudioUploadOptions());
+        if (cancelRef.current !== opToken) return;
         const label = '按画笔标注修改';
         const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
         const nextParams: Record<string, unknown> = {
           ...baseParams,
+          size: effectiveStudioSize,
+          resolution: effectiveStudioSize,
           studio_mode: 'annotate',
           reference_images: [uploadedRef.url],
           annotated_ref_url: uploadedRef.url,
@@ -881,11 +1402,14 @@ export function ImageStudioModal() {
         setBusy(false);
         return;
       }
-      const uploadedMask = await uploadAssetFile(maskFile, resolveActiveCanvasUploadSpace());
+      const uploadedMask = await uploadAssetFile(maskFile, buildEphemeralStudioUploadOptions());
+      if (cancelRef.current !== opToken) return;
       const label = activeTool === 'erase' ? '智能擦除涂抹区域' : '局部重绘';
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
       const nextParams: Record<string, unknown> = {
         ...baseParams,
+        size: effectiveStudioSize,
+        resolution: effectiveStudioSize,
         studio_mode: activeTool === 'erase' ? 'erase' : 'inpaint',
         ...(activeTool === 'inpaint' ? { studio_action: 'inpaint' } : {}),
         mask_url: uploadedMask.url,
@@ -921,6 +1445,7 @@ export function ImageStudioModal() {
         }
       })();
     } catch (err) {
+      if (cancelRef.current !== opToken) return;
       const msg = err instanceof Error ? err.message : '提交涂抹编辑失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -928,13 +1453,13 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      if (cancelRef.current === opToken) setBusy(false);
     }
   };
 
   const handleMultiAngleGenerate = () => {
     if (!canEditActiveCanvas) return;
-    const effectiveModel = resolveEffectiveStudioImageModel(activeNode.data.model);
+    const effectiveModel = resolveSelectedStudioAiModel();
     if (!guardConfiguredStudioImageModel(effectiveModel)) return;
     const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
     const yawLabel = yaw === 0 ? '正面 0°' : yaw > 0 ? `右旋 ${yaw}°` : `左旋 ${Math.abs(yaw)}°`;
@@ -945,6 +1470,8 @@ export function ImageStudioModal() {
         effectiveModel,
         resolveSourceNodeRatio(),
       ),
+      size: effectiveStudioSize,
+      resolution: effectiveStudioSize,
       studio_mode: 'multi_angle',
       reference_images: [activeImgUrl],
     };
@@ -980,6 +1507,7 @@ export function ImageStudioModal() {
 
   const handleConfirmResize = async () => {
     if (!canEditActiveCanvas) return;
+    const opToken = cancelRef.current;
     setBusy(true);
     try {
       const file = await resizeImageToFile(
@@ -988,13 +1516,16 @@ export function ImageStudioModal() {
         targetH,
         `${activeNode.id}_${targetW}x${targetH}.png`,
       );
+      if (cancelRef.current !== opToken) return;
       await spawnUploadedImageNode(file, `${targetW}×${targetH}`);
+      if (cancelRef.current !== opToken) return;
       openImageStudio(null);
       setComposerBanner({
         kind: 'delivered',
         agentText: `已调整像素尺寸为 ${targetW}×${targetH} 并生成新节点`,
       });
     } catch (err) {
+      if (cancelRef.current !== opToken) return;
       const msg = err instanceof Error ? err.message : '调整尺寸失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -1002,7 +1533,7 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      setBusy(false);
+      if (cancelRef.current === opToken) setBusy(false);
     }
   };
 
@@ -1127,6 +1658,95 @@ export function ImageStudioModal() {
         ? `rgba(88, 176, 255, ${(warmthRatio * 0.24).toFixed(2)})`
         : 'rgba(0, 0, 0, 0)';
 
+  const outpaintPreviewGeom = computeOutpaintFrameGeometry(
+    origSize.w,
+    origSize.h,
+    outpaintRatio,
+    outpaintScale,
+    outpaintPosX,
+    outpaintPosY,
+  );
+  const showStudioAiModelSelector =
+    activeTool === 'outpaint' ||
+    activeTool === 'inpaint' ||
+    activeTool === 'erase' ||
+    activeTool === 'relight' ||
+    activeTool === 'angle' ||
+    (activeTool === 'annotate' && editPrompt.trim().length > 0);
+
+  const renderStudioAiModelAndSizeSection = () => {
+    if (!showStudioAiModelSelector) return null;
+    return (
+      <div className="space-y-2.5 rounded-[10px] border border-line bg-elevated p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-semibold text-fg">生成模型与画质</span>
+          {isCurrentStudioModelCapped2K && (
+            <Badge tone="warn" className="shrink-0">
+              图生图上限 2K
+            </Badge>
+          )}
+        </div>
+        <select
+          value={studioModel}
+          disabled={busy || !canEditActiveCanvas}
+          onChange={(e) => {
+            const nextModel = e.target.value;
+            setStudioModel(nextModel);
+            if (isStudioRefModelCappedAt2K(nextModel)) {
+              setStudioSize('2K');
+            }
+          }}
+          aria-label="选择图像工坊生成模型"
+          className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+        >
+          {IMAGE_MODELS.map((m) => {
+            const configured =
+              !providerStatus.loaded ||
+              isNodeModelProviderConfigured('image', m.id, providerStatus);
+            return (
+              <option key={m.id} value={m.id}>
+                {m.label}
+                {!configured ? '（未配置 Key）' : ''}
+              </option>
+            );
+          })}
+        </select>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] text-fg-muted">输出分辨率</span>
+          <div className="inline-flex items-center gap-1 rounded-[8px] border border-line bg-control p-0.5">
+            {(['2K', '4K'] as const).map((sz) => {
+              const locked4K = sz === '4K' && isCurrentStudioModelCapped2K;
+              const active = effectiveStudioSize === sz;
+              return (
+                <button
+                  key={sz}
+                  type="button"
+                  disabled={busy || !canEditActiveCanvas || locked4K}
+                  title={
+                    locked4K
+                      ? '当前模型在图生图/遮罩编辑模式下最高支持 2K'
+                      : `输出 ${sz} 分辨率`
+                  }
+                  onClick={() => setStudioSize(sz)}
+                  className={`h-6 rounded-[6px] px-2.5 text-[11px] font-semibold tabular-nums transition-colors ${
+                    active
+                      ? 'bg-panel text-fg shadow-lm-sm'
+                      : locked4K
+                        ? 'cursor-not-allowed text-fg-faint opacity-50'
+                        : 'cursor-pointer text-fg-muted hover:text-fg'
+                  }`}
+                >
+                  {sz}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return createPortal(
     <div
       role="dialog"
@@ -1142,10 +1762,9 @@ export function ImageStudioModal() {
         }
       }}
       onClick={(e) => {
-        const shouldClose =
-          e.target === e.currentTarget && backdropPointerDownRef.current && !busy;
+        const shouldClose = e.target === e.currentTarget && backdropPointerDownRef.current;
         backdropPointerDownRef.current = false;
-        if (shouldClose) openImageStudio(null);
+        if (shouldClose) handleForceCloseStudio();
       }}
       className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
@@ -1161,18 +1780,20 @@ export function ImageStudioModal() {
       >
         {/* Top Header Bar */}
         <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
-          {/* Left: Modality Icon + Source Node Title + Resolution Spec */}
+          {/* Left: Modality Icon + Source Node Title + Resolution Spec (hidden until real dimensions are known!) */}
           <div className="flex min-w-0 shrink-0 items-center gap-2">
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
             <span className="max-w-[128px] truncate text-[13px] font-semibold text-fg">
               {activeNode.data.title || '图片节点'}
             </span>
-            <Badge className="tabular-nums">
-              {origSize.w}×{origSize.h}
-            </Badge>
+            {origSizeKnown && (
+              <Badge className="tabular-nums">
+                {origSize.w}×{origSize.h}
+              </Badge>
+            )}
           </div>
 
-          {/* Center: Compact 9-tab studio switcher */}
+          {/* Center: Compact 10-tab studio switcher */}
           <div className="min-w-0 max-w-full overflow-x-auto">
             <div
               role="tablist"
@@ -1190,7 +1811,7 @@ export function ImageStudioModal() {
                     aria-selected={active}
                     title={isCutoutLocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
                     onClick={() => {
-                      if (!busy) openImageStudio(activeNode.id, opt.value);
+                      if (!busy) openImageStudio(activeNode.id, opt.value as ImageStudioTool);
                     }}
                     className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
                       active
@@ -1208,12 +1829,9 @@ export function ImageStudioModal() {
             </div>
           </div>
 
-          {/* Right: Close IconButton */}
+          {/* Right: Close IconButton (never traps user even during in-flight upload) */}
           <IconButton
-            disabled={busy}
-            onClick={() => {
-              if (!busy) openImageStudio(null);
-            }}
+            onClick={handleForceCloseStudio}
             aria-label="关闭图像工坊"
             className="-mr-1.5"
           >
@@ -1223,44 +1841,187 @@ export function ImageStudioModal() {
 
         {/* Interactive Stage + Right Control Inspector */}
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:grid-cols-[minmax(0,1fr)_324px] md:overflow-hidden">
-          {/* Media Preview Well — dark studio backdrop preserved across themes */}
+          {/* Media Preview Well — dark studio backdrop preserved across themes; min-h prevents short right sidebars (split/relight) from collapsing or clipping 16:9 images */}
           <div
-            className={`relative flex min-h-[260px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 md:min-h-0 ${
+            className={`relative flex min-h-[320px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 md:min-h-[430px] ${
               showCheckerboardStage
                 ? 'bg-[#14161c] [color-scheme:dark] bg-[linear-gradient(45deg,#252832_25%,transparent_25%),linear-gradient(-45deg,#252832_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#252832_75%),linear-gradient(-45deg,transparent_75%,#252832_75%)] bg-[length:20px_20px] bg-[position:0_0,0_10px,10px_-10px,-10px_0]'
                 : 'bg-[#0b0c0f] [color-scheme:dark]'
             }`}
           >
             {activeTool === 'cutout' && (
-              <div className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-[6px] border border-white/15 bg-[#0b0c0f]/85 px-2 py-1 text-[11px] font-medium text-white backdrop-blur-xs">
+              <div className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-[6px] border border-white/25 bg-black/85 px-2.5 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-xs">
                 <Layers className="h-3 w-3 text-accent" />
                 <span>透明 Alpha 通道棋盘格预览</span>
               </div>
             )}
 
-            {/* Tight ZERO-padding wrapper around <img className="block ..."> */}
-            <div ref={stageWrapRef} className="relative inline-block max-w-full min-w-0">
-              <img
-                ref={stageImgRef}
-                src={activeImgUrl}
-                alt={activeNode.data.title}
-                draggable={false}
-                onLoad={(e) => {
-                  const w = e.currentTarget.naturalWidth || 1024;
-                  const h = e.currentTarget.naturalHeight || 1024;
-                  setOrigSize({ w, h });
-                  setTargetW(w);
-                  setTargetH(h);
-                }}
-                style={
-                  activeTool === 'relight'
-                    ? {
-                        filter: `brightness(${brightness}) contrast(${1 + rimLight * 0.002})`,
+            {activeTool === 'outpaint' ? (
+              <div className="relative flex h-full w-full items-center justify-center">
+                <div className="pointer-events-none absolute top-0 left-0 z-10 inline-flex items-center gap-1.5 rounded-[6px] border border-white/25 bg-black/85 px-2.5 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-xs">
+                  <Maximize2 className="h-3 w-3 text-accent" />
+                  <span>扩图画幅 {outpaintRatio} · 拖动原图调整位置</span>
+                </div>
+                <div
+                  ref={outpaintStageBoxRef}
+                  style={{
+                    aspectRatio: `${outpaintRatio.replace(':', ' / ')}`,
+                    width:
+                      outpaintPreviewGeom.targetAspect >= 1
+                        ? 'min(100%, calc(min(52dvh, 100dvh - 220px) * ' +
+                          outpaintPreviewGeom.targetAspect.toFixed(4) +
+                          '))'
+                        : 'auto',
+                    height:
+                      outpaintPreviewGeom.targetAspect < 1
+                        ? 'min(52dvh, calc(100dvh - 220px))'
+                        : 'auto',
+                  }}
+                  className="relative max-h-[min(52dvh,calc(100dvh-220px))] max-w-full overflow-hidden rounded-[10px] border-2 border-dashed border-accent/75 bg-[#151822] shadow-lm-md select-none"
+                >
+                  <img
+                    src={activeImgUrl}
+                    alt=""
+                    aria-hidden="true"
+                    draggable={false}
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-55 blur-xl"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_30%,rgba(11,12,15,0.28)_100%)]"
+                  />
+
+                  <div
+                    onPointerDown={(e) => {
+                      if (busy || !canEditActiveCanvas) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      const freeRatioX =
+                        (outpaintPreviewGeom.canvasW - outpaintPreviewGeom.innerW) /
+                        Math.max(1, outpaintPreviewGeom.canvasW);
+                      const freeRatioY =
+                        (outpaintPreviewGeom.canvasH - outpaintPreviewGeom.innerH) /
+                        Math.max(1, outpaintPreviewGeom.canvasH);
+                      outpaintDragRef.current = {
+                        pointerId: e.pointerId,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        startPosX: outpaintPosX,
+                        startPosY: outpaintPosY,
+                        freeRatioX,
+                        freeRatioY,
+                      };
+                      setDraggingOutpaint(true);
+                    }}
+                    onPointerMove={(e) => {
+                      const drag = outpaintDragRef.current;
+                      const box = outpaintStageBoxRef.current;
+                      if (!drag || drag.pointerId !== e.pointerId || !box) return;
+                      const rect = box.getBoundingClientRect();
+                      if (rect.width <= 0 || rect.height <= 0) return;
+                      if (drag.freeRatioX > 0.005) {
+                        const dxNorm =
+                          (e.clientX - drag.startClientX) / (rect.width * drag.freeRatioX);
+                        setOutpaintPosX(
+                          Number(Math.max(0, Math.min(1, drag.startPosX + dxNorm)).toFixed(3)),
+                        );
                       }
-                    : undefined
-                }
-                className="block max-h-[44dvh] max-w-full w-auto h-auto rounded-[8px] object-contain select-none"
-              />
+                      if (drag.freeRatioY > 0.005) {
+                        const dyNorm =
+                          (e.clientY - drag.startClientY) / (rect.height * drag.freeRatioY);
+                        setOutpaintPosY(
+                          Number(Math.max(0, Math.min(1, drag.startPosY + dyNorm)).toFixed(3)),
+                        );
+                      }
+                    }}
+                    onPointerUp={(e) => {
+                      const drag = outpaintDragRef.current;
+                      if (!drag || drag.pointerId !== e.pointerId) return;
+                      outpaintDragRef.current = null;
+                      setDraggingOutpaint(false);
+                      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      }
+                    }}
+                    onPointerCancel={(e) => {
+                      const drag = outpaintDragRef.current;
+                      if (!drag || drag.pointerId !== e.pointerId) return;
+                      outpaintDragRef.current = null;
+                      setDraggingOutpaint(false);
+                      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      }
+                    }}
+                    style={{
+                      left: `${(outpaintPreviewGeom.innerX / outpaintPreviewGeom.canvasW) * 100}%`,
+                      top: `${(outpaintPreviewGeom.innerY / outpaintPreviewGeom.canvasH) * 100}%`,
+                      width: `${(outpaintPreviewGeom.innerW / outpaintPreviewGeom.canvasW) * 100}%`,
+                      height: `${(outpaintPreviewGeom.innerH / outpaintPreviewGeom.canvasH) * 100}%`,
+                    }}
+                    title="拖动调整原图在扩展画幅中的位置"
+                    className={`absolute touch-none overflow-hidden rounded-[6px] ring-2 ring-white/90 shadow-lg ${
+                      draggingOutpaint ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                  >
+                    <img
+                      key={activeImgUrl}
+                      ref={stageImgRef}
+                      src={activeImgUrl}
+                      alt={activeNode.data.title}
+                      loading="eager"
+                      decoding="sync"
+                      draggable={false}
+                      onLoad={(e) => {
+                        const nw = e.currentTarget.naturalWidth;
+                        const nh = e.currentTarget.naturalHeight;
+                        if (nw > 0 && nh > 0) {
+                          setOrigSize({ w: nw, h: nh });
+                          setOrigSizeKnown(true);
+                          setTargetW(nw);
+                          setTargetH(nh);
+                        }
+                      }}
+                      className="block h-full w-full object-fill select-none"
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div
+                ref={stageWrapRef}
+                className="relative flex h-fit w-fit max-h-full max-w-full min-w-0 items-center justify-center leading-none"
+              >
+                <img
+                  key={activeImgUrl}
+                  ref={stageImgRef}
+                  src={activeImgUrl}
+                  alt={activeNode.data.title}
+                  loading="eager"
+                  decoding="sync"
+                  draggable={false}
+                  onLoad={(e) => {
+                    const nw = e.currentTarget.naturalWidth;
+                    const nh = e.currentTarget.naturalHeight;
+                    if (nw > 0 && nh > 0) {
+                      setOrigSize({ w: nw, h: nh });
+                      setOrigSizeKnown(true);
+                      setTargetW(nw);
+                      setTargetH(nh);
+                      if (activeTool === 'crop' && cropPreset !== 'free') {
+                        setCropRect(computeAspectCropRect(cropPreset, nw, nh));
+                      }
+                    }
+                  }}
+                  style={
+                    activeTool === 'relight'
+                      ? {
+                          filter: `brightness(${brightness}) contrast(${1 + rimLight * 0.002})`,
+                        }
+                      : undefined
+                  }
+                  className="block max-h-[min(52dvh,calc(100dvh-216px))] max-w-full w-auto h-auto rounded-[8px] object-contain select-none"
+                />
 
               {/* Crop Box Overlay — draggable to pan x/y */}
               {activeTool === 'crop' && (
@@ -1438,13 +2199,14 @@ export function ImageStudioModal() {
                     }`}
                   />
                   {showBinaryMaskPreview && (
-                    <div className="pointer-events-none absolute top-2.5 left-2.5 rounded-[6px] border border-white/20 bg-[#0b0c0f]/85 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-xs">
+                    <div className="pointer-events-none absolute top-2.5 left-2.5 rounded-[6px] border border-white/25 bg-black/85 px-2.5 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-xs">
                       黑白遮罩预览（白色 = 重绘区域）
                     </div>
                   )}
                 </>
               )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Right Control Inspector */}
@@ -1452,6 +2214,146 @@ export function ImageStudioModal() {
             {!canEditActiveCanvas && (
               <div className="mb-3 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] text-warn">
                 当前画布为只读浏览模式，无法生成或导出新节点。
+              </div>
+            )}
+
+            {activeTool === 'outpaint' && (
+              <div className="space-y-3.5">
+                <div className="text-[14px] font-semibold text-fg">智能扩图延展（Outpaint）</div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-[12px] text-fg-muted">目标画幅比例</span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {OUTPAINT_RATIO_PRESETS.map((r) => (
+                      <Chip
+                        key={r}
+                        active={outpaintRatio === r}
+                        onClick={() => {
+                          setOutpaintRatio(r);
+                          setOutpaintScale(
+                            computeDefaultOutpaintScale(origSize.w, origSize.h, r),
+                          );
+                        }}
+                        className="justify-center tabular-nums"
+                      >
+                        {r}
+                      </Chip>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 rounded-[10px] border border-line bg-elevated p-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[12px] text-fg-muted">
+                      <span>原图占比缩放</span>
+                      <span className="font-mono text-fg tabular-nums">
+                        {Math.round(outpaintScale * 100)}%
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.35}
+                      max={0.92}
+                      step={0.01}
+                      disabled={busy}
+                      value={outpaintScale}
+                      onChange={setOutpaintScale}
+                      ariaLabel="原图占比缩放"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[12px] text-fg-muted">
+                      <span>快捷摆放对齐</span>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { label: '居中', x: 0.5, y: 0.5 },
+                            { label: '靠左', x: 0.08, y: 0.5 },
+                            { label: '靠右', x: 0.92, y: 0.5 },
+                            { label: '靠上', x: 0.5, y: 0.08 },
+                            { label: '靠下', x: 0.5, y: 0.92 },
+                          ] as const
+                        ).map((preset) => {
+                          const isPresetActive =
+                            Math.abs(outpaintPosX - preset.x) < 0.04 &&
+                            Math.abs(outpaintPosY - preset.y) < 0.04;
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setOutpaintPosX(preset.x);
+                                setOutpaintPosY(preset.y);
+                              }}
+                              className={`rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                                isPresetActive
+                                  ? 'border-accent/45 bg-accent-soft text-accent'
+                                  : 'border-line bg-control text-fg-muted hover:text-fg'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span>水平位置</span>
+                        <span className="font-mono text-fg tabular-nums">
+                          {Math.round(outpaintPosX * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        disabled={busy}
+                        value={outpaintPosX}
+                        onChange={setOutpaintPosX}
+                        ariaLabel="水平位置"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                        <span>垂直位置</span>
+                        <span className="font-mono text-fg tabular-nums">
+                          {Math.round(outpaintPosY * 100)}%
+                        </span>
+                      </div>
+                      <Slider
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        disabled={busy}
+                        value={outpaintPosY}
+                        onChange={setOutpaintPosY}
+                        ariaLabel="垂直位置"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="block text-[12px] text-fg-muted">
+                    扩图环境描述（可选，留空自动无缝延展）
+                  </span>
+                  <Textarea
+                    rows={2}
+                    disabled={busy}
+                    value={outpaintPrompt}
+                    onChange={(e) => setOutpaintPrompt(e.target.value)}
+                    placeholder={`默认：${OUTPAINT_DEFAULT_PROMPT}`}
+                    className="resize-none text-[12px]"
+                  />
+                </div>
+
+                {renderStudioAiModelAndSizeSection()}
               </div>
             )}
 
@@ -1724,6 +2626,8 @@ export function ImageStudioModal() {
                     ariaLabel="轮廓光强度"
                   />
                 </div>
+
+                {renderStudioAiModelAndSizeSection()}
               </div>
             )}
 
@@ -1849,6 +2753,8 @@ export function ImageStudioModal() {
                     <span>{brushWarning}</span>
                   </div>
                 )}
+
+                {renderStudioAiModelAndSizeSection()}
               </div>
             )}
 
@@ -1902,6 +2808,8 @@ export function ImageStudioModal() {
                     ]}
                   />
                 </div>
+
+                {renderStudioAiModelAndSizeSection()}
               </div>
             )}
 
@@ -1965,6 +2873,19 @@ export function ImageStudioModal() {
 
             {/* Sticky Primary CTA Footer */}
             <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+              {activeTool === 'outpaint' && (
+                <Button
+                  variant="primary"
+                  loading={busy}
+                  disabled={!canEditActiveCanvas}
+                  onClick={() => void handleOutpaintGenerate()}
+                  icon={<Maximize2 className="h-3.5 w-3.5" />}
+                  className="w-full"
+                >
+                  智能扩图（生成 {outpaintRatio} 新节点）
+                </Button>
+              )}
+
               {activeTool === 'crop' && (
                 <Button
                   variant="primary"

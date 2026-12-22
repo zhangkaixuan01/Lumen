@@ -65,7 +65,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -321,8 +321,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
       const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
-      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
-      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const branchBtnEl = target.closest?.('[data-lumen-branch-btn]') as HTMLElement | null;
+      const branchSide = branchBtnEl?.getAttribute('data-lumen-branch-btn');
+      const insideKey =
+        popEl?.getAttribute('data-lumen-popover') ??
+        (branchSide ? `${branchSide}-branch` : null);
+      const popNode =
+        popEl?.getAttribute('data-lumen-popover-node') ??
+        branchBtnEl?.getAttribute('data-lumen-branch-node');
       const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'ratio') setRatioMenuOpen(false);
@@ -369,10 +375,46 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !refPick.active;
   const bottomComposerPresence = usePresence(canEditImageDictation, 160);
   const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarClampX = useClampedToolbarOffset(
+  const toolbarLayout = useToolbarViewportLayout(
     bottomComposerPresence.mounted && !dragging,
     bottomToolbarRef,
   );
+  const menuPopDirectionCls =
+    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
+      ? 'lumen-anim-popover-tl top-full mt-1.5'
+      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
+
+  const plannedPromptText = (localPrompt || data.prompt || '').trim();
+  const rawImageDataRec = data as unknown as Record<string, unknown>;
+  const rawImageCfgRec =
+    rawImageDataRec.config && typeof rawImageDataRec.config === 'object'
+      ? (rawImageDataRec.config as Record<string, unknown>)
+      : null;
+  const imageSkipReason = String(
+    runtime?.lastSkipReason ??
+      rawImageCfgRec?.last_skip_reason ??
+      rawImageDataRec.last_skip_reason ??
+      data.params?.last_skip_reason ??
+      '',
+  ).trim();
+  const imageSkipReasonTip =
+    imageSkipReason === 'cancelled'
+      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      : imageSkipReason === 'skipped'
+        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        : imageSkipReason || undefined;
+  const isImageExplicitSkipped =
+    Boolean(imageSkipReason) ||
+    (runtime?.status as string) === 'skipped' ||
+    Boolean(runtime?.message && runtime.message.includes('跳过'));
+  const isPlannedOrSkippedEmptyImage =
+    !hasContent &&
+    !isBusy &&
+    Boolean(plannedPromptText) &&
+    (isImageExplicitSkipped ||
+      data.executionMode !== 'manual' ||
+      Boolean(data.agentName) ||
+      Boolean(data.params?.planned_by_agent));
 
   useEffect(() => {
     if (!canEditImageDictation || isLowDetail) {
@@ -721,19 +763,28 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       /^[^\s]+\.(png|jpe?g|webp|gif|bmp|svg|tiff?|avif)$/i.test(rawBase);
 
     let prompt: string;
-    if (label === '4K 超清细节增强') {
+    let actionModeParams: Record<string, unknown> = {};
+    if (label === '智能抠图去背景') {
+      prompt = '精准提取画面核心主体并去除背景，输出干净的透明底 PNG 图像';
+      actionModeParams = {
+        studio_mode: 'cutout',
+        cutout: true,
+        transparent_bg: true,
+      };
+    } else if (label === '向外扩图延展') {
+      prompt = '自然无缝向外延展画面环境与背景，保持透视、光影色温与画风材质浑然一体';
+      actionModeParams = {
+        studio_mode: 'outpaint',
+        studio_action: 'outpaint',
+      };
+    } else if (label === '4K 超清细节增强') {
       const cleanEnhancePrompt =
         '保持原图主体、构图、人物五官与光影色彩完全一致，进行 4K 超清细节增强与质感修复';
       prompt = isBareFilenameOrUpload
         ? cleanEnhancePrompt
         : `${rawBase} · ${cleanEnhancePrompt}`;
     } else if (isBareFilenameOrUpload) {
-      prompt =
-        label === '向外扩图延展'
-          ? '保持原图主体、构图与光影色彩自然衔接，向外扩图延展画面边界'
-          : label === '智能抠图去背景'
-            ? '精准提取画面核心主体并去除背景，输出干净的透明底图像'
-            : label;
+      prompt = label;
     } else {
       prompt = `${rawBase} · [${label}]`;
     }
@@ -748,14 +799,18 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       targetModel,
       '2K',
     );
-    const nextParams = {
+    const nextParams: Record<string, unknown> = {
       ratio,
       size: effRes,
       resolution: effRes,
       is_uploaded: false,
       ...(data.output?.url ? { reference_images: [data.output.url] } : {}),
       ...(extraParams ?? {}),
+      ...actionModeParams,
     };
+    if (label === '智能抠图去背景') {
+      delete nextParams.background;
+    }
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}中...` });
     void Promise.resolve(
       updateNodeData(newId, {
@@ -867,7 +922,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         localPromptRef.current = polished;
         setLocalPrompt(polished);
         void updateNodeData(id, { prompt: polished });
-        showToast('已扩写润色提示词，可点击「撤回」恢复原文', 'success');
+        showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
         requestAnimationFrame(() => promptInputRef.current?.focus());
       }
     } catch (err) {
@@ -942,10 +997,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             </button>
             <button
               type="button"
-              onClick={() => handleSpawnAiImageAction('向外扩图延展', { ratio: '16:9' })}
-              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control cursor-pointer"
+              disabled={lockedByAgent}
+              onClick={() => {
+                setCtxMenuPos(null);
+                openImageStudio(id, 'outpaint' as Parameters<typeof openImageStudio>[1]);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
             >
-              <Crop className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
+              <Maximize2 className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
               <span>扩图 (Outpaint)</span>
             </button>
             <button
@@ -1093,6 +1152,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 <>
                   <TopBarIconBtn label="裁剪" onClick={() => openImageStudio(id, 'crop')}>
                     <Crop className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </TopBarIconBtn>
+                  <TopBarIconBtn
+                    label="扩图 (Outpaint)"
+                    onClick={() =>
+                      openImageStudio(id, 'outpaint' as Parameters<typeof openImageStudio>[1])
+                    }
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </TopBarIconBtn>
                   <TopBarIconBtn label="局部重绘" onClick={() => openImageStudio(id, 'inpaint')}>
                     <Wand2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -1292,7 +1359,13 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             e.stopPropagation();
             if (hasContent) {
               openFullscreenNode(id, false);
-            } else if (canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy) {
+            } else if (
+              !isPlannedOrSkippedEmptyImage &&
+              canEditActiveCanvas &&
+              !data.locked &&
+              !lockedByAgent &&
+              !isBusy
+            ) {
               fileUploadInputRef.current?.click();
             }
           }}
@@ -1367,6 +1440,55 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </button>
               )}
             </>
+          ) : isPlannedOrSkippedEmptyImage ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-4 py-3 text-center select-none">
+              <span
+                title={imageSkipReasonTip}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                  isImageExplicitSkipped
+                    ? 'border-warn/35 bg-warn/12 text-amber-800 dark:text-warn'
+                    : 'border-accent/35 bg-accent-soft text-accent'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isImageExplicitSkipped ? 'bg-warn' : 'bg-accent'
+                  }`}
+                />
+                <span>{isImageExplicitSkipped ? '已跳过 · 待生成' : '待生成画面'}</span>
+              </span>
+
+              <p
+                title={plannedPromptText}
+                className="line-clamp-3 max-w-full text-[11.5px] leading-relaxed text-fg-muted"
+              >
+                {plannedPromptText}
+              </p>
+
+              {canMutateNode && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="nodrag flex flex-col items-center gap-1.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleRunGenerate()}
+                    className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3.5 text-[12px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
+                    <span>立即生成</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileUploadInputRef.current?.click()}
+                    className="text-[11px] text-fg-faint transition-colors hover:text-fg-muted hover:underline cursor-pointer"
+                  >
+                    或上传本地图片
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">
@@ -1430,10 +1552,23 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         >
         <div
           ref={bottomToolbarRef}
-          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
+          style={
+            toolbarLayout.offsetX !== 0 ||
+            toolbarLayout.offsetY !== 0 ||
+            toolbarLayout.isCompactZoom
+              ? {
+                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
+                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
+                  }`,
+                  transformOrigin: 'top center',
+                }
+              : undefined
+          }
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${
+          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
+            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
+          } text-fg shadow-lm-lg transition-[opacity,translate] ${
             bottomComposerPresence.active
               ? 'translate-y-0 opacity-100 duration-180'
               : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
@@ -1497,7 +1632,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     void handleRunGenerate();
                   }
                 }}
-                rows={3}
+                rows={toolbarLayout.isCompactZoom ? 2 : 3}
                 placeholder={
                   isLayerDecomp
                     ? '图层拆解模式（留空可自动全图拆层，或输入定向拆解指令）'
@@ -1542,7 +1677,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </button>
 
                 {modelMenuOpen && (
-                  <div className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 z-50 mb-1.5 max-h-[340px] w-[284px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg">
+                  <div className={`${menuPopDirectionCls} nodrag nopan absolute left-0 z-50 max-h-[340px] w-[284px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}>
                     {(() => {
                       const { effectiveRefImgCount, sourceMimeType } =
                         resolveSingleImageSourceMime();
@@ -1660,7 +1795,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </button>
 
                 {ratioMenuOpen && (
-                  <div className="lumen-anim-popover-up-left absolute bottom-full left-0 z-50 mb-1.5 w-[316px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg">
+                  <div className={`${menuPopDirectionCls} absolute left-0 z-50 w-[316px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg`}>
                     <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
                       <span>分辨率</span>
                       {!availableResolutions.includes('4K') && (

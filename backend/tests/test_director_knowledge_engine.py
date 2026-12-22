@@ -3076,3 +3076,445 @@ async def test_deep_code_review_23_fixes_regression(
     finally:
         app.dependency_overrides.clear()
         await eng_n.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
+    """Comprehensive regression suite covering Round 3 Dogfooding & Master QA fixes."""
+    from app.agents.character_cards import (
+        classify_image_studio_char_card_policy,
+        match_character_cards_in_prompt,
+    )
+    from app.agents.ops.ops_catalog import IMAGE_STUDIO_PROMPT_MODES, VALID_IMAGE_PROCESS_MODES
+    from app.agents.perception import perceive_media_nodes_for_agent
+    from app.agents.skills import SKILL_CARDS
+    from app.models.canvas import CanvasNode
+    from app.orchestration.approvals import (
+        clamp_image_4k_params_in_place,
+        normalize_modality_approval_param_patch,
+        sanitize_approval_task_params,
+        should_clamp_image_4k_to_2k_for_override,
+        stamp_node_skip_reason,
+    )
+    from app.providers.dashscope.image import resolve_dashscope_image_size
+    from app.services.audio_clip import extract_subtitles_via_ark_waterfall
+    from app.storage.auth import extract_storage_object_key
+
+    # 1) P0-2: `require_at_prefix=True` blocks bare/bracketed character card contamination on cutout/inpaint
+    cards_panghu = [
+        {
+            "id": "chr_panghu",
+            "name": "胖虎主厨",
+            "aliases": ["胖虎"],
+            "reference_image_urls": ["http://localhost:8000/static/storage/canvas/c1/cat.png"],
+        }
+    ]
+    assert (
+        match_character_cards_in_prompt(
+            "来自视频「镜2成片·胖虎热油浇葱」的当前帧截图 · [智能抠图去背景]",
+            cards_panghu,
+            require_at_prefix=True,
+        )
+        == []
+    )
+    assert len(
+        match_character_cards_in_prompt(
+            "把重绘选区替换为 @胖虎主厨 的厨师帽",
+            cards_panghu,
+            require_at_prefix=True,
+        )
+    ) == 1
+    assert classify_image_studio_char_card_policy(
+        "胖虎当前帧抠图", {"studio_mode": "outpaint"}
+    ) == (True, False)
+    assert classify_image_studio_char_card_policy(
+        "把碗换成青花瓷碗", {"mask_url": "http://localhost:8000/static/storage/m.png"}
+    ) == (False, True)
+
+    # 2) P0-3: `"outpaint"` registered in `VALID_IMAGE_PROCESS_MODES` & `IMAGE_STUDIO_PROMPT_MODES`
+    assert "outpaint" in VALID_IMAGE_PROCESS_MODES
+    assert "outpaint" in IMAGE_STUDIO_PROMPT_MODES
+
+    # 3) P0-5: `extract_subtitles_via_ark_waterfall` Tier 1 converts `[spk1][start-end]` cached transcript to clean SRT
+    srt_md, plain_summary = await extract_subtitles_via_ark_waterfall(
+        models=None,
+        storage=None,
+        node={
+            "title": "镜1原声",
+            "config": {"prompt": "本地上传音频"},
+            "output": {
+                "duration": 5.0,
+                "transcript": (
+                    "[spk1][0.15-2.30]一碗正宗老上海葱油拌面！\n"
+                    "[spk1][2.61-4.80]灵魂全在这勺熬透的热葱油里！"
+                ),
+            },
+        },
+        audio_url="http://localhost:8000/static/storage/canvas/c1/vo.mp3",
+    )
+    assert "00:00:00,150 --> 00:00:02,300" in srt_md
+    assert "00:00:02,610 --> 00:00:04,800" in srt_md
+    assert "[spk1]" not in srt_md
+    assert "[spk1]" not in plain_summary
+    assert "一碗正宗老上海葱油拌面" in srt_md
+
+    # Legacy spoken-title node with poisoned `output.purpose="music"` still heals & extracts Tier 1 SRT!
+    srt_healed, _ = await extract_subtitles_via_ark_waterfall(
+        models=None,
+        storage=None,
+        node={
+            "title": "配音·镜1胖虎独白",
+            "config": {"prompt": "本地上传"},
+            "output": {
+                "duration": 3.0,
+                "purpose": "music",
+                "transcript": "[spk1][0.10-2.80]热葱油一浇，香味直接扑出来！",
+            },
+        },
+        audio_url="http://localhost:8000/static/storage/canvas/c1/vo2.mp3",
+    )
+    assert "00:00:00,100 --> 00:00:02,800" in srt_healed
+    assert "热葱油一浇" in srt_healed
+
+    # 4) P1-1: `resolve_dashscope_image_size` clamps `wan2.7-image-pro` `4K` -> `2K` ONLY with refs/mask
+    wh_t2i, w_t2i, h_t2i = resolve_dashscope_image_size(
+        "4K", "16:9", model_id="wan2.7-image-pro", has_reference_images=False
+    )
+    assert w_t2i * h_t2i > 4_194_304
+    wh_i2i, w_i2i, h_i2i = resolve_dashscope_image_size(
+        "4K", "16:9", model_id="wan2.7-image-pro", has_reference_images=True
+    )
+    assert w_i2i * h_i2i <= 4_194_304
+    wh_dim, w_dim, h_dim = resolve_dashscope_image_size(
+        "3840*2160", "16:9", model_id="wan2.7-image-pro", has_reference_images=True
+    )
+    assert w_dim * h_dim <= 4_194_304
+
+    # 5) P1-12: Approval `task_params` sanitizer, 4K->2K model-switch clamp & `last_skip_reason` stamp
+    cleaned_tp = sanitize_approval_task_params(
+        {
+            "tsk_1": {
+                "size": "2K",
+                "ratio": "16：9",
+                "duration": "6s",
+                "evil_prompt_injection": "DROP TABLE",
+            }
+        }
+    )
+    assert cleaned_tp == {"tsk_1": {"size": "2K", "ratio": "16:9", "duration": 6}}
+    assert (
+        should_clamp_image_4k_to_2k_for_override(
+            "volcengine:doubao-seedream-5-0-pro", has_reference_images=False
+        )
+        is True
+    )
+    assert (
+        should_clamp_image_4k_to_2k_for_override(
+            "dashscope:wan2.7-image-pro", has_reference_images=True
+        )
+        is True
+    )
+    assert (
+        should_clamp_image_4k_to_2k_for_override(
+            "dashscope:wan2.7-image-pro", has_reference_images=False
+        )
+        is False
+    )
+    p_4k = {"size": "4K", "resolution": "3840*2160", "ratio": "16:9"}
+    assert clamp_image_4k_params_in_place(p_4k) is True
+    assert p_4k["size"] == "2K" and p_4k["resolution"] == "2K"
+    assert normalize_modality_approval_param_patch("image", {"resolution": "2K"}) == {
+        "resolution": "2K",
+        "size": "2K",
+    }
+
+    # 6) P3-1 & P3-3: Anti-riddle <=15s rule in style cards + bokeh text suppression in SKILL_CARDS
+    micro_drama_card = get_builtin_style_card("episodic_vertical_micro_drama")
+    assert micro_drama_card is not None
+    assert "谜语" in (
+        (micro_drama_card.positive_guardrails or "") + (micro_drama_card.pacing_and_sound or "")
+    )
+    assert "柔焦散景" in " ".join(SKILL_CARDS.values())
+    assert "A3 配乐轨" in " ".join(SKILL_CARDS.values())
+
+    # 7) End-to-end DB + ASGI tests: P0-6 locked refusal, P1-2 ephemeral upload, P1-3 DELETE share,
+    #    P1-7 0-ref Seed Audio 1.5 purpose, P1-9 BGM promotion, P3-2 global wrap-up focus, P3-3 on_item_done
+    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'r3_dogfood.db'}")
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(eng, expire_on_commit=False)
+    t_settings = Settings(
+        storage_local_root=str(tmp_path / "r3_store"),
+        storage_public_base_url="http://localhost:8000/static/storage",
+    )
+    storage = LocalStorageProvider(t_settings)
+
+    async def _override_db():
+        async with maker() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        async with maker() as db:
+            u_main = User(id="u_r3", username="u_r3", nickname="导演R3", password_hash="x")
+            u_other = User(id="u_r3_other", username="u_r3_other", nickname="路人", password_hash="x")
+            cvs = Canvas(id="cvs_r3", user_id=u_main.id, title="R3压测画布", settings={})
+            thr = Thread(id="thr_r3", canvas_id=cvs.id, title="主对话")
+            png_b = _make_rgba_png_bytes()
+            st_img = await storage.put_bytes(
+                png_b, object_key="canvas/cvs_r3/shot1.png", content_type="image/png"
+            )
+            nd_locked = CanvasNode(
+                id="nd_r3_locked",
+                canvas_id=cvs.id,
+                node_type="image",
+                title="已锁定定妆照",
+                status="done",
+                position_x=120.0,
+                position_y=120.0,
+                config={"locked": True, "prompt": "胖虎定妆"},
+                output={"url": st_img.public_url, "object_key": "canvas/cvs_r3/shot1.png"},
+            )
+            nd_vid1 = CanvasNode(
+                id="nd_r3_v1",
+                canvas_id=cvs.id,
+                node_type="video",
+                title="镜头1成片",
+                status="done",
+                position_x=480.0,
+                position_y=120.0,
+                output={
+                    "url": "http://localhost:8000/static/storage/canvas/cvs_r3/v1.mp4",
+                    "duration": 5.0,
+                },
+            )
+            import io
+            import wave as _wave
+
+            wav_buf = io.BytesIO()
+            with _wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x00\x00" * 8000)
+            st_bgm = await storage.put_bytes(
+                wav_buf.getvalue(), object_key="canvas/cvs_r3/bgm.wav", content_type="audio/wav"
+            )
+            nd_bgm = CanvasNode(
+                id="nd_r3_bgm",
+                canvas_id=cvs.id,
+                node_type="audio",
+                title="轻快爵士配乐",
+                status="done",
+                position_x=480.0,
+                position_y=420.0,
+                config={"params": {"purpose": "music"}},
+                output={
+                    "url": st_bgm.public_url,
+                    "object_key": "canvas/cvs_r3/bgm.wav",
+                    "duration": 1.0,
+                    "purpose": "music",
+                },
+            )
+            nd_idle = CanvasNode(
+                id="nd_r3_idle",
+                canvas_id=cvs.id,
+                node_type="image",
+                title="待生成草稿",
+                status="idle",
+                config={"prompt": "草稿"},
+            )
+            assert stamp_node_skip_reason(nd_idle, "skipped") is True
+            assert (nd_idle.config or {}).get("last_skip_reason") == "skipped"
+            db.add_all([u_main, u_other, cvs, thr, nd_locked, nd_vid1, nd_bgm, nd_idle])
+            await db.commit()
+
+        tok_main = create_access_token("u_r3", password_hash="x")
+        h_main = {"Authorization": f"Bearer {tok_main}"}
+
+        with patch("app.api.v1.assets.get_storage_provider", return_value=storage):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                # P1-2: Ephemeral mask upload creates NO visible Asset in library/history,
+                # while storing under `canvas/cvs_r3/ephemeral_masks/` authorized for canvas owner & worker!
+                r_eph = await client.post(
+                    "/api/v1/assets/upload",
+                    headers=h_main,
+                    files={"file": ("mask.png", _make_rgba_png_bytes(), "image/png")},
+                    data={"ephemeral": "true", "canvas_id": "cvs_r3"},
+                )
+                assert r_eph.status_code == 201, r_eph.text
+                eph_body = r_eph.json()
+                assert eph_body["id"].startswith("eph_")
+                eph_key = extract_storage_object_key(eph_body["url"], storage=storage)
+                assert eph_key is not None and eph_key.startswith("canvas/cvs_r3/ephemeral_masks/")
+
+                r_lib = await client.get("/api/v1/assets?saved_only=true", headers=h_main)
+                r_hist = await client.get("/api/v1/assets?saved_only=false", headers=h_main)
+                assert r_lib.status_code == 200 and r_lib.json() == []
+                assert r_hist.status_code == 200 and r_hist.json() == []
+
+                # P1-3: Explicit enable + disable (`DELETE /canvases/{id}/share`) public share switch
+                r_sh_on = await client.post("/api/v1/canvases/cvs_r3/share", headers=h_main)
+                assert r_sh_on.status_code == 200 and r_sh_on.json()["shared_public"] is True
+                r_pub_ok = await client.get("/api/v1/canvases/cvs_r3/shared")
+                assert r_pub_ok.status_code == 200
+
+                r_sh_off = await client.delete("/api/v1/canvases/cvs_r3/share", headers=h_main)
+                assert r_sh_off.status_code == 200 and r_sh_off.json()["shared_public"] is False
+                r_pub_404 = await client.get("/api/v1/canvases/cvs_r3/shared")
+                assert r_pub_404.status_code == 404
+
+        async with maker() as db:
+            # Verify RBAC on ephemeral mask object key
+            assert (
+                await is_storage_object_key_authorized(eph_key, requester_user_id="u_r3", db=db)
+                is True
+            )
+            assert (
+                await is_storage_object_key_authorized(
+                    eph_key,
+                    requester_user_id=None,
+                    db=db,
+                    canvas_id="cvs_r3",
+                    allow_unauthenticated_same_canvas=True,
+                )
+                is True
+            )
+            assert (
+                await is_storage_object_key_authorized(eph_key, requester_user_id=None, db=db)
+                is False
+            )
+            assert (
+                await is_storage_object_key_authorized(
+                    eph_key, requester_user_id="u_r3_other", db=db
+                )
+                is False
+            )
+
+            deps = AgentDeps(
+                canvas_id="cvs_r3",
+                db=db,
+                models=ModelRegistry(t_settings),
+                storage=storage,
+                requester_user_id="u_r3",
+                focused_node_ids=["nd_r3_locked"],
+            )
+
+            # P0-6: Locked node refusal preserves `"unlock 拒绝"` & `"已锁定"` and forbids hallucinated unlock action
+            res_unlock = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[{"op": "unlock", "target": "nd_r3_locked"}],
+            )
+            assert "unlock 拒绝" in str(res_unlock)
+            assert "suggest_replies" in str(res_unlock)
+            res_upd_locked = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[{"op": "update_node", "target": "nd_r3_locked", "prompt": "强改"}],
+            )
+            assert "已锁定" in str(res_upd_locked)
+            assert "suggest_replies" in str(res_upd_locked)
+
+            # P1-7: `create_node(audio)` infers `purpose="voice"` for spoken dialogue and `"sfx"` for foley
+            await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "create_node",
+                        "ref": "vo1",
+                        "node_type": "audio",
+                        "title": "镜1独白配音",
+                        "prompt": "沉稳男声：「一碗热腾腾的葱油拌面。」",
+                    },
+                    {
+                        "op": "create_node",
+                        "ref": "sfx1",
+                        "node_type": "audio",
+                        "title": "热油滋啦环境音效",
+                        "prompt": "滚烫葱油浇在葱花上的清脆滋啦声",
+                    },
+                ],
+            )
+            vo_nd = await db.scalar(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "镜1独白配音"
+                )
+            )
+            sfx_nd = await db.scalar(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "热油滋啦环境音效"
+                )
+            )
+            assert vo_nd is not None and (vo_nd.config or {}).get("params", {}).get("purpose") == "voice"
+            assert sfx_nd is not None and (sfx_nd.config or {}).get("params", {}).get("purpose") == "sfx"
+
+            # P1-9: `export_rough_cut` promotes `t=0` `purpose=="music"` entry in `sfx_items` to `bgm_spec` (A3)
+            rc_out = await execute_canvas_ops_batch(
+                deps=deps,
+                ops=[
+                    {
+                        "op": "export_rough_cut",
+                        "title": "R3成片",
+                        "targets": ["nd_r3_locked"],
+                        "sfx_items": [{"node_id": "nd_r3_bgm", "start_sec": 0.0}],
+                    }
+                ],
+            )
+            assert "R3成片" in str(rc_out)
+            rc_nd = await db.scalar(
+                select(CanvasNode).where(
+                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "R3成片"
+                )
+            )
+            assert rc_nd is not None
+            tl_spec = (rc_nd.config or {}).get("timeline_spec") or {}
+            assert (tl_spec.get("bgm") or {}).get("node_id") == "nd_r3_bgm"
+            assert tl_spec.get("sfx_clips") == []
+
+            # P3-2: Global wrap-up prompt suppresses unselected `focused_node_ids` header in Zone-4 blackboard
+            cvs_row = await db.get(Canvas, "cvs_r3")
+            z4_wrap, _, _ = await build_canvas_blackboard_and_diff(
+                db=db,
+                canvas=cvs_row,
+                canvas_id="cvs_r3",
+                thread_id="thr_r3",
+                selected_node_ids=[],
+                focus_text="全部镜头都齐了，帮我合成导出最终成片",
+                deps=deps,
+            )
+            assert "当前画布检视焦点" not in z4_wrap
+
+            z4_deictic, _, _ = await build_canvas_blackboard_and_diff(
+                db=db,
+                canvas=cvs_row,
+                canvas_id="cvs_r3",
+                thread_id="thr_r3",
+                selected_node_ids=[],
+                focus_text="帮我看看这张图的构图",
+                deps=deps,
+            )
+            assert "当前画布检视焦点" in z4_deictic
+
+            # P3-3: `perceive_media_nodes_for_agent` invokes `on_item_done` per inspected node
+            progress_ticks: list[tuple[str, int, int]] = []
+
+            async def _on_item(nd_item: CanvasNode, done_k: int, total_n: int) -> None:
+                progress_ticks.append((nd_item.id, done_k, total_n))
+
+            nd_locked_fresh = await db.get(CanvasNode, "nd_r3_locked")
+            assert nd_locked_fresh is not None
+            await perceive_media_nodes_for_agent(
+                db=db,
+                models=ModelRegistry(t_settings),
+                storage=storage,
+                nodes=[nd_locked_fresh],
+                agent_model_spec="volcengine:doubao-seed-2-0-pro",
+                requester_user_id="u_r3",
+                on_item_done=_on_item,
+            )
+            assert progress_ticks == [("nd_r3_locked", 1, 1)]
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await eng.dispose()
+

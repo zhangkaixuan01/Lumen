@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -6,6 +6,7 @@ import {
   Crosshair,
   Download,
   Eye,
+  Image as ImageIcon,
   Loader2,
   Music,
   Play,
@@ -13,7 +14,6 @@ import {
 } from 'lucide-react';
 import { downloadBatchZipApi, downloadMediaFile } from '@/api';
 import { getModalityIcon } from '@/components/chat/chatHelpers';
-import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -66,6 +66,230 @@ function buildDeliverableFilename(nd: LumenMediaNode): string {
     .trim()
     .slice(0, 64) || 'lumen_deliverable';
   return safeBase.toLowerCase().endsWith(ext) ? safeBase : `${safeBase}${ext}`;
+}
+
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v)(\?|$)/i;
+const PORTRAIT_RATIOS = new Set(['9:16', '3:4', '2:3', '4:5']);
+
+function isPortraitRatioToken(raw: unknown): boolean | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto' || trimmed.toLowerCase() === 'adaptive') {
+    return null;
+  }
+  if (PORTRAIT_RATIOS.has(trimmed)) return true;
+  const m = trimmed.match(/^(\d+(?:\.\d+)?)\s*[:/x×*]\s*(\d+(?:\.\d+)?)$/i);
+  if (!m) return null;
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  if (w > 0 && h > 0) return h > w;
+  return null;
+}
+
+function getNodeTimelineSpecObject(nd: LumenMediaNode): Record<string, unknown> | null {
+  const checkNode = (candidate: LumenMediaNode): Record<string, unknown> | null => {
+    const outRec = candidate.data.output as Record<string, unknown> | undefined;
+    const raw =
+      candidate.data.timelineSpec ||
+      candidate.data.params?.timeline_spec ||
+      outRec?.timeline_spec;
+    return raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : null;
+  };
+  const direct = checkNode(nd);
+  if (direct) return direct;
+  const live = useCanvasStore
+    .getState()
+    .nodes.find((n): n is LumenMediaNode => n.id === nd.id && n.type === 'mediaNode');
+  return live ? checkNode(live) : null;
+}
+
+function hasDeliverableTimelineSpec(nd: LumenMediaNode): boolean {
+  if (nd.data.modality !== 'video') return false;
+  return Boolean(getNodeTimelineSpecObject(nd));
+}
+
+function inferStaticPortraitDeliverable(nd: LumenMediaNode): boolean {
+  if (nd.data.modality !== 'image' && nd.data.modality !== 'video') return false;
+  const outW = nd.data.output?.width;
+  const outH = nd.data.output?.height;
+  if (typeof outW === 'number' && typeof outH === 'number' && outW > 0 && outH > 0) {
+    return outH > outW;
+  }
+  const tlSpec = getNodeTimelineSpecObject(nd);
+  const ratioCandidates = [
+    nd.data.output?.ratio,
+    nd.data.params?.ratio,
+    nd.data.params?.aspect_ratio,
+    tlSpec?.canvas_ratio,
+  ];
+  for (const cand of ratioCandidates) {
+    const parsed = isPortraitRatioToken(cand);
+    if (parsed !== null) return parsed;
+  }
+  if (typeof nd.data.params?.size === 'string') {
+    const sizeParsed = isPortraitRatioToken(nd.data.params.size);
+    if (sizeParsed !== null) return sizeParsed;
+  }
+  return false;
+}
+
+function DeliverableVisualPreview({
+  node,
+  previewUrl,
+  videoPoster,
+  isSingle,
+  onClick,
+}: {
+  node: LumenMediaNode;
+  previewUrl: string;
+  videoPoster?: string;
+  isSingle: boolean;
+  onClick: () => void;
+}) {
+  const modality = node.data.modality;
+  const ModIcon = getModalityIcon(modality);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
+  const [intrinsicPortrait, setIntrinsicPortrait] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    setPosterFailed(false);
+    setImgFailed(false);
+    setIntrinsicPortrait(null);
+  }, [previewUrl, videoPoster]);
+
+  const staticPortrait = inferStaticPortraitDeliverable(node);
+  const isPortrait = intrinsicPortrait ?? staticPortrait;
+  const isVideo = modality === 'video' || (Boolean(previewUrl) && VIDEO_EXT_RE.test(previewUrl));
+  const hasDistinctPoster = Boolean(
+    videoPoster &&
+      videoPoster !== previewUrl &&
+      !VIDEO_EXT_RE.test(videoPoster) &&
+      !posterFailed,
+  );
+  const ambientBackdropUrl =
+    isPortrait && !imgFailed
+      ? isVideo
+        ? hasDistinctPoster
+          ? videoPoster
+          : undefined
+        : previewUrl
+      : undefined;
+
+  const containerHeightCls = isPortrait
+    ? isSingle
+      ? 'h-64 max-h-72'
+      : 'h-52 max-h-64'
+    : isSingle
+      ? 'h-44'
+      : 'h-28';
+
+  const mediaFitCls = isPortrait
+    ? 'relative z-[1] mx-auto h-full w-auto max-w-full object-contain shadow-lm-md transition-transform duration-200 group-hover/deliv:scale-[1.015]'
+    : 'h-full w-full object-cover transition-transform duration-200 group-hover/deliv:scale-[1.025]';
+
+  return (
+    <div
+      onClick={onClick}
+      className={`relative overflow-hidden cursor-pointer ${
+        isPortrait
+          ? 'flex items-center justify-center bg-neutral-950 [color-scheme:dark]'
+          : 'bg-canvas'
+      } ${containerHeightCls}`}
+    >
+      {isPortrait && (
+        <>
+          {ambientBackdropUrl ? (
+            <img
+              src={ambientBackdropUrl}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-xl saturate-125"
+            />
+          ) : (
+            <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(255,255,255,0.09)_0%,rgba(10,12,18,0.96)_76%)]" />
+          )}
+          <div className="pointer-events-none absolute inset-0 bg-black/35" />
+        </>
+      )}
+
+      {isVideo ? (
+        hasDistinctPoster && videoPoster ? (
+          <img
+            src={videoPoster}
+            alt={node.data.title}
+            draggable={false}
+            onLoad={(e) => {
+              const { naturalWidth, naturalHeight } = e.currentTarget;
+              if (naturalWidth > 0 && naturalHeight > 0) {
+                setIntrinsicPortrait(naturalHeight > naturalWidth);
+              }
+            }}
+            onError={() => setPosterFailed(true)}
+            className={mediaFitCls}
+          />
+        ) : (
+          <video
+            src={previewUrl}
+            muted
+            playsInline
+            preload="metadata"
+            onLoadedMetadata={(e) => {
+              const el = e.currentTarget;
+              if (el.videoWidth > 0 && el.videoHeight > 0) {
+                setIntrinsicPortrait(el.videoHeight > el.videoWidth);
+              }
+              if (el.currentTime === 0) {
+                try {
+                  el.currentTime = 0.001;
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            className={mediaFitCls}
+          />
+        )
+      ) : !previewUrl || imgFailed ? (
+        <div
+          role="img"
+          aria-label={node.data.title || '图像缩略图'}
+          className="relative z-[1] flex h-full w-full items-center justify-center bg-control/60 text-fg-faint"
+        >
+          <ImageIcon className="h-4 w-4 shrink-0 text-fg-faint" />
+        </div>
+      ) : (
+        <img
+          src={previewUrl}
+          alt={node.data.title}
+          draggable={false}
+          onLoad={(e) => {
+            const { naturalWidth, naturalHeight } = e.currentTarget;
+            if (naturalWidth > 0 && naturalHeight > 0) {
+              setIntrinsicPortrait(naturalHeight > naturalWidth);
+            }
+          }}
+          onError={() => setImgFailed(true)}
+          className={mediaFitCls}
+        />
+      )}
+
+      {modality === 'video' && (
+        <span className="pointer-events-none absolute right-2 bottom-2 z-[2] flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs">
+          <Play className="h-3 w-3 fill-current" />
+        </span>
+      )}
+
+      {/* Modality Badge */}
+      <span className="pointer-events-none absolute top-2 left-2 z-[2] inline-flex items-center gap-1.5 rounded-[6px] border border-white/12 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+        <ModIcon className="h-3 w-3 shrink-0 opacity-85" strokeWidth={1.75} />
+        <span>{MODALITY_LABELS[modality] ?? '节点'}</span>
+      </span>
+    </div>
+  );
 }
 
 export interface DeliverablesShowcaseCardProps {
@@ -169,6 +393,9 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
     )
     .map((nd) => nd.id);
 
+  const primaryTimelineNode =
+    deliverableNodes.find((nd) => hasDeliverableTimelineSpec(nd)) ?? null;
+
   const visibleNodes = expandedAll ? deliverableNodes : deliverableNodes.slice(0, 8);
 
   const handleDownloadSingle = async (nd: LumenMediaNode) => {
@@ -229,8 +456,25 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
           </span>
         </div>
 
-        {(playableDeliverableIds.length >= 2 || downloadableNodeIds.length > 0) && (
-          <div className="flex shrink-0 items-center gap-1.5">
+        {(Boolean(primaryTimelineNode) ||
+          playableDeliverableIds.length >= 2 ||
+          downloadableNodeIds.length > 0) && (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {primaryTimelineNode && (
+              <button
+                type="button"
+                title={`在时间轴剪辑台中打开「${primaryTimelineNode.data.title}」进行精修`}
+                onClick={() =>
+                  useRuntimeStore.getState().openStoryboardPlayer({
+                    timelineNodeId: primaryTimelineNode.id,
+                  })
+                }
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-accent/35 bg-accent-soft px-2.5 text-[12px] font-medium text-accent transition-colors hover:border-accent/55 hover:bg-accent/18 cursor-pointer"
+              >
+                <Clapperboard className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>打开剪辑台</span>
+              </button>
+            )}
             {playableDeliverableIds.length >= 2 && (
               <button
                 type="button"
@@ -283,6 +527,8 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
           const textExcerpt = (
             liveInfo ? liveInfo.text || liveInfo.prompt : nd.data.output?.text || nd.data.prompt || ''
           ).trim();
+          const isSingleDeliverable = deliverableNodes.length === 1;
+          const isItemTimelineNode = hasDeliverableTimelineSpec(nd);
 
           return (
             <div
@@ -290,59 +536,54 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
               className="group/deliv flex flex-col overflow-hidden rounded-[8px] border border-line bg-elevated transition-colors hover:border-line-strong"
             >
               {/* Visual Preview Area */}
-              <div
-                onClick={() => onPreviewNode(nd.id)}
-                className={`relative overflow-hidden bg-canvas cursor-pointer ${
-                  deliverableNodes.length === 1 ? 'h-44' : 'h-28'
-                }`}
-              >
-                {(modality === 'image' || modality === 'video') && previewUrl ? (
-                  <>
-                    <MediaThumbPreview
-                      url={previewUrl}
-                      poster={videoPoster}
-                      modality={modality}
-                      alt={nd.data.title}
-                      className="h-full w-full object-cover transition-transform duration-200 group-hover/deliv:scale-[1.025]"
-                    />
-                    {modality === 'video' && (
-                      <span className="pointer-events-none absolute right-2 bottom-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs">
-                        <Play className="h-3 w-3 fill-current" />
-                      </span>
-                    )}
-                  </>
-                ) : modality === 'audio' ? (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="flex h-full w-full flex-col items-center justify-center gap-2 px-3"
-                  >
-                    <Music className="h-5 w-5 text-mod-audio" strokeWidth={1.75} />
-                    {mediaUrl ? (
-                      <audio
-                        controls
-                        preload="metadata"
-                        src={mediaUrl}
-                        onPlay={() => useAudioPlaybackStore.getState().stop()}
-                        className="h-7 w-full max-w-[220px]"
-                      />
-                    ) : (
-                      <span className="text-[11px] text-fg-faint">音频节点</span>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex h-full w-full items-start overflow-hidden p-3 pt-8">
-                    <p className="line-clamp-4 text-[12px] leading-relaxed text-fg-muted">
-                      {textExcerpt || '文本成片内容'}
-                    </p>
-                  </div>
-                )}
+              {(modality === 'image' || modality === 'video') && previewUrl ? (
+                <DeliverableVisualPreview
+                  node={nd}
+                  previewUrl={previewUrl}
+                  videoPoster={videoPoster}
+                  isSingle={isSingleDeliverable}
+                  onClick={() => onPreviewNode(nd.id)}
+                />
+              ) : (
+                <div
+                  onClick={() => onPreviewNode(nd.id)}
+                  className={`relative overflow-hidden bg-canvas cursor-pointer ${
+                    isSingleDeliverable ? 'h-44' : 'h-28'
+                  }`}
+                >
+                  {modality === 'audio' ? (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex h-full w-full flex-col items-center justify-center gap-2 px-3"
+                    >
+                      <Music className="h-5 w-5 text-mod-audio" strokeWidth={1.75} />
+                      {mediaUrl ? (
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={mediaUrl}
+                          onPlay={() => useAudioPlaybackStore.getState().stop()}
+                          className="h-7 w-full max-w-[220px]"
+                        />
+                      ) : (
+                        <span className="text-[11px] text-fg-faint">音频节点</span>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex h-full w-full items-start overflow-hidden p-3 pt-8">
+                      <p className="line-clamp-4 text-[12px] leading-relaxed text-fg-muted">
+                        {textExcerpt || '文本成片内容'}
+                      </p>
+                    </div>
+                  )}
 
-                {/* Modality Badge */}
-                <span className="pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1.5 rounded-[6px] border border-white/12 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
-                  <ModIcon className="h-3 w-3 shrink-0 opacity-85" strokeWidth={1.75} />
-                  <span>{MODALITY_LABELS[modality] ?? '节点'}</span>
-                </span>
-              </div>
+                  {/* Modality Badge */}
+                  <span className="pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1.5 rounded-[6px] border border-white/12 bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+                    <ModIcon className="h-3 w-3 shrink-0 opacity-85" strokeWidth={1.75} />
+                    <span>{MODALITY_LABELS[modality] ?? '节点'}</span>
+                  </span>
+                </div>
+              )}
 
               {/* Footer Title + Actions */}
               <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
@@ -354,6 +595,21 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {!isSingleDeliverable && isItemTimelineNode && (
+                    <button
+                      type="button"
+                      title={`时间轴精修：${nd.data.title}`}
+                      aria-label={`打开剪辑台 ${nd.data.title}`}
+                      onClick={() =>
+                        useRuntimeStore.getState().openStoryboardPlayer({
+                          timelineNodeId: nd.id,
+                        })
+                      }
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-accent/35 bg-accent-soft text-accent shadow-2xs transition-colors hover:border-accent/55 hover:bg-accent/18 cursor-pointer"
+                    >
+                      <Clapperboard className="h-3 w-3" strokeWidth={1.75} />
+                    </button>
+                  )}
                   {mediaUrl && (
                     <button
                       type="button"

@@ -88,6 +88,14 @@ import {
   SlashCommandMenu,
   type SlashCommandItem,
 } from '@/components/common/SlashCommandMenu';
+import {
+  detectHashStyleAtCursor,
+  type HashStyleMatch,
+  spliceHashStyleQuery,
+  StyleMentionMenu,
+  type StyleMentionMenuHandle,
+  warmStyleMentionCache,
+} from '@/components/common/StyleMentionMenu';
 import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
 import {
   AGENT_MODEL_OPTIONS,
@@ -127,6 +135,7 @@ import type {
   MessageAttachmentItem,
   NodeModality,
   SelectedStyleRef,
+  StyleCardItem,
 } from '@/types/canvas';
 
 function escapeRegExp(raw: string): string {
@@ -707,6 +716,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [expanded, setExpanded] = useState(false);
   const [atMatch, setAtMatch] = useState<AtMentionMatch | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [hashMatch, setHashMatch] = useState<HashStyleMatch | null>(null);
   const [slashDismissedForDraft, setSlashDismissedForDraft] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [plusPopoverOpen, setPlusPopoverOpen] = useState(false);
@@ -727,6 +737,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const isSubmittingSend = submittingSendCount > 0;
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const styleMenuRef = useRef<StyleMentionMenuHandle | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
@@ -817,13 +828,17 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   );
 
   useEffect(() => {
+    warmStyleMentionCache();
+  }, []);
+
+  useEffect(() => {
     if (expanded) {
       requestAnimationFrame(() => {
         const el = inputRef.current;
         if (el) {
-          setAtMatch(
-            detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current),
-          );
+          const m = detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current);
+          setAtMatch(m);
+          setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
       });
     }
@@ -836,6 +851,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       stopDictation();
       setExpanded(false);
       setAtMatch(null);
+      setHashMatch(null);
       return true;
     },
     LAYERS.CANVAS_FLOATING,
@@ -845,6 +861,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const hasOutsideClickWatcher = Boolean(
     expanded ||
       atMatch ||
+      hashMatch ||
       plusPopoverOpen ||
       modelPopoverOpen ||
       thinkingPopoverOpen ||
@@ -894,6 +911,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       }
       if (composerRootRef.current && !composerRootRef.current.contains(target)) {
         setAtMatch(null);
+        setHashMatch(null);
         setModelPopoverOpen(false);
         setThinkingPopoverOpen(false);
         setMediaTierPopoverOpen(false);
@@ -1051,6 +1069,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setMediaTierPopoverOpen(false);
       setGenModePopoverOpen(false);
       setAtMatch(null);
+      setHashMatch(null);
     }
   }, [canEditActiveCanvas, clearComposerStyleRefs, stopDictation]);
 
@@ -1110,6 +1129,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     (nextText: string) => {
       setText(nextText);
       setAtMatch(null);
+      setHashMatch(null);
       setSlashDismissedForDraft(nextText || null);
     },
     [setText],
@@ -1130,6 +1150,26 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     return nd?.data.title?.trim() || '画布节点';
   }, [ambientSelectedIds, nodesById]);
 
+  const ambientSummaryLabel = useMemo(() => {
+    const total = ambientSelectedIds.length;
+    if (total === 0) return '';
+    if (total === 1) return `已选 1 项：${firstAmbientTitle}`;
+    const counts = { text: 0, image: 0, video: 0, audio: 0, group: 0 };
+    for (const id of ambientSelectedIds) {
+      const nd = nodesById.get(id);
+      if (!nd) continue;
+      if (nd.type === 'groupNode') counts.group += 1;
+      else counts[nd.data.modality] = (counts[nd.data.modality] ?? 0) + 1;
+    }
+    const parts: string[] = [];
+    if (counts.text > 0) parts.push(`${counts.text}文本`);
+    if (counts.image > 0) parts.push(`${counts.image}图片`);
+    if (counts.video > 0) parts.push(`${counts.video}视频`);
+    if (counts.audio > 0) parts.push(`${counts.audio}音频`);
+    if (counts.group > 0) parts.push(`${counts.group}编组`);
+    return parts.length > 0 ? `已选 ${total} 项（${parts.join(' · ')}）` : `已选 ${total} 项`;
+  }, [ambientSelectedIds, firstAmbientTitle, nodesById]);
+
   const handlePromoteAmbientToRefs = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
@@ -1142,9 +1182,13 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const handleDismissAmbientSelection = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      if (ambientSelectedIds.length === 0) return;
       for (const id of ambientSelectedIds) {
         excludeSelectedNodeId(id);
       }
+      useCanvasStore.getState().onNodesChange(
+        ambientSelectedIds.map((id) => ({ id, type: 'select' as const, selected: false })),
+      );
     },
     [ambientSelectedIds, excludeSelectedNodeId],
   );
@@ -1164,6 +1208,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     selectedCanvasIds.forEach(excludeSelectedNodeId);
     setPointAnchor(null);
     setAtMatch(null);
+    setHashMatch(null);
     setSlashDismissedForDraft(null);
     mentionLinkedNodesRef.current.clear();
     mentionedCharacterIdsRef.current.clear();
@@ -1435,17 +1480,50 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     slashDismissedForDraft !== null && slashDismissedForDraft === composerDraft;
 
   const slashQuery = useMemo(() => {
-    if (!canEditActiveCanvas || atMatch || isSlashDismissed) return null;
+    if (!canEditActiveCanvas || atMatch || hashMatch || isSlashDismissed) return null;
     return detectSlashCommandQuery(composerDraft);
-  }, [atMatch, canEditActiveCanvas, composerDraft, isSlashDismissed]);
+  }, [atMatch, canEditActiveCanvas, composerDraft, hashMatch, isSlashDismissed]);
 
   const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
+
+  const handleSelectHashStyle = useCallback(
+    (card: StyleCardItem) => {
+      const res = useRuntimeStore.getState().attachComposerStyleRef({
+        style_id: card.style_id,
+        title: card.title,
+        kind: card.kind,
+        space_type: card.space_type,
+        default_ratio: card.default_ratio ?? null,
+      });
+      if (res === 'limit') {
+        showToast('单轮最多挂载 3 张风格/体裁参考卡', 'warning');
+        return;
+      }
+      if (hashMatch) {
+        const curDraft = useRuntimeStore.getState().composerDraft;
+        const { nextText, nextCaret } = spliceHashStyleQuery(curDraft, hashMatch);
+        setText(nextText);
+        setHashMatch(null);
+        requestAnimationFrame(() => {
+          const el = inputRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      } else {
+        setHashMatch(null);
+      }
+    },
+    [hashMatch, setText, showToast],
+  );
 
   const handleSelectSlashCommand = useCallback(
     (item: SlashCommandItem) => {
       setSlashDismissedForDraft(null);
       setSlashActiveIdx(0);
       setAtMatch(null);
+      setHashMatch(null);
       applySlashDirectorCommand(item, {
         setText: (nextVal) => setComposerDraft(nextVal),
         focusInput: () => {
@@ -1895,6 +1973,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       resetPromptHistory();
       setText('');
       setAtMatch(null);
+      setHashMatch(null);
       setPointAnchor(null);
       setExpanded(false);
     }
@@ -2920,8 +2999,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       className="inline-flex items-center gap-1 hover:text-fg cursor-pointer"
                     >
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                      <span className="max-w-[110px] truncate">
-                        已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                      <span className="max-w-[160px] truncate">
+                        {ambientSummaryLabel}
                       </span>
                     </button>
                     <button
@@ -2954,7 +3033,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     : composerDraft.trim() ||
                       (Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
                         ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
-                        : '输入创作指令，按 / 调用导演技能…')}
+                        : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格')}
                 </span>
 
                 <div
@@ -3021,6 +3100,16 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     onDismiss={() => setAtMatch(null)}
                     className="absolute bottom-full left-2 mb-2 max-w-[calc(100%-16px)]"
                   />
+                ) : hashMatch ? (
+                  <StyleMentionMenu
+                    ref={styleMenuRef}
+                    open
+                    query={hashMatch.query}
+                    selectedStyleIds={composerStyleRefs.map((r) => r.style_id)}
+                    onSelect={handleSelectHashStyle}
+                    onDismiss={() => setHashMatch(null)}
+                    className="absolute bottom-full left-2 mb-2 max-w-[calc(100%-16px)]"
+                  />
                 ) : slashCandidates.length > 0 ? (
                   <SlashCommandMenu
                     commands={slashCandidates}
@@ -3048,8 +3137,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         className="inline-flex min-w-0 items-center gap-1 hover:text-fg cursor-pointer"
                       >
                         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                        <span className="max-w-[200px] truncate">
-                          已选 {ambientSelectedIds.length} 项：{firstAmbientTitle}
+                        <span className="max-w-[220px] truncate">
+                          {ambientSummaryLabel}
                         </span>
                       </button>
                       <button
@@ -3173,6 +3262,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     });
                     setAtMatch(m);
                     setAtActiveIdx(0);
+                    setHashMatch(m ? null : detectHashStyleAtCursor(v, e.target.selectionStart));
                   }}
                   onKeyUp={(e) => {
                     if (
@@ -3190,6 +3280,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         },
                       );
                       setAtMatch(m);
+                      setHashMatch(
+                        m
+                          ? null
+                          : detectHashStyleAtCursor(
+                              e.currentTarget.value,
+                              e.currentTarget.selectionStart,
+                            ),
+                      );
                     }
                   }}
                   onKeyDown={(e) => {
@@ -3224,6 +3322,13 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         e.preventDefault();
                         e.stopPropagation();
                         setAtMatch(null);
+                        return;
+                      }
+                    }
+
+                    if (!atMatch && hashMatch) {
+                      if (styleMenuRef.current?.handleKeyDown(e)) {
+                        e.stopPropagation();
                         return;
                       }
                     }
@@ -3277,7 +3382,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   placeholder={
                     Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
                       ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
-                      : '输入 / 调用导演指令，@ 关联画布节点，或粘贴/拖入参考媒体…'
+                      : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格'
                   }
                   className={`max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none ${
                     hasComposerClearable ? 'pr-7' : ''

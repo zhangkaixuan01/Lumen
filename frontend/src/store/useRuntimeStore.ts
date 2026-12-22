@@ -87,6 +87,7 @@ export interface NodeRuntimeInfo {
   startedAt?: string;
   lockedByAgent?: boolean;
   gracefulLanding?: boolean;
+  lastSkipReason?: string;
 }
 
 export {
@@ -533,7 +534,15 @@ export type ImageStudioTool =
   | 'erase'
   | 'annotate'
   | 'angle'
-  | 'resize';
+  | 'resize'
+  | 'outpaint';
+
+export interface ComposerThreadDraftEntry {
+  draft: string;
+  refNodeIds: string[];
+  mentionLinkedNodeIds: string[];
+  styleRefs: SelectedStyleRef[];
+}
 export type VideoStudioTool = 'trim' | 'breakdown' | 'retake' | 'replace' | 'erase';
 export type AudioStudioTool = 'trim' | 'subtitles';
 export type SettingsSection =
@@ -1373,7 +1382,9 @@ interface RuntimeStoreState {
   followingUserId: string | null;
   spotlightInvite: CollaboratorPresence | null;
 
-  // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel
+  // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel (isolated per thread)
+  activeComposerThreadId: string;
+  composerDraftByThread: Record<string, ComposerThreadDraftEntry>;
   composerDraft: string;
   composerRefNodeIds: string[];
   composerMentionLinkedNodeIds: string[];
@@ -1570,6 +1581,8 @@ interface RuntimeStoreState {
   setFollowingUserId: (userId: string | null) => void;
   setSpotlightInvite: (invite: CollaboratorPresence | null) => void;
 
+  syncComposerActiveThread: (nextThreadId: string) => void;
+  clearComposerDraftForThread: (threadId: string) => void;
   setComposerDraft: (draft: string) => void;
   addComposerRefNodes: (nodeIds: string[]) => void;
   setComposerRefNodes: (nodeIds: string[]) => void;
@@ -2455,6 +2468,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   editingCollabLabelByNodeId: {},
   followingUserId: null,
   spotlightInvite: null,
+  activeComposerThreadId: '',
+  composerDraftByThread: {},
   composerDraft: '',
   composerRefNodeIds: [],
   composerMentionLinkedNodeIds: [],
@@ -2908,6 +2923,15 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
                 state.composerBanner.kind === 'waiting_approval'))),
       );
 
+      const nextDraftByThread =
+        threadId in state.composerDraftByThread
+          ? (() => {
+              const copy = { ...state.composerDraftByThread };
+              delete copy[threadId];
+              return copy;
+            })()
+          : state.composerDraftByThread;
+
       return {
         messagesByThread: next,
         messagesHasMoreByThread: nextHasMore,
@@ -2922,6 +2946,9 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         runCostByRunId: nextRunCost,
         activeRunId: nextActiveRunId,
         activeRunStatus: nextActiveRunStatus,
+        ...(nextDraftByThread !== state.composerDraftByThread
+          ? { composerDraftByThread: nextDraftByThread }
+          : {}),
         ...(shouldClearFloating ? { floatingAgentCard: null } : {}),
         ...(shouldClearAnnotations ? { activeRunAnnotations: null } : {}),
         ...(shouldClearBanner ? { composerBanner: null, waitingApprovalMinimized: false } : {}),
@@ -3113,7 +3140,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
     ) {
       clearCursorFadeTimer();
     } else if (after.agentCursor) {
-      scheduleCursorFadeOut(set, after.agentCursor.updatedAt, 3200);
+      clearCursorFadeTimer();
+      set({ agentCursor: null });
     }
   },
 
@@ -4206,9 +4234,30 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         }
       }
 
+      let draftMapChanged = false;
+      const nextDraftByThread: Record<string, ComposerThreadDraftEntry> = {};
+      for (const [tid, entry] of Object.entries(state.composerDraftByThread)) {
+        const filteredRefs = entry.refNodeIds.filter((id) => !delSet.has(id));
+        const filteredMentions = entry.mentionLinkedNodeIds.filter((id) => !delSet.has(id));
+        if (
+          filteredRefs.length !== entry.refNodeIds.length ||
+          filteredMentions.length !== entry.mentionLinkedNodeIds.length
+        ) {
+          draftMapChanged = true;
+          nextDraftByThread[tid] = {
+            ...entry,
+            refNodeIds: filteredRefs,
+            mentionLinkedNodeIds: filteredMentions,
+          };
+        } else {
+          nextDraftByThread[tid] = entry;
+        }
+      }
+
       return {
         composerRefNodeIds: nextRefs,
         composerMentionLinkedNodeIds: nextMentionLinked,
+        ...(draftMapChanged ? { composerDraftByThread: nextDraftByThread } : {}),
         excludedSelectedIds: nextExcluded,
         hoveredDraftNodeIds: nextHoveredDrafts,
         fullscreenNodeId: nextFullscreen,
@@ -4593,6 +4642,72 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
   },
   setFollowingUserId: (followingUserId) => set({ followingUserId }),
   setSpotlightInvite: (spotlightInvite) => set({ spotlightInvite }),
+
+  syncComposerActiveThread: (nextThreadId) => {
+    const cleanNext = (nextThreadId || '').trim();
+    if (!cleanNext) return;
+    const curActive = get().activeComposerThreadId;
+    if (curActive === cleanNext) return;
+    if (!curActive) {
+      set({ activeComposerThreadId: cleanNext });
+      return;
+    }
+    clearCursorFadeTimer();
+    set((state) => {
+      const prevTid = state.activeComposerThreadId;
+      if (!prevTid) {
+        return { activeComposerThreadId: cleanNext };
+      }
+      if (prevTid === cleanNext) {
+        return state;
+      }
+      const nextMap = { ...state.composerDraftByThread };
+      const hasPrevContent =
+        state.composerDraft.length > 0 ||
+        state.composerRefNodeIds.length > 0 ||
+        state.composerMentionLinkedNodeIds.length > 0 ||
+        state.composerStyleRefs.length > 0;
+      if (hasPrevContent) {
+        nextMap[prevTid] = {
+          draft: state.composerDraft,
+          refNodeIds: state.composerRefNodeIds,
+          mentionLinkedNodeIds: state.composerMentionLinkedNodeIds,
+          styleRefs: state.composerStyleRefs,
+        };
+      } else {
+        delete nextMap[prevTid];
+      }
+      const restored = nextMap[cleanNext];
+      return {
+        activeComposerThreadId: cleanNext,
+        composerDraftByThread: nextMap,
+        composerDraft: restored?.draft ?? '',
+        composerRefNodeIds: restored?.refNodeIds ?? [],
+        composerMentionLinkedNodeIds: restored?.mentionLinkedNodeIds ?? [],
+        composerStyleRefs: restored?.styleRefs ?? [],
+        agentCursor: null,
+      };
+    });
+  },
+
+  clearComposerDraftForThread: (threadId) => {
+    const cleanTid = (threadId || '').trim();
+    if (!cleanTid) return;
+    set((state) => {
+      const nextMap = { ...state.composerDraftByThread };
+      delete nextMap[cleanTid];
+      if (state.activeComposerThreadId === cleanTid) {
+        return {
+          composerDraftByThread: nextMap,
+          composerDraft: '',
+          composerRefNodeIds: [],
+          composerMentionLinkedNodeIds: [],
+          composerStyleRefs: [],
+        };
+      }
+      return { composerDraftByThread: nextMap };
+    });
+  },
 
   setComposerDraft: (composerDraft) => set({ composerDraft }),
   addComposerRefNodes: (nodeIds) =>
@@ -5666,6 +5781,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               editingCollabLabelByNodeId: {},
               followingUserId: null,
               spotlightInvite: null,
+              activeComposerThreadId: '',
+              composerDraftByThread: {},
               composerDraft: '',
               composerRefNodeIds: [],
               composerMentionLinkedNodeIds: [],
@@ -5759,6 +5876,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       editingCollabLabelByNodeId: {},
       followingUserId: null,
       spotlightInvite: null,
+      activeComposerThreadId: '',
+      composerDraftByThread: {},
       composerDraft: '',
       composerRefNodeIds: [],
       composerMentionLinkedNodeIds: [],

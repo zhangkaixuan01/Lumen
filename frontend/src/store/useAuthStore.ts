@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { invalidateStyleMentionCache } from '@/components/common/StyleMentionMenu';
 import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
 import { clearVideoPosterLruCache } from '@/lib/mediaTools';
 import {
@@ -31,6 +32,7 @@ function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   stopActiveVoiceAsrSession();
   useAudioPlaybackStore.getState().stop();
   clearVideoPosterLruCache();
+  invalidateStyleMentionCache();
   useRequestEditModalStore.getState().closeRequestEditModal();
   useNotificationStore.getState().resetNotifications();
   useRuntimeStore.getState().resetRuntimeSession();

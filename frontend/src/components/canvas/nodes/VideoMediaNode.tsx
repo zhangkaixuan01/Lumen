@@ -78,7 +78,7 @@ import {
   VIDEO_RIGHT_GENERATE_ITEMS,
   VIDEO_SEEDANCE20_LEFT_CONTEXT_ITEMS,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, Chip, SegmentedControl, Switch } from '@/components/ui';
@@ -876,10 +876,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
   const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarClampX = useClampedToolbarOffset(
+  const toolbarLayout = useToolbarViewportLayout(
     bottomComposerPresence.mounted && !dragging,
     bottomToolbarRef,
   );
+  const menuPopDirectionCls =
+    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
+      ? 'lumen-anim-popover-tl top-full mt-1.5'
+      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1060,8 +1064,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
       const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
-      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
-      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const branchBtnEl = target.closest?.('[data-lumen-branch-btn]') as HTMLElement | null;
+      const branchSide = branchBtnEl?.getAttribute('data-lumen-branch-btn');
+      const insideKey =
+        popEl?.getAttribute('data-lumen-popover') ??
+        (branchSide ? `${branchSide}-branch` : null);
+      const popNode =
+        popEl?.getAttribute('data-lumen-popover-node') ??
+        branchBtnEl?.getAttribute('data-lumen-branch-node');
       const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'model') setModelMenuOpen(false);
       if (insideKey !== 'settings') setSettingsMenuOpen(false);
@@ -2733,7 +2743,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         localPromptRef.current = polished;
         setLocalPrompt(polished);
         void updateNodeData(id, { prompt: polished });
-        showToast('已扩写润色镜头提示词，可点击「撤回」恢复原文', 'success');
+        showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
         requestAnimationFrame(() => promptInputRef.current?.focus());
       }
     } catch (err) {
@@ -3033,6 +3043,39 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       </div>
     );
   }
+
+  const plannedVideoPromptText = (localPrompt || data.prompt || '').trim();
+  const rawVideoDataRec = data as unknown as Record<string, unknown>;
+  const rawVideoCfgRec =
+    rawVideoDataRec.config && typeof rawVideoDataRec.config === 'object'
+      ? (rawVideoDataRec.config as Record<string, unknown>)
+      : null;
+  const videoSkipReason = String(
+    runtime?.lastSkipReason ??
+      rawVideoCfgRec?.last_skip_reason ??
+      rawVideoDataRec.last_skip_reason ??
+      data.params?.last_skip_reason ??
+      '',
+  ).trim();
+  const videoSkipReasonTip =
+    videoSkipReason === 'cancelled'
+      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      : videoSkipReason === 'skipped'
+        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        : videoSkipReason || undefined;
+  const isVideoExplicitSkipped =
+    Boolean(videoSkipReason) ||
+    (runtime?.status as string) === 'skipped' ||
+    Boolean(runtime?.message && runtime.message.includes('跳过'));
+  const isPlannedOrSkippedEmptyVideo =
+    !hasVideo &&
+    !hasTimelineSpec &&
+    !isBusy &&
+    Boolean(plannedVideoPromptText) &&
+    (isVideoExplicitSkipped ||
+      data.executionMode !== 'manual' ||
+      Boolean(data.agentName) ||
+      Boolean(data.params?.planned_by_agent));
 
   const realOutputResolution =
     (typeof data.output?.resolution === 'string' && data.output.resolution.trim()) ||
@@ -3377,7 +3420,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               openFullscreenNode(id, false);
             } else if (hasTimelineSpec) {
               openStoryboardPlayer({ timelineNodeId: id });
-            } else if (canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy) {
+            } else if (
+              !isPlannedOrSkippedEmptyVideo &&
+              canEditActiveCanvas &&
+              !data.locked &&
+              !lockedByAgent &&
+              !isBusy
+            ) {
               fileUploadInputRef.current?.click();
             }
           }}
@@ -3614,6 +3663,55 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 )}
               </div>
             </div>
+          ) : isPlannedOrSkippedEmptyVideo ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 py-2.5 text-center select-none">
+              <span
+                title={videoSkipReasonTip}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                  isVideoExplicitSkipped
+                    ? 'border-warn/35 bg-warn/12 text-amber-800 dark:text-warn'
+                    : 'border-accent/35 bg-accent-soft text-accent'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isVideoExplicitSkipped ? 'bg-warn' : 'bg-accent'
+                  }`}
+                />
+                <span>{isVideoExplicitSkipped ? '已跳过 · 待生成' : '待生成镜头'}</span>
+              </span>
+
+              <p
+                title={plannedVideoPromptText}
+                className="line-clamp-2 max-w-full text-[11.5px] leading-relaxed text-fg-muted"
+              >
+                {plannedVideoPromptText}
+              </p>
+
+              {canMutateNode && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="nodrag flex items-center gap-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleRunGenerate()}
+                    className="lm-press inline-flex h-7 items-center gap-1.5 rounded-full bg-cta px-3.5 text-[12px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
+                    <span>立即生成</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileUploadInputRef.current?.click()}
+                    className="text-[11px] text-fg-faint transition-colors hover:text-fg-muted hover:underline cursor-pointer"
+                  >
+                    或上传视频
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
               <span className="text-[12px] text-fg-faint">
@@ -3686,7 +3784,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   void handleRunGenerate();
                 }
               }}
-              className="nodrag absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-[8px] border border-danger/35 bg-elevated/95 px-2.5 py-1.5 text-[11px] text-danger shadow-lm-sm"
             />
           )}
         </div>
@@ -3704,10 +3801,23 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         >
         <div
           ref={bottomToolbarRef}
-          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
+          style={
+            toolbarLayout.offsetX !== 0 ||
+            toolbarLayout.offsetY !== 0 ||
+            toolbarLayout.isCompactZoom
+              ? {
+                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
+                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
+                  }`,
+                  transformOrigin: 'top center',
+                }
+              : undefined
+          }
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 text-fg shadow-lm-lg transition-[opacity,translate] ${
+          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
+            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
+          } text-fg shadow-lm-lg transition-[opacity,translate] ${
             bottomComposerPresence.active
               ? 'translate-y-0 opacity-100 duration-180'
               : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
@@ -3870,7 +3980,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             void handleRunGenerate();
                           }
                         }}
-                        rows={3}
+                        rows={toolbarLayout.isCompactZoom ? 2 : 3}
                         placeholder={
                           isKlingOmniVideoModel(selectedModel)
                             ? '输入运镜与动作描述，可用 <<<image_1>>> / <<<video_1>>> 或 @角色 引用参考素材'
@@ -3919,7 +4029,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       {modelMenuOpen && (
                         <div
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                          className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 mb-1.5 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+                          className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[340px] w-[288px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}
                         >
                           {(() => {
                             const menuRefCounts = getEffectiveVideoRefCounts();
@@ -4042,7 +4152,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         {settingsMenuOpen && (
                           <div
                             style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                            className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-1.5 max-h-[min(420px,calc(var(--lumen-stage-h,100vh)-180px))] w-[356px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 text-fg shadow-lm-lg"
+                            className={`${menuPopDirectionCls} absolute left-0 max-h-[min(420px,calc(var(--lumen-stage-h,100vh)-180px))] w-[356px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 text-fg shadow-lm-lg`}
                           >
                             <div>
                               <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">

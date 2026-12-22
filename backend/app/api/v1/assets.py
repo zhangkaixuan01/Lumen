@@ -595,6 +595,8 @@ class UploadPresignRequest(BaseModel):
     space_type: str = Field(default="personal")
     team_id: str | None = None
     folder: str | None = Field(default=None, max_length=80)
+    ephemeral: bool = False
+    canvas_id: str | None = Field(default=None, max_length=80)
 
 
 class UploadCompleteRequest(BaseModel):
@@ -1162,6 +1164,8 @@ async def upload_asset_file(
     space_type: str = Form(default="personal"),
     team_id: str | None = Form(default=None),
     folder: str | None = Form(default=None),
+    ephemeral: bool = Form(default=False),
+    canvas_id: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1170,17 +1174,31 @@ async def upload_asset_file(
 
     eff_space = space_type if space_type in ("personal", "team") else "personal"
     eff_team_id: str | None = None
-    if eff_space == "team":
-        eff_team_id = await resolve_team_id_for_asset_write(
-            db, current_user.id, team_id, raise_http=True
-        )
+    clean_ephemeral_cid = (canvas_id or "").strip() if ephemeral else ""
+    if ephemeral:
+        if clean_ephemeral_cid:
+            if any(bad in clean_ephemeral_cid for bad in ("/", "\\", "..", "\x00")):
+                raise HTTPException(status_code=400, detail="非法的画布 ID")
+            cvs_eph = await db.get(Canvas, clean_ephemeral_cid)
+            if not await has_canvas_access(db, cvs_eph, current_user.id):
+                raise HTTPException(status_code=403, detail="无权访问该画布")
+            assert cvs_eph is not None
+            upload_category = f"canvas/{cvs_eph.id}/ephemeral_masks"
+        else:
+            upload_category = f"users/{current_user.id}/ephemeral_masks"
+    else:
+        if eff_space == "team":
+            eff_team_id = await resolve_team_id_for_asset_write(
+                db, current_user.id, team_id, raise_http=True
+            )
+        upload_category = f"users/{current_user.id}"
 
     # Release idle read-only transaction BEFORE streaming up to 500 MB from client & uploading!
     await release_readonly_tx(db)
 
     storage = get_storage_provider()
     object_key = storage.build_object_key(
-        category=f"users/{current_user.id}",
+        category=upload_category,
         filename=file.filename,
         content_type=content_type,
     )
@@ -1274,11 +1292,22 @@ async def upload_asset_file(
                         video_poster_url = None
 
         effective_thumb_url = video_poster_url or stored.thumbnail_url
+        clean_title = file.filename or "上传素材"
+
+        if ephemeral:
+            resp_eph: dict[str, Any] = {
+                "id": f"eph_{uuid.uuid4().hex[:16]}",
+                "media_type": media_type,
+                "title": clean_title,
+                "url": stored.public_url,
+                "thumbnail_url": effective_thumb_url or stored.public_url,
+            }
+            return _attach_probed_media_meta(resp_eph, probed_meta)
 
         clean_folder = (folder or "").strip() or None
         meta_dict: dict[str, Any] = {
             "user_id": current_user.id,
-            "title": file.filename or "上传素材",
+            "title": clean_title,
             "space_type": eff_space,
             "folder": clean_folder,
             "saved": True,
@@ -1313,7 +1342,7 @@ async def upload_asset_file(
     resp: dict[str, Any] = {
         "id": asset.id,
         "media_type": media_type,
-        "title": file.filename or "上传素材",
+        "title": clean_title,
         "url": stored.public_url,
         "thumbnail_url": effective_thumb_url or stored.public_url,
     }
@@ -1339,14 +1368,32 @@ async def create_asset_upload_presign(
 
     eff_space = payload.space_type if payload.space_type in ("personal", "team") else "personal"
     eff_team_id: str | None = None
-    if eff_space == "team":
-        eff_team_id = await resolve_team_id_for_asset_write(
-            db, current_user.id, payload.team_id, raise_http=True
-        )
+    verified_ephemeral_cid: str | None = None
+    if payload.ephemeral:
+        raw_cid_p = (payload.canvas_id or "").strip()
+        if raw_cid_p:
+            if any(bad in raw_cid_p for bad in ("/", "\\", "..", "\x00")):
+                raise HTTPException(status_code=400, detail="非法的画布 ID")
+            cvs_presign = await db.get(Canvas, raw_cid_p)
+            if not await has_canvas_access(db, cvs_presign, current_user.id):
+                raise HTTPException(status_code=403, detail="无权访问该画布")
+            assert cvs_presign is not None
+            verified_ephemeral_cid = cvs_presign.id
+            presign_category = f"canvas/{verified_ephemeral_cid}/ephemeral_masks"
+        else:
+            presign_category = f"users/{current_user.id}/ephemeral_masks"
+    else:
+        if eff_space == "team":
+            eff_team_id = await resolve_team_id_for_asset_write(
+                db, current_user.id, payload.team_id, raise_http=True
+            )
+        presign_category = f"users/{current_user.id}"
+
+    await release_readonly_tx(db)
 
     storage = get_storage_provider()
     object_key = storage.build_object_key(
-        category=f"users/{current_user.id}",
+        category=presign_category,
         filename=payload.filename,
         content_type=effective_ct,
     )
@@ -1371,6 +1418,8 @@ async def create_asset_upload_presign(
         "space_type": eff_space,
         "team_id": eff_team_id,
         "folder": clean_folder,
+        "ephemeral": bool(payload.ephemeral),
+        "canvas_id": verified_ephemeral_cid,
     }
     upload_token = create_scoped_token(
         current_user.id,
@@ -1408,9 +1457,22 @@ async def complete_asset_direct_upload(
         raise HTTPException(status_code=403, detail="无权确认其他用户的上传凭证")
 
     object_key = str(claims.get("object_key") or "").strip()
-    expected_prefix = f"users/{current_user.id}/"
+    is_ephemeral = bool(claims.get("ephemeral"))
+    claims_cid = str(claims.get("canvas_id") or "").strip() if is_ephemeral else ""
+    if is_ephemeral and claims_cid:
+        if any(bad in claims_cid for bad in ("/", "\\", "..", "\x00")):
+            raise HTTPException(status_code=400, detail="非法的上传对象路径")
+        expected_prefix = f"canvas/{claims_cid}/ephemeral_masks/"
+    elif is_ephemeral:
+        expected_prefix = f"users/{current_user.id}/ephemeral_masks/"
+    else:
+        expected_prefix = f"users/{current_user.id}/"
     if not object_key or not object_key.startswith(expected_prefix) or ".." in object_key.split("/"):
         raise HTTPException(status_code=400, detail="非法的上传对象路径")
+    if is_ephemeral and claims_cid:
+        cvs_chk = await db.get(Canvas, claims_cid)
+        if not await has_canvas_access(db, cvs_chk, current_user.id):
+            raise HTTPException(status_code=403, detail="无权访问该画布")
 
     media_type = str(claims.get("media_type") or "")
     effective_ct = str(claims.get("content_type") or "application/octet-stream")
@@ -1443,16 +1505,22 @@ async def complete_asset_direct_upload(
     async with local_lock:
         redis_lock = await _acquire_upload_complete_redis_lock(object_key, ttl_seconds=30)
         try:
-            # Idempotent retry support: if this exact object_key was already registered by the user, return it
-            existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
-            if existing is not None:
-                return _existing_asset_response(existing)
+            if not is_ephemeral:
+                # Idempotent retry support: if this exact object_key was already registered by the user, return it
+                existing = await db.scalar(select(Asset).where(Asset.object_key == object_key))
+                if existing is not None:
+                    return _existing_asset_response(existing)
 
-            eff_space = eff_space if eff_space in ("personal", "team") else "personal"
-            if eff_space == "team":
-                eff_team_id = await resolve_team_id_for_asset_write(
-                    db, current_user.id, str(eff_team_id) if eff_team_id else None, raise_http=True
-                )
+                eff_space = eff_space if eff_space in ("personal", "team") else "personal"
+                if eff_space == "team":
+                    eff_team_id = await resolve_team_id_for_asset_write(
+                        db,
+                        current_user.id,
+                        str(eff_team_id) if eff_team_id else None,
+                        raise_http=True,
+                    )
+                else:
+                    eff_team_id = None
             else:
                 eff_team_id = None
 
@@ -1519,6 +1587,15 @@ async def complete_asset_direct_upload(
             thumbnail_url = (
                 storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
             )
+
+            if is_ephemeral:
+                return {
+                    "id": f"eph_{uuid.uuid4().hex[:16]}",
+                    "media_type": media_type,
+                    "title": clean_title,
+                    "url": public_url,
+                    "thumbnail_url": thumbnail_url or public_url,
+                }
 
             # Graded probing AFTER `release_readonly_tx(db)` and BEFORE `pg_advisory_xact_lock` / DB writes.
             probed_meta: dict[str, Any] = {}

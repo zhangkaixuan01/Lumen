@@ -83,7 +83,12 @@ from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     _rollback_rejected_auto_edges,
     allows_empty_generation_prompt,
+    clamp_image_4k_params_in_place,
+    normalize_modality_approval_param_patch,
+    sanitize_approval_task_params,
     select_approval_scoped_tasks,
+    should_clamp_image_4k_to_2k_for_override,
+    stamp_node_skip_reason,
 )
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
@@ -1553,6 +1558,8 @@ async def _cancel_single_task_for_run(
             "generating",
         ):
             target_node.status = _reset_cancelled_node_status(target_node)
+            if target_node.status == "idle":
+                stamp_node_skip_reason(target_node, "cancelled")
             extra_updated_nodes.append(target_node)
 
     await _cascade_cancel_dependents_and_sync_cost(
@@ -1568,6 +1575,7 @@ async def _cancel_single_task_for_run(
     await _safe_set_task_cancelled(task.id)
 
     if target_node is not None:
+        t_skip_rsn = (target_node.config or {}).get("last_skip_reason")
         await _safe_publish(
             canvas_id,
             CanvasEvent(
@@ -1580,6 +1588,7 @@ async def _cancel_single_task_for_run(
                     "progress": 0,
                     "message": cancel_msg,
                     "graceful_landing": False,
+                    **({"last_skip_reason": t_skip_rsn} if t_skip_rsn else {}),
                 },
             ),
         )
@@ -1687,6 +1696,8 @@ async def stop_reception_run(
                         if nd is not None:
                             if nd.status in ("queued", "planning", "needs_review", "generating"):
                                 nd.status = _reset_cancelled_node_status(nd)
+                                if nd.status == "idle":
+                                    stamp_node_skip_reason(nd, "cancelled")
                                 reset_nodes.append(nd)
                             affected_nodes_by_id[nd.id] = nd
                 await db.flush()
@@ -1732,6 +1743,7 @@ async def stop_reception_run(
                         ),
                     )
                 for nd in affected_nodes_by_id.values():
+                    nd_skip_rsn = (nd.config or {}).get("last_skip_reason")
                     await _safe_publish(
                         canvas_id,
                         CanvasEvent(
@@ -1744,6 +1756,7 @@ async def stop_reception_run(
                                 "progress": 0,
                                 "message": force_msg,
                                 "graceful_landing": False,
+                                **({"last_skip_reason": nd_skip_rsn} if nd_skip_rsn else {}),
                             },
                         ),
                     )
@@ -1929,8 +1942,11 @@ async def cancel_node_generation(
     if not cancelled_task_ids and fresh_node is not None:
         if fresh_node.status in ("generating", "queued", "planning", "needs_review"):
             fresh_node.status = _reset_cancelled_node_status(fresh_node)
+            if fresh_node.status == "idle":
+                stamp_node_skip_reason(fresh_node, "cancelled")
             final_node_status = fresh_node.status
             await db.commit()
+        f_skip_rsn = (fresh_node.config or {}).get("last_skip_reason")
         await _safe_publish(
             canvas_id,
             CanvasEvent(
@@ -1942,6 +1958,7 @@ async def cancel_node_generation(
                     "progress": 0,
                     "message": "已取消生成",
                     "graceful_landing": False,
+                    **({"last_skip_reason": f_skip_rsn} if f_skip_rsn else {}),
                 },
             ),
         )
@@ -2000,6 +2017,9 @@ async def approve_reception_run(
         }
         if payload is not None and payload.task_models
         else {}
+    )
+    clean_task_params = sanitize_approval_task_params(
+        payload.task_params if payload is not None else None
     )
     if run.status == "waiting_approval":
         explicit_skip_set = {
@@ -2080,6 +2100,7 @@ async def approve_reception_run(
             if eff_mod not in ("image", "video", "audio"):
                 continue
             explicit_override_raw = clean_task_models.get(pt.id)
+            param_override_pt = clean_task_params.get(pt.id)
             canvas_node_model_raw = (
                 (nd_ov.config or {}).get("model") if nd_ov is not None else None
             )
@@ -2115,14 +2136,24 @@ async def approve_reception_run(
                 validate_full_override = True
             else:
                 eff_m = norm_canvas_m or orig_task_m
-                if eff_mod == "video" and eff_m in ("kling:kling-v3", "kling:kling-4.5-preview"):
+                if param_override_pt and eff_m:
+                    norm_m = eff_m
+                    validate_full_override = True
+                elif eff_mod == "video" and eff_m in ("kling:kling-v3", "kling:kling-4.5-preview"):
                     norm_m = eff_m
                     validate_full_override = False
                 else:
                     continue
 
             ncfg_ov = dict(nd_ov.config or {}) if nd_ov is not None else {}
-            merged_p = {**dict(pl_ov.get("params") or {}), **dict(ncfg_ov.get("params") or {})}
+            norm_param_override_pt = normalize_modality_approval_param_patch(
+                eff_mod, param_override_pt
+            )
+            merged_p = {
+                **dict(pl_ov.get("params") or {}),
+                **dict(ncfg_ov.get("params") or {}),
+                **norm_param_override_pt,
+            }
             media_checks.append((pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override))
             if nd_ov is not None:
                 target_node_ids.append(nd_ov.id)
@@ -2275,6 +2306,7 @@ async def approve_reception_run(
                         vcl_rows_by_id_ov.setdefault(miss_vid, None)
 
             pending_video_clamps: list[tuple[TaskItem, CanvasNode | None, str]] = []
+            pending_image_clamps: list[tuple[TaskItem, CanvasNode | None]] = []
             for pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override in media_checks:
                 nd_label = (
                     (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
@@ -2490,6 +2522,65 @@ async def approve_reception_run(
                                     inferred_src_mime = "image/png"
                         if inferred_src_mime:
                             check_params["source_mime_type"] = inferred_src_mime
+                    if validate_full_override:
+                        pl_im_d_pre = dict(pt.result_payload or {})
+                        has_img_refs_chk = bool(
+                            img_keys
+                            or str(
+                                check_params.get("mask_url")
+                                or check_params.get("annotated_ref_url")
+                                or ""
+                            ).strip()
+                            or (
+                                isinstance(check_params.get("_ephemeral_inpaint"), dict)
+                                and check_params["_ephemeral_inpaint"].get("mask_url")
+                            )
+                            or (
+                                isinstance(pl_im_d_pre.get("ephemeral_inpaint"), dict)
+                                and pl_im_d_pre["ephemeral_inpaint"].get("mask_url")
+                            )
+                        )
+                        if not has_img_refs_chk and "wan2.7-image" in norm_m.lower().replace(
+                            "_", "-"
+                        ):
+                            cards_im_ov = await _get_approve_char_cards()
+                            if cards_im_ov:
+                                pl_im_d = dict(pt.result_payload or {})
+                                exp_cids_im = list(
+                                    dict.fromkeys(
+                                        _as_str_list(pl_im_d.get("explicit_character_ids"))
+                                        + _as_str_list(check_params.get("character_ids"))
+                                        + _as_str_list(
+                                            check_params.get("_explicit_character_ids")
+                                        )
+                                    )
+                                )
+                                matched_im_cards = match_character_cards_in_prompt(
+                                    eff_prompt_ov,
+                                    cards_im_ov,
+                                    explicit_ids=exp_cids_im or None,
+                                )
+                                for mc_im in matched_im_cards:
+                                    if isinstance(mc_im, dict) and (
+                                        any(
+                                            str(u or "").strip()
+                                            for u in list(
+                                                mc_im.get("reference_image_urls") or []
+                                            )
+                                        )
+                                        or any(
+                                            str(sid or "").strip()
+                                            and (nd_ov is None or str(sid).strip() != nd_ov.id)
+                                            for sid in list(mc_im.get("source_node_ids") or [])
+                                        )
+                                    ):
+                                        has_img_refs_chk = True
+                                        break
+                        if should_clamp_image_4k_to_2k_for_override(
+                            norm_m, has_reference_images=has_img_refs_chk
+                        ):
+                            if clamp_image_4k_params_in_place(check_params):
+                                pending_image_clamps.append((pt, nd_ov))
                     ok_down, down_reason = can_downgrade_image_model(
                         norm_m,
                         ref_image_count=len(img_keys),
@@ -2726,6 +2817,23 @@ async def approve_reception_run(
                     nd_cl.config = ncfg_cl
                     flag_modified(nd_cl, "config")
 
+            for pt_im_cl, nd_im_cl in pending_image_clamps:
+                pl_im_cl = dict(pt_im_cl.result_payload or {})
+                pl_im_p = dict(pl_im_cl.get("params") or {})
+                clamp_image_4k_params_in_place(pl_im_p)
+                if "size" not in pl_im_p and "resolution" not in pl_im_p:
+                    pl_im_p["size"] = "2K"
+                pl_im_cl["params"] = pl_im_p
+                pt_im_cl.result_payload = pl_im_cl
+                flag_modified(pt_im_cl, "result_payload")
+                if nd_im_cl is not None and not bool((nd_im_cl.config or {}).get("locked")):
+                    ncfg_im_cl = dict(nd_im_cl.config or {})
+                    np_im_cl = dict(ncfg_im_cl.get("params") or {})
+                    if clamp_image_4k_params_in_place(np_im_cl):
+                        ncfg_im_cl["params"] = np_im_cl
+                        nd_im_cl.config = ncfg_im_cl
+                        flag_modified(nd_im_cl, "config")
+
     try:
         approved_ids = await approve_run_pending_generations(
             db=db,
@@ -2733,6 +2841,7 @@ async def approve_reception_run(
             approved_task_ids=payload.approved_task_ids if payload is not None else None,
             skipped_task_ids=payload.skipped_task_ids if payload is not None else None,
             task_models=payload.task_models if payload is not None else None,
+            task_params=payload.task_params if payload is not None else None,
             current_user=current_user,
         )
     except ValueError as exc:

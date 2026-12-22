@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bookmark,
@@ -46,6 +46,7 @@ import {
 } from '@/api';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
+import { invalidateStyleMentionCache } from '@/components/common/StyleMentionMenu';
 import {
   StyleCardEditorModal,
   type StyleCardEditorMode,
@@ -63,6 +64,10 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
+import {
+  hasActiveProductionBible,
+  resolveProductionBibleSubtitle,
+} from '@/lib/productionBible';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore, type LibraryTab } from '@/store/useRuntimeStore';
@@ -105,56 +110,32 @@ const BIBLE_META_KEYS = new Set([
   'updated_at',
 ]);
 
-const BIBLE_NON_CONTENT_KEYS = new Set([
-  'preset_managed_keys',
-  'fallback_default_ratio',
-  'updated_at',
-]);
-
-function hasActiveProductionBible(bible?: ProductionBibleData | null): boolean {
-  if (!bible || typeof bible !== 'object') return false;
-  const knownKeys = [
-    'visual_style',
-    'default_ratio',
-    'color_palette',
-    'lighting',
-    'camera_language',
-    'safe_zones',
-    'audio_pacing',
-    'negative_constraints',
-    'preset_style_id',
-    'preset_format_id',
-  ] as const;
-  for (const k of knownKeys) {
-    const val = bible[k];
-    if (typeof val === 'string' && val.trim()) return true;
-  }
-  for (const [k, v] of Object.entries(bible)) {
-    if (BIBLE_NON_CONTENT_KEYS.has(k)) continue;
-    if (typeof v === 'string' && v.trim()) return true;
-  }
-  return false;
+function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return Boolean((err as { aborted?: boolean }).aborted);
 }
 
-function resolveProductionBibleSubtitle(bible?: ProductionBibleData | null): string {
-  if (!bible || typeof bible !== 'object') return '已设定全局创作圣经规范';
-  const primary = [
-    bible.visual_style,
-    bible.safe_zones,
-    bible.lighting,
-    bible.camera_language,
-    bible.color_palette,
-    bible.negative_constraints,
-    bible.audio_pacing,
+function matchesStyleSearchKeyword(card: StyleCardItem, kw: string): boolean {
+  if (!kw) return true;
+  const fields = [
+    card.title,
+    card.summary_l0,
+    card.category_label,
+    card.category,
+    card.bible_medium_anchor,
+    card.optical_and_color,
+    card.camera_and_staging,
+    card.pacing_and_sound,
+    card.safe_zones_and_specs,
+    card.default_ratio ?? '',
   ];
-  for (const val of primary) {
-    if (typeof val === 'string' && val.trim()) return val.trim();
+  for (const f of fields) {
+    if (f && f.toLowerCase().includes(kw)) return true;
   }
-  for (const [k, v] of Object.entries(bible)) {
-    if (BIBLE_META_KEYS.has(k) || k === 'default_ratio') continue;
-    if (typeof v === 'string' && v.trim()) return v.trim();
-  }
-  return '已设定全局创作圣经规范';
+  if (card.aliases?.some((a) => a.toLowerCase().includes(kw))) return true;
+  if (card.tags?.some((tg) => tg.toLowerCase().includes(kw))) return true;
+  return false;
 }
 
 function buildProductionBibleFromStyleCard(
@@ -570,6 +551,9 @@ export function AssetLibraryDrawer({
   const [spaceScope, setSpaceScope] = useState<SpaceType>('personal');
   const [mediaFilter, setMediaFilter] = useState<string>('');
   const [searchKw, setSearchKw] = useState('');
+  const [committedSearchKw, setCommittedSearchKw] = useState('');
+  const [knownStylesVersion, setKnownStylesVersion] = useState(0);
+  const [showStyleChipsRightFade, setShowStyleChipsRightFade] = useState(true);
   const [folders, setFolders] = useState<string[]>([]);
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState('');
@@ -607,6 +591,8 @@ export function AssetLibraryDrawer({
   const [editTemplateTags, setEditTemplateTags] = useState('');
   const [savingTemplateEdit, setSavingTemplateEdit] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const styleChipsScrollRef = useRef<HTMLDivElement | null>(null);
+  const isImeComposingRef = useRef(false);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
   const creatingFolderRef = useRef(false);
   const cancellingFolderRef = useRef(false);
@@ -673,7 +659,9 @@ export function AssetLibraryDrawer({
       setSelectedAssetIds([]);
       setSelectedTemplateIds([]);
       setStyleEditorState({ open: false, mode: 'create', card: null });
+      isImeComposingRef.current = false;
       setSearchKw('');
+      setCommittedSearchKw('');
       submittedSearchKwRef.current = '';
       return;
     }
@@ -716,11 +704,35 @@ export function AssetLibraryDrawer({
   useEffect(() => {
     if (!assetDrawerOpen || !isAuthenticated || teams.length > 0) return;
     void loadTeams().catch((err) => {
+      if (isAbortError(err)) return;
       useRuntimeStore
         .getState()
         .showToast(err instanceof Error ? err.message : '加载团队列表失败', 'warning');
     });
   }, [assetDrawerOpen, isAuthenticated, teams.length, loadTeams]);
+
+  const updateStyleChipsRightFade = useCallback(() => {
+    const el = styleChipsScrollRef.current;
+    if (!el) return;
+    setShowStyleChipsRightFade(el.scrollWidth - el.scrollLeft - el.clientWidth > 2);
+  }, []);
+
+  useEffect(() => {
+    if (!assetDrawerOpen || activeTab !== 'styles') return;
+    const rafId = window.requestAnimationFrame(() => {
+      updateStyleChipsRightFade();
+    });
+    const el = styleChipsScrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') {
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    const ro = new ResizeObserver(() => updateStyleChipsRightFade());
+    ro.observe(el);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [assetDrawerOpen, activeTab, updateStyleChipsRightFade]);
 
   const reloadCurrentTab = async (overrideQuery?: string, opts?: { silent?: boolean }) => {
     reloadAbortRef.current?.abort();
@@ -860,6 +872,7 @@ export function AssetLibraryDrawer({
           warmedStyleScopeRef.current = styleWarmScopeKey;
         }
         if (ctrl.signal.aborted || reqSeq !== reloadSeqRef.current) return;
+        setKnownStylesVersion((v) => v + 1);
         const list =
           styleFilter === 'mine_team'
             ? res.items.filter((it) => it.space_type !== 'official')
@@ -878,7 +891,7 @@ export function AssetLibraryDrawer({
     } catch (err) {
       if (
         ctrl.signal.aborted ||
-        (err instanceof Error && err.name === 'AbortError') ||
+        isAbortError(err) ||
         reqSeq !== reloadSeqRef.current
       ) {
         return;
@@ -905,7 +918,9 @@ export function AssetLibraryDrawer({
   useEffect(() => {
     if (prevTabRef.current !== activeTab) {
       prevTabRef.current = activeTab;
+      isImeComposingRef.current = false;
       setSearchKw('');
+      setCommittedSearchKw('');
       submittedSearchKwRef.current = '';
     }
   }, [activeTab]);
@@ -942,14 +957,16 @@ export function AssetLibraryDrawer({
 
   useEffect(() => {
     if (!assetDrawerOpen || activeTab !== 'styles') return;
-    const nextKw = searchKw.trim();
+    const nextKw = committedSearchKw.trim();
     if (nextKw === submittedSearchKwRef.current) return;
+    const hasWarmCards =
+      styleCards.length > 0 || knownStyleCardsRef.current.size > 0;
     const timer = window.setTimeout(() => {
       submittedSearchKwRef.current = nextKw;
-      void reloadCurrentTabRef.current(nextKw);
-    }, 220);
+      void reloadCurrentTabRef.current(nextKw, { silent: hasWarmCards });
+    }, 180);
     return () => window.clearTimeout(timer);
-  }, [searchKw, assetDrawerOpen, activeTab]);
+  }, [committedSearchKw, assetDrawerOpen, activeTab, styleCards.length]);
 
   const activePresetStyleId = productionBible?.preset_style_id?.trim() || '';
   const activePresetFormatId = productionBible?.preset_format_id?.trim() || '';
@@ -976,6 +993,7 @@ export function AssetLibraryDrawer({
         }
         if (!warmCtrl.signal.aborted) {
           warmedStyleScopeRef.current = styleWarmScopeKey;
+          setKnownStylesVersion((v) => v + 1);
         }
       })
       .catch(() => {});
@@ -1014,8 +1032,44 @@ export function AssetLibraryDrawer({
     void reloadCurrentTabRef.current(submittedSearchKwRef.current, { silent: true });
   }, [libraryRefreshTicks.styles, assetDrawerOpen, activeTab]);
 
+  const displayedStyleCards = useMemo(() => {
+    const kw = committedSearchKw.trim().toLowerCase();
+    const shouldMergeKnown =
+      Boolean(kw) || Boolean(submittedSearchKwRef.current.trim());
+    let pool: StyleCardItem[];
+    if (!shouldMergeKnown) {
+      pool = styleCards;
+    } else {
+      const seen = new Set<string>();
+      pool = [];
+      for (const item of styleCards) {
+        seen.add(item.style_id);
+        pool.push(item);
+      }
+      for (const item of knownStyleCardsRef.current.values()) {
+        if (!seen.has(item.style_id)) {
+          seen.add(item.style_id);
+          pool.push(item);
+        }
+      }
+    }
+    return pool.filter((card) => {
+      if (styleFilter === 'mine_team' && card.space_type === 'official') {
+        return false;
+      }
+      if (
+        styleFilter !== 'all' &&
+        styleFilter !== 'mine_team' &&
+        card.category !== styleFilter
+      ) {
+        return false;
+      }
+      return matchesStyleSearchKeyword(card, kw);
+    });
+  }, [committedSearchKw, styleCards, styleFilter, knownStylesVersion]);
+
   const filteredTemplates = useMemo(() => {
-    const kw = searchKw.trim().toLowerCase();
+    const kw = committedSearchKw.trim().toLowerCase();
     if (!kw) return templates;
     return templates.filter((tpl) => {
       if (tpl.name.toLowerCase().includes(kw)) return true;
@@ -1027,7 +1081,7 @@ export function AssetLibraryDrawer({
           (n.prompt || '').toLowerCase().includes(kw),
       );
     });
-  }, [searchKw, templates]);
+  }, [committedSearchKw, templates]);
 
   const isTemplateDeletable = (tpl: WorkflowTemplateItem): boolean =>
     tpl.space_type !== 'public' &&
@@ -1314,7 +1368,9 @@ export function AssetLibraryDrawer({
             setEditTemplateName('');
             setEditTemplateDesc('');
             setEditTemplateTags('');
+            isImeComposingRef.current = false;
             setSearchKw('');
+            setCommittedSearchKw('');
             submittedSearchKwRef.current = '';
             openLibraryDrawer(true, next);
           }}
@@ -1457,13 +1513,39 @@ export function AssetLibraryDrawer({
               <input
                 type="text"
                 value={searchKw}
-                onChange={(e) => setSearchKw(e.target.value)}
+                onCompositionStart={() => {
+                  isImeComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isImeComposingRef.current = false;
+                  setSearchKw(e.currentTarget.value);
+                  setCommittedSearchKw(e.currentTarget.value);
+                }}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setSearchKw(nextVal);
+                  const nativeComposing = Boolean(
+                    (e.nativeEvent as InputEvent | undefined)?.isComposing,
+                  );
+                  if (!isImeComposingRef.current && !nativeComposing) {
+                    setCommittedSearchKw(nextVal);
+                  }
+                }}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (
+                    isImeComposingRef.current ||
+                    e.nativeEvent.isComposing ||
+                    e.keyCode === 229
+                  ) {
+                    return;
+                  }
                   if (e.key === 'Enter') {
                     const nextKw = searchKw.trim();
+                    setCommittedSearchKw(nextKw);
                     submittedSearchKwRef.current = nextKw;
-                    void reloadCurrentTab(nextKw);
+                    void reloadCurrentTab(nextKw, {
+                      silent: styleCards.length > 0 || knownStyleCardsRef.current.size > 0,
+                    });
                   }
                 }}
                 placeholder="搜导演流派、光学色彩、媒介..."
@@ -1473,9 +1555,13 @@ export function AssetLibraryDrawer({
                 <button
                   type="button"
                   onClick={() => {
+                    isImeComposingRef.current = false;
                     setSearchKw('');
+                    setCommittedSearchKw('');
                     submittedSearchKwRef.current = '';
-                    void reloadCurrentTab('');
+                    void reloadCurrentTab('', {
+                      silent: knownStyleCardsRef.current.size > 0,
+                    });
                   }}
                   className="text-fg-faint hover:text-fg cursor-pointer"
                 >
@@ -1497,26 +1583,41 @@ export function AssetLibraryDrawer({
             </Button>
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {STYLE_FILTER_CHIPS.map((chip) => (
-              <Chip
-                key={chip.id}
-                active={styleFilter === chip.id}
-                onClick={() => {
-                  const nextKw = searchKw.trim();
-                  const kwChanged = nextKw !== submittedSearchKwRef.current;
-                  submittedSearchKwRef.current = nextKw;
-                  if (styleFilter !== chip.id) {
-                    setStyleFilter(chip.id);
-                  } else if (kwChanged) {
-                    void reloadCurrentTab(nextKw);
-                  }
-                }}
-                className="shrink-0 !h-[25px] !px-2.5 !text-[11.5px]"
-              >
-                {chip.label}
-              </Chip>
-            ))}
+          <div className="relative">
+            <div
+              ref={styleChipsScrollRef}
+              onScroll={updateStyleChipsRightFade}
+              className="flex items-center gap-1.5 overflow-x-auto pr-5 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            >
+              {STYLE_FILTER_CHIPS.map((chip) => (
+                <Chip
+                  key={chip.id}
+                  active={styleFilter === chip.id}
+                  onClick={() => {
+                    const nextKw = searchKw.trim();
+                    setCommittedSearchKw(nextKw);
+                    const kwChanged = nextKw !== submittedSearchKwRef.current;
+                    submittedSearchKwRef.current = nextKw;
+                    if (styleFilter !== chip.id) {
+                      setStyleFilter(chip.id);
+                    } else if (kwChanged) {
+                      void reloadCurrentTab(nextKw, {
+                        silent: styleCards.length > 0 || knownStyleCardsRef.current.size > 0,
+                      });
+                    }
+                  }}
+                  className="shrink-0 !h-[25px] !px-2.5 !text-[11.5px]"
+                >
+                  {chip.label}
+                </Chip>
+              ))}
+            </div>
+            {showStyleChipsRightFade && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-elevated via-elevated/85 to-transparent"
+              />
+            )}
           </div>
         </div>
       )}
@@ -1529,14 +1630,35 @@ export function AssetLibraryDrawer({
             <input
               type="text"
               value={searchKw}
-              onChange={(e) => setSearchKw(e.target.value)}
+              onCompositionStart={() => {
+                isImeComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isImeComposingRef.current = false;
+                setSearchKw(e.currentTarget.value);
+                setCommittedSearchKw(e.currentTarget.value);
+              }}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSearchKw(nextVal);
+                const nativeComposing = Boolean(
+                  (e.nativeEvent as InputEvent | undefined)?.isComposing,
+                );
+                if (!isImeComposingRef.current && !nativeComposing) {
+                  setCommittedSearchKw(nextVal);
+                }
+              }}
               placeholder="搜索工作流模板名称、说明或提示词..."
               className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
             />
             {searchKw && (
               <button
                 type="button"
-                onClick={() => setSearchKw('')}
+                onClick={() => {
+                  isImeComposingRef.current = false;
+                  setSearchKw('');
+                  setCommittedSearchKw('');
+                }}
                 className="text-fg-faint hover:text-fg cursor-pointer"
               >
                 <X className="h-3 w-3" />
@@ -1583,11 +1705,36 @@ export function AssetLibraryDrawer({
             <input
               type="text"
               value={searchKw}
-              onChange={(e) => setSearchKw(e.target.value)}
+              onCompositionStart={() => {
+                isImeComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isImeComposingRef.current = false;
+                const val = e.currentTarget.value;
+                setSearchKw(val);
+                setCommittedSearchKw(val);
+              }}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSearchKw(nextVal);
+                const nativeComposing = Boolean(
+                  (e.nativeEvent as InputEvent | undefined)?.isComposing,
+                );
+                if (!isImeComposingRef.current && !nativeComposing) {
+                  setCommittedSearchKw(nextVal);
+                }
+              }}
               onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (
+                  isImeComposingRef.current ||
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229
+                ) {
+                  return;
+                }
                 if (e.key === 'Enter') {
                   const nextKw = searchKw.trim();
+                  setCommittedSearchKw(nextKw);
                   submittedSearchKwRef.current = nextKw;
                   void reloadCurrentTab(nextKw);
                 }
@@ -1599,7 +1746,9 @@ export function AssetLibraryDrawer({
               <button
                 type="button"
                 onClick={() => {
+                  isImeComposingRef.current = false;
                   setSearchKw('');
+                  setCommittedSearchKw('');
                   submittedSearchKwRef.current = '';
                   void reloadCurrentTab('');
                 }}
@@ -1834,18 +1983,18 @@ export function AssetLibraryDrawer({
             </div>
           )
         ) : activeTab === 'styles' ? (
-          styleCards.length === 0 ? (
+          displayedStyleCards.length === 0 ? (
             <EmptyState
               icon={<Palette className="h-5 w-5" />}
               title={
-                searchKw.trim()
+                committedSearchKw.trim()
                   ? '未找到匹配的风格或媒介规范'
                   : styleFilter === 'mine_team'
                     ? '暂无个人或团队专属风格卡'
                     : '暂无匹配的风格知识卡'
               }
               description={
-                searchKw.trim()
+                committedSearchKw.trim()
                   ? '请尝试更换关键词，或点击右上角「+ 萃取/新建」上传参考图提炼专属基因。'
                   : '上传品牌 Lookbook 或勾选画布代表帧，一键萃取专属色板光影与版式基因；也可从官方精品卡复制定制。'
               }
@@ -1865,7 +2014,7 @@ export function AssetLibraryDrawer({
             />
           ) : (
             <div className="space-y-2.5">
-              {styleCards.map((card) => {
+              {displayedStyleCards.map((card) => {
                 const isAttached = composerStyleRefs.some(
                   (r) => r.style_id === card.style_id,
                 );
@@ -2062,7 +2211,7 @@ export function AssetLibraryDrawer({
                             title={
                               isBibleActive
                                 ? '当前已设为画布基调（再次点击取消该维度基调）'
-                                : '将此风格/媒介规范写入当前画布创作圣经基调'
+                                : '将此风格/媒介规范写入当前画布基调'
                             }
                             onClick={() => {
                               if (updatingBibleRef.current || updatingBible) return;
@@ -2193,9 +2342,9 @@ export function AssetLibraryDrawer({
           filteredTemplates.length === 0 ? (
             <EmptyState
               icon={<LayoutTemplate className="h-5 w-5" />}
-              title={searchKw.trim() ? '未找到匹配的工作流模板' : '暂无工作流模板'}
+              title={committedSearchKw.trim() ? '未找到匹配的工作流模板' : '暂无工作流模板'}
               description={
-                searchKw.trim()
+                committedSearchKw.trim()
                   ? '请尝试更换搜索关键词，或切换上方模板范围。'
                   : '框选多个节点点击「存为模板」，或在编组工具栏保存常用工作流。'
               }
@@ -2525,11 +2674,21 @@ export function AssetLibraryDrawer({
                 <Bookmark className="h-5 w-5" />
               )
             }
-            title={activeTab === 'history' ? '暂无生成历史记录' : '素材库暂无内容'}
+            title={
+              submittedSearchKwRef.current || mediaFilter
+                ? activeTab === 'history'
+                  ? '未找到匹配的历史记录'
+                  : '未找到匹配的素材'
+                : activeTab === 'history'
+                  ? '暂无生成历史记录'
+                  : '素材库暂无内容'
+            }
             description={
-              activeTab === 'history'
-                ? '画布节点生成完成后，历史产物会自动归档至此。'
-                : '可在任意节点工具栏点击「保存到素材库」，或点击右上角直接上传。'
+              submittedSearchKwRef.current || mediaFilter
+                ? '请尝试更换搜索关键词，或切换上方类型筛选条件。'
+                : activeTab === 'history'
+                  ? '画布节点生成完成后，历史产物会自动归档至此。'
+                  : '可在任意节点工具栏点击「保存到素材库」，或点击右上角直接上传。'
             }
             className="py-10"
           />
@@ -2896,11 +3055,15 @@ export function AssetLibraryDrawer({
             void deleteStyleCardApi(target.id)
               .then(() => {
                 knownStyleCardsRef.current.delete(target.id);
+                setKnownStylesVersion((v) => v + 1);
+                invalidateStyleMentionCache();
+                useRuntimeStore.getState().bumpLibraryRefresh('styles');
                 removeComposerStyleRef(target.id);
                 showToast(`已删除风格卡「${target.name}」`, 'success');
-                return reloadCurrentTab();
+                return reloadCurrentTab(undefined, { silent: true });
               })
               .catch((err) => {
+                if (isAbortError(err)) return;
                 showToast(
                   err instanceof Error ? err.message : '删除风格卡失败',
                   'warning',
@@ -2975,6 +3138,8 @@ export function AssetLibraryDrawer({
         }
         onSaved={(saved) => {
           knownStyleCardsRef.current.set(saved.style_id, saved);
+          setKnownStylesVersion((v) => v + 1);
+          invalidateStyleMentionCache();
           if (
             useRuntimeStore
               .getState()
@@ -2988,7 +3153,7 @@ export function AssetLibraryDrawer({
               default_ratio: saved.default_ratio ?? null,
             });
           }
-          void reloadCurrentTab();
+          void reloadCurrentTab(undefined, { silent: true });
         }}
       />
     </div>,

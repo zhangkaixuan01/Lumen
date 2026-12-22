@@ -7,6 +7,7 @@ import {
   stripAnnotationBreakdown,
 } from '@/components/chat/chatHelpers';
 import { LAYERS } from '@/lib/layers';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { ReceptionMessage } from '@/types/canvas';
 
 export interface TimelineTurnEntry {
@@ -90,7 +91,10 @@ function buildQuestionTitle(msg: ReceptionMessage): string {
   return '用户消息';
 }
 
-function buildTimelineRailData(messages: ReceptionMessage[]): {
+function buildTimelineRailData(
+  messages: ReceptionMessage[],
+  queuedSteerIds?: ReadonlySet<string>,
+): {
   items: TimelineRailItem[];
   totalTurns: number;
 } {
@@ -104,13 +108,17 @@ function buildTimelineRailData(messages: ReceptionMessage[]): {
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i];
     if (m.role !== 'user') continue;
+    if (queuedSteerIds && queuedSteerIds.has(m.id)) continue;
     turnNumber += 1;
 
-    // Collect the first non-empty assistant reply before the next user message
+    // Collect the first non-empty assistant reply before the next consumed user message
     let assistantPreview = '';
     for (let j = i + 1; j < messages.length; j += 1) {
       const next = messages[j];
-      if (next.role === 'user') break;
+      if (next.role === 'user') {
+        if (queuedSteerIds && queuedSteerIds.has(next.id)) continue;
+        break;
+      }
       if (next.role === 'assistant' && next.content?.trim()) {
         assistantPreview = getCachedAssistantPreview(next);
         break;
@@ -199,6 +207,7 @@ interface ChatTimelineMinimapProps {
   messages: ReceptionMessage[];
   activeTurnMsgId: string | null;
   visible?: boolean;
+  queuedSteerIds?: ReadonlySet<string> | string[];
   onJumpToMessage: (messageId: string) => void;
 }
 
@@ -206,9 +215,27 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
   messages,
   activeTurnMsgId,
   visible = true,
+  queuedSteerIds,
   onJumpToMessage,
 }: ChatTimelineMinimapProps) {
-  const { items, totalTurns } = useMemo(() => buildTimelineRailData(messages), [messages]);
+  const storeQueuedSteers = useRuntimeStore((s) => s.queuedSteers);
+  const effectiveQueuedIdSet = useMemo<ReadonlySet<string> | undefined>(() => {
+    if (queuedSteerIds) {
+      if (queuedSteerIds instanceof Set) {
+        return queuedSteerIds.size > 0 ? queuedSteerIds : undefined;
+      }
+      return Array.isArray(queuedSteerIds) && queuedSteerIds.length > 0
+        ? new Set(queuedSteerIds)
+        : undefined;
+    }
+    if (storeQueuedSteers.length === 0) return undefined;
+    return new Set(storeQueuedSteers.map((qs) => qs.id));
+  }, [queuedSteerIds, storeQueuedSteers]);
+
+  const { items, totalTurns } = useMemo(
+    () => buildTimelineRailData(messages, effectiveQueuedIdSet),
+    [messages, effectiveQueuedIdSet],
+  );
   const railScrollRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const [hovered, setHovered] = useState<HoveredAnchor | null>(null);

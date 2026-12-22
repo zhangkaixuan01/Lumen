@@ -24,7 +24,7 @@ export function GlobalToast() {
   return createPortal(
     <div
       style={{ zIndex: LAYERS.TOAST }}
-      className="pointer-events-none fixed inset-x-0 top-4 flex justify-center px-4"
+      className="pointer-events-none fixed inset-x-0 top-14 flex justify-center px-4"
     >
       <div
         key={toastMessage.id}

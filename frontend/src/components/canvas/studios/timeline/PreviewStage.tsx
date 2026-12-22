@@ -118,12 +118,14 @@ function computeVideoClipZoomMotionTransform(
 
 const HIGHLIGHT_TOKEN_RE = /\*\*([^*\r\n]{1,200}?)\*\*/g;
 
-function renderSubtitleWithHighlights(
+export function renderSubtitleWithHighlights(
   rawText: string,
   preset: TimelineSubtitlePreset,
+  customHighlightColor?: string,
 ): ReactNode {
   if (!rawText || !rawText.includes('**')) return rawText;
-  const highlightColor = preset === 'bold_short' ? '#FFFFFF' : '#FFE14D';
+  const highlightColor =
+    customHighlightColor ?? (preset === 'bold_short' ? '#FFFFFF' : '#FFE14D');
   const parts: ReactNode[] = [];
   HIGHLIGHT_TOKEN_RE.lastIndex = 0;
   let lastIndex = 0;
@@ -161,15 +163,22 @@ function parseRatio(raw: string): number {
 }
 
 const PRESET_WRAP_CLS: Record<TimelineSubtitlePreset, string> = {
-  cinema_clean: 'inset-x-[6%] bottom-[7%] justify-center',
-  classic_box: 'inset-x-[6%] bottom-[6%] justify-center',
-  bold_short: 'inset-x-[5%] bottom-[18%] justify-center',
-  bold_short_white: 'inset-x-[5%] bottom-[18%] justify-center',
-  top_caption: 'inset-x-[6%] top-[6%] justify-center',
+  cinema_clean: 'inset-x-[4%] bottom-[7%] justify-center',
+  classic_box: 'inset-x-[4%] bottom-[6%] justify-center',
+  bold_short: 'inset-x-[3.5%] bottom-[18%] justify-center',
+  bold_short_white: 'inset-x-[3.5%] bottom-[18%] justify-center',
+  top_caption: 'inset-x-[4%] top-[6%] justify-center',
 };
 
-function presetTextStyle(preset: TimelineSubtitlePreset, stageH: number): React.CSSProperties {
-  const base = Math.max(11, stageH * 0.045);
+function presetTextStyle(
+  preset: TimelineSubtitlePreset,
+  stageH: number,
+  stageW: number,
+): React.CSSProperties {
+  const base = Math.max(
+    11,
+    Math.min(stageH * 0.045, stageW > 0 ? stageW * 0.052 : stageH * 0.045),
+  );
   switch (preset) {
     case 'classic_box':
       return {
@@ -563,8 +572,12 @@ export function PreviewStage({
           {subsVisible && (
             <div className={`pointer-events-none absolute z-[5] flex ${PRESET_WRAP_CLS[preset]}`}>
               <div
-                style={presetTextStyle(preset, stageSize.h)}
-                className="max-w-full text-center leading-snug whitespace-pre-wrap"
+                style={{
+                  ...presetTextStyle(preset, stageSize.h, stageSize.w),
+                  textWrap: 'balance',
+                  lineBreak: 'strict',
+                }}
+                className="max-w-[96%] px-1 text-center leading-snug whitespace-pre-wrap text-balance"
               >
                 {renderSubtitleWithHighlights(cueText, preset)}
               </div>

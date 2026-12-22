@@ -157,6 +157,13 @@ class RunBatchApproveRequest(BaseModel):
         default=None,
         description="Optional per-task `<provider>:<model_id>` overrides chosen on the approval card.",
     )
+    task_params: dict[str, dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "Optional per-task parameter overrides (`size`, `resolution`, `ratio`, `duration`) "
+            "chosen on the approval card."
+        ),
+    )
 
 
 class RunConfirmRequest(BaseModel):

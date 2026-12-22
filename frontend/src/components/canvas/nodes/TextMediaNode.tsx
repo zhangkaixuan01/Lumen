@@ -61,7 +61,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -276,10 +276,14 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
   const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarClampX = useClampedToolbarOffset(
+  const toolbarLayout = useToolbarViewportLayout(
     bottomComposerPresence.mounted && !dragging,
     bottomToolbarRef,
   );
+  const menuPopDirectionCls =
+    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
+      ? 'lumen-anim-popover-tl top-full mt-1.5'
+      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -379,8 +383,14 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       if (!target) return;
       if (ctxMenuRef.current?.contains(target)) return;
       const popEl = target.closest?.('[data-lumen-popover]') as HTMLElement | null;
-      const insideKey = popEl?.getAttribute('data-lumen-popover') ?? null;
-      const popNode = popEl?.getAttribute('data-lumen-popover-node');
+      const branchBtnEl = target.closest?.('[data-lumen-branch-btn]') as HTMLElement | null;
+      const branchSide = branchBtnEl?.getAttribute('data-lumen-branch-btn');
+      const insideKey =
+        popEl?.getAttribute('data-lumen-popover') ??
+        (branchSide ? `${branchSide}-branch` : null);
+      const popNode =
+        popEl?.getAttribute('data-lumen-popover-node') ??
+        branchBtnEl?.getAttribute('data-lumen-branch-node');
       const sameNodeBranch = !popNode || popNode === id;
       if (insideKey !== 'card-color') setCardColorOpen(false);
       if (insideKey !== 'pin') setPinMenuOpen(false);
@@ -868,7 +878,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     />
   ) : null;
 
-  // Low-zoom LOD card
+  // Low-zoom LOD card — bold high-contrast title + 3-line readable excerpt preview
   if (
     isLowDetail &&
     !toolbarPresence.mounted &&
@@ -876,6 +886,13 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     !leftBranchOpen &&
     !rightBranchOpen
   ) {
+    const lodExcerpt = String(data.output?.text || data.prompt || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[*_~`>#-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     return (
       <div
         ref={nodeRootRef}
@@ -886,7 +903,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           if (refPick.active) return;
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
-        className={`lumen-node-card relative flex flex-col items-center justify-center rounded-[12px] border border-line shadow-lm-sm ${surface.card} ${
+        className={`lumen-node-card relative flex flex-col justify-between overflow-hidden rounded-[12px] border border-line-strong/80 p-4 text-left shadow-lm-sm ${surface.card} ${
           refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
         }`}
       >
@@ -897,10 +914,21 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           title={data.title}
           defaultTitle="Text"
         />
-        <AlignLeft className="mb-2 h-6 w-6 text-fg-faint" strokeWidth={1.75} />
-        <span className="max-w-[80%] truncate text-[12px] font-medium text-fg-muted">
-          {data.title || 'Text'}
-        </span>
+        <div className="min-w-0 w-full">
+          <div className="flex items-center gap-2 border-b border-line/80 pb-2">
+            <AlignLeft className="h-4 w-4 shrink-0 text-mod-text" strokeWidth={2.1} />
+            <span className="min-w-0 flex-1 truncate text-[15px] font-bold leading-snug text-fg">
+              {data.title || 'Text'}
+            </span>
+          </div>
+          {lodExcerpt ? (
+            <p className="mt-2.5 line-clamp-3 w-full text-[13px] font-medium leading-relaxed text-fg/85">
+              {lodExcerpt}
+            </p>
+          ) : (
+            <p className="mt-2.5 text-[12px] font-medium text-fg-muted">暂无文本内容</p>
+          )}
+        </div>
         <NodeRefPickOverlay state={refPick} />
         {ctxMenuPortal}
       </div>
@@ -1306,10 +1334,23 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         >
         <div
           ref={bottomToolbarRef}
-          style={toolbarClampX !== 0 ? { transform: `translateX(${toolbarClampX}px)` } : undefined}
+          style={
+            toolbarLayout.offsetX !== 0 ||
+            toolbarLayout.offsetY !== 0 ||
+            toolbarLayout.isCompactZoom
+              ? {
+                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
+                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
+                  }`,
+                  transformOrigin: 'top center',
+                }
+              : undefined
+          }
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg transition-[opacity,translate] ${
+          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
+            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
+          } shadow-lm-lg transition-[opacity,translate] ${
             bottomComposerPresence.active
               ? 'translate-y-0 opacity-100 duration-180'
               : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
@@ -1360,7 +1401,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                     void handleRunGenerate();
                   }
                 }}
-                rows={3}
+                rows={toolbarLayout.isCompactZoom ? 2 : 3}
                 placeholder="输入画面或内容描述，输入 @ 引用角色或节点"
                 className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
               />
@@ -1401,7 +1442,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 </button>
 
                 {modelMenuOpen && (
-                  <div className="lumen-anim-popover-up-left nodrag nopan absolute bottom-full left-0 z-50 mb-1.5 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg">
+                  <div className={`${menuPopDirectionCls} nodrag nopan absolute left-0 z-50 max-h-[340px] w-[284px] overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}>
                     {TEXT_MODELS.map((m) => {
                       const isSel = m.id === selectedModel;
                       const switchBlockReason = isSel
@@ -1496,7 +1537,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 </button>
 
                 {thinkingMenuOpen && (
-                  <div className="lumen-anim-popover-up-left absolute bottom-full left-0 z-50 mb-1.5 w-[168px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg">
+                  <div className={`${menuPopDirectionCls} absolute left-0 z-50 w-[168px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg`}>
                     {TEXT_THINKING_OPTIONS.map((opt) => {
                       const isSel = opt.id === thinkingEffort;
                       return (
@@ -1568,7 +1609,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                       localPromptRef.current = polished;
                       setLocalPrompt(polished);
                       void updateNodeData(id, { prompt: polished });
-                      showToast('已扩写润色提示词，可点击「撤回」恢复原文', 'success');
+                      showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
                       requestAnimationFrame(() => promptInputRef.current?.focus());
                     }
                   })

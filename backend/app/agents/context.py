@@ -3396,7 +3396,35 @@ async def build_canvas_blackboard_and_diff(
         if f_nd is not None and f_nd.id not in seen_focused_ids:
             seen_focused_ids.add(f_nd.id)
             unselected_focused_nodes.append(f_nd)
-    if unselected_focused_nodes:
+    suppress_unselected_focus = False
+    if unselected_focused_nodes and focus_text:
+        has_global_wrapup_intent = bool(
+            re.search(
+                r"(?:(?:合成|导出|拼接|拼成|合并|输出|剪辑).{0,8}(?:粗剪|成片))"
+                r"|(?:粗剪成片|一键粗剪|整理排版|全局排版|全画布|整理.{0,4}画布|一键处理全部|处理(?:全部|所有)批注)",
+                lower_focus,
+            )
+        )
+        has_deictic_pronoun = any(
+            kw in lower_focus
+            for kw in ("这个", "这张", "该图", "该节点", "选中", "这段", "这镜", "当前节点")
+        )
+        mentions_focused_node = False
+        if has_global_wrapup_intent and not has_deictic_pronoun:
+            for fn in unselected_focused_nodes:
+                fn_al = aliases.alias_of(fn.id).lower()
+                fn_t = (fn.title or "").strip().lower()
+                if (
+                    f"@{fn_al}" in lower_focus
+                    or f"@{fn.id.lower()}" in lower_focus
+                    or (fn_t and f"@{fn_t}" in lower_focus)
+                ):
+                    mentions_focused_node = True
+                    break
+            if not mentions_focused_node:
+                suppress_unselected_focus = True
+
+    if unselected_focused_nodes and not suppress_unselected_focus:
         foc_desc = "、".join(
             f"{aliases.alias_of(fn.id)}「{(fn.title or '未命名').strip() or '未命名'}」"
             for fn in unselected_focused_nodes[:6]
@@ -3415,10 +3443,15 @@ async def build_canvas_blackboard_and_diff(
                 if mid_s and mid_s in by_id and not is_group_node(by_id[mid_s]):
                     selected_group_member_ids.add(mid_s)
 
+    focused_seed_ids = (
+        set()
+        if suppress_unselected_focus
+        else {fn.id for fn in unselected_focused_nodes if not is_group_node(fn)}
+    )
     seed_ids: set[str] = set(
         sel_set
         | selected_group_member_ids
-        | {fn.id for fn in unselected_focused_nodes if not is_group_node(fn)}
+        | focused_seed_ids
         | touch_set
         | (explicit_char_anchor_node_ids & set(by_id.keys()))
     )

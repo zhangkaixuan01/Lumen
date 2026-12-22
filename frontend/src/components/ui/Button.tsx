@@ -48,16 +48,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       ref={ref}
       type={type}
       disabled={isDisabled}
-      className={`relative inline-flex shrink-0 items-center justify-center border whitespace-nowrap select-none cursor-pointer disabled:pointer-events-none disabled:opacity-45 ${VARIANT_CLS[variant]} ${SIZE_CLS[size]} ${className}`}
+      className={`relative inline-flex shrink-0 items-center justify-center border whitespace-nowrap select-none cursor-pointer disabled:pointer-events-none ${loading ? 'disabled:opacity-85' : 'disabled:opacity-45'} ${VARIANT_CLS[variant]} ${SIZE_CLS[size]} ${className}`}
       {...rest}
     >
-      {loading && (
-        <span className="absolute inset-0 flex items-center justify-center">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        </span>
-      )}
-      <span className={`inline-flex items-center gap-1.5 ${loading ? 'opacity-0' : ''}`}>
-        {icon}
+      <span className="inline-flex items-center gap-1.5">
+        {loading ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : icon}
         {children}
       </span>
     </button>

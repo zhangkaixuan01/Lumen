@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -146,11 +147,15 @@ def _align_16_clamped(val: float, min_dim: int, max_dim: int) -> int:
     return max(min_dim, min(max_dim, aligned))
 
 
+_WAN_I2I_MAX_PIXELS = 4_194_304
+
+
 def resolve_dashscope_image_size(
     size: str | None,
     ratio: str | None,
     *,
     model_id: str | None = None,
+    has_reference_images: bool = False,
 ) -> tuple[str, int, int]:
     """Resolve `(size, ratio)` into DashScope asterisk `"W*H"` (`*`, never `x`) and `(width, height)`."""
     is_qwen = is_qwen_image_model(model_id)
@@ -167,20 +172,36 @@ def resolve_dashscope_image_size(
             scale = max_dim / float(max(w, h))
             w = int(round(w * scale))
             h = int(round(h * scale))
+        if has_reference_images and w * h > _WAN_I2I_MAX_PIXELS:
+            area_scale = math.sqrt(_WAN_I2I_MAX_PIXELS / float(w * h))
+            w = max(min_dim, int(math.floor(w * area_scale)))
+            h = max(min_dim, int(math.floor(h * area_scale)))
         if min(w, h) < min_dim:
             scale_up = min_dim / float(min(w, h))
-            if max(w, h) * scale_up <= max_dim:
-                w = int(round(w * scale_up))
-                h = int(round(h * scale_up))
+            cand_w = int(round(w * scale_up))
+            cand_h = int(round(h * scale_up))
+            if max(cand_w, cand_h) <= max_dim and (
+                not has_reference_images or cand_w * cand_h <= _WAN_I2I_MAX_PIXELS
+            ):
+                w = cand_w
+                h = cand_h
         w_aligned = _align_16_clamped(w, min_dim, max_dim)
         h_aligned = _align_16_clamped(h, min_dim, max_dim)
+        if has_reference_images and w_aligned * h_aligned > _WAN_I2I_MAX_PIXELS:
+            while w_aligned * h_aligned > _WAN_I2I_MAX_PIXELS and max(w_aligned, h_aligned) > min_dim:
+                if w_aligned >= h_aligned and w_aligned - 16 >= min_dim:
+                    w_aligned -= 16
+                elif h_aligned - 16 >= min_dim:
+                    h_aligned -= 16
+                else:
+                    break
         return f"{w_aligned}*{h_aligned}", w_aligned, h_aligned
 
     tier = raw_size.upper()
     if tier in ("720P", "1K"):
         eff_tier = "1K"
     elif tier == "4K":
-        eff_tier = "2K" if is_qwen else "4K"
+        eff_tier = "2K" if (is_qwen or has_reference_images) else "4K"
     else:
         # Both 1.5K, 1080P, 2K, and unknown labels resolve cleanly to 2K
         eff_tier = "2K"
@@ -320,19 +341,6 @@ class DashScopeImageProvider(ImageGenProvider):
         max_refs = 3 if is_qwen else 4
         params = dict(req.params or {})
 
-        eff_ratio = (
-            req.ratio
-            or getattr(req, "aspect_ratio", None)
-            or params.get("aspect_ratio")
-            or params.get("ratio")
-        )
-        eff_size = req.size or str(params.get("size") or "2K")
-        wh_star, width, height = resolve_dashscope_image_size(
-            eff_size,
-            str(eff_ratio) if eff_ratio is not None else None,
-            model_id=wire_model,
-        )
-
         raw_refs = (
             getattr(req, "reference_image_urls", None)
             or getattr(req, "reference_images", None)
@@ -347,6 +355,20 @@ class DashScopeImageProvider(ImageGenProvider):
             else:
                 ref_urls.append(clean_mask)
         ref_urls = ref_urls[:max_refs]
+
+        eff_ratio = (
+            req.ratio
+            or getattr(req, "aspect_ratio", None)
+            or params.get("aspect_ratio")
+            or params.get("ratio")
+        )
+        eff_size = req.size or str(params.get("size") or "2K")
+        wh_star, width, height = resolve_dashscope_image_size(
+            eff_size,
+            str(eff_ratio) if eff_ratio is not None else None,
+            model_id=wire_model,
+            has_reference_images=bool(ref_urls),
+        )
 
         content: list[dict[str, Any]] = [{"image": u} for u in ref_urls]
         content.append({"text": (req.prompt or "").strip()[:2000]})

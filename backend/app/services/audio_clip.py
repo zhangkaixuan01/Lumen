@@ -682,7 +682,8 @@ def _parse_ark_timed_lines_to_srt_markdown(
             ed_s /= 1000.0
         if ed_s <= st_s:
             ed_s = st_s + 0.2
-        display_t = f"[{spk}] {seg_t}" if (include_spk and spk) else seg_t
+        spk_display = re.sub(r"^spk(\d+)$", r"说话人\1", spk, flags=re.IGNORECASE) if spk else ""
+        display_t = f"[{spk_display}] {seg_t}" if (include_spk and spk_display) else seg_t
         srt_lines.append(f"{idx}")
         srt_lines.append(f"{_format_srt_ts(st_s)} --> {_format_srt_ts(ed_s)}")
         srt_lines.append(f"{display_t}\n")
@@ -1186,23 +1187,35 @@ async def extract_subtitles_via_ark_waterfall(
     out_txt = str(aout.get("transcript") or aout.get("text") or "").strip()
     cfg_prompt = str(node_cfg.get("prompt") or "").strip()
     cfg_params = node_cfg.get("params") if isinstance(node_cfg.get("params"), dict) else {}
-    purpose_norm = str(aout.get("purpose") or cfg_params.get("purpose") or "").strip().lower()
+    purpose_norm = str(cfg_params.get("purpose") or aout.get("purpose") or "").strip().lower()
+    if purpose_norm == "music" and re.match(
+        r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
+        base_title,
+    ):
+        purpose_norm = "voice"
     is_music_or_sfx = purpose_norm in ("music", "sfx", "bgm")
     is_sa15_node = is_seed_audio_1_5_model(
         str(aout.get("model_id") or node_cfg.get("model") or "")
+    )
+    has_timed_transcript = bool(
+        out_txt and (_TIMED_LINE_RE.search(out_txt) or _TIMED_COLON_SEC_RE.search(out_txt))
     )
 
     known_dialogue = ""
     if hint_txt:
         known_dialogue = hint_txt
-    elif not is_music_or_sfx and out_txt and not _is_generic_upload_prompt(out_txt):
+    elif (not is_music_or_sfx or has_timed_transcript) and out_txt and not _is_generic_upload_prompt(out_txt):
         known_dialogue = out_txt
     elif not is_music_or_sfx and cfg_prompt and not _is_generic_upload_prompt(cfg_prompt):
         known_dialogue = cfg_prompt
 
+    has_timed_known = bool(
+        known_dialogue
+        and (_TIMED_LINE_RE.search(known_dialogue) or _TIMED_COLON_SEC_RE.search(known_dialogue))
+    )
     clean_known_summary = (
         _extract_dialogue_for_subtitle_fallback(known_dialogue, force_strip=True)
-        if (known_dialogue and is_sa15_node)
+        if (known_dialogue and (is_sa15_node or has_timed_known))
         else known_dialogue
     )
 
@@ -1242,6 +1255,14 @@ async def extract_subtitles_via_ark_waterfall(
                     total_duration=eff_probed_dur,
                     strip_stage_directions=is_sa15_node,
                 )
+            elif (not is_music_or_sfx or has_timed_transcript) and out_txt:
+                parsed_srt, parsed_plain = _parse_ark_timed_lines_to_srt_markdown(
+                    out_txt,
+                    total_duration=eff_probed_dur,
+                )
+                if parsed_srt:
+                    srt_md = parsed_srt
+                    dialogue_text = parsed_plain
 
     # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` or Bailian `qwen3.8-omni-flash` alignment / diarized ASR
     wf_settings = getattr(models, "settings", None) if models is not None else None
@@ -1572,6 +1593,33 @@ async def execute_node_audio_clip(
                     or aout.get("purpose")
                     or ""
                 ).strip().lower()
+                if src_purpose == "music" and (
+                    re.match(
+                        r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
+                        str(node.title or ""),
+                    )
+                    or re.match(
+                        r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
+                        str(new_title or ""),
+                    )
+                ):
+                    src_purpose = "voice"
+                eff_purpose = src_purpose or "voice"
+                if live_node is not None:
+                    pos_x, pos_y = _compute_semantic_position(
+                        placement="right_of",
+                        anchor_node=live_node,
+                        nodes=all_cvs_nodes,
+                        selected_ids=[],
+                        point_anchor=None,
+                        viewport_rect=None,
+                        node_w=node_width,
+                        node_h=node_height,
+                        modality="audio",
+                    )
+                else:
+                    pos_x = round(node_pos_x + 360.0, 1)
+                    pos_y = round(node_pos_y, 1)
                 base_entry: dict[str, Any] = {
                     "url": stored.public_url,
                     "thumbnail_url": stored.public_url,
@@ -1580,7 +1628,7 @@ async def execute_node_audio_clip(
                     "size_bytes": stored.size,
                     "asset_id": asset.id,
                     "duration": dur_round,
-                    "purpose": src_purpose or "voice",
+                    "purpose": eff_purpose,
                     **({"text": carried_text} if carried_text else {}),
                     **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }
@@ -1597,8 +1645,8 @@ async def execute_node_audio_clip(
                     title=new_title,
                     status="done",
                     execution_mode="manual",
-                    position_x=round(node_pos_x + 360.0, 1),
-                    position_y=round(node_pos_y, 1),
+                    position_x=pos_x,
+                    position_y=pos_y,
                     width=node_width,
                     height=node_height,
                     config={
@@ -1606,7 +1654,7 @@ async def execute_node_audio_clip(
                         "params": {
                             "format": payload.output_format,
                             "duration": max(1, round(actual_dur)),
-                            **({"purpose": src_purpose} if src_purpose else {}),
+                            "purpose": eff_purpose,
                             **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                         },
                     },

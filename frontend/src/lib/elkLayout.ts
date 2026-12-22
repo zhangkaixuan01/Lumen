@@ -4,6 +4,7 @@ import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 
 const DEFAULT_WIDTH = 260;
 const DEFAULT_HEIGHT = 240;
+const HEADER_CLEARANCE_PX = 48;
 
 type ElkConstructor = typeof import('elkjs/lib/elk.bundled.js').default;
 const elkBag = getOrCreateDevSingleton<{ instance: InstanceType<ElkConstructor> | null }>(
@@ -24,18 +25,58 @@ function safeFinite(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
 
-function getMediaNodeDims(node: LumenNode): { w: number; h: number } {
+function inferUnmeasuredMediaCardHeight(node: LumenNode, width: number): number {
+  if (node.type !== 'mediaNode') return DEFAULT_HEIGHT;
+  if (node.data.modality === 'audio') return 196;
+  if (node.data.modality === 'text') return 278;
+
+  const ratioStr = String(node.data.output?.ratio || node.data.params?.ratio || '').trim();
+  if (ratioStr === '9:16') return 460;
+  if (ratioStr === '16:9') return 230;
+  if (ratioStr === '21:9') return 185;
+  if (ratioStr === '1:1') return 260;
+  if (ratioStr === '4:3') return 235;
+  if (ratioStr === '3:4') return 360;
+  if (ratioStr === '2:3') return 395;
+  if (ratioStr === '3:2') return 220;
+
+  const ratioMatch = ratioStr.match(/^(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)$/);
+  if (ratioMatch) {
+    const rw = Number(ratioMatch[1]);
+    const rh = Number(ratioMatch[2]);
+    if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0) {
+      return Math.max(180, Math.min(500, Math.round(width * (rh / rw))));
+    }
+  }
+
+  const outW = Number(node.data.output?.width ?? 0);
+  const outH = Number(node.data.output?.height ?? 0);
+  if (Number.isFinite(outW) && Number.isFinite(outH) && outW > 0 && outH > 0) {
+    return Math.max(180, Math.min(500, Math.round(width * (outH / outW))));
+  }
+
+  return DEFAULT_HEIGHT;
+}
+
+function getMediaNodeCardDims(node: LumenNode): { w: number; cardH: number } {
   const rawW =
     node.measured?.width ??
     (node.type === 'mediaNode' ? node.data.cardWidth : undefined) ??
     DEFAULT_WIDTH;
+  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_WIDTH;
   const rawH =
     node.measured?.height ??
-    (node.type === 'mediaNode' ? node.data.cardHeight : undefined) ??
-    DEFAULT_HEIGHT;
-  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_WIDTH;
-  const h = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : DEFAULT_HEIGHT;
-  return { w, h };
+    (node.type === 'mediaNode' ? node.data.cardHeight : undefined);
+  const cardH =
+    typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0
+      ? rawH
+      : inferUnmeasuredMediaCardHeight(node, w);
+  return { w, cardH };
+}
+
+function getMediaNodeDims(node: LumenNode): { w: number; h: number } {
+  const { w, cardH } = getMediaNodeCardDims(node);
+  return { w, h: cardH + HEADER_CLEARANCE_PX };
 }
 
 export async function layoutGraphWithElk(
@@ -78,8 +119,8 @@ export async function layoutGraphWithElk(
       layoutOptions: {
         'elk.algorithm': 'layered',
         'elk.direction': direction,
-        'elk.spacing.nodeNode': '64',
-        'elk.layered.spacing.nodeNodeBetweenLayers': '96',
+        'elk.spacing.nodeNode': '84',
+        'elk.layered.spacing.nodeNodeBetweenLayers': '116',
       },
       children: mediaNodes.map((n) => {
         const { w, h } = getMediaNodeDims(n);
@@ -171,17 +212,17 @@ export async function layoutGraphWithElk(
     if (members.length === 0) return node;
 
     const PAD_X = 20;
-    const PAD_TOP = 18;
+    const PAD_TOP = 34;
     const PAD_BOTTOM = 20;
     const minX = Math.min(...members.map((m) => safeFinite(m.position.x, 0))) - PAD_X;
     const minY = Math.min(...members.map((m) => safeFinite(m.position.y, 0))) - PAD_TOP;
     const maxX =
       Math.max(
-        ...members.map((m) => safeFinite(m.position.x, 0) + getMediaNodeDims(m).w),
+        ...members.map((m) => safeFinite(m.position.x, 0) + getMediaNodeCardDims(m).w),
       ) + PAD_X;
     const maxY =
       Math.max(
-        ...members.map((m) => safeFinite(m.position.y, 0) + getMediaNodeDims(m).h),
+        ...members.map((m) => safeFinite(m.position.y, 0) + getMediaNodeCardDims(m).cardH),
       ) + PAD_BOTTOM;
     const width = Math.max(360, Math.round(safeFinite(maxX - minX, 360)));
     const height = Math.max(290, Math.round(safeFinite(maxY - minY, 290)));

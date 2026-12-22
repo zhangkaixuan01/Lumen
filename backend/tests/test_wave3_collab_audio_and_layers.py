@@ -781,7 +781,7 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
                 assert new_aud is not None
                 assert new_aud.node_type == "audio"
                 assert new_aud.title == "女主独白原声 · 音频精修"
-                assert new_aud.position_x == 580.0  # 220.0 + 360.0
+                assert new_aud.position_x == 620.0  # semantic right_of: 220.0 + 336.0 + 64.0
                 rel_key = new_aud.output["object_key"]
                 disk_bytes = (local_storage.root / rel_key).read_bytes()
                 assert disk_bytes[:4] == b"RIFF"

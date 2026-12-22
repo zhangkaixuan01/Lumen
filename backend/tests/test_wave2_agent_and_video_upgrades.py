@@ -1045,10 +1045,16 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             split_items = r_split.json()["items"]
             assert len(split_items) == 3
             async with session_factory() as s:
+                trim_nd = await s.get(CanvasNode, trim_item["node_id"])
+                assert trim_nd is not None
                 split_nodes = [await s.get(CanvasNode, it["node_id"]) for it in split_items]
-                assert all(sn is not None and sn.position_x == 560.0 for sn in split_nodes)
-                ys = [sn.position_y for sn in split_nodes if sn is not None]
-                assert ys == [150.0, 390.0, 630.0]
+                assert all(sn is not None and sn.position_x > vid_nd.position_x for sn in split_nodes)
+                placed_coords = [
+                    (round(n.position_x, 1), round(n.position_y, 1))
+                    for n in [trim_nd, *split_nodes]
+                    if n is not None
+                ]
+                assert len(set(placed_coords)) == 4  # collision-free right_of placement against trim_nd & siblings
 
             # 5) `burn_subtitles` mode: empty -> 400; Chinese plain dialogue via `subtitle_node_id` -> 200 + 2 edges!
             r_sub_empty = await client.post(

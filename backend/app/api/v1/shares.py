@@ -81,6 +81,27 @@ async def enable_canvas_share_link(
     return {"canvas_id": canvas.id, "shared_public": True}
 
 
+@router.delete("/{canvas_id}/share")
+async def disable_canvas_share_link(
+    canvas_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Disable public read-only sharing & cloning link for a canvas."""
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    if not await can_manage_canvas(db, canvas, current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="仅画布创建者可管理公开分享"
+        )
+
+    c_settings = dict(canvas.settings or {})
+    c_settings["shared_public"] = False
+    canvas.settings = c_settings
+    flag_modified(canvas, "settings")
+    await db.commit()
+    return {"canvas_id": canvas.id, "shared_public": False}
+
+
 @router.get("/{canvas_id}/shared", response_model=CanvasRead)
 async def get_shared_canvas_readonly(
     canvas_id: str,

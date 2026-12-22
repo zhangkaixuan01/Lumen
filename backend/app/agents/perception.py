@@ -21,7 +21,7 @@ import re
 import subprocess
 import tempfile
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -4556,6 +4556,7 @@ async def perceive_media_nodes_for_agent(
     review_mode: bool = False,
     deps: Any = None,
     skip_card_hydration: bool = False,
+    on_item_done: Callable[[CanvasNode, int, int], Awaitable[None]] | None = None,
 ) -> PerceptionBundle:
     """Run multimodal perception + DB caching with 3-tier slot priority (Attachments/Crops -> @Character -> Nodes)."""
     eff_anns = (
@@ -5156,13 +5157,38 @@ async def perceive_media_nodes_for_agent(
         (question or "").strip()
         or "请简洁审阅画面主体、构图光影、角色一致性与是否存在明显视觉瑕疵（80字以内）。"
     )
+    total_media_items = len(auth_p1) + len(primary_p3) + len(ov_batch)
+    done_media_count = 0
+
+    async def _run_p1_or_p3_node_tracked(
+        entry: tuple[CanvasNode, str, dict[str, Any], bool],
+        *,
+        vis_flag: bool,
+        q_override: str | None,
+    ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
+        nonlocal done_media_count
+        res_item = await _run_p1_or_p3_node(entry, vis_flag=vis_flag, q_override=q_override)
+        done_media_count += 1
+        if on_item_done is not None:
+            with contextlib.suppress(Exception):
+                await on_item_done(entry[0], done_media_count, total_media_items)
+        return res_item
 
     # Execute P1A, P1B, P2, P3 primary, and P3 overflow concurrently in ONE gather (`db=None`)!
-    p1_coros = [_run_p1_or_p3_node(e, vis_flag=agent_supports_vision, q_override=question) for e in auth_p1]
+    p1_coros = [
+        _run_p1_or_p3_node_tracked(e, vis_flag=agent_supports_vision, q_override=question)
+        for e in auth_p1
+    ]
     p1b_coros = [_run_crop_spec(spec_item) for spec_item in valid_crop_specs]
     p2_coros = [_run_char_ref(ru) for ru in eligible_char_refs]
-    p3_coros = [_run_p1_or_p3_node(e, vis_flag=agent_supports_vision, q_override=question) for e in primary_p3]
-    ov_coros = [_run_p1_or_p3_node(e, vis_flag=False, q_override=ov_question) for e in ov_batch]
+    p3_coros = [
+        _run_p1_or_p3_node_tracked(e, vis_flag=agent_supports_vision, q_override=question)
+        for e in primary_p3
+    ]
+    ov_coros = [
+        _run_p1_or_p3_node_tracked(e, vis_flag=False, q_override=ov_question)
+        for e in ov_batch
+    ]
 
     all_results = await asyncio.gather(*p1_coros, *p1b_coros, *p2_coros, *p3_coros, *ov_coros)
     off = 0
