@@ -257,42 +257,49 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: '让未知，自然浮现',
       rotatingPrompts: [
-        '为一双白色跑鞋制作雨夜霓虹主视觉，并生成 15 秒带声效的动态广告短片…',
-        '把一段悬疑故事拆解成 4 镜分镜脚本、角色定妆照，并用 480p 样片试拍连贯镜头…',
-        '上传产品实拍图，延展 3 组不同光影场景图，配情绪旁白与独立环境配乐…',
-        '上传一段视频，替换画面中的主体、向后原生延长镜头，或直接翻配成英文带字幕…',
-        '给一段有声剧生成双角色情感对白配音，或将现成音频按人声、伴奏、音效分轨拆分…',
+        '拍一条 15 秒竖屏悬疑短片：统一画布基调与主角形象，生成分镜镜头、对白配音、雨夜音效与带字幕成片…',
+        '做一条美食动画短片：创建胖虎主厨角色卡，连贯生成热油浇葱动态镜头、情绪独白与轻快配乐成片…',
+        '上传一段参考短视频，复刻原片角色形象与原声音色，换成全新搞笑台词并合成口型同步的二创短片…',
+        '上传产品实拍图，延展 3 组不同光影商业海报主视觉，并剪成一条 15 秒带拟音与配乐的品牌广告片…',
+        '把奇幻故事片段改编成 4 镜动态漫剧：固定画风与双角色对白配音，铺设氛围配乐并导出粗剪成片…',
+        '上传现有视频或音频，完成局部改画、智能扩图、镜头原生续拍，或一键多语种字幕翻配与人声伴奏分轨…',
       ],
       presets: [
         {
           id: 'storyboard',
-          label: '短片分镜',
+          label: '影视短片',
           prompt:
-            '策划一套 4 镜电影感短片：先建立画风与角色设定，输出分镜脚本、关键帧与 480p 样片视频（确认后可一键升清 1080p），主题是：',
+            '策划并制作一条 4 镜剧情短片：先确立画布基调与角色设定，依次生成分镜脚本、连贯关键帧与高清动态镜头，搭配角色配音、场景音效与配乐合成带字幕成片。故事主题是：',
+        },
+        {
+          id: 'anime_comic',
+          label: '漫剧与动画',
+          prompt:
+            '创作一条动画/动态漫剧短片：先统一美术画风与主角角色卡，规划 4 镜分镜演出并生成动态画面，配好角色情感台词、动作拟音与背景配乐后导出成片。故事设定是：',
         },
         {
           id: 'commercial',
-          label: '商品主视觉',
+          label: '广告与海报',
           prompt:
-            '围绕以下产品（可附实拍图）生成 3 组不同光影质感的商业主视觉，并制作一条 15 秒带声效的广告动态展示视频：',
+            '围绕以下产品或品牌（可附实拍图）设计 3 组不同光影构图的商业主视觉海报，并制作一条 15 秒带场景音效、口播与配乐的品牌广告短片。产品与卖点是：',
+        },
+        {
+          id: 'clone_remake',
+          label: '同款复刻二创',
+          prompt:
+            '基于我上传的参考视频或音频，提取并复刻其中的角色形象与原声音色，保持样貌和声线一致，演绎一段全新台词并合成完整二创视频。新台词或剧情是：',
         },
         {
           id: 'character',
-          label: '角色设定',
+          label: '角色与音色',
           prompt:
-            '创建一位核心主角资产卡：生成适配视频锁脸的纯原图面部特写与全身定妆照、服装材质设定，并试录一句带情绪表演的标志性台词，角色是：',
-        },
-        {
-          id: 'audio_film',
-          label: '配音与配乐',
-          prompt:
-            '创作一段带情绪表演与时间轴字幕的旁白/双人对话配音，并单独生成一条契合氛围的纯背景配乐，题材是：',
+            '创建一套可跨镜头复用的角色与音色资产卡：生成高清正面面部特写与全身多角度定妆照，绑定契合人设的专属音色并试录一句标志性情绪台词。角色设定是：',
         },
         {
           id: 'video_edit_dub',
           label: '改片与翻配',
           prompt:
-            '结合我上传的视频或音频，完成画面元素修改、原生续拍延长、多语种翻译配音（含字幕）或音频分轨，具体需求是：',
+            '结合我上传的图片、视频或音频，完成局部元素修改、智能扩图、镜头原生延长、多语种翻译配音（含时间轴字幕）或人声伴奏音效分轨。具体修改需求是：',
         },
       ],
       inputAria: '输入你的创作需求',
@@ -514,42 +521,49 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: '讓未知，自然浮現',
       rotatingPrompts: [
-        '為一雙白色跑鞋製作雨夜霓虹主視覺，並生成 15 秒帶聲效的動態廣告短片…',
-        '把一段懸疑故事拆解成 4 鏡分鏡腳本、角色定妝照，並用 480p 樣片試拍連貫鏡頭…',
-        '上傳產品實拍圖，延展 3 組不同光影場景圖，配情緒旁白與獨立環境配樂…',
-        '上傳一段影片，替換畫面中的主體、向後原生延長鏡頭，或直接翻配成英文帶字幕…',
-        '給一段有聲劇生成雙角色情感對白配音，或將現成音訊按人聲、伴奏、音效分軌拆分…',
+        '拍一條 15 秒直式懸疑短片：統一畫布基調與主角形象，生成分鏡鏡頭、對白配音、雨夜音效與帶字幕成片…',
+        '做一條美食動畫短片：建立胖虎主廚角色卡，連貫生成熱油澆蔥動態鏡頭、情緒獨白與輕快配樂成片…',
+        '上傳一段參考短影片，復刻原片角色形象與原聲音色，換成全新搞笑台詞並合成口型同步的二創短片…',
+        '上傳產品實拍圖，延展 3 組不同光影商業海報主視覺，並剪成一條 15 秒帶擬音與配樂的品牌廣告片…',
+        '把奇幻故事片段改編成 4 鏡動態漫劇：固定畫風與雙角色對白配音，鋪設氛圍配樂並匯出粗剪成片…',
+        '上傳現有影片或音訊，完成局部改畫、智慧擴圖、鏡頭原生續拍，或一鍵多語種字幕翻配與人聲伴奏分軌…',
       ],
       presets: [
         {
           id: 'storyboard',
-          label: '短片分鏡',
+          label: '影視短片',
           prompt:
-            '企劃一套 4 鏡電影感短片：先建立畫風與角色設定，輸出分鏡腳本、關鍵影格與 480p 樣片影片（確認後可一鍵升清 1080p），主題是：',
+            '企劃並製作一條 4 鏡劇情短片：先確立畫布基調與角色設定，依序生成分鏡腳本、連貫關鍵影格與高畫質動態鏡頭，搭配角色配音、場景音效與配樂合成帶字幕成片。故事主題是：',
+        },
+        {
+          id: 'anime_comic',
+          label: '漫劇與動畫',
+          prompt:
+            '創作一條動畫/動態漫劇短片：先統一美術畫風與主角角色卡，規劃 4 鏡分鏡演出並生成動態畫面，配好角色情感台詞、動作擬音與背景配樂後匯出成片。故事設定是：',
         },
         {
           id: 'commercial',
-          label: '商品主視覺',
+          label: '廣告與海報',
           prompt:
-            '圍繞以下產品（可附實拍圖）生成 3 組不同光影質感的商業主視覺，並製作一條 15 秒帶聲效的廣告動態展示影片：',
+            '圍繞以下產品或品牌（可附實拍圖）設計 3 組不同光影構圖的商業主視覺海報，並製作一條 15 秒帶場景音效、口播與配樂的品牌廣告短片。產品與賣點是：',
+        },
+        {
+          id: 'clone_remake',
+          label: '同款復刻二創',
+          prompt:
+            '基於我上傳的參考影片或音訊，擷取並復刻其中的角色形象與原聲音色，保持樣貌與聲線一致，演繹一段全新台詞並合成完整二創影片。新台詞或劇情是：',
         },
         {
           id: 'character',
-          label: '角色設定',
+          label: '角色與音色',
           prompt:
-            '建立一位核心主角資產卡：生成適配影片鎖臉的純原圖臉部特寫與全身定妝照、服裝材質設定，並試錄一句帶情緒表演的標誌性台詞，角色是：',
-        },
-        {
-          id: 'audio_film',
-          label: '配音與配樂',
-          prompt:
-            '創作一段帶情緒表演與時間軸字幕的旁白/雙人對話配音，並單獨生成一條契合氛圍的純背景配樂，題材是：',
+            '建立一套可跨鏡頭複用的角色與音色資產卡：生成高畫質正面臉部特寫與全身多角度定妝照，綁定契合人設的專屬音色並試錄一句標誌性情緒台詞。角色設定是：',
         },
         {
           id: 'video_edit_dub',
           label: '改片與翻配',
           prompt:
-            '結合我上傳的影片或音訊，完成畫面元素修改、原生續拍延長、多語種翻譯配音（含字幕）或音訊分軌，具體需求是：',
+            '結合我上傳的圖片、影片或音訊，完成局部元素修改、智慧擴圖、鏡頭原生延長、多語種翻譯配音（含時間軸字幕）或人聲伴奏音效分軌。具體修改需求是：',
         },
       ],
       inputAria: '輸入你的創作需求',
@@ -771,42 +785,49 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     home: {
       headline: 'Let the unseen surface',
       rotatingPrompts: [
-        'Create rain-lit neon hero visuals and a 15s commercial showcase with sound design for white running shoes...',
-        'Break down a mystery story into a 4-shot storyboard, character portraits, and 480p draft video previews...',
-        'Upload a product photo to generate 3 studio lighting scenes with expressive voiceover and ambient score...',
-        'Upload a video clip to swap elements, natively extend the shot, or dub it into another language with subtitles...',
-        'Produce a two-character audio drama with timed dialogue, or separate an audio track into voice, music, and SFX stems...',
+        'Produce a 15s vertical suspense short: set canvas tone & character anchors, shots, dialogue, rain foley, and subtitled cut...',
+        'Create a gourmet animated short: design a chef character card, dynamic cooking shots, expressive monologue, and upbeat score...',
+        'Upload a reference clip to clone its character look and voice timbre into a lip-synced remake with brand-new dialogue...',
+        'Upload a product photo to design 3 studio-lit commercial posters and a 15s brand ad with foley and background music...',
+        'Adapt a fantasy scene into a 4-shot motion comic with consistent art direction, dual-voice dialogue, and rough-cut export...',
+        'Upload an image, video, or audio to swap elements, AI-outpaint, natively extend shots, dub languages, or split stems...',
       ],
       presets: [
         {
           id: 'storyboard',
           label: 'Short Film',
           prompt:
-            'Plan a 4-shot cinematic short: establish visual style and character anchors, write the script, generate keyframes, and render 480p draft previews (ready for 1-click 1080p upscale) around: ',
+            'Plan and produce a 4-shot narrative short film: establish canvas tone and character design, write the storyboard, generate keyframes and HD video shots, and assemble a subtitled rough cut with voiceover, foley, and score. Story theme: ',
+        },
+        {
+          id: 'anime_comic',
+          label: 'Anime & Comic',
+          prompt:
+            'Create an animated / motion-comic short: lock art style and protagonist character card, stage 4 dynamic shots, add expressive character dialogue, foley SFX, and background music, and export the final cut. Concept: ',
         },
         {
           id: 'commercial',
-          label: 'Product Visuals',
+          label: 'Ads & Posters',
           prompt:
-            'Create 3 studio-lit hero visuals (optionally from an attached product photo) and a 15s commercial motion showcase with sound design for: ',
+            'Design 3 studio-lit commercial hero posters around my product/brand (photo optional) and produce a 15s brand showcase video complete with voiceover, foley, and music. Product & key selling points: ',
+        },
+        {
+          id: 'clone_remake',
+          label: 'Voice & Look Remake',
+          prompt:
+            'From my uploaded reference video or audio, clone the character appearance and original voice timbre, perform a brand-new script with consistent identity, and assemble the remake video. New script or idea: ',
         },
         {
           id: 'character',
-          label: 'Character Asset',
+          label: 'Character & Voice',
           prompt:
-            'Create a protagonist asset card with clean close-up portrait and full-body lookbook (video face-lock ready), costume material notes, and an expressive voice sample for: ',
-        },
-        {
-          id: 'audio_film',
-          label: 'Voice & Score',
-          prompt:
-            'Create expressive narration or two-speaker dialogue with synced subtitles, plus a separate instrumental background score for: ',
+            'Build a reusable character & voice asset card: generate clean close-up and full-body multi-angle turnaround portraits, bind a matching signature voice, and record an expressive sample line. Character bio: ',
         },
         {
           id: 'video_edit_dub',
           label: 'Edit & Dub',
           prompt:
-            'Using my uploaded video or audio, edit scene elements, natively extend the clip, dub into a target language with subtitles, or separate audio stems — my goal is: ',
+            'Using my uploaded image, video, or audio, perform local inpaint edits, AI outpainting, native shot extension, multilingual dubbing with timed subtitles, or vocal/music/SFX stem separation. My goal: ',
         },
       ],
       inputAria: 'Describe what you want to build',

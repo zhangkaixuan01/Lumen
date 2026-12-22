@@ -25,6 +25,7 @@ import {
 } from '@/store/userMemorySync';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
+import type { SelectedStyleRef } from '@/types/canvas';
 
 const USER_STORAGE_KEY = 'lumen_auth_user';
 
@@ -60,6 +61,7 @@ export type PendingIntent =
       thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
       webSearch?: boolean;
       generationMode?: GenerationModeSpec;
+      styleRefs?: SelectedStyleRef[];
     };
 
 function readInitialToken(): string | null {

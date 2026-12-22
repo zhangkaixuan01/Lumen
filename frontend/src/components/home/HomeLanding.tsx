@@ -13,25 +13,41 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  Clapperboard,
   FastForward,
+  Film,
   Gauge,
   Gem,
   Globe,
   Hand,
+  Hash,
   Layers,
   Loader2,
   Music,
+  Palette,
   Paperclip,
   Play,
   Plus,
+  Scissors,
   ShieldCheck,
+  ShoppingBag,
   Sparkles,
+  UserRound,
+  Wand2,
   X,
   Zap,
   ZoomIn,
 } from 'lucide-react';
 import type { MediaLightboxItem } from '@/components/common/MediaLightboxModal';
 import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
+import {
+  detectHashStyleAtCursor,
+  type HashStyleMatch,
+  spliceHashStyleQuery,
+  StyleMentionMenu,
+  type StyleMentionMenuHandle,
+  warmStyleMentionCache,
+} from '@/components/common/StyleMentionMenu';
 import { TopNavBar } from '@/components/common/TopNavBar';
 import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
@@ -62,7 +78,7 @@ import {
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type { CanvasSummary } from '@/types/canvas';
+import type { CanvasSummary, SelectedStyleRef, StyleCardItem } from '@/types/canvas';
 import './HomeLanding.css';
 
 const TYPE_SPEED_MS = 48;
@@ -119,6 +135,9 @@ export function HomeLanding() {
 
   const [prompt, setPrompt] = useState('');
   const [isComposing, setIsComposing] = useState(false);
+  const [isInputFocused, setIsInputFocused] = useState(false);
+  const [selectedStyleRefs, setSelectedStyleRefs] = useState<SelectedStyleRef[]>([]);
+  const [hashMatch, setHashMatch] = useState<HashStyleMatch | null>(null);
   const [attachedItems, setAttachedItems] = useState<HomeAttachmentItem[]>([]);
   const [videoDurations, setVideoDurations] = useState<Record<string, number>>({});
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
@@ -176,6 +195,8 @@ export function HomeLanding() {
   const [phase, setPhase] = useState<'typing' | 'holding' | 'deleting' | 'pausing'>('typing');
 
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const styleMenuRef = useRef<StyleMentionMenuHandle | null>(null);
+  const styleMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const homeUploadInputRef = useRef<HTMLInputElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
   const modelRef = useRef<HTMLDivElement | null>(null);
@@ -241,9 +262,14 @@ export function HomeLanding() {
     };
   }, [isAuthenticated, currentUserId]);
 
-  // Warm CanvasWorkspaceShell + InfiniteCanvas chunks during idle time once logged in
+  // Warm CanvasWorkspaceShell + InfiniteCanvas + Style cards during idle time once logged in
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated) {
+      setSelectedStyleRefs([]);
+      setHashMatch(null);
+      return;
+    }
+    warmStyleMentionCache();
     return scheduleIdleStudioPreload();
   }, [isAuthenticated]);
 
@@ -274,7 +300,16 @@ export function HomeLanding() {
   );
 
   useEffect(() => {
-    if (!plusOpen && !modelOpen && !thinkingOpen && !mediaTierOpen && !genModeOpen) return;
+    if (
+      !plusOpen &&
+      !modelOpen &&
+      !thinkingOpen &&
+      !mediaTierOpen &&
+      !genModeOpen &&
+      !hashMatch
+    ) {
+      return;
+    }
     const handlePointerDown = (e: PointerEvent) => {
       const tgt = e.target as Node;
       if (plusOpen && plusRef.current && !plusRef.current.contains(tgt)) {
@@ -292,12 +327,20 @@ export function HomeLanding() {
       if (genModeOpen && genModeRef.current && !genModeRef.current.contains(tgt)) {
         setGenModeOpen(false);
       }
+      if (
+        hashMatch &&
+        styleMenuWrapRef.current &&
+        !styleMenuWrapRef.current.contains(tgt) &&
+        promptInputRef.current !== tgt
+      ) {
+        setHashMatch(null);
+      }
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [plusOpen, modelOpen, thinkingOpen, mediaTierOpen, genModeOpen]);
+  }, [plusOpen, modelOpen, thinkingOpen, mediaTierOpen, genModeOpen, hashMatch]);
 
   // Auto-resize hero textarea up to 168px
   useEffect(() => {
@@ -308,8 +351,13 @@ export function HomeLanding() {
     el.style.height = `${nextHeight}px`;
   }, [prompt]);
 
-  // Typewriter cycling animation
-  const showTypewriter = !prompt && !isComposing && attachedFiles.length === 0;
+  // Typewriter cycling animation (pauses cleanly on focus so native caret never collides with animated caret)
+  const showTypewriter =
+    !prompt &&
+    !isInputFocused &&
+    !isComposing &&
+    attachedFiles.length === 0 &&
+    selectedStyleRefs.length === 0;
   const rotatingPrompts = t.home.rotatingPrompts;
 
   useEffect(() => {
@@ -438,9 +486,12 @@ export function HomeLanding() {
     });
   }, []);
 
-  const hasHomeClearable = prompt.length > 0 || attachedItems.length > 0;
+  const hasHomeClearable =
+    prompt.length > 0 || attachedItems.length > 0 || selectedStyleRefs.length > 0;
   const handleClearHomeComposer = useCallback(() => {
     setPrompt('');
+    setSelectedStyleRefs([]);
+    setHashMatch(null);
     const prev = attachedItemsRef.current;
     if (prev.length > 0) {
       for (const it of prev) {
@@ -455,6 +506,96 @@ export function HomeLanding() {
       promptInputRef.current?.focus();
     });
   }, []);
+
+  const handleSelectHomeStyleCard = useCallback(
+    (card: StyleCardItem) => {
+      const styleRef: SelectedStyleRef = {
+        style_id: card.style_id,
+        title: card.title,
+        kind: card.kind,
+        space_type: card.space_type,
+        default_ratio: card.default_ratio ?? null,
+      };
+      setSelectedStyleRefs((prev) => {
+        if (prev.some((s) => s.style_id === styleRef.style_id)) {
+          useRuntimeStore
+            .getState()
+            .showToast(
+              locale === 'en'
+                ? `Style "${styleRef.title}" is already attached`
+                : `已挂载风格「${styleRef.title}」`,
+              'info',
+            );
+          return prev;
+        }
+        if (prev.length >= 3) {
+          useRuntimeStore
+            .getState()
+            .showToast(
+              locale === 'en'
+                ? 'Up to 3 style/format cards per turn'
+                : '单轮最多挂载 3 张风格/体裁卡',
+              'warning',
+            );
+          return prev;
+        }
+        return [...prev, styleRef];
+      });
+      if (hashMatch) {
+        const spliced = spliceHashStyleQuery(prompt, hashMatch);
+        setPrompt(spliced.nextText);
+        setHashMatch(null);
+        requestAnimationFrame(() => {
+          const el = promptInputRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(spliced.nextCaret, spliced.nextCaret);
+          }
+        });
+      } else {
+        setHashMatch(null);
+        requestAnimationFrame(() => {
+          promptInputRef.current?.focus();
+        });
+      }
+    },
+    [hashMatch, locale, prompt],
+  );
+
+  const handleOpenHomeHashMenu = useCallback(() => {
+    const el = promptInputRef.current;
+    if (!el) return;
+    const caret = el.selectionStart ?? prompt.length;
+    const before = prompt.slice(0, caret);
+    const after = prompt.slice(caret);
+    const needsSpace = before.length > 0 && !/[\s,，。；;：:、!(（[{]$/.test(before);
+    const insertStr = `${needsSpace ? ' ' : ''}#`;
+    const nextPrompt = `${before}${insertStr}${after}`;
+    const nextCaret = before.length + insertStr.length;
+    setPrompt(nextPrompt);
+    setHashMatch(detectHashStyleAtCursor(nextPrompt, nextCaret));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
+  }, [prompt]);
+
+  const adoptCurrentRotatingPrompt = useCallback(() => {
+    if (rotatingPrompts.length === 0) return;
+    const rawPhrase = rotatingPrompts[phraseIdx % rotatingPrompts.length] || '';
+    const cleanPhrase = rawPhrase.replace(/(?:…|\.{2,})\s*$/, '').trim();
+    if (!cleanPhrase) return;
+    setPrompt(cleanPhrase);
+    setHashMatch(null);
+    requestAnimationFrame(() => {
+      const el = promptInputRef.current;
+      if (el) {
+        el.focus();
+        const len = cleanPhrase.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [phraseIdx, rotatingPrompts]);
 
   const appendValidFiles = (incoming: File[]) => {
     const valid: { file: File; modality: 'image' | 'video' | 'audio' }[] = [];
@@ -504,7 +645,9 @@ export function HomeLanding() {
   const executeHomeSubmit = async (bypassByok = false) => {
     if (submitting) return;
     const trimmed = prompt.trim();
-    const hasPayload = Boolean(trimmed || attachedFiles.length > 0);
+    const hasPayload = Boolean(
+      trimmed || attachedFiles.length > 0 || selectedStyleRefs.length > 0,
+    );
 
     if (!isAuthenticated) {
       if (hasPayload) {
@@ -523,10 +666,11 @@ export function HomeLanding() {
           attachedName: attachedFiles[0]?.name ?? null,
           uploadedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
           modelId: agentModel,
-          modelLabel: activeModelOption.label,
+          modelLabel: activeModelOption.displayLabel || activeModelOption.label,
           thinkingEffort: agentThinkingEffort,
           webSearch: agentWebSearch,
           generationMode,
+          ...(selectedStyleRefs.length > 0 ? { styleRefs: [...selectedStyleRefs] } : {}),
         });
       } else {
         setPendingIntent({ type: 'enter_canvas' });
@@ -568,10 +712,11 @@ export function HomeLanding() {
           uploadedFiles: attachedFiles,
           attachedName: attachedFiles[0]?.name ?? null,
           modelId: agentModel,
-          modelLabel: activeModelOption.label,
+          modelLabel: activeModelOption.displayLabel || activeModelOption.label,
           thinkingEffort: agentThinkingEffort,
           webSearch: agentWebSearch,
           generationMode,
+          ...(selectedStyleRefs.length > 0 ? { styleRefs: [...selectedStyleRefs] } : {}),
         });
       } catch (err) {
         useRuntimeStore
@@ -632,6 +777,14 @@ export function HomeLanding() {
   };
 
   const handleSelectPreset = (presetPrompt: string) => {
+    setHashMatch(null);
+    if (prompt.trim() === presetPrompt.trim()) {
+      setPrompt('');
+      requestAnimationFrame(() => {
+        promptInputRef.current?.focus();
+      });
+      return;
+    }
     setPrompt(presetPrompt);
     requestAnimationFrame(() => {
       const el = promptInputRef.current;
@@ -642,6 +795,36 @@ export function HomeLanding() {
       }
     });
   };
+
+  const renderPresetIcon = (presetId: string, active: boolean) => {
+    const toneCls = active ? 'text-accent' : 'text-fg-muted group-hover/preset:text-fg';
+    switch (presetId) {
+      case 'storyboard':
+        return <Clapperboard className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+      case 'anime_comic':
+        return <Film className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+      case 'commercial':
+        return <ShoppingBag className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+      case 'clone_remake':
+        return <Wand2 className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+      case 'character':
+        return <UserRound className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+      default:
+        return <Scissors className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
+    }
+  };
+
+  const focusedPlaceholder = isAuthenticated
+    ? locale === 'en'
+      ? 'Describe your short film, anime, ad poster, or remake — type # to attach a style (Tab for example)…'
+      : locale === 'zh-TW'
+        ? '描述你想創作的短片、漫劇、廣告海報或二創想法，輸入 # 可掛載風格（按 Tab 填入靈感範例）…'
+        : '描述你想创作的短片、漫剧、广告海报或二创想法，输入 # 可挂载风格（按 Tab 填入灵感示例）…'
+    : locale === 'en'
+      ? 'Describe your short film, anime, ad poster, or remake (Tab to fill example)…'
+      : locale === 'zh-TW'
+        ? '描述你想創作的短片、漫劇、廣告海報或二創想法（按 Tab 填入靈感範例）…'
+        : '描述你想创作的短片、漫剧、广告海报或二创想法（按 Tab 填入灵感示例）…';
 
   const attachedPlaceholder =
     locale === 'en'
@@ -896,15 +1079,95 @@ export function HomeLanding() {
                 </div>
               )}
 
+              {/* Selected # Style / Format Pills + Inline StyleMentionMenu */}
+              {isAuthenticated && hashMatch && (
+                <div ref={styleMenuWrapRef} className="absolute top-[calc(100%+8px)] left-4 z-50">
+                  <StyleMentionMenu
+                    ref={styleMenuRef}
+                    open={Boolean(hashMatch)}
+                    query={hashMatch.query}
+                    selectedStyleIds={selectedStyleRefs.map((s) => s.style_id)}
+                    onSelect={handleSelectHomeStyleCard}
+                    onDismiss={() => setHashMatch(null)}
+                  />
+                </div>
+              )}
+
+              {selectedStyleRefs.length > 0 && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`mb-2.5 flex flex-wrap items-center gap-1.5 cursor-default ${
+                    hasHomeClearable ? 'pr-7' : ''
+                  }`}
+                >
+                  {selectedStyleRefs.map((st) => {
+                    const isFmt = st.kind === 'format';
+                    return (
+                      <span
+                        key={st.style_id}
+                        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-full border py-0.5 pr-1.5 pl-2 text-[11px] font-medium shadow-2xs ${
+                          isFmt
+                            ? 'border-info/30 bg-info/10 text-info'
+                            : 'border-accent/30 bg-accent-soft text-accent'
+                        }`}
+                      >
+                        {isFmt ? (
+                          <Clapperboard className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                        ) : (
+                          <Palette className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                        )}
+                        <span className="truncate">#{st.title}</span>
+                        {st.default_ratio && (
+                          <span className="shrink-0 rounded-[4px] bg-black/6 dark:bg-white/10 px-1 py-0.2 font-mono text-[10px]">
+                            {st.default_ratio}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${st.title}`}
+                          onClick={() =>
+                            setSelectedStyleRefs((prev) =>
+                              prev.filter((item) => item.style_id !== st.style_id),
+                            )
+                          }
+                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full opacity-70 transition-opacity hover:bg-black/10 dark:hover:bg-white/15 hover:opacity-100 cursor-pointer"
+                        >
+                          <X className="h-2.5 w-2.5" strokeWidth={2.2} />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* Multi-line Textarea + Typewriter Overlay */}
-              <div className="relative w-full">
+              <div className="group/tw relative w-full">
                 {showTypewriter && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 overflow-hidden text-[15px] leading-[1.6] text-fg-faint select-none"
+                    className="pointer-events-none absolute inset-0 flex items-start justify-between gap-3 overflow-hidden pl-0.5 text-[15px] leading-[1.6] text-fg-faint select-none"
                   >
-                    <span>{typedText}</span>
-                    <span className="lm-typewriter-caret" />
+                    <div className="min-w-0 flex-1">
+                      <span>{typedText}</span>
+                      <span className="lm-typewriter-caret" />
+                    </div>
+                    {typedText.length >= 14 && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          adoptCurrentRotatingPrompt();
+                        }}
+                        className="pointer-events-auto mt-0.5 hidden shrink-0 items-center gap-1 rounded-[6px] border border-line bg-panel/85 px-1.5 py-0.5 text-[11px] font-medium text-fg-muted opacity-0 shadow-2xs transition-all group-hover/tw:opacity-100 hover:border-line-strong hover:text-fg sm:inline-flex cursor-pointer"
+                      >
+                        <span className="rounded-[3px] border border-line bg-control px-1 font-mono text-[10px]">
+                          Tab
+                        </span>
+                        <span>{locale === 'en' ? 'Try this' : locale === 'zh-TW' ? '填入範例' : '填入示例'}</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -912,6 +1175,25 @@ export function HomeLanding() {
                   ref={promptInputRef}
                   rows={2}
                   value={prompt}
+                  onFocus={() => setIsInputFocused(true)}
+                  onBlur={() => setIsInputFocused(false)}
+                  onClick={(e) => {
+                    if (!isAuthenticated) return;
+                    const caret = e.currentTarget.selectionStart ?? prompt.length;
+                    setHashMatch(detectHashStyleAtCursor(prompt, caret));
+                  }}
+                  onKeyUp={(e) => {
+                    if (!isAuthenticated) return;
+                    if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      const caret = e.currentTarget.selectionStart ?? prompt.length;
+                      setHashMatch(detectHashStyleAtCursor(prompt, caret));
+                    }
+                  }}
                   onPaste={(e) => {
                     const items = Array.from(e.clipboardData?.items ?? []);
                     const pastedFiles: File[] = [];
@@ -933,17 +1215,54 @@ export function HomeLanding() {
                   }}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (isAuthenticated && hashMatch) {
+                      if (styleMenuRef.current?.handleKeyDown(e)) {
+                        e.stopPropagation();
+                        return;
+                      }
+                    }
+                    if (
+                      e.key === 'Tab' &&
+                      !e.shiftKey &&
+                      !prompt &&
+                      !hashMatch &&
+                      rotatingPrompts.length > 0
+                    ) {
+                      e.preventDefault();
+                      adoptCurrentRotatingPrompt();
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.shiftKey && !isComposing) {
                       e.preventDefault();
                       void executeHomeSubmit(false);
                     }
                   }}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const caret = e.target.selectionStart ?? val.length;
+                    setPrompt(val);
+                    if (isAuthenticated) {
+                      setHashMatch(detectHashStyleAtCursor(val, caret));
+                    }
+                  }}
                   onCompositionStart={() => setIsComposing(true)}
-                  onCompositionEnd={() => setIsComposing(false)}
-                  placeholder={attachedFiles.length > 0 ? attachedPlaceholder : undefined}
+                  onCompositionEnd={(e) => {
+                    setIsComposing(false);
+                    if (isAuthenticated) {
+                      const val = e.currentTarget.value;
+                      const caret = e.currentTarget.selectionStart ?? val.length;
+                      setHashMatch(detectHashStyleAtCursor(val, caret));
+                    }
+                  }}
+                  placeholder={
+                    attachedFiles.length > 0 || selectedStyleRefs.length > 0
+                      ? attachedPlaceholder
+                      : isInputFocused
+                        ? focusedPlaceholder
+                        : undefined
+                  }
                   aria-label={t.home.inputAria}
-                  className={`relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent p-0 text-[15px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint ${
+                  className={`relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent pl-0.5 pr-0 py-0 text-[15px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint ${
                     hasHomeClearable ? 'pr-7' : ''
                   }`}
                 />
@@ -952,6 +1271,7 @@ export function HomeLanding() {
               {/* Bottom Composer Toolbar */}
               <div className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1.5 cursor-default">
                 {isAuthenticated ? (
+                  <>
                   <div ref={plusRef} className="relative">
                     {plusOpen && (
                       <div
@@ -1010,6 +1330,35 @@ export function HomeLanding() {
                       <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     </button>
                   </div>
+                  <button
+                    type="button"
+                      onClick={() => {
+                        setPlusOpen(false);
+                        setModelOpen(false);
+                        setThinkingOpen(false);
+                        setMediaTierOpen(false);
+                        setGenModeOpen(false);
+                        handleOpenHomeHashMenu();
+                      }}
+                      title={
+                        locale === 'en'
+                          ? 'Attach director aesthetics or media format card (#)'
+                          : locale === 'zh-TW'
+                            ? '掛載導演美學或媒介體裁卡 (#)'
+                            : '挂载导演美学或媒介体裁卡 (#)'
+                      }
+                      className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        selectedStyleRefs.length > 0 || Boolean(hashMatch)
+                          ? 'border-accent/35 bg-accent-soft text-accent'
+                          : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                      }`}
+                    >
+                      <Hash className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      <span className="hidden sm:inline">
+                        {locale === 'en' ? 'Style' : locale === 'zh-TW' ? '風格' : '风格'}
+                      </span>
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -1033,10 +1382,10 @@ export function HomeLanding() {
                       aria-expanded={modelOpen}
                       title={
                         locale === 'en'
-                          ? `Base model: ${activeModelOption.label} (${activeModelOption.descEn})`
+                          ? `Base model: ${activeModelOption.displayLabel} (${activeModelOption.descEn})`
                           : locale === 'zh-TW'
-                            ? `Agent 底座模型：${activeModelOption.label}（${activeModelOption.descTw}）`
-                            : `Agent 底座模型：${activeModelOption.label}（${activeModelOption.desc}）`
+                            ? `Agent 底座模型：${activeModelOption.displayLabel}（${activeModelOption.descTw}）`
+                            : `Agent 底座模型：${activeModelOption.displayLabel}（${activeModelOption.desc}）`
                       }
                       onClick={() => {
                         setModelOpen((v) => !v);
@@ -1047,7 +1396,7 @@ export function HomeLanding() {
                       }}
                       className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
-                      <span>{activeModelOption.label}</span>
+                      <span>{activeModelOption.displayLabel}</span>
                       <ChevronDown
                         className={`h-3.5 w-3.5 shrink-0 opacity-75 transition-transform duration-150 ${
                           modelOpen ? 'rotate-180' : ''
@@ -1108,7 +1457,7 @@ export function HomeLanding() {
                                   isSelected ? 'font-semibold text-fg' : 'font-medium text-fg'
                                 }`}
                               >
-                                {opt.label}
+                                {opt.displayLabel}
                               </span>
                               <span className="flex shrink-0 items-center gap-1.5">
                                 {!optConfigured && (
@@ -1490,16 +1839,25 @@ export function HomeLanding() {
 
             {/* Floating Capsule Scene Preset Chips */}
             <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
-              {t.home.presets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => handleSelectPreset(preset.prompt)}
-                  className="inline-flex h-7 items-center rounded-full border border-line bg-white/75 dark:bg-panel/72 px-3.5 text-[12px] font-medium whitespace-nowrap text-fg-muted shadow-lm-sm backdrop-blur-md transition-all duration-150 hover:-translate-y-0.5 hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
-                >
-                  {preset.label}
-                </button>
-              ))}
+              {t.home.presets.map((preset) => {
+                const isActivePreset = prompt.trim() === preset.prompt.trim();
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={isActivePreset}
+                    onClick={() => handleSelectPreset(preset.prompt)}
+                    className={`group/preset inline-flex h-7.5 items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium whitespace-nowrap shadow-lm-sm backdrop-blur-md transition-all duration-150 hover:-translate-y-0.5 cursor-pointer ${
+                      isActivePreset
+                        ? 'border-accent/45 bg-accent-soft/90 text-accent shadow-xs'
+                        : 'border-line bg-white/78 dark:bg-panel/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                    }`}
+                  >
+                    {renderPresetIcon(preset.id, isActivePreset)}
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

@@ -21,7 +21,12 @@ import {
   setLatestStreamId,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
-import type { GenerationAutonomy, MessageAttachmentItem, NodeModality } from '@/types/canvas';
+import type {
+  GenerationAutonomy,
+  MessageAttachmentItem,
+  NodeModality,
+  SelectedStyleRef,
+} from '@/types/canvas';
 
 interface PromptContinuationPayload {
   prompt: string;
@@ -32,6 +37,7 @@ interface PromptContinuationPayload {
   thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
   webSearch?: boolean;
   generationMode?: GenerationAutonomy;
+  styleRefs?: SelectedStyleRef[];
 }
 
 function inferModalityFromUpload(
@@ -89,11 +95,16 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
   const trimmed = payload.prompt.trim();
   const firstFileName = payload.uploadedFiles?.[0]?.name || payload.attachedName || null;
+  const submittedStyleRefs = Array.isArray(payload.styleRefs) ? payload.styleRefs.slice(0, 3) : [];
+  const submittedStyleCardIds = submittedStyleRefs.map((s) => s.style_id);
+  const submittedStyleTitles = submittedStyleRefs.map((s) => s.title);
   const finalPrompt =
     trimmed ||
     (firstFileName
       ? `基于参考素材「${firstFileName}」进行智能画布拆解与多模态生成`
-      : '');
+      : submittedStyleTitles.length > 0
+        ? `按「${submittedStyleTitles.join(' + ')}」风格策划并展开画布创作`
+        : '');
 
   const created = await createAndOpenCanvas({
     title: '未命名画布',
@@ -197,7 +208,9 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   ) {
     effectiveModelId = prefs.agentModel;
     effectiveModelLabel =
-      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.label ?? payload.modelLabel;
+      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.displayLabel ??
+      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.label ??
+      payload.modelLabel;
   }
   if (
     effectiveModelId === 'deepseek:deepseek-flash' ||
@@ -263,6 +276,13 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         content: finalPrompt,
         isOptimistic: true,
         selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+        ...(submittedStyleRefs.length > 0
+          ? {
+              styleRefs: submittedStyleRefs,
+              styleCardIds: submittedStyleCardIds,
+              styleTitles: submittedStyleTitles,
+            }
+          : {}),
         attachments:
           wireAttachments.length > 0
             ? (wireAttachments as unknown as MessageAttachmentItem[])
@@ -287,6 +307,13 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       text: finalPrompt,
       selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
       attachments: wireAttachments.length > 0 ? wireAttachments : undefined,
+      ...(submittedStyleRefs.length > 0
+        ? {
+            styleRefs: submittedStyleRefs,
+            styleCardIds: submittedStyleCardIds,
+            styleTitles: submittedStyleTitles,
+          }
+        : {}),
     });
 
     setComposerBanner({
@@ -323,6 +350,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         generationMode: resolvedGenMode,
         selectedNodeIds: uploadedNodeIds,
         attachments: wireAttachments as unknown as Record<string, unknown>[],
+        ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
       if (
         useCanvasStore.getState().activeCanvasId !== created.id ||

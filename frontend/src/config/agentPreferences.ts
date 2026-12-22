@@ -13,6 +13,7 @@ export type DeepSeekThinkingEffort = 'auto' | 'none' | 'low' | 'high' | 'max';
 export interface AgentModelOption {
   id: AgentModelSpec;
   label: string;
+  displayLabel: string;
   shortLabel: string;
   desc: string;
   descTw: string;
@@ -23,6 +24,7 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
   {
     id: 'deepseek:deepseek-flash',
     label: 'deepseek-flash',
+    displayLabel: 'DeepSeek Flash',
     shortLabel: 'Flash',
     desc: '高速低延迟敏捷响应',
     descTw: '高速低延遲敏捷響應',
@@ -31,6 +33,7 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
   {
     id: 'deepseek:deepseek-v4-pro',
     label: 'deepseek-v4-pro',
+    displayLabel: 'DeepSeek V4 Pro',
     shortLabel: 'V4 Pro',
     desc: '旗舰深度推理与复杂画布任务拆解',
     descTw: '旗艦深度推理與複雜畫布任務拆解',
@@ -39,6 +42,7 @@ export const AGENT_MODEL_OPTIONS: AgentModelOption[] = [
   {
     id: 'volcengine:doubao-seed-evolving',
     label: 'doubao-seed-evolving',
+    displayLabel: 'Doubao Seed',
     shortLabel: 'Seed Evolving',
     desc: '火山方舟 1M 全模态持续进化推理主脑',
     descTw: '火山方舟 1M 全模態持續進化推理主腦',
