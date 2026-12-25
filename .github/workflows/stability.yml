@@ -28,11 +28,11 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/9
       DATABASE_URL: postgresql+asyncpg://postgres:ci_local@127.0.0.1:5432/lumen_ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.14'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
