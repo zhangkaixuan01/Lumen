@@ -126,6 +126,7 @@ export async function fetchCanvases(params?: {
   rootOnly?: boolean;
   limit?: number;
   includeGraph?: boolean;
+  search?: string;
 }): Promise<CanvasSummary[]> {
   const qs = new URLSearchParams();
   if (params?.spaceType) qs.set('space_type', params.spaceType);
@@ -135,12 +136,21 @@ export async function fetchCanvases(params?: {
   if (params?.limit) qs.set('limit', String(params.limit));
   qs.set('include_graph', params?.includeGraph ? 'true' : 'false');
 
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const res = await fetch(`${API_BASE}/canvases${suffix}`, {
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载画布列表失败'));
-  return res.json();
+  if (params?.search) qs.set('search', params.search);
+  // Keep explicit limits (home recents). Workspaces need every page for local sort and selection.
+  const pageSize = params?.limit ?? 100;
+  const all = new Map<string, CanvasSummary>();
+  while (true) {
+    const res = await fetch(`${API_BASE}/canvases?${qs}`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, '加载画布列表失败'));
+    const page: CanvasSummary[] = await res.json();
+    for (const row of page) all.set(row.id, row);
+    const last = page.at(-1);
+    if (params?.limit || page.length < pageSize || !last?.updated_at || last.id === qs.get('before_id')) break;
+    qs.set('before_updated_at', last.updated_at);
+    qs.set('before_id', last.id);
+  }
+  return [...all.values()];
 }
 
 export interface CanvasBootstrapResponse {

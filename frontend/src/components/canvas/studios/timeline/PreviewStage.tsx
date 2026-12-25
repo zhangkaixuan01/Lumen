@@ -1,3 +1,4 @@
+import { useTimelineJobPolling } from './useTimelineJobPolling';
 import {
   type ReactNode,
   type RefObject,
@@ -22,7 +23,6 @@ import {
 } from 'lucide-react';
 import {
   cancelTimelineRenderJobApi,
-  fetchTimelineRenderJobApi,
   isTerminalTimelineJobStatus,
   startTimelineRenderApi,
   type TimelineRenderJob,
@@ -391,17 +391,7 @@ export function PreviewStage({
     return () => observer.disconnect();
   }, [videoARef, videoBRef, playback, syncVideoZoomTransforms]);
 
-  // 2.5s polling fallback while proxyJobId is non-terminal
-  useEffect(() => {
-    if (!canvasId || !proxyJobId) return;
-    if (proxyJob && isTerminalTimelineJobStatus(proxyJob.status)) return;
-    const timer = window.setInterval(() => {
-      void fetchTimelineRenderJobApi(canvasId, proxyJobId)
-        .then((fresh) => upsertJob(fresh))
-        .catch(() => {});
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [canvasId, proxyJobId, proxyJob, upsertJob]);
+  useTimelineJobPolling(canvasId, proxyJobId, proxyJob?.status, 'render');
 
   // Auto-close proxy overlay whenever live playback starts or spec edits occur
   useEffect(() => {

@@ -1,3 +1,4 @@
+import { canvasOrigin } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import type { TimelineRenderJob } from '@/api/timeline';
 import { fetchCanvasBootstrap, fetchCanvasDetail, subscribeCanvasEvents } from '@/lib/api';
@@ -8,6 +9,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import {
   bumpCanvasSettingsSeq,
   bumpFolderMemSeq,
+  flushPendingNodeMutations,
   reconcileServerCanvasMemories,
   reconcileServerCharacterCards,
   reconcileServerFolderMemories,
@@ -773,6 +775,11 @@ export function useCanvasStream(canvasId: string) {
         const currentUserId = useAuthStore.getState().user?.id;
         const soundEnabled = Boolean(canvasStore.canvasSettings.agent_sound);
 
+        if ((evt.type === 'canvas.patch' || evt.type === 'canvas.remove') && evt.data.origin === canvasOrigin) return;
+        if (evt.type === 'canvas.patch' && evt.data.resync) {
+          scheduleReconcile(100);
+          return;
+        }
         if (evt.type === 'canvas.patch') {
           const rawNodes = (evt.data.nodes as Record<string, unknown>[] | undefined) ?? [];
           const rawEdges = (evt.data.edges as Record<string, unknown>[] | undefined) ?? [];
@@ -783,6 +790,12 @@ export function useCanvasStream(canvasId: string) {
             for (const re of rawEdges) {
               if (re?.id != null) sseTouchedEdgeIds.add(String(re.id));
             }
+          }
+          const pending = rawNodes.map((node) => String(node.id)).filter(canvasStore.hasPendingNodeMutation);
+          if (pending.length) {
+            void flushPendingNodeMutations(pending).then(() => {
+              if (isCanvasStillActive()) scheduleReconcile(100);
+            });
           }
           canvasStore.upsertServerNodesAndEdges(rawNodes, rawEdges);
 

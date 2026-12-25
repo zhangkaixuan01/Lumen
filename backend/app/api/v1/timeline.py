@@ -454,8 +454,9 @@ async def save_node_timeline_draft(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id)
     spec = _parse_and_resolve_spec(payload.timeline_spec)
+    # Manual edits and deletes also acquire the canvas before the node.
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
     node = await db.scalar(
         select(CanvasNode)
         .where(

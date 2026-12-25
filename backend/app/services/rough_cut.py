@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import mimetypes
 import re
 import subprocess
 import tempfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -1064,6 +1065,7 @@ async def persist_timeline_render_result(
     storage: StorageProvider | None = None,
     commit: bool = True,
     publish_sse: bool = True,
+    before_commit: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Upload rendered MP4, persist `Asset` + `CanvasNode` (`update_node` / `new_node` / `export_only`),
     handle deleted target node fallback and `base_revision` optimistic concurrency, and emit `canvas.patch`.
@@ -1096,6 +1098,8 @@ async def persist_timeline_render_result(
         stored = await store.put_bytes(mp4_bytes, object_key=obj_key, content_type="video/mp4")
         uploaded_keys.append(stored.object_key)
 
+        # Match the lock order of draft saves, edits and deletes, after storage I/O.
+        canvas_row = None if is_personal_export else await db.get(Canvas, canvas_id, with_for_update=True)
         actual_mode = save_mode
         target_node: CanvasNode | None = None
         if save_mode == "update_node":
@@ -1303,12 +1307,12 @@ async def persist_timeline_render_result(
                 db.add(edge)
                 created_edges.append(edge)
 
-        if persisted_node is not None:
-            canvas_row = await db.get(Canvas, canvas_id)
-            if canvas_row is not None:
-                canvas_row.updated_at = datetime.now(UTC)
+        if persisted_node is not None and canvas_row is not None:
+            canvas_row.updated_at = datetime.now(UTC)
 
         if commit:
+            if before_commit is not None:
+                await before_commit()
             await db.commit()
         else:
             await db.flush()
@@ -1320,9 +1324,9 @@ async def persist_timeline_render_result(
 
     if commit and publish_sse and persisted_node is not None:
         try:
-            import app.api.v1.canvases as _canvases_api
+            from app.core import redis as redis_events
 
-            await _canvases_api.publish_canvas_event(
+            await redis_events.publish_canvas_event(
                 canvas_id,
                 CanvasEvent(
                     type="canvas.patch",
@@ -1335,7 +1339,7 @@ async def persist_timeline_render_result(
                 ),
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("Failed to publish rendered canvas %s", canvas_id)
 
     live_rev = _extract_node_timeline_revision(persisted_node.config) if persisted_node is not None else None
     return {

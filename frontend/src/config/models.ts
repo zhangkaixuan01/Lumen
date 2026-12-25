@@ -2689,7 +2689,7 @@ export function estimateGenerationCostCny(
         ? ESTIMATED_TARIFF_CNY.minimaxSpeechTurboPer1kChars
         : ESTIMATED_TARIFF_CNY.minimaxSpeechHdPer1kChars;
       if (textSample) {
-        return Math.round(Math.max(0.0001, (textSample.length / 1000) * rate1k) * 10000) / 10000;
+        return Math.round(Math.max(0.0001, (Array.from(textSample).length / 1000) * rate1k) * 10000) / 10000;
       }
       if (rawMmDur !== undefined && rawMmDur !== null && String(rawMmDur).trim() !== '') {
         const estChars = Math.max(50, coerceDurationSec(rawMmDur, 15) * 5);
@@ -2711,7 +2711,7 @@ export function estimateGenerationCostCny(
       const rawVcDur = p.duration || p.estimated_duration;
       let estChars = 150;
       if (textSample) {
-        estChars = Math.max(20, textSample.length);
+        estChars = Math.max(20, Array.from(textSample).length);
       } else if (rawVcDur !== undefined && rawVcDur !== null && String(rawVcDur).trim() !== '') {
         estChars = Math.max(50, coerceDurationSec(rawVcDur, 15) * 5);
       }
@@ -2854,10 +2854,7 @@ export function estimateGenerationCostCny(
     }
     const seqOpt =
       p.sequential_image_generation_options ??
-      p.sequential_count ??
-      p.n ??
-      p.image_count ??
-      p.num_images;
+      p.sequential_count;
     let mult = 1;
     if (typeof seqOpt === 'object' && seqOpt !== null && 'max_images' in seqOpt) {
       const rawMax = Number((seqOpt as Record<string, unknown>).max_images ?? 0);

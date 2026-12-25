@@ -1,10 +1,11 @@
+import { prepareHistoryStep, changedConfig } from '@/store/canvasHistory';
+import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import { buildUploadedNodeOutput } from '@/api/library';
 import {
   batchDeleteCanvasNodesApi,
   batchUpdateCanvasNodesApi,
   createCanvasEdgeApi,
-  createCanvasNodeApi,
   deleteCanvasEdgeApi,
   deleteCanvasNodeApi,
   updateCanvasEdgeApi,
@@ -27,7 +28,7 @@ import type { LumenNode, NodeModality } from '@/types/canvas';
 
 const temporalGraphSyncChains = getOrCreateDevSingleton(
   'useCanvasHotkeys:temporalGraphSyncChains',
-  () => new Map<string, Promise<void>>(),
+  () => new Map<string, Promise<boolean>>(),
 );
 
 function isCanvasModalOpen(runtime: ReturnType<typeof useRuntimeStore.getState>): boolean {
@@ -114,59 +115,6 @@ function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
   };
 }
 
-function buildNodeCreatePayloadFromLumen(n: LumenNode) {
-  if (n.type === 'groupNode') {
-    return {
-      id: n.id,
-      node_type: 'text' as NodeModality,
-      title: n.data.title || '新建组',
-      status: 'idle' as const,
-      execution_mode: 'manual' as const,
-      position_x: n.position.x,
-      position_y: n.position.y,
-      width: Number(n.style?.width ?? 560),
-      height: Number(n.style?.height ?? 340),
-      config: {
-        is_group: true,
-        group_color: n.data.color ?? 'slate',
-        member_node_ids: n.data.memberNodeIds ?? [],
-      },
-      output: {},
-    };
-  }
-  const d = n.data;
-  const hasOutput = Boolean(
-    d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
-  );
-  return {
-    id: n.id,
-    node_type: d.modality,
-    title: d.title || d.modality,
-    status: (hasOutput ? 'done' : 'idle') as 'done' | 'idle',
-    execution_mode: d.executionMode ?? 'manual',
-    position_x: n.position.x,
-    position_y: n.position.y,
-    ...(d.cardWidth ? { width: d.cardWidth } : {}),
-    ...(d.cardHeight ? { height: d.cardHeight } : {}),
-    config: {
-      prompt: d.prompt ?? '',
-      model: d.model ?? null,
-      params: d.params ?? {},
-      pin_color: d.pinColor ?? null,
-      pin_colors: d.pinColors ?? [],
-      card_color: d.cardColor ?? 'default',
-      locked: Boolean(d.locked),
-      agent_name: d.agentName,
-      agent_color: d.agentColor,
-      agent_role: d.agentRole,
-      ...(d.timelineSpec && typeof d.timelineSpec === 'object'
-        ? { timeline_spec: d.timelineSpec }
-        : {}),
-    },
-    output: (d.output as Record<string, unknown> | undefined) ?? {},
-  };
-}
-
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -175,9 +123,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   return false;
 }
 
-export function useCanvasHotkeys(opts: {
-  getViewportCenter: () => { x: number; y: number };
-}) {
+export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y: number } }) {
   const { getViewportCenter } = opts;
 
   useEffect(() => {
@@ -309,6 +255,13 @@ export function useCanvasHotkeys(opts: {
         );
 
         const temporalState = useCanvasStore.temporal.getState();
+        const history = mode === 'redo' ? temporalState.futureStates : temporalState.pastStates;
+        if (!history.length) return;
+        if (!prepareHistoryStep(history.at(-1), beforeCanvas)) {
+          temporalState.clear();
+          runtime.showToast('节点已有新内容，已保留当前画布并清空冲突的撤销记录', 'warning');
+          return;
+        }
         if (mode === 'redo') {
           temporalState.redo();
         } else {
@@ -342,7 +295,13 @@ export function useCanvasHotkeys(opts: {
             const posChanged = prev.x !== next.x || prev.y !== next.y;
             const sizeChanged = prev.w !== next.w || prev.h !== next.h;
             const titleChanged = prev.title !== next.title;
-            const cfgChanged = prev.groupConfigJson !== next.groupConfigJson;
+            const groupDelta = changedConfig(prev.groupConfigJson, next.groupConfigJson);
+            // Node deletion and server restore already update membership atomically.
+            if (removedNodeIds.length || createdNodesSnapshot.length) {
+              delete groupDelta.config.member_node_ids;
+              delete groupDelta.expected.member_node_ids;
+            }
+            const cfgChanged = Object.keys(groupDelta.config).length > 0;
             if (posChanged || sizeChanged || titleChanged || cfgChanged) {
               modifiedNodePatches.push({
                 id: n.id,
@@ -352,15 +311,11 @@ export function useCanvasHotkeys(opts: {
                     ? { width: next.w, height: next.h }
                     : {}),
                   ...(titleChanged ? { title: next.title } : {}),
-                  ...(cfgChanged
-                    ? {
-                        config: {
-                          is_group: true,
-                          group_color: n.data.color ?? 'slate',
-                          member_node_ids: n.data.memberNodeIds ?? [],
-                        },
-                      }
-                    : {}),
+                  ...(cfgChanged ? { config: groupDelta.config } : {}),
+                  expected: {
+                    ...(titleChanged ? { title: prev.title } : {}),
+                    ...(cfgChanged ? { config: groupDelta.expected } : {}),
+                  },
                 },
               });
             }
@@ -369,9 +324,17 @@ export function useCanvasHotkeys(opts: {
             const sizeChanged = prev.w !== next.w || prev.h !== next.h;
             const titleChanged = prev.title !== next.title;
             const modeChanged = prev.executionMode !== next.executionMode;
-            const cfgChanged = prev.configJson !== next.configJson;
+            const delta = changedConfig(prev.configJson, next.configJson);
+            const cfgChanged = Object.keys(delta.config).length > 0;
             const outputChanged = prev.outputJson !== next.outputJson;
-            if (posChanged || sizeChanged || titleChanged || modeChanged || cfgChanged || outputChanged) {
+            if (
+              posChanged ||
+              sizeChanged ||
+              titleChanged ||
+              modeChanged ||
+              cfgChanged ||
+              outputChanged
+            ) {
               const d = n.data;
               const hasOutput = Boolean(
                 d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
@@ -385,25 +348,15 @@ export function useCanvasHotkeys(opts: {
                     : {}),
                   ...(titleChanged ? { title: next.title } : {}),
                   ...(modeChanged ? { execution_mode: next.executionMode } : {}),
-                  ...(cfgChanged
-                    ? {
-                        config: {
-                          prompt: d.prompt ?? '',
-                          model: d.model ?? null,
-                          params: d.params ?? {},
-                          pin_color: d.pinColor ?? null,
-                          pin_colors: d.pinColors ?? [],
-                          card_color: d.cardColor ?? 'default',
-                          locked: Boolean(d.locked),
-                          agent_name: d.agentName,
-                          agent_color: d.agentColor,
-                          agent_role: d.agentRole,
-                          ...(d.timelineSpec && typeof d.timelineSpec === 'object'
-                            ? { timeline_spec: d.timelineSpec }
-                            : {}),
-                        },
-                      }
-                    : {}),
+                  ...(cfgChanged ? { config: delta.config } : {}),
+                  expected: {
+                    ...(titleChanged ? { title: prev.title } : {}),
+                    ...(modeChanged ? { execution_mode: prev.executionMode } : {}),
+                    ...(outputChanged
+                      ? { active_version: JSON.parse(prev.outputJson)?.active_version ?? null }
+                      : {}),
+                    ...(cfgChanged ? { config: delta.expected } : {}),
+                  },
                   ...(outputChanged
                     ? {
                         status: hasOutput ? 'done' : 'idle',
@@ -499,7 +452,7 @@ export function useCanvasHotkeys(opts: {
         }
 
         const gen = getCanvasSessionGeneration();
-        const prevChain = temporalGraphSyncChains.get(cid) ?? Promise.resolve();
+        const prevChain = temporalGraphSyncChains.get(cid) ?? Promise.resolve(true);
         let hadSyncError = false;
         let firstErrorMsg = '';
         // Split session-level staleness (stops backend persistence on logout/account switch)
@@ -519,16 +472,27 @@ export function useCanvasHotkeys(opts: {
               firstErrorMsg = err.message;
             }
           }
-          return !isSessionStale();
+          return !hadSyncError && !isSessionStale();
         };
 
+        let restored: Record<string, unknown>[] = [];
         const syncPromise = enqueueBatchNodeMutation(
           affectedNodeIds,
           async () => {
-            await prevChain.catch(() => {});
+            // A queued redo assumes the previous undo reached the server. If it failed,
+            // do not persist any derived steps against a graph that never existed.
+            if (!(await prevChain.catch(() => false))) {
+              hadSyncError = true;
+              return;
+            }
             if (isSessionStale()) return;
             // 1. Delete removed edges first
             for (const oldEdge of removedEdges) {
+              if (
+                removedNodeIds.includes(oldEdge.source) ||
+                removedNodeIds.includes(oldEdge.target)
+              )
+                continue;
               if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
             }
             // 2. Delete removed nodes (`force=true`), using batch endpoint when multiple nodes are removed
@@ -543,15 +507,18 @@ export function useCanvasHotkeys(opts: {
                 return;
               }
             }
-            // 3. Recreate restored nodes BEFORE restoring edges referencing them
-            for (const newNd of createdNodesSnapshot) {
-              if (
-                !(await runSyncStep(() =>
-                  createCanvasNodeApi(cid, buildNodeCreatePayloadFromLumen(newNd)),
-                ))
-              ) {
-                return;
-              }
+            // Restore the server snapshot, including hidden versions and incident edges, in one transaction.
+            const restoredEdges = new Set<string>();
+            if (createdNodesSnapshot.length) {
+              await runSyncStep(async () => {
+                const result = await restoreCanvasNodes(
+                  cid,
+                  createdNodesSnapshot.map((n) => n.id),
+                );
+                for (const id of result.edge_ids ?? []) restoredEdges.add(id);
+                restored = result.restored ?? [];
+              });
+              if (hadSyncError || isSessionStale()) return;
             }
             // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
             if (modifiedNodePatches.length === 1) {
@@ -575,6 +542,7 @@ export function useCanvasHotkeys(opts: {
             }
             // 5. Create / update restored or modified edges
             for (const item of changedEdges) {
+              if (restoredEdges.has(item.id)) continue;
               if (!item.prevEd) {
                 if (
                   !(await runSyncStep(() =>
@@ -629,21 +597,44 @@ export function useCanvasHotkeys(opts: {
           },
           { canvasId: cid },
         ).then(() => {
-          if (hadSyncError && isActiveCanvas()) {
-            useRuntimeStore
-              .getState()
-              .showToast(
-                firstErrorMsg
-                  ? `撤销/重做同步失败：${firstErrorMsg}，正在重新同步画布`
-                  : '撤销/重做同步失败，正在重新同步画布',
-                'warning',
-              );
+          if (!isActiveCanvas()) return !hadSyncError;
+          const live = useCanvasStore.getState();
+          if (restored.length && !hadSyncError) {
+            // Wait for the queue to release the node before applying the authoritative snapshot.
+            // A newer optimistic edit or a rapid redo must still win.
+            const original = new Map(createdNodesSnapshot.map((node) => [node.id, node.data]));
+            const unchanged = new Set(
+              live.nodes
+                .filter(
+                  (node) =>
+                    original.get(node.id) === node.data && !live.hasPendingNodeMutation(node.id),
+                )
+                .map((node) => node.id),
+            );
+            live.upsertServerNodesAndEdges(
+              restored.filter((node) => unchanged.has(String(node.id))),
+              [],
+            );
+          }
+          if (hadSyncError || modifiedNodePatches.some(({ payload }) => payload.output)) {
+            if (hadSyncError) {
+              useCanvasStore.temporal.getState().clear();
+              useRuntimeStore
+                .getState()
+                .showToast(
+                  firstErrorMsg
+                    ? `撤销/重做同步失败：${firstErrorMsg}，正在重新同步画布`
+                    : '撤销/重做同步失败，正在重新同步画布',
+                  'warning',
+                );
+            }
             if (typeof window !== 'undefined') {
               window.dispatchEvent(
                 new CustomEvent('lumen:canvas-reconcile', { detail: { canvasId: cid } }),
               );
             }
           }
+          return !hadSyncError;
         });
         temporalGraphSyncChains.set(cid, syncPromise);
         void syncPromise.finally(() => {
@@ -681,7 +672,9 @@ export function useCanvasHotkeys(opts: {
       // Duplicate selected canvas nodes (Ctrl+D)
       if (mod && e.key.toLowerCase() === 'd') {
         if (!canvas.canEditActiveCanvas) return;
-        const selMedia = canvas.nodes.filter((n) => n.selected && !n.hidden && n.type === 'mediaNode');
+        const selMedia = canvas.nodes.filter(
+          (n) => n.selected && !n.hidden && n.type === 'mediaNode',
+        );
         if (selMedia.length === 1) {
           e.preventDefault();
           canvas.duplicateNode(selMedia[0].id);
@@ -835,9 +828,7 @@ export function useCanvasHotkeys(opts: {
                 }
               }
               if (!hasPartialGroup) {
-                idsToDelete = Array.from(
-                  new Set([...selNodes.map((n) => n.id), ...wholeGroupIds]),
-                );
+                idsToDelete = Array.from(new Set([...selNodes.map((n) => n.id), ...wholeGroupIds]));
               }
             }
             if (idsToDelete.length > 0 || selEdgeIds.length > 0) {
@@ -891,8 +882,7 @@ export function useCanvasHotkeys(opts: {
       if (!useCanvasStore.getState().canEditActiveCanvas) return;
 
       const clipboardData = e.clipboardData;
-      const isLumenNodesClipboard =
-        clipboardData?.getData('application/x-lumen-nodes') === '1';
+      const isLumenNodesClipboard = clipboardData?.getData('application/x-lumen-nodes') === '1';
 
       const directFiles = Array.from(clipboardData?.files ?? []);
       const files: File[] =
@@ -931,7 +921,10 @@ export function useCanvasHotkeys(opts: {
             }
             const srvType = (uploaded.media_type || '').toLowerCase();
             const mType: NodeModality =
-              srvType === 'video' || srvType === 'audio' || srvType === 'image' || srvType === 'text'
+              srvType === 'video' ||
+              srvType === 'audio' ||
+              srvType === 'image' ||
+              srvType === 'text'
                 ? srvType
                 : check.modality;
             const resolvedMime =

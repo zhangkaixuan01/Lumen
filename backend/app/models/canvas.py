@@ -136,3 +136,26 @@ class CanvasEdge(TimestampMixin, Base):
         lazy="raise",
         passive_deletes=True,
     )
+
+
+class CanvasDeletion(TimestampMixin, Base):
+    """Short-lived, server-only undo data. Never derive a restored node from a slim bootstrap."""
+
+    __tablename__ = "canvas_deletions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    canvas_id: Mapped[str] = mapped_column(ForeignKey("canvases.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    restored: Mapped[bool] = mapped_column(default=False, nullable=False)
+    __table_args__ = (Index("ix_canvas_deletions_created_at", "created_at"),)
+
+
+class CanvasSyncRequest(TimestampMixin, Base):
+    """Commit alongside manual edits. Retain only until a notification succeeds."""
+
+    __tablename__ = "canvas_sync_requests"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("sync"))
+    canvas_id: Mapped[str] = mapped_column(ForeignKey("canvases.id", ondelete="CASCADE"))
+    __table_args__ = (Index("ix_canvas_sync_requests_created_at", "created_at"),)

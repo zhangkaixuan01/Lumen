@@ -1,3 +1,4 @@
+import { useTimelineJobPolling } from './useTimelineJobPolling';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -17,7 +18,6 @@ import {
 import { fetchCanvasDetail } from '@/api/workspace';
 import {
   cancelTimelineRenderJobApi,
-  fetchTimelineRenderJobApi,
   fetchTimelineSnapshotApi,
   isTerminalTimelineJobStatus,
   isTimelineConflictError,
@@ -651,17 +651,7 @@ export function TimelineStudioModal() {
 
   /* -------------------------- Final MP4 Render Controller -------------------------- */
 
-  // Polling fallback for final render job (2.5s interval while non-terminal)
-  useEffect(() => {
-    if (!activeCanvasId || !finalJobId) return;
-    if (renderJob && isTerminalTimelineJobStatus(renderJob.status)) return;
-    const timer = window.setInterval(() => {
-      void fetchTimelineRenderJobApi(activeCanvasId, finalJobId)
-        .then((fresh) => upsertJob(fresh))
-        .catch(() => {});
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [activeCanvasId, finalJobId, renderJob, upsertJob]);
+  useTimelineJobPolling(activeCanvasId, finalJobId, renderJob?.status, 'render');
 
   // Sync canvas store and session node/revision when final render job finishes
   useEffect(() => {

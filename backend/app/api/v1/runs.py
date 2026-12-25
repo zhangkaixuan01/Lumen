@@ -307,7 +307,7 @@ async def _count_user_live_active_runs(
     canvas_id: str,
     is_pg: bool,
 ) -> int:
-    """Count live active runs for `user_id` using lightweight column projection BEFORE row locks."""
+    """Count live active runs for `user_id` using a lightweight projection at admission."""
     owned_team_ids_subq = select(Team.id).where(Team.owner_id == user_id)
     member_team_ids_subq = select(TeamMember.team_id).where(TeamMember.user_id == user_id)
     perm_canvas_ids_subq = select(EditPermissionGrant.resource_id).where(
@@ -742,13 +742,6 @@ async def start_reception_run(
         annotations=payload.annotations,
         is_pg=is_pg,
     )
-    precomputed_active_count = await _count_user_live_active_runs(
-        db,
-        user_id=current_user.id,
-        canvas_id=canvas_id,
-        is_pg=is_pg,
-    )
-
     target_thread: Thread | None = None
     if payload.thread_id:
         t_stmt = select(Thread).where(Thread.id == payload.thread_id, Thread.canvas_id == canvas_id)
@@ -1302,8 +1295,18 @@ async def start_reception_run(
             status="queued",
         )
 
-    # Enforce per-user active Run concurrency cap (<= 3) computed before acquiring row locks
-    if precomputed_active_count >= MAX_ACTIVE_RUNS_PER_USER:
+    # Serialize admission across threads/canvases without locking unrelated user profile writes.
+    # Re-count in a new READ COMMITTED statement after acquiring the transaction-scoped lock.
+    if is_pg:
+        await db.scalar(select(func.pg_advisory_xact_lock(func.hashtextextended("lumen:run:" + current_user.id, 0))))
+    active_count = await _count_user_live_active_runs(
+        db,
+        user_id=current_user.id,
+        canvas_id=canvas_id,
+        is_pg=is_pg,
+    )
+
+    if active_count >= MAX_ACTIVE_RUNS_PER_USER:
         raise HTTPException(
             status_code=429,
             detail=f"你当前已有 {MAX_ACTIVE_RUNS_PER_USER} 个任务正在执行，请等待其中一个完成或先停止后再发起新任务。",

@@ -1667,79 +1667,49 @@ async def _async_val(val: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_recovery_reaps_orphaned_running_and_queued_eval_runs(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("status", ["running", "queued"])
+@pytest.mark.parametrize("live", [False, True])
+async def test_recovery_reaps_orphaned_running_and_queued_eval_runs(
+    tmp_path: Path, monkeypatch, status: str, live: bool
+) -> None:
     import app.orchestration.agent_runner as ar_mod
     import app.orchestration.recovery as rec_mod
 
+    # Migration 0006 permits exactly one active evaluation per database.
     engine, factory = await _make_sqlite_db(tmp_path, "recovery_evals.db")
     fake_redis = EvalRedisSandbox()
-
     monkeypatch.setattr(ar_mod, "get_session_factory", lambda: factory)
     monkeypatch.setattr(rec_mod, "get_redis", lambda: fake_redis)
-
-    now = datetime.now(UTC)
-    stale_running_ts = now - timedelta(seconds=180)
-    stale_queued_ts = now - timedelta(seconds=240)
+    stale = datetime.now(UTC) - timedelta(seconds=180 if status == "running" else 240)
+    run_id = f"evr_{'live' if live else 'orphan'}_{status}"
 
     try:
         async with factory() as db:
-            r_orphan_running = EvalRun(
-                id="evr_orphan_running",
-                name="Orphan running",
-                candidate_model_spec="deepseek:deepseek-flash",
-                status="running",
-                heartbeat_at=stale_running_ts,
-                created_at=stale_running_ts,
-                updated_at=stale_running_ts,
+            db.add(
+                EvalRun(
+                    id=run_id,
+                    name=run_id,
+                    candidate_model_spec="deepseek:deepseek-flash",
+                    status=status,
+                    heartbeat_at=stale if status == "running" else None,
+                    created_at=stale,
+                    updated_at=stale,
+                )
             )
-            r_live_running = EvalRun(
-                id="evr_live_running",
-                name="Live running with lease",
-                candidate_model_spec="deepseek:deepseek-flash",
-                status="running",
-                heartbeat_at=stale_running_ts,
-                created_at=stale_running_ts,
-                updated_at=stale_running_ts,
-            )
-            r_orphan_queued = EvalRun(
-                id="evr_orphan_queued",
-                name="Orphan queued",
-                candidate_model_spec="deepseek:deepseek-flash",
-                status="queued",
-                created_at=stale_queued_ts,
-                updated_at=stale_queued_ts,
-            )
-            r_live_queued = EvalRun(
-                id="evr_live_queued",
-                name="Live queued with arq job",
-                candidate_model_spec="deepseek:deepseek-flash",
-                status="queued",
-                created_at=stale_queued_ts,
-                updated_at=stale_queued_ts,
-            )
-            db.add_all([r_orphan_running, r_live_running, r_orphan_queued, r_live_queued])
             await db.commit()
 
-        # Hold lease for live running & queued job key for live queued
-        await fake_redis.set(eval_run_lease_key("evr_live_running"), "pid:1234", ex=60)
-        await fake_redis.set("arq:job:eval_evr_live_queued", "1", ex=60)
-
+        if live:
+            if status == "running":
+                await fake_redis.set(eval_run_lease_key(run_id), "pid:1234", ex=60)
+            else:
+                await fake_redis.set(f"arq:job:eval_{run_id}", "1", ex=60)
         sweep = await recover_orphaned_work()
-        assert sweep["healed_eval_runs"] == 2
+        assert sweep["healed_eval_runs"] == (0 if live else 1)
 
         async with factory() as db:
-            o_run = await db.get(EvalRun, "evr_orphan_running")
-            l_run = await db.get(EvalRun, "evr_live_running")
-            o_q = await db.get(EvalRun, "evr_orphan_queued")
-            l_q = await db.get(EvalRun, "evr_live_queued")
-
-            assert o_run is not None and o_run.status == "failed"
-            assert o_run.completed_at is not None
-            assert l_run is not None and l_run.status == "running"
-
-            assert o_q is not None and o_q.status == "failed"
-            assert o_q.completed_at is not None
-            assert l_q is not None and l_q.status == "queued"
+            run = await db.get(EvalRun, run_id)
+            assert run is not None and run.status == (status if live else "failed")
+            assert (run.completed_at is None) == live
     finally:
         await engine.dispose()
 
@@ -3184,7 +3154,6 @@ async def test_round2_slice_a_core_guards(tmp_path: Path, monkeypatch) -> None:
     # 3) Scoped async runtime settings ignores unrelated broken OpenAI/DashScope endpoints
     import argparse
 
-    from app.core import database as db_mod
     from app.evals import settings_service as ss_mod
     from app.evals import spec_registry as sr_mod
 
@@ -3213,7 +3182,7 @@ async def test_round2_slice_a_core_guards(tmp_path: Path, monkeypatch) -> None:
     )
     rt = await build_eval_runtime_settings_async(
         resolved,
-        base_settings=Settings(app_env="production"),
+        base_settings=Settings(app_env="production", jwt_secret_key="unit-test-only-" * 4),
         required_providers={"deepseek"},
     )
     assert rt.deepseek_api_key == "sk-test-ds"
@@ -3303,7 +3272,7 @@ async def test_round2_slice_a_core_guards(tmp_path: Path, monkeypatch) -> None:
             assert refreshed.status == "failed"
 
         # 5) CLI eval run rejects non-matching suite / invalid model spec with exit code 1
-        monkeypatch.setattr(db_mod, "get_session_factory", lambda: factory)
+        monkeypatch.setattr(cli_mod, "get_session_factory", lambda: factory)
         monkeypatch.setattr(
             ss_mod,
             "resolve_effective_eval_settings",

@@ -114,6 +114,7 @@ export function NodeHeaderBar({
   const cancellingRef = useRef(false);
   const titleEditingRef = useRef(false);
   const localTitleRef = useRef(title || defaultTitle);
+  const originalTitleRef = useRef(title || defaultTitle);
   const latestServerTitleRef = useRef(title || defaultTitle);
   const defaultTitleRef = useRef(defaultTitle);
   const versionTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -152,7 +153,7 @@ export function NodeHeaderBar({
     return () => {
       if (titleEditingRef.current && !cancellingRef.current) {
         const clean = localTitleRef.current.trim() || defaultTitleRef.current;
-        if (clean !== latestServerTitleRef.current) {
+        if (originalTitleRef.current === latestServerTitleRef.current && clean !== latestServerTitleRef.current) {
           useCanvasStore.getState().updateNodeData(nodeId, { title: clean });
         }
       }
@@ -245,6 +246,11 @@ export function NodeHeaderBar({
     titleEditingRef.current = false;
     setTitleEditing(false);
     const clean = localTitleRef.current.trim() || defaultTitle;
+    if (originalTitleRef.current !== latestServerTitleRef.current && clean !== latestServerTitleRef.current) {
+      setLocalTitle(latestServerTitleRef.current);
+      useRuntimeStore.getState().showToast('标题已被其他编辑修改，已保留最新标题', 'warning');
+      return;
+    }
     localTitleRef.current = clean;
     setLocalTitle(clean);
     if (clean !== (title || defaultTitle)) {
@@ -330,6 +336,7 @@ export function NodeHeaderBar({
               if (!canEditActiveCanvas || locked || lockedByAgent) return;
               cancellingRef.current = false;
               const initial = title || defaultTitle;
+              originalTitleRef.current = initial;
               localTitleRef.current = initial;
               titleEditingRef.current = true;
               setLocalTitle(initial);

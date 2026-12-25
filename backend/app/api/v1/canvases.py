@@ -14,7 +14,7 @@ from weakref import WeakKeyDictionary
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -80,6 +80,7 @@ from app.schemas.canvas import (
     SpaceType,
     ThreadRead,
 )
+from app.services.canvas_edits import trim_output_versions
 from app.services.rough_cut import RoughCutExportRequest, export_storyboard_rough_cut
 from app.services.runtime_snapshot import build_canvas_runtime_snapshot
 from app.services.timeline_spec import strip_timeline_snapshots
@@ -138,61 +139,8 @@ def _strip_canvas_timeline_snapshots(out: CanvasRead) -> CanvasRead:
 def _trim_node_output_versions_for_bootstrap(out: CanvasRead) -> None:
     """Trim historical version entries on Pydantic `NodeRead` copies when `include_versions=False`."""
     for nd in out.nodes:
-        raw_out = nd.output
-        if not isinstance(raw_out, dict):
-            continue
-        raw_versions = raw_out.get("versions")
-        if not isinstance(raw_versions, list):
-            continue
-        total_versions = len(raw_versions)
-        trimmed_out = dict(raw_out)
-        trimmed_out["versions_count"] = total_versions
-        trimmed_out["versions_max_version"] = max(
-            (
-                v["version"]
-                for v in raw_versions
-                if isinstance(v, dict) and isinstance(v.get("version"), int) and not isinstance(v.get("version"), bool)
-            ),
-            default=total_versions,
-        )
-        if total_versions > 1:
-            active_vid = trimmed_out.get("active_version_id")
-            active_ver = trimmed_out.get("active_version")
-            cur_url = str(trimmed_out.get("url") or "").strip()
-            chosen: Any = None
-            if active_vid is not None and str(active_vid).strip():
-                active_vid_str = str(active_vid).strip()
-                for v in raw_versions:
-                    if (
-                        isinstance(v, dict)
-                        and str(v.get("id") or "").strip() == active_vid_str
-                        and (
-                            active_ver is None
-                            or isinstance(active_ver, bool)
-                            or (not isinstance(v.get("version"), bool) and v.get("version") in (None, active_ver))
-                        )
-                    ):
-                        chosen = v
-                        break
-            if chosen is None and active_ver is not None and not isinstance(active_ver, bool):
-                for v in raw_versions:
-                    if (
-                        isinstance(v, dict)
-                        and not isinstance(v.get("version"), bool)
-                        and v.get("version") == active_ver
-                    ):
-                        chosen = v
-                        break
-            if chosen is None and cur_url:
-                for v in reversed(raw_versions):
-                    if isinstance(v, dict) and str(v.get("url") or "").strip() == cur_url:
-                        chosen = v
-                        break
-            if chosen is None:
-                chosen = raw_versions[-1]
-            trimmed_out["versions"] = [chosen]
-            trimmed_out["versions_trimmed"] = True
-        nd.output = trimmed_out
+        if isinstance(nd.output, dict):
+            nd.output = trim_output_versions(nd.output)
 
 
 async def _get_cached_presence_auth(user_id: str, canvas_id: str) -> dict[str, Any] | None:
@@ -511,6 +459,9 @@ async def list_canvases(
     folder_id: str | None = Query(default=None),
     root_only: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=200),
+    before_updated_at: datetime | None = Query(default=None),
+    before_id: str | None = Query(default=None, min_length=1, max_length=64),
+    search: str | None = Query(default=None, max_length=200),
     include_graph: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -544,7 +495,16 @@ async def list_canvases(
     elif root_only:
         stmt = stmt.where(Canvas.folder_id.is_(None))
 
-    stmt = stmt.order_by(Canvas.updated_at.desc())
+    if search and search.strip():
+        stmt = stmt.where(Canvas.title.icontains(search.strip(), autoescape=True))
+    if (before_updated_at is None) != (before_id is None):
+        raise HTTPException(400, "分页游标不完整")
+    if before_updated_at is not None:
+        cursor = before_updated_at
+        if cursor.tzinfo is None:
+            cursor = cursor.replace(tzinfo=UTC)
+        stmt = stmt.where(or_(Canvas.updated_at < cursor, and_(Canvas.updated_at == cursor, Canvas.id < before_id)))
+    stmt = stmt.order_by(Canvas.updated_at.desc(), Canvas.id.desc())
     if limit is not None:
         stmt = stmt.limit(limit)
 
@@ -1541,7 +1501,9 @@ async def update_canvas(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> CanvasRead:
-    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=True, for_update=True)
+    # Metadata edits do not touch the graph. Avoid loading and serializing every media version.
+    metadata_only = payload.model_fields_set <= {"title", "description", "cover_url", "viewport"}
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=not metadata_only, for_update=True)
 
     old_space_type = canvas.space_type
     old_team_id = canvas.team_id
@@ -1768,6 +1730,28 @@ async def update_canvas(
             None,
             (canvas.settings or {}).get("production_bible"),
         )
+
+    if metadata_only:
+        out = CanvasRead.model_validate(
+            {
+                k: getattr(canvas, k)
+                for k in (
+                    "id",
+                    "title",
+                    "description",
+                    "space_type",
+                    "team_id",
+                    "folder_id",
+                    "cover_url",
+                    "viewport",
+                    "created_at",
+                    "updated_at",
+                )
+            }
+        )
+        out.settings = _strip_bulky_list_settings(canvas.settings)
+        await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
+        return out
 
     threads = (
         await db.scalars(select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc()))

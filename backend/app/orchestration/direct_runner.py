@@ -3878,6 +3878,218 @@ def _strip_leading_verbatim_speaker_tag(text: str, matched_cards: Sequence[dict[
     return stripped if stripped.strip() else text
 
 
+async def _persist_audio_subtitle(
+    db: AsyncSession, node: CanvasNode, merged_output: dict[str, Any], prompt: str, sub_text: str
+) -> tuple[
+    CanvasNode, CanvasNode | None, CanvasEdge | None, CanvasNode | None, list[CanvasNode], dict[str, Any] | None
+]:
+    """Version or create the linked subtitle node and preserve layout changes for undo."""
+    canvas_id, node_id = node.canvas_id, node.id
+    spawned_sub_node = spawned_sub_edge = updated_group_for_sub = updated_subtitle_group_before = None
+    pushed_nodes_for_sub = []
+    out_edges = list(
+        (
+            await db.scalars(
+                select(CanvasEdge).where(
+                    CanvasEdge.canvas_id == canvas_id,
+                    CanvasEdge.source_node_id == node_id,
+                )
+            )
+        ).all()
+    )
+    existing_sub: CanvasNode | None = None
+    for oe in out_edges:
+        cand_nd = await db.get(CanvasNode, oe.target_node_id)
+        if cand_nd and cand_nd.node_type == "text" and "音频字幕" in (cand_nd.title or ""):
+            existing_sub = cand_nd
+            break
+
+    if existing_sub is not None:
+        sub_ver = int(existing_sub.version or 1) + 1
+        sub_out = dict(existing_sub.output or {})
+        sub_vers = list(sub_out.get("versions") or [])
+        sub_vers.append(
+            {
+                "version": sub_ver,
+                "prompt": "音频自动字幕",
+                "created_at": datetime.now(UTC).isoformat(),
+                "text": sub_text,
+            }
+        )
+        sub_vers = sub_vers[-_MAX_NODE_VERSIONS:]
+        sub_out.update({"text": sub_text, "active_version": sub_ver, "versions": sub_vers})
+        existing_sub.output = sub_out
+        existing_sub.version = sub_ver
+        existing_sub.status = "done"
+        existing_sub.summary = f"音频字幕: {prompt[:60]}"
+        flag_modified(existing_sub, "output")
+        spawned_sub_node = existing_sub
+        merged_output["spawned_subtitle_node_id"] = existing_sub.id
+        node.output = merged_output
+        flag_modified(node, "output")
+    else:
+        from app.agents.canvas_ops import (
+            _compute_semantic_position,
+            _find_containing_group,
+            _recompute_group_bounds,
+        )
+
+        all_cvs_nodes = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .options(
+                        load_only(
+                            CanvasNode.id,
+                            CanvasNode.node_type,
+                            CanvasNode.position_x,
+                            CanvasNode.position_y,
+                            CanvasNode.width,
+                            CanvasNode.height,
+                            CanvasNode.config,
+                        )
+                    )
+                    .where(CanvasNode.canvas_id == canvas_id)
+                )
+            ).all()
+        )
+        sub_x, sub_y = _compute_semantic_position(
+            placement="right_of",
+            anchor_node=node,
+            nodes=all_cvs_nodes,
+            selected_ids=[],
+            point_anchor=None,
+            viewport_rect=None,
+        )
+        sub_id = generate_id("nod")
+        spawned_sub_node = CanvasNode(
+            id=sub_id,
+            canvas_id=canvas_id,
+            node_type="text",
+            title=f"{node.title or '音频'} · 音频字幕",
+            status="done",
+            execution_mode="manual",
+            position_x=sub_x,
+            position_y=sub_y,
+            width=300.0,
+            height=260.0,
+            config={"prompt": f"字幕: {prompt[:60]}", "card_color": "amber"},
+            output={
+                "prompt": f"字幕: {prompt[:60]}",
+                "text": sub_text,
+                "active_version": 1,
+                "versions": [
+                    {
+                        "version": 1,
+                        "prompt": "音频自动字幕",
+                        "created_at": datetime.now(UTC).isoformat(),
+                        "text": sub_text,
+                    }
+                ],
+            },
+            summary=f"音频字幕: {prompt[:60]}",
+            version=1,
+        )
+        spawned_sub_edge = CanvasEdge(
+            id=generate_id("edg"),
+            canvas_id=canvas_id,
+            source_node_id=node_id,
+            target_node_id=sub_id,
+        )
+        db.add(spawned_sub_node)
+        db.add(spawned_sub_edge)
+        await db.flush()
+        merged_output["spawned_subtitle_node_id"] = sub_id
+        merged_output["spawned_subtitle_edge_id"] = spawned_sub_edge.id
+        node.output = merged_output
+        flag_modified(node, "output")
+
+        parent_grp = _find_containing_group(node_id, all_cvs_nodes)
+        if parent_grp is not None:
+            parent_grp = await db.scalar(
+                select(CanvasNode).where(CanvasNode.id == parent_grp.id).execution_options(populate_existing=True)
+            )
+        if parent_grp is not None:
+            before_sub_grp = {
+                "id": parent_grp.id,
+                "title": parent_grp.title,
+                "status": parent_grp.status,
+                "position_x": float(parent_grp.position_x),
+                "position_y": float(parent_grp.position_y),
+                "width": float(parent_grp.width) if parent_grp.width is not None else None,
+                "height": float(parent_grp.height) if parent_grp.height is not None else None,
+                "config": copy.deepcopy(dict(parent_grp.config or {})),
+                "output": copy.deepcopy(dict(parent_grp.output or {})),
+                "summary": parent_grp.summary or "",
+                "version": int(parent_grp.version or 1),
+            }
+            gcfg = dict(parent_grp.config or {})
+            mids = list(gcfg.get("member_node_ids") or [])
+            if sub_id not in mids:
+                await db.flush()
+                rehydrate_sub_ids = list(dict.fromkeys([node_id, sub_id]))
+                sub_edge_id = spawned_sub_edge.id if spawned_sub_edge is not None else None
+                cand_pushed_sub: list[CanvasNode] = []
+                sub_grp_ok = False
+                try:
+                    async with db.begin_nested():
+                        mids.append(sub_id)
+                        gcfg["member_node_ids"] = mids
+                        parent_grp.config = gcfg
+                        flag_modified(parent_grp, "config")
+                        by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
+                        cand_pushed_sub = _recompute_group_bounds(parent_grp, by_id_map)
+                        await db.flush()
+                        sub_grp_ok = True
+                except StaleDataError as grp_stale_exc:
+                    logger.warning(
+                        "Subtitle group bounds push hit StaleDataError on canvas %s; "
+                        "preserving primary node output: %s",
+                        canvas_id,
+                        grp_stale_exc,
+                    )
+                    pushed_nodes_for_sub = []
+                    updated_group_for_sub = None
+                    updated_subtitle_group_before = None
+                    rehydrated_sub = {
+                        cn.id: cn
+                        for cn in (
+                            await db.scalars(
+                                select(CanvasNode)
+                                .where(CanvasNode.id.in_(rehydrate_sub_ids))
+                                .execution_options(populate_existing=True)
+                            )
+                        ).all()
+                    }
+                    if node_id in rehydrated_sub:
+                        node = rehydrated_sub[node_id]
+                    if sub_id in rehydrated_sub:
+                        spawned_sub_node = rehydrated_sub[sub_id]
+                    if sub_edge_id is not None:
+                        rehydrated_sub_edge = await db.scalar(
+                            select(CanvasEdge)
+                            .where(CanvasEdge.id == sub_edge_id)
+                            .execution_options(populate_existing=True)
+                        )
+                        if rehydrated_sub_edge is not None:
+                            spawned_sub_edge = rehydrated_sub_edge
+                if sub_grp_ok:
+                    pushed_nodes_for_sub = cand_pushed_sub
+                    updated_group_for_sub = parent_grp
+                    updated_subtitle_group_before = before_sub_grp
+                    merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
+                    node.output = merged_output
+                    flag_modified(node, "output")
+    return (
+        node,
+        spawned_sub_node,
+        spawned_sub_edge,
+        updated_group_for_sub,
+        pushed_nodes_for_sub,
+        updated_subtitle_group_before,
+    )
+
+
 async def execute_node_directly(
     *,
     db: AsyncSession,
@@ -9371,201 +9583,14 @@ async def execute_node_directly(
                     strip_stage_directions=is_ark_audio_15,
                 )
             )
-            out_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(
-                            CanvasEdge.canvas_id == canvas_id,
-                            CanvasEdge.source_node_id == node_id,
-                        )
-                    )
-                ).all()
-            )
-            existing_sub: CanvasNode | None = None
-            for oe in out_edges:
-                cand_nd = await db.get(CanvasNode, oe.target_node_id)
-                if cand_nd and cand_nd.node_type == "text" and "音频字幕" in (cand_nd.title or ""):
-                    existing_sub = cand_nd
-                    break
-
-            if existing_sub is not None:
-                sub_ver = int(existing_sub.version or 1) + 1
-                sub_out = dict(existing_sub.output or {})
-                sub_vers = list(sub_out.get("versions") or [])
-                sub_vers.append(
-                    {
-                        "version": sub_ver,
-                        "prompt": "音频自动字幕",
-                        "created_at": datetime.now(UTC).isoformat(),
-                        "text": sub_text,
-                    }
-                )
-                sub_vers = sub_vers[-_MAX_NODE_VERSIONS:]
-                sub_out.update({"text": sub_text, "active_version": sub_ver, "versions": sub_vers})
-                existing_sub.output = sub_out
-                existing_sub.version = sub_ver
-                existing_sub.status = "done"
-                existing_sub.summary = f"音频字幕: {prompt[:60]}"
-                flag_modified(existing_sub, "output")
-                spawned_sub_node = existing_sub
-                merged_output["spawned_subtitle_node_id"] = existing_sub.id
-                node.output = merged_output
-                flag_modified(node, "output")
-            else:
-                from app.agents.canvas_ops import (
-                    _compute_semantic_position,
-                    _find_containing_group,
-                    _recompute_group_bounds,
-                )
-
-                all_cvs_nodes = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode)
-                            .options(
-                                load_only(
-                                    CanvasNode.id,
-                                    CanvasNode.node_type,
-                                    CanvasNode.position_x,
-                                    CanvasNode.position_y,
-                                    CanvasNode.width,
-                                    CanvasNode.height,
-                                    CanvasNode.config,
-                                )
-                            )
-                            .where(CanvasNode.canvas_id == canvas_id)
-                        )
-                    ).all()
-                )
-                sub_x, sub_y = _compute_semantic_position(
-                    placement="right_of",
-                    anchor_node=node,
-                    nodes=all_cvs_nodes,
-                    selected_ids=[],
-                    point_anchor=None,
-                    viewport_rect=None,
-                )
-                sub_id = generate_id("nod")
-                spawned_sub_node = CanvasNode(
-                    id=sub_id,
-                    canvas_id=canvas_id,
-                    node_type="text",
-                    title=f"{node.title or '音频'} · 音频字幕",
-                    status="done",
-                    execution_mode="manual",
-                    position_x=sub_x,
-                    position_y=sub_y,
-                    width=300.0,
-                    height=260.0,
-                    config={"prompt": f"字幕: {prompt[:60]}", "card_color": "amber"},
-                    output={
-                        "prompt": f"字幕: {prompt[:60]}",
-                        "text": sub_text,
-                        "active_version": 1,
-                        "versions": [
-                            {
-                                "version": 1,
-                                "prompt": "音频自动字幕",
-                                "created_at": datetime.now(UTC).isoformat(),
-                                "text": sub_text,
-                            }
-                        ],
-                    },
-                    summary=f"音频字幕: {prompt[:60]}",
-                    version=1,
-                )
-                spawned_sub_edge = CanvasEdge(
-                    id=generate_id("edg"),
-                    canvas_id=canvas_id,
-                    source_node_id=node_id,
-                    target_node_id=sub_id,
-                )
-                db.add(spawned_sub_node)
-                db.add(spawned_sub_edge)
-                await db.flush()
-                merged_output["spawned_subtitle_node_id"] = sub_id
-                merged_output["spawned_subtitle_edge_id"] = spawned_sub_edge.id
-                node.output = merged_output
-                flag_modified(node, "output")
-
-                parent_grp = _find_containing_group(node_id, all_cvs_nodes)
-                if parent_grp is not None:
-                    parent_grp = await db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == parent_grp.id)
-                        .execution_options(populate_existing=True)
-                    )
-                if parent_grp is not None:
-                    before_sub_grp = {
-                        "id": parent_grp.id,
-                        "title": parent_grp.title,
-                        "status": parent_grp.status,
-                        "position_x": float(parent_grp.position_x),
-                        "position_y": float(parent_grp.position_y),
-                        "width": float(parent_grp.width) if parent_grp.width is not None else None,
-                        "height": float(parent_grp.height) if parent_grp.height is not None else None,
-                        "config": copy.deepcopy(dict(parent_grp.config or {})),
-                        "output": copy.deepcopy(dict(parent_grp.output or {})),
-                        "summary": parent_grp.summary or "",
-                        "version": int(parent_grp.version or 1),
-                    }
-                    gcfg = dict(parent_grp.config or {})
-                    mids = list(gcfg.get("member_node_ids") or [])
-                    if sub_id not in mids:
-                        await db.flush()
-                        rehydrate_sub_ids = list(dict.fromkeys([node_id, sub_id]))
-                        sub_edge_id = spawned_sub_edge.id if spawned_sub_edge is not None else None
-                        cand_pushed_sub: list[CanvasNode] = []
-                        sub_grp_ok = False
-                        try:
-                            async with db.begin_nested():
-                                mids.append(sub_id)
-                                gcfg["member_node_ids"] = mids
-                                parent_grp.config = gcfg
-                                flag_modified(parent_grp, "config")
-                                by_id_map = {cn.id: cn for cn in [*all_cvs_nodes, spawned_sub_node]}
-                                cand_pushed_sub = _recompute_group_bounds(parent_grp, by_id_map)
-                                await db.flush()
-                                sub_grp_ok = True
-                        except StaleDataError as grp_stale_exc:
-                            logger.warning(
-                                "Subtitle group bounds push hit StaleDataError on canvas %s; "
-                                "preserving primary node output: %s",
-                                canvas_id,
-                                grp_stale_exc,
-                            )
-                            pushed_nodes_for_sub = []
-                            updated_group_for_sub = None
-                            updated_subtitle_group_before = None
-                            rehydrated_sub = {
-                                cn.id: cn
-                                for cn in (
-                                    await db.scalars(
-                                        select(CanvasNode)
-                                        .where(CanvasNode.id.in_(rehydrate_sub_ids))
-                                        .execution_options(populate_existing=True)
-                                    )
-                                ).all()
-                            }
-                            if node_id in rehydrated_sub:
-                                node = rehydrated_sub[node_id]
-                            if sub_id in rehydrated_sub:
-                                spawned_sub_node = rehydrated_sub[sub_id]
-                            if sub_edge_id is not None:
-                                rehydrated_sub_edge = await db.scalar(
-                                    select(CanvasEdge)
-                                    .where(CanvasEdge.id == sub_edge_id)
-                                    .execution_options(populate_existing=True)
-                                )
-                                if rehydrated_sub_edge is not None:
-                                    spawned_sub_edge = rehydrated_sub_edge
-                        if sub_grp_ok:
-                            pushed_nodes_for_sub = cand_pushed_sub
-                            updated_group_for_sub = parent_grp
-                            updated_subtitle_group_before = before_sub_grp
-                            merged_output["updated_subtitle_group_id"] = updated_group_for_sub.id
-                            node.output = merged_output
-                            flag_modified(node, "output")
+            (
+                node,
+                spawned_sub_node,
+                spawned_sub_edge,
+                updated_group_for_sub,
+                pushed_nodes_for_sub,
+                updated_subtitle_group_before,
+            ) = await _persist_audio_subtitle(db, node, merged_output, prompt, sub_text)
 
         spawned_layer_nodes: list[CanvasNode] = []
         spawned_layer_edges: list[CanvasEdge] = []

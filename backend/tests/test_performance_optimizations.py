@@ -698,7 +698,7 @@ async def test_batch_node_patch_batch_delete_and_group_cleanup(tmp_path: Path, m
         published_events.append((cid, ev))
         return "1-0"
 
-    monkeypatch.setattr("app.api.v1.canvases.publish_canvas_event", _capture_publish)
+    monkeypatch.setattr("app.services.canvas_edits.publish_canvas_event", _capture_publish)
     app.dependency_overrides[get_db] = _override_db
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
@@ -755,6 +755,9 @@ async def test_batch_node_patch_batch_delete_and_group_cleanup(tmp_path: Path, m
                 )
             ).json()
 
+            assert [e.type for _, e in published_events] == ["canvas.patch"] * 5
+            assert published_events[-1][1].data["edges"][0]["id"] == edge["id"]
+            published_events.clear()
             # 7a. PATCH /nodes/batch updates positions of all 3 members in 1 request
             patch_res = await client.patch(
                 f"/api/v1/canvases/{cid}/nodes/batch",
@@ -1122,7 +1125,7 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
     # Step 3: re-upgrade head -> idempotent transition through 0008, 0009, 0010, 0011, and 0012
     _run_alembic("upgrade", "head")
     ver_reup, idx_reup = _inspect_db()
-    assert ver_reup == "0012_user_style_cards"
+    assert ver_reup == "0013_canvas_recovery"
     assert portable_0008_indexes.issubset(idx_reup)
     assert "ix_user_mcp_connectors_user_enabled" in idx_reup
     assert "ix_user_voice_clones_user_status" in idx_reup
@@ -1427,6 +1430,7 @@ async def test_p0_1_pg_jsonb_expressions_compile_without_astext_error(
             return None
 
     monkeypatch.setattr("app.api.v1.canvases.get_latest_stream_id", lambda _cid: _async_val("1-0"))
+    monkeypatch.setattr("app.core.redis.get_latest_stream_id", lambda _cid: _async_val("1-0"))
     fake_db = _PgCaptureSession()
     fake_canvas = Canvas(
         id="cvs_pg_compile",

@@ -349,6 +349,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
     monkeypatch.setattr("app.services.rough_cut.get_storage_provider", lambda: local_storage)
     monkeypatch.setattr("app.api.v1.shares.get_storage_provider", lambda: local_storage)
     monkeypatch.setattr("app.api.v1.canvases.publish_canvas_event", _fake_pub)
+    monkeypatch.setattr("app.core.redis.publish_canvas_event", _fake_pub)
     monkeypatch.setattr("app.core.redis.get_redis", lambda: fake_redis)
     monkeypatch.setattr("app.core.redis.get_arq_pool", lambda: asyncio.sleep(0, result=fake_arq))
 
@@ -1566,6 +1567,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                 f"/api/v1/canvases/{cid}/nodes/{d_nid}",
                 headers=h_owner,
                 json={
+                    "expected_revision": 3,
                     "config": {
                         "timeline_spec": {
                             "revision": 9,
@@ -1580,7 +1582,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                                 },
                             ],
                         }
-                    }
+                    },
                 },
             )
             assert r_ok_patch.status_code == 200
@@ -2678,3 +2680,51 @@ async def test_track_b1_audio_clip_save_to_canvas_inherits_purpose_and_derived_e
             assert edges[0].edge_meta == {"relation": "derived"}
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_timeline_job_deadline_and_interrupt(monkeypatch, timeout):
+    redis = _FakeRedis()
+    monkeypatch.setattr(tj, "_get_redis", lambda: redis)
+    monkeypatch.setattr(tj, "_get_arq_pool", lambda: asyncio.sleep(0, result=_FakeArqPool()))
+    monkeypatch.setattr(tj, "publish_timeline_job_progress", lambda *a: asyncio.sleep(0))
+    state = await tj.create_and_enqueue_timeline_job(
+        canvas_id="cvs", user_id="usr", kind="render", quality="final", save_mode="new_node", worker_payload={}
+    )
+    jid = state["job_id"]
+    if timeout:
+        monkeypatch.setattr(tj, "get_timeline_job_payload", lambda *a: asyncio.sleep(5))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(tj.render_timeline_job({}, jid), timeout=0.1)
+    else:
+        await redis.zadd(tj.JOB_DEADLINES, {jid: time.time() - 10})
+        assert await tj.recover_stale_timeline_jobs() == 1
+    assert (await tj.get_timeline_job_state(jid))["status"] == "failed"
+    assert await redis.get(tj.user_slot_key("usr", "final")) is None
+    assert await tj.recover_stale_timeline_jobs() == 0
+    # A late ARQ delivery must not revive the deadline or replace the terminal result.
+    assert (await tj.render_timeline_job({}, jid))["status"] == "failed"
+    assert jid not in redis.zsets[tj.JOB_DEADLINES]
+    with pytest.raises(tj.TimelineRenderCancelled):
+        await tj._require_live_job(state)
+
+
+async def test_timeline_worker_stops_before_render_if_recovered_during_load(monkeypatch, tmp_path):
+    redis = _FakeRedis()
+    monkeypatch.setattr(tj, "_get_redis", lambda: redis)
+    monkeypatch.setattr(tj, "_get_arq_pool", lambda: asyncio.sleep(0, result=_FakeArqPool()))
+    monkeypatch.setattr(tj, "publish_timeline_job_progress", lambda *a: asyncio.sleep(0))
+    state = await tj.create_and_enqueue_timeline_job(
+        canvas_id="cvs", user_id="usr", kind="render", quality="final", save_mode="new_node", worker_payload={}
+    )
+    jid = state["job_id"]
+
+    async def stale_payload(job_id):
+        await tj._finish_interrupted(job_id, "expired")
+        return {"timeline_spec": {"video_clips": [{"clip_id": "c1", "node_id": "n", "in_sec": 0, "out_sec": 1}]}}
+
+    monkeypatch.setattr(tj, "get_timeline_job_payload", stale_payload)
+    monkeypatch.setattr(tj, "_load_authorized_media_map", lambda **kw: pytest.fail("recovered job ran again"))
+    result = await tj.render_timeline_job({}, jid, storage=_make_local_storage(tmp_path))
+    assert result["status"] == "failed" and result["error"] == "expired"
+    assert jid not in redis.zsets[tj.JOB_DEADLINES]

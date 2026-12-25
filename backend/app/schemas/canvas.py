@@ -103,6 +103,8 @@ class NodeCreate(BaseModel):
 
 
 class NodeUpdate(BaseModel):
+    expected: dict[str, Any] | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
     model_config = ConfigDict(allow_inf_nan=False)
 
     title: str | None = Field(default=None, max_length=200)
@@ -131,7 +133,12 @@ class BatchNodePatchResponse(BaseModel):
     updated: list[NodeRead] = Field(default_factory=list)
 
 
+class RestoreNodesRequest(BaseModel):
+    operation_ids: list[str] = Field(min_length=1, max_length=100)
+
+
 class BatchNodeDeleteRequest(BaseModel):
+    operation_id: str | None = Field(default=None, min_length=8, max_length=64)
     node_ids: list[str] = Field(..., min_length=1, max_length=500)
     force: bool = False
 

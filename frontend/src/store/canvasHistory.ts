@@ -1,0 +1,205 @@
+import type { LumenEdge, LumenNode, MediaNodeData } from '@/types/canvas';
+
+type Graph = { nodes: LumenNode[]; edges: LumenEdge[] };
+// Zundo stores the pre-edit snapshot. Keep the matching post-edit references to distinguish
+// fields this operation touched from changes arriving via SSE while tracking was paused.
+const results = new WeakMap<object, Graph>();
+
+export function rememberGraphEdit(before: Graph, after: Graph): Graph {
+  const snapshot = { nodes: before.nodes, edges: before.edges };
+  results.set(snapshot, { nodes: after.nodes, edges: after.edges });
+  return snapshot;
+}
+
+export function isJsonValueEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isJsonValueEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((key) => objA[key] !== undefined);
+  const keysB = Object.keys(objB).filter((key) => objB[key] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!isJsonValueEqual(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+function inverseFields(previous: object, written: object, current: object) {
+  const old = previous as Record<string, unknown>;
+  const next = written as Record<string, unknown>;
+  const live = current as Record<string, unknown>;
+  const merged = { ...live };
+  for (const key of new Set([...Object.keys(old), ...Object.keys(next)])) {
+    if (key === 'timelineSpec' || key === 'created_at') continue;
+    if (key === 'data' && old[key] && next[key] && live[key]) {
+      if (old[key] !== next[key]) {
+        merged[key] = inverseFields(old[key] as object, next[key] as object, live[key] as object);
+      }
+    } else if (!isJsonValueEqual(old[key], next[key]) && isJsonValueEqual(next[key], live[key])) {
+      if (key in old) merged[key] = old[key];
+      else delete merged[key];
+    }
+  }
+  return merged;
+}
+
+function inverseItems<T extends { id: string }>(previous: T[], written: T[], current: T[]): T[] {
+  if (previous === written) return current;
+  const was = new Map(previous.map((item) => [item.id, item]));
+  const after = new Map(written.map((item) => [item.id, item]));
+  const active = new Set(current.map((item) => item.id));
+  const items: T[] = [];
+  for (const item of current) {
+    const old = was.get(item.id);
+    const next = after.get(item.id);
+    if (!old && next) continue;
+    if (!old || !next || old === next) items.push(item);
+    else items.push(inverseFields(old, next, item) as T);
+  }
+  previous.forEach((item, index) => {
+    if (!after.has(item.id) && !active.has(item.id)) items.splice(index, 0, item);
+  });
+  return items;
+}
+
+// Branch creation connects its edges synchronously while history tracking is paused.
+export function completeGraphEdit(entry: Partial<Graph> | undefined, before: Graph, after: Graph) {
+  if (!entry) return;
+  const written = results.get(entry);
+  if (written?.nodes === before.nodes && written.edges === before.edges) {
+    results.set(entry, { nodes: after.nodes, edges: after.edges });
+  }
+}
+
+// The first drag frame is recorded. Capture the actual drop position, including group members,
+// so a later position change by a collaborator cannot be mistaken for our drag.
+export function finishGraphDrag(entry: Partial<Graph> | undefined, dropped: LumenNode[]) {
+  if (!entry?.nodes) return;
+  const written = results.get(entry);
+  if (!written?.nodes.some((node) => node.dragging)) return;
+  const final = new Map(dropped.map((node) => [node.id, node]));
+  const original = new Map(entry.nodes.map((node) => [node.id, node]));
+  written.nodes = written.nodes.map((node) => {
+    const last = final.get(node.id);
+    const first = original.get(node.id);
+    if (!last || !first || (!node.dragging && first.position === node.position)) return node;
+    return { ...node, position: last.position, dragging: last.dragging };
+  });
+}
+
+function creationContent(node: LumenNode) {
+  if (node.type === 'groupNode') return node.data;
+  const { created_at, output, ...data } = node.data;
+  // Loading hidden versions and receiving server timestamps are not edits.
+  const { versions, versions_count, versions_trimmed, versions_max_version, ...active } =
+    output ?? {};
+  return {
+    ...data,
+    output: active,
+    count: versions_count ?? versions?.length ?? 0,
+  };
+}
+
+export function prepareHistoryStep(entry: Partial<Graph> | undefined, live: Graph): boolean {
+  if (!entry?.nodes || !entry.edges) return false;
+  const written = results.get(entry);
+  if (!written) return false;
+  if (entry.nodes !== written.nodes) {
+    const existing = new Set(entry.nodes.map((node) => node.id));
+    const created = new Map(
+      written.nodes.filter((node) => !existing.has(node.id)).map((node) => [node.id, node]),
+    );
+    if (created.size) {
+      for (const node of live.nodes) {
+        const added = created.get(node.id);
+        if (!added || added === node) continue;
+        if (
+          !isJsonValueEqual(added.position, node.position) ||
+          !isJsonValueEqual(creationContent(added), creationContent(node))
+        )
+          return false;
+      }
+      const connected = new Set(written.edges.map((edge) => edge.id));
+      if (
+        live.edges.some(
+          (edge) =>
+            (created.has(edge.source) || created.has(edge.target)) && !connected.has(edge.id),
+        )
+      )
+        return false;
+    }
+  }
+  entry.nodes = inverseItems(entry.nodes, written.nodes, live.nodes);
+  entry.edges = inverseItems(entry.edges, written.edges, live.edges);
+  return true;
+}
+
+export function changedConfig(before: string, after: string) {
+  const old = JSON.parse(before);
+  const next = JSON.parse(after);
+  const config: Record<string, unknown> = {};
+  const expected: Record<string, unknown> = {};
+  for (const key of new Set([...Object.keys(old), ...Object.keys(next)])) {
+    if (key === 'timeline_spec' || isJsonValueEqual(old[key], next[key])) continue;
+    config[key] = next[key] ?? null;
+    expected[key] = old[key] ?? null;
+  }
+  return { config, expected };
+}
+
+export function mediaEdit(
+  data: MediaNodeData,
+  previous: MediaNodeData,
+  patch: Partial<MediaNodeData>,
+) {
+  const config: Record<string, unknown> = {};
+  const expected: Record<string, unknown> = {};
+  const fields = {
+    prompt: 'prompt',
+    model: 'model',
+    params: 'params',
+    pinColor: 'pin_color',
+    pinColors: 'pin_colors',
+    cardColor: 'card_color',
+    locked: 'locked',
+    agentName: 'agent_name',
+    agentColor: 'agent_color',
+    agentRole: 'agent_role',
+  };
+  for (const key of Object.keys(fields) as (keyof typeof fields)[]) {
+    if (
+      key in patch ||
+      ((key === 'pinColor' || key === 'pinColors') && ('pinColor' in patch || 'pinColors' in patch))
+    )
+      config[fields[key]] = data[key] ?? null;
+  }
+  if ('title' in patch) expected.title = previous.title;
+  if ('executionMode' in patch) expected.execution_mode = previous.executionMode;
+  const priorConfig = {
+    ...('prompt' in patch ? { prompt: previous.prompt ?? '' } : {}),
+    ...('params' in patch ? { params: previous.params ?? {} } : {}),
+    ...('locked' in patch ? { locked: !!previous.locked } : {}),
+    ...('cardColor' in patch ? { card_color: previous.cardColor ?? 'default' } : {}),
+  };
+  if (Object.keys(priorConfig).length) expected.config = priorConfig;
+  return {
+    ...('title' in patch ? { title: data.title } : {}),
+    ...('executionMode' in patch ? { execution_mode: data.executionMode } : {}),
+    ...(Object.keys(config).length ? { config } : {}),
+    ...(Object.keys(expected).length ? { expected } : {}),
+    ...(patch.output ? { output: data.output as Record<string, unknown> } : {}),
+  };
+}

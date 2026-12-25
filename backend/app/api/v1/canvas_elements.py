@@ -7,12 +7,11 @@ import copy
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.canvas_ops import serialize_node_for_sse
 from app.agents.ops.serializers import (
     clamp_video_params_for_model,
     normalize_edge_slot,
@@ -30,7 +29,7 @@ from app.core.events import CanvasEvent
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.base import generate_id
-from app.models.canvas import CanvasEdge, CanvasNode
+from app.models.canvas import CanvasDeletion, CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.models.user import User
@@ -46,10 +45,12 @@ from app.schemas.canvas import (
     NodeCreate,
     NodeRead,
     NodeUpdate,
+    RestoreNodesRequest,
     ThreadCreate,
     ThreadRead,
     ThreadUpdate,
 )
+from app.services.canvas_edits import archive_deletion, assert_expected_fields, commit_edit, restore_deletions
 from app.services.library_ops import (
     get_user_team_ids,
     is_asset_owner,
@@ -62,7 +63,14 @@ from app.services.timeline_spec import (
     strip_timeline_snapshots,
 )
 
-router = APIRouter(prefix="/canvases", tags=["canvas-elements"])
+
+async def _capture_origin(
+    db: AsyncSession = Depends(get_db), x_canvas_origin: str | None = Header(default=None, max_length=80)
+):
+    db.info["canvas_origin"] = x_canvas_origin
+
+
+router = APIRouter(prefix="/canvases", tags=["canvas-elements"], dependencies=[Depends(_capture_origin)])
 
 _MAX_NODE_VERSIONS = 20
 
@@ -417,6 +425,8 @@ _VERSION_MEDIA_SYNC_KEYS = (
 def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool:
     """Apply node patch fields safely, skipping `None` on non-nullable columns."""
     changed = False
+    assert_expected_fields(node, updates.pop("expected", None) or {})
+    expected_revision = updates.pop("expected_revision", None)
     explicit_timeline_spec_in_cfg = False
     if "config" in updates:
         raw_cfg = updates.pop("config")
@@ -428,6 +438,19 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                     node.node_type,
                     cfg_patch["timeline_spec"],
                 )
+            if explicit_timeline_spec_in_cfg:
+                current = (node.config or {}).get("timeline_spec")
+                incoming = cfg_patch.get("timeline_spec")
+                if (
+                    current
+                    and current != incoming
+                    and (
+                        not incoming
+                        or expected_revision != current.get("revision")
+                        or incoming.get("revision", 0) <= current.get("revision", 0)
+                    )
+                ):
+                    raise HTTPException(409, "时间轴已更新，请重新打开最新草稿")
             merged_cfg = {**dict(node.config or {}), **cfg_patch}
             if node.node_type != "group" and not bool(merged_cfg.get("is_group")):
                 if "model" in cfg_patch:
@@ -716,7 +739,9 @@ async def create_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NodeRead:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
 
     node_id = payload.id or generate_id("nod")
     existing = await db.get(CanvasNode, node_id)
@@ -832,7 +857,7 @@ async def create_node(
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(node)
-    await db.commit()
+    await commit_edit(db, canvas_id, nodes=[node])
     await db.refresh(node)
     return _node_read_stripped(node)
 
@@ -845,9 +870,10 @@ async def batch_update_nodes(
     db: AsyncSession = Depends(get_db),
 ) -> BatchNodePatchResponse:
     """Batch-patch up to 500 canvas nodes in a single transaction + single SSE `canvas.patch`."""
-    import app.api.v1.canvases as _canvases_api
 
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
     req_ids = list(dict.fromkeys(item.id for item in payload.nodes if item.id))
     if not req_ids:
         return BatchNodePatchResponse(updated=[])
@@ -855,10 +881,13 @@ async def batch_update_nodes(
     existing_rows = list(
         (
             await db.scalars(
-                select(CanvasNode).where(
+                select(CanvasNode)
+                .where(
                     CanvasNode.canvas_id == canvas_id,
                     CanvasNode.id.in_(req_ids),
                 )
+                .order_by(CanvasNode.id)
+                .with_for_update()
             )
         ).all()
     )
@@ -870,6 +899,8 @@ async def batch_update_nodes(
     for item in payload.nodes:
         node = by_id.get(item.id)
         if node is None:
+            if item.expected is not None or item.expected_revision is not None:
+                raise HTTPException(409, "节点已被删除，请同步最新画布")
             continue
         updates = item.model_dump(exclude_unset=True)
         updates.pop("id", None)
@@ -881,24 +912,10 @@ async def batch_update_nodes(
 
     if updated_nodes:
         canvas.updated_at = now_utc
-        await db.commit()
-        try:
-            await _canvases_api.publish_canvas_event(
-                canvas_id,
-                CanvasEvent(
-                    type="canvas.patch",
-                    canvas_id=canvas_id,
-                    data={
-                        "actor": "user",
-                        "nodes": [serialize_node_for_sse(n) for n in updated_nodes],
-                        "edges": [],
-                    },
-                ),
-            )
-        except Exception:
-            pass
-
-    return BatchNodePatchResponse(updated=[_node_read_stripped(n) for n in updated_nodes])
+        response = BatchNodePatchResponse(updated=[_node_read_stripped(n) for n in updated_nodes])
+        await commit_edit(db, canvas_id, nodes=updated_nodes)
+        return response
+    return BatchNodePatchResponse(updated=[])
 
 
 @router.post("/{canvas_id}/nodes/batch-delete", response_model=BatchNodeDeleteResponse)
@@ -909,9 +926,12 @@ async def batch_delete_nodes(
     db: AsyncSession = Depends(get_db),
 ) -> BatchNodeDeleteResponse:
     """Batch-delete canvas nodes, cancel active tasks, clean group references & emit 1 SSE event."""
-    import app.api.v1.canvases as _canvases_api
 
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
+    if payload.operation_id and await db.get(CanvasDeletion, payload.operation_id) is not None:
+        raise HTTPException(409, "删除操作已处理，请同步最新画布")
     req_ids = list(dict.fromkeys(nid.strip() for nid in payload.node_ids if nid and nid.strip()))
     if not req_ids:
         return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
@@ -919,10 +939,13 @@ async def batch_delete_nodes(
     target_nodes = list(
         (
             await db.scalars(
-                select(CanvasNode).where(
+                select(CanvasNode)
+                .where(
                     CanvasNode.canvas_id == canvas_id,
                     CanvasNode.id.in_(req_ids),
                 )
+                .order_by(CanvasNode.id)
+                .with_for_update()
             )
         ).all()
     )
@@ -978,10 +1001,10 @@ async def batch_delete_nodes(
             )
         )
 
-    del_edge_ids = list(
+    linked_edges = list(
         (
             await db.scalars(
-                select(CanvasEdge.id).where(
+                select(CanvasEdge).where(
                     CanvasEdge.canvas_id == canvas_id,
                     or_(
                         CanvasEdge.source_node_id.in_(del_ids),
@@ -991,6 +1014,7 @@ async def batch_delete_nodes(
             )
         ).all()
     )
+    del_edge_ids = [edge.id for edge in linked_edges]
     if del_edge_ids:
         await db.execute(
             delete(CanvasEdge).where(
@@ -1008,14 +1032,25 @@ async def batch_delete_nodes(
             )
         )
     ).all()
+    original_groups = {}
     for g in group_nodes:
         gcfg = dict(g.config or {})
         mids = gcfg.get("member_node_ids")
         if isinstance(mids, list) and any(m in del_id_set for m in mids):
+            original_groups[g.id] = mids
             gcfg["member_node_ids"] = [m for m in mids if m not in del_id_set]
             g.config = gcfg
             flag_modified(g, "config")
 
+    archive_deletion(
+        db,
+        payload.operation_id,
+        canvas_id,
+        current_user.id,
+        [nd for nd in target_nodes if nd.id in del_id_set],
+        linked_edges,
+        original_groups,
+    )
     await db.execute(
         delete(CanvasNode).where(
             CanvasNode.canvas_id == canvas_id,
@@ -1023,7 +1058,7 @@ async def batch_delete_nodes(
         )
     )
     canvas.updated_at = datetime.now(UTC)
-    await db.commit()
+    await commit_edit(db, canvas_id, removed_nodes=del_ids, removed_edges=del_edge_ids)
 
     for tid in cancelled_task_ids:
         await _safe_set_task_cancelled(tid)
@@ -1033,22 +1068,6 @@ async def batch_delete_nodes(
         cancelled_task_events=cancelled_task_events,
         affected_run_ids=affected_run_ids,
     )
-
-    try:
-        await _canvases_api.publish_canvas_event(
-            canvas_id,
-            CanvasEvent(
-                type="canvas.remove",
-                canvas_id=canvas_id,
-                data={
-                    "actor": "user",
-                    "node_ids": del_ids,
-                    "edge_ids": del_edge_ids,
-                },
-            ),
-        )
-    except Exception:
-        pass
 
     return BatchNodeDeleteResponse(
         deleted_ids=del_ids,
@@ -1087,16 +1106,18 @@ async def update_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NodeRead:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
 
-    node = await db.get(CanvasNode, node_id)
+    node = await db.get(CanvasNode, node_id, with_for_update=True)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Node not found")
 
     updates = payload.model_dump(exclude_unset=True)
     if _apply_node_patch_updates(node, updates):
         canvas.updated_at = datetime.now(UTC)
-        await db.commit()
+        await commit_edit(db, canvas_id, nodes=[node])
         await db.refresh(node)
     return _node_read_stripped(node)
 
@@ -1106,91 +1127,25 @@ async def delete_node(
     canvas_id: str,
     node_id: str,
     force: bool = Query(default=False),
+    operation_id: str | None = Query(default=None, min_length=8, max_length=64),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
-
-    node = await db.get(CanvasNode, node_id)
-    if node is None or node.canvas_id != canvas_id:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    if not force and bool((node.config or {}).get("locked")):
-        raise HTTPException(status_code=409, detail="节点已锁定，请先解锁后再删除")
-
-    active_tasks = list(
-        (
-            await db.scalars(
-                select(TaskItem).where(
-                    TaskItem.target_node_id == node_id,
-                    TaskItem.status.in_(("pending", "ready", "running")),
-                )
-            )
-        ).all()
-    )
-    cancelled_task_ids: list[str] = []
-    cancelled_task_events: list[CanvasEvent] = []
-    affected_run_ids: set[str] = set()
-    for pt in active_tasks:
-        pt.status = "cancelled"
-        pt.error_message = pt.error_message or "目标节点已删除"
-        cancelled_task_ids.append(pt.id)
-        if pt.run_id:
-            affected_run_ids.add(pt.run_id)
-        cancelled_task_events.append(
-            CanvasEvent(
-                type="task.item.updated",
-                canvas_id=canvas_id,
-                run_id=pt.run_id,
-                node_id=pt.target_node_id,
-                data={
-                    "task_id": pt.id,
-                    "status": "cancelled",
-                    "progress": 0,
-                    "error": pt.error_message,
-                },
-            )
-        )
-
-    await db.execute(
-        delete(CanvasEdge).where(
-            CanvasEdge.canvas_id == canvas_id,
-            or_(
-                CanvasEdge.source_node_id == node_id,
-                CanvasEdge.target_node_id == node_id,
-            ),
-        )
-    )
-    group_nodes = (
-        await db.scalars(
-            select(CanvasNode).where(
-                CanvasNode.canvas_id == canvas_id,
-                CanvasNode.id != node_id,
-                _group_nodes_filter(_is_postgres(db)),
-            )
-        )
-    ).all()
-    for g in group_nodes:
-        gcfg = dict(g.config or {})
-        mids = gcfg.get("member_node_ids")
-        if isinstance(mids, list) and node_id in mids:
-            gcfg["member_node_ids"] = [m for m in mids if m != node_id]
-            g.config = gcfg
-            flag_modified(g, "config")
-
-    await db.delete(node)
-    canvas.updated_at = datetime.now(UTC)
-    await db.commit()
-
-    for tid in cancelled_task_ids:
-        await _safe_set_task_cancelled(tid)
-    await _publish_cancelled_tasks_and_sync_run_costs(
-        db,
-        canvas_id=canvas_id,
-        cancelled_task_events=cancelled_task_events,
-        affected_run_ids=affected_run_ids,
+    await batch_delete_nodes(
+        canvas_id, BatchNodeDeleteRequest(node_ids=[node_id], force=force, operation_id=operation_id), current_user, db
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/{canvas_id}/nodes/restore")
+async def restore_nodes(
+    canvas_id: str,
+    payload: RestoreNodesRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
+    return await restore_deletions(db, canvas, current_user.id, payload.operation_ids)
 
 
 @router.post("/{canvas_id}/edges", response_model=EdgeRead, status_code=status.HTTP_201_CREATED)
@@ -1200,7 +1155,9 @@ async def create_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EdgeRead:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
 
     # Verify BOTH endpoint nodes exist and belong to `canvas_id` (prevents cross-tenant node exfiltration!)
     src_node = await db.get(CanvasNode, payload.source_node_id)
@@ -1236,7 +1193,7 @@ async def create_edge(
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(edge)
-    await db.commit()
+    await commit_edit(db, canvas_id, edges=[edge])
     await db.refresh(edge)
     return EdgeRead.model_validate(edge)
 
@@ -1249,8 +1206,10 @@ async def update_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EdgeRead:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
-    edge = await db.get(CanvasEdge, edge_id)
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
+    edge = await db.get(CanvasEdge, edge_id, with_for_update=True)
     if edge is None or edge.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Edge not found")
 
@@ -1274,7 +1233,7 @@ async def update_edge(
     for field_name, value in updates.items():
         setattr(edge, field_name, value)
     canvas.updated_at = datetime.now(UTC)
-    await db.commit()
+    await commit_edit(db, canvas_id, edges=[edge])
     await db.refresh(edge)
     return EdgeRead.model_validate(edge)
 
@@ -1286,11 +1245,13 @@ async def delete_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+    canvas = await get_editable_canvas(
+        db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
+    )
 
-    edge = await db.get(CanvasEdge, edge_id)
+    edge = await db.get(CanvasEdge, edge_id, with_for_update=True)
     if edge is not None and edge.canvas_id == canvas_id:
         await db.delete(edge)
         canvas.updated_at = datetime.now(UTC)
-        await db.commit()
+        await commit_edit(db, canvas_id, removed_edges=[edge_id])
     return Response(status_code=status.HTTP_204_NO_CONTENT)

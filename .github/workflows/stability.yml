@@ -1,0 +1,71 @@
+name: Stability
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: lumen_ci
+          POSTGRES_PASSWORD: ci_local
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      APP_ENV: test
+      STORAGE_PROVIDER: local
+      REDIS_URL: redis://127.0.0.1:6379/9
+      DATABASE_URL: postgresql+asyncpg://postgres:ci_local@127.0.0.1:5432/lumen_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked dependencies
+        run: |
+          echo "JWT_SECRET_KEY=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          (cd backend && uv sync --locked --extra dev)
+          (cd frontend && npm ci && npx playwright install --with-deps chromium)
+      - name: PostgreSQL migrations and contention
+        working-directory: backend
+        run: |
+          uv run --frozen alembic upgrade head
+          uv run --frozen alembic check
+          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py
+      - name: Backend regression
+        working-directory: backend
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/10
+          DATABASE_URL: sqlite+aiosqlite:///./data/ci.db
+        run: |
+          mkdir -p data
+          uv run --frozen ruff check app tests
+          uv run --frozen ruff format --check app tests
+          uv run --frozen alembic upgrade head
+          uv run --frozen alembic check
+          uv run --frozen python -m app.cli eval validate
+          uv run --frozen pytest -q
+      - name: Frontend, quotes and two browser contexts
+        working-directory: frontend
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/11
+        run: |
+          npm run build
+          npm test
+          npm run test:e2e

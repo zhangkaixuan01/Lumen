@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://lumen:lumen_dev_password@localhost:5432/lumen"
     redis_url: str = "redis://localhost:6379/0"
     arq_job_timeout_seconds: int = 2100
+    timeline_max_concurrent_jobs: int = 2
 
     # --- Pluggable Object Storage ---
     storage_provider: Literal["local", "tos", "s3", "oss"] = "local"

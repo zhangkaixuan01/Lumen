@@ -1,3 +1,11 @@
+import {
+  completeGraphEdit,
+  finishGraphDrag,
+  isJsonValueEqual,
+  mediaEdit,
+  rememberGraphEdit,
+} from './canvasHistory';
+import { clearDeleteHistory } from '@/api/canvasElements';
 import type { Connection, EdgeChange, NodeChange } from '@xyflow/react';
 import { temporal } from 'zundo';
 import {
@@ -289,6 +297,23 @@ function findAspectAwareBranchPosition(
     };
   }
   return candidate;
+}
+
+// Connecting, reconnecting and swapping frame slots can change model capabilities.
+// Persist only the changes produced by this connection, without echoing other node fields.
+function connectionConfigSaver(before: LumenNode[]) {
+  return (canvasId: string, nodeId: string): void => {
+    const prior = before.find((node) => node.id === nodeId);
+    const next = useCanvasStore.getState().nodes.find((node) => node.id === nodeId);
+    if (!canvasId || prior?.type !== 'mediaNode' || next?.type !== 'mediaNode') return;
+    const patch = {
+      ...(prior.data.model !== next.data.model ? { model: next.data.model } : {}),
+      ...(prior.data.params !== next.data.params ? { params: next.data.params } : {}),
+    };
+    if (Object.keys(patch).length === 0) return;
+    const payload = mediaEdit(next.data, prior.data, patch);
+    void enqueueNodeMutation(nodeId, () => updateCanvasNodeApi(canvasId, nodeId, payload));
+  };
 }
 
 function stripEdgeMetaForApi(
@@ -1100,32 +1125,6 @@ export function computeUnresolvedCommentCounts(
   return next;
 }
 
-function isJsonValueEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
-    return false;
-  }
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!isJsonValueEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA);
-  const keysB = Object.keys(objB);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i += 1) {
-    const key = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
-    if (!isJsonValueEqual(objA[key], objB[key])) return false;
-  }
-  return true;
-}
-
 function areStringArraysEqual(
   a: string[] | undefined,
   b: string[] | undefined,
@@ -1351,6 +1350,13 @@ export function runWithoutTemporalHistory(fn: () => void): void {
   } finally {
     if (wasTracking) temporalState.resume();
   }
+}
+
+function connectBranch(connect: () => void) {
+  const before = useCanvasStore.getState();
+  const entry = useCanvasStore.temporal.getState().pastStates.at(-1);
+  runWithoutTemporalHistory(connect);
+  completeGraphEdit(entry, before, useCanvasStore.getState());
 }
 
 function stopStaleAudioForNode(nodeId: string, nextUrl?: string | null): void {
@@ -3313,6 +3319,10 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           runWithoutTemporalHistory(commitNodes);
         } else {
           commitNodes();
+          if (hasPositionChange && curNodes.some((node) => node.dragging) &&
+              !nextNodes.some((node) => node.dragging)) {
+            finishGraphDrag(useCanvasStore.temporal.getState().pastStates.at(-1), nextNodes);
+          }
         }
       },
 
@@ -3357,27 +3367,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           return false;
         }
 
-        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
-          const committed = get().nodes.find((n) => n.id === nodeId);
-          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
-          const d = committed.data;
-          void enqueueNodeMutation(nodeId, () =>
-            updateCanvasNodeApi(canvasId, nodeId, {
-              config: {
-                prompt: d.prompt,
-                model: d.model ?? null,
-                params: d.params ?? {},
-                pin_color: d.pinColor ?? null,
-                pin_colors: d.pinColors ?? [],
-                card_color: d.cardColor ?? 'default',
-                locked: Boolean(d.locked),
-                agent_name: d.agentName,
-                agent_color: d.agentColor,
-                agent_role: d.agentRole,
-              },
-            }),
-          );
-        };
+        const persistNodeCfgSnapshot = connectionConfigSaver(get().nodes);
 
         const edgeId = makeId('edg');
         const createdAtIso = new Date().toISOString();
@@ -3527,27 +3517,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           return true;
         }
 
-        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
-          const committed = get().nodes.find((n) => n.id === nodeId);
-          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
-          const d = committed.data;
-          void enqueueNodeMutation(nodeId, () =>
-            updateCanvasNodeApi(canvasId, nodeId, {
-              config: {
-                prompt: d.prompt,
-                model: d.model ?? null,
-                params: d.params ?? {},
-                pin_color: d.pinColor ?? null,
-                pin_colors: d.pinColors ?? [],
-                card_color: d.cardColor ?? 'default',
-                locked: Boolean(d.locked),
-                agent_name: d.agentName,
-                agent_color: d.agentColor,
-                agent_role: d.agentRole,
-              },
-            }),
-          );
-        };
+        const persistNodeCfgSnapshot = connectionConfigSaver(get().nodes);
 
         if (endpointSame) {
           set((state) => {
@@ -3778,27 +3748,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const prevSlot = edge.data?.slot;
         if (prevSlot === nextSlot) return true;
 
-        const persistNodeCfgSnapshot = (canvasId: string, nodeId: string) => {
-          const committed = get().nodes.find((n) => n.id === nodeId);
-          if (!canvasId || !committed || committed.type !== 'mediaNode') return;
-          const d = committed.data;
-          void enqueueNodeMutation(nodeId, () =>
-            updateCanvasNodeApi(canvasId, nodeId, {
-              config: {
-                prompt: d.prompt,
-                model: d.model ?? null,
-                params: d.params ?? {},
-                pin_color: d.pinColor ?? null,
-                pin_colors: d.pinColors ?? [],
-                card_color: d.cardColor ?? 'default',
-                locked: Boolean(d.locked),
-                agent_name: d.agentName,
-                agent_color: d.agentColor,
-                agent_role: d.agentRole,
-              },
-            }),
-          );
-        };
+        const persistNodeCfgSnapshot = connectionConfigSaver(get().nodes);
 
         // One-click swap when switching `first_frame <-> last_frame` and a sibling edge holds `nextSlot`
         if (
@@ -4267,7 +4217,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           };
         }
         const newNodeId = get().addNode(modality, pos, initialPatch);
-        runWithoutTemporalHistory(() => {
+        connectBranch(() => {
           get().onConnect(
             {
               source: sourceNodeId,
@@ -4294,7 +4244,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           : { x: 120, y: 200 };
         const pos = findAspectAwareBranchPosition(rawPos, curNodes, targetDims);
         const newNodeId = get().addNode(modality, pos);
-        runWithoutTemporalHistory(() => {
+        connectBranch(() => {
           get().onConnect({
             source: newNodeId,
             target: targetNodeId,
@@ -4314,7 +4264,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             ? sources.reduce((acc, s) => acc + s.position.y, 0) / sources.length
             : 200;
         const newNodeId = get().addNode(modality, { x: maxX + 330, y: avgY });
-        runWithoutTemporalHistory(() => {
+        connectBranch(() => {
           for (const sid of sourceNodeIds) {
             get().onConnect({
               source: sid,
@@ -4329,6 +4279,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
 
       updateGroupData: (nodeId, patch) => {
         if (!get().canEditActiveCanvas) return;
+        const previous = get().nodes.find((node) => node.id === nodeId);
+        if (previous?.type !== 'groupNode') return;
         let snapshot: { title: string; color: string; memberNodeIds: string[] } | null = null;
         set((state) => {
           const target = state.nodes.find((n) => n.id === nodeId);
@@ -4346,11 +4298,17 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           const snap: { title: string; color: string; memberNodeIds: string[] } = snapshot;
           void enqueueNodeMutation(nodeId, () =>
             updateCanvasNodeApi(canvasId, nodeId, {
-              title: snap.title,
+              ...('title' in patch ? { title: snap.title } : {}),
+              expected: {
+                ...('title' in patch ? { title: previous.data.title } : {}),
+                config: {
+                  ...('color' in patch ? { group_color: previous.data.color ?? 'slate' } : {}),
+                  ...('memberNodeIds' in patch ? { member_node_ids: previous.data.memberNodeIds ?? [] } : {}),
+                },
+              },
               config: {
-                is_group: true,
-                group_color: snap.color,
-                member_node_ids: snap.memberNodeIds,
+                ...('color' in patch ? { group_color: snap.color } : {}),
+                ...('memberNodeIds' in patch ? { member_node_ids: snap.memberNodeIds } : {}),
               },
             }),
           );
@@ -4437,6 +4395,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
       switchNodeActiveVersion: (nodeId, versionNumber) => {
         const canvasId = get().activeCanvasId;
         let didUpdate = false;
+        let pickedPrompt: string | undefined;
         set((state) => {
           const target = state.nodes.find((n) => n.id === nodeId);
           if (!target || target.type !== 'mediaNode') return;
@@ -4444,7 +4403,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           const picked = versions.find((v) => v.version === versionNumber);
           if (!picked) return;
           const pickedRec = picked as unknown as Record<string, unknown>;
-          const nextPrompt = picked.prompt || target.data.prompt;
+          pickedPrompt = picked.prompt || undefined;
+          const nextPrompt = pickedPrompt || target.data.prompt;
           target.data.prompt = nextPrompt;
           const prevOutRec = (target.data.output ?? {}) as Record<string, unknown>;
           const optStr = (val: unknown): string | null =>
@@ -4505,20 +4465,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         ) {
           const d = committed.data;
           const payload = {
-            title: d.title,
-            execution_mode: d.executionMode,
-            config: {
-              prompt: d.prompt,
-              model: d.model,
-              params: d.params ?? {},
-              pin_color: d.pinColor ?? null,
-              pin_colors: d.pinColors ?? [],
-              card_color: d.cardColor ?? 'default',
-              locked: Boolean(d.locked),
-              agent_name: d.agentName,
-              agent_color: d.agentColor,
-              agent_role: d.agentRole,
-            },
+            ...(pickedPrompt ? { config: { prompt: pickedPrompt } } : {}),
             output: d.output as Record<string, unknown>,
           };
           void enqueueNodeMutation(nodeId, async () => {
@@ -4546,6 +4493,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         if (persist && !get().canEditActiveCanvas) {
           return Promise.resolve();
         }
+        const previous = get().nodes.find((n) => n.id === nodeId);
         let didUpdate = false;
         const applyUpdate = () => {
           set((state) => {
@@ -4584,24 +4532,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           stopStaleAudioForNode(nodeId, committed.data.output?.url);
         }
         if (persist && canvasId && committed && committed.type === 'mediaNode') {
-          const d = committed.data;
-          const payload = {
-            title: d.title,
-            execution_mode: d.executionMode,
-            config: {
-              prompt: d.prompt,
-              model: d.model,
-              params: d.params ?? {},
-              pin_color: d.pinColor ?? null,
-              pin_colors: d.pinColors ?? [],
-              card_color: d.cardColor ?? 'default',
-              locked: Boolean(d.locked),
-              agent_name: d.agentName,
-              agent_color: d.agentColor,
-              agent_role: d.agentRole,
-            },
-            ...(patch.output ? { output: d.output as Record<string, unknown> } : {}),
-          };
+          if (previous?.type !== 'mediaNode') return Promise.resolve();
+          const payload = mediaEdit(committed.data, previous.data, patch);
           return enqueueNodeMutation(nodeId, () =>
             updateCanvasNodeApi(canvasId, nodeId, payload),
           );
@@ -5239,18 +5171,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
               const d = committed.data;
               void enqueueNodeMutation(targetId, () =>
                 updateCanvasNodeApi(canvasId, targetId, {
-                  config: {
-                    prompt: d.prompt,
-                    model: d.model,
-                    params: d.params ?? {},
-                    pin_color: d.pinColor ?? null,
-                    pin_colors: d.pinColors ?? [],
-                    card_color: d.cardColor ?? 'default',
-                    locked: Boolean(d.locked),
-                    agent_name: d.agentName,
-                    agent_color: d.agentColor,
-                    agent_role: d.agentRole,
-                  },
+                  config: { params: d.params ?? {} },
                 }),
               );
             }
@@ -5376,18 +5297,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
               const d = committed.data;
               void enqueueNodeMutation(targetId, () =>
                 updateCanvasNodeApi(canvasId, targetId, {
-                  config: {
-                    prompt: d.prompt,
-                    model: d.model,
-                    params: d.params ?? {},
-                    pin_color: d.pinColor ?? null,
-                    pin_colors: d.pinColors ?? [],
-                    card_color: d.cardColor ?? 'default',
-                    locked: Boolean(d.locked),
-                    agent_name: d.agentName,
-                    agent_color: d.agentColor,
-                    agent_role: d.agentRole,
-                  },
+                  config: { params: d.params ?? {} },
                 }),
               );
             }
@@ -5570,6 +5480,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             );
           }
           for (const ed of deletableEdges) {
+            // The delete transaction must snapshot incident edges before removing them.
+            if (uniqueDeletableNodeIds.includes(ed.source) || uniqueDeletableNodeIds.includes(ed.target)) continue;
             void enqueueNodeMutation(ed.target, () => deleteCanvasEdgeApi(canvasId, ed.id));
           }
           for (const targetId of mutatedTargetNodeIds) {
@@ -5578,18 +5490,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
               const d = committed.data;
               void enqueueNodeMutation(targetId, () =>
                 updateCanvasNodeApi(canvasId, targetId, {
-                  config: {
-                    prompt: d.prompt,
-                    model: d.model,
-                    params: d.params ?? {},
-                    pin_color: d.pinColor ?? null,
-                    pin_colors: d.pinColors ?? [],
-                    card_color: d.cardColor ?? 'default',
-                    locked: Boolean(d.locked),
-                    agent_name: d.agentName,
-                    agent_color: d.agentColor,
-                    agent_role: d.agentRole,
-                  },
+                  config: { params: d.params ?? {} },
                 }),
               );
             }
@@ -5898,16 +5799,16 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
       detachNodeFromGroup: (nodeId) => {
         if (!get().canEditActiveCanvas) return;
         const canvasId = get().activeCanvasId;
-        const updatedGroups: { id: string; title: string; color?: string; members: string[] }[] = [];
+        const updatedGroups: { id: string; previous: string[]; members: string[] }[] = [];
 
         set((state) => {
           for (const nd of state.nodes) {
             if (nd.type === 'groupNode' && nd.data.memberNodeIds?.includes(nodeId)) {
-              nd.data.memberNodeIds = nd.data.memberNodeIds.filter((id) => id !== nodeId);
+              const previous = [...nd.data.memberNodeIds];
+              nd.data.memberNodeIds = previous.filter((id) => id !== nodeId);
               updatedGroups.push({
                 id: nd.id,
-                title: nd.data.title,
-                color: nd.data.color,
+                previous,
                 members: [...nd.data.memberNodeIds],
               });
             }
@@ -5918,11 +5819,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           for (const g of updatedGroups) {
             void enqueueNodeMutation(g.id, () =>
               updateCanvasNodeApi(canvasId, g.id, {
-                config: {
-                  is_group: true,
-                  group_color: g.color ?? 'slate',
-                  member_node_ids: g.members,
-                },
+                config: { member_node_ids: g.members },
+                expected: { config: { member_node_ids: g.previous } },
               }),
             );
           }
@@ -6700,10 +6598,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         ) {
           return null;
         }
-        return {
-          ...(past.nodes ? { nodes: past.nodes } : {}),
-          ...(past.edges ? { edges: past.edges } : {}),
-        };
+        if (!past.nodes || !past.edges || !curr.nodes || !curr.edges) return null;
+        return rememberGraphEdit({ nodes: past.nodes, edges: past.edges }, { nodes: curr.nodes, edges: curr.edges });
       },
       // Record pre-drag S0 on Drag Frame 1; skip intermediate + drop frames where `past` has `dragging: true`
       equality: (past, curr) =>
@@ -6718,6 +6614,7 @@ function resetCanvasStateOnly(): void {
   abortAllWavesForCanvas('');
   useAudioPlaybackStore.getState().stop();
   nodePatchQueue.clear();
+  clearDeleteHistory();
   nodeVersionSwitchSeq.clear();
   inFlightNodeVersionLoads.clear();
   deletingThreadIds.clear();

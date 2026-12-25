@@ -1,3 +1,4 @@
+import { useTimelineJobPolling } from './useTimelineJobPolling';
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -29,7 +30,6 @@ import {
   cancelTimelineRenderJobApi,
   exportTimelineBundleApi,
   exportTimelineSrtApi,
-  fetchTimelineRenderJobApi,
   isTerminalTimelineJobStatus,
   type TimelineClipAudioMode,
   type TimelineRenderJob,
@@ -270,17 +270,7 @@ export function ClipInspectorPanel({
     bundleJobId ? s.timelineRenderJobs[bundleJobId] : undefined,
   );
 
-  // Polling fallback for bundle export job (2.5s interval while non-terminal)
-  useEffect(() => {
-    if (!canvasId || !bundleJobId) return;
-    if (bundleJob && isTerminalTimelineJobStatus(bundleJob.status)) return;
-    const timer = window.setInterval(() => {
-      void fetchTimelineRenderJobApi(canvasId, bundleJobId)
-        .then((fresh) => upsertJob(fresh))
-        .catch(() => {});
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [canvasId, bundleJobId, bundleJob, upsertJob]);
+  useTimelineJobPolling(canvasId, bundleJobId, bundleJob?.status, 'bundle');
 
   const { offlineList, updatedList } = useMemo(() => {
     const off: { key: string; label: string }[] = [];

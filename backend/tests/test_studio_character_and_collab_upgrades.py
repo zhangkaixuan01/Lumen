@@ -792,6 +792,7 @@ async def test_storyboard_rough_cut_ffmpeg_stitch_silent_and_voiced_clips(
 
     monkeypatch.setattr("app.api.v1.canvases.get_storage_provider", lambda: local_storage)
     monkeypatch.setattr("app.api.v1.canvases.publish_canvas_event", _fake_pub)
+    monkeypatch.setattr("app.core.redis.publish_canvas_event", _fake_pub)
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     clip1_file = tmp_path / "silent_blue.mp4"

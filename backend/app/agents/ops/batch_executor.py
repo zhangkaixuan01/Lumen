@@ -2103,7 +2103,6 @@ async def _stage_a_and_b_prepare_media(
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Run Stage A (short read pre-flight, releasing DB read tx) + Stage B (lock-free worker-thread media I/O)."""
     from app.api.deps import has_canvas_access
-    from app.api.v1.teams import get_user_accessible_team_ids
     from app.core.user_credentials import resolve_user_registry
     from app.services.audio_clip import (
         _run_audio_concat_sync,
@@ -2121,6 +2120,7 @@ async def _stage_a_and_b_prepare_media(
         process_image_studio_sync,
         reset_subprocess_cancel_token,
     )
+    from app.services.library_ops import get_user_team_ids as get_user_accessible_team_ids
     from app.services.rough_cut import _is_svg_output, render_rough_cut_media_sync
     from app.services.video_clip import (
         _run_video_clips_pipeline_sync,
@@ -6658,6 +6658,212 @@ async def _stage_a_and_b_prepare_media(
     return staged_media, all_uploaded_keys
 
 
+async def _resolve_bible_presets(
+    db: AsyncSession,
+    deps: AgentDeps,
+    *,
+    idx: int,
+    raw_style_id_arg: Any,
+    raw_format_id_arg: Any,
+    pb_only_tid: str | None,
+    prev_bible: dict[str, Any] | None,
+    results_lines: list[str],
+) -> tuple[dict[str, str] | None, str | None, str | None] | None:
+    """Resolve both preset axes. None means this operation was rejected with a diagnostic."""
+    pb_preset_fields: dict[str, str] | None = None
+    pb_new_style_id: str | None = None
+    pb_new_format_id: str | None = None
+    if raw_style_id_arg is not None or raw_format_id_arg is not None:
+        from app.agents.knowledge.catalog import build_production_bible_preset
+        from app.services.style_library import resolve_style_card_by_id
+
+        resolved_style_c = None
+        resolved_format_c = None
+        if raw_style_id_arg is not None:
+            clean_sid_pb = str(raw_style_id_arg or "").strip()
+            if clean_sid_pb:
+                resolved_style_c = await resolve_style_card_by_id(
+                    db,
+                    clean_sid_pb,
+                    requester_user_id=deps.requester_user_id,
+                    only_team_id=pb_only_tid,
+                )
+                if resolved_style_c is None:
+                    results_lines.append(
+                        f"#{idx + 1} upsert_production_bible 失败: 未找到或无权访问风格预设 '{clean_sid_pb}'"
+                    )
+                    return None
+                pb_new_style_id = resolved_style_c.style_id
+            else:
+                pb_new_style_id = ""
+
+        if raw_format_id_arg is not None:
+            clean_fid_pb = str(raw_format_id_arg or "").strip()
+            if clean_fid_pb:
+                resolved_format_c = await resolve_style_card_by_id(
+                    db,
+                    clean_fid_pb,
+                    requester_user_id=deps.requester_user_id,
+                    only_team_id=pb_only_tid,
+                )
+                if resolved_format_c is None:
+                    results_lines.append(
+                        f"#{idx + 1} upsert_production_bible 失败: 未找到或无权访问媒介体裁预设 '{clean_fid_pb}'"
+                    )
+                    return None
+                pb_new_format_id = resolved_format_c.style_id
+            else:
+                pb_new_format_id = ""
+
+        # Symmetric `kind` validation & auto-routing
+        if (
+            resolved_style_c is not None
+            and resolved_format_c is not None
+            and resolved_style_c.kind == "format"
+            and resolved_format_c.kind == "style"
+        ):
+            resolved_style_c, resolved_format_c = (
+                resolved_format_c,
+                resolved_style_c,
+            )
+            pb_new_style_id = resolved_style_c.style_id
+            pb_new_format_id = resolved_format_c.style_id
+        elif resolved_style_c is not None and resolved_style_c.kind == "format":
+            if raw_format_id_arg is None:
+                resolved_format_c = resolved_style_c
+                resolved_style_c = None
+                pb_new_format_id = resolved_format_c.style_id
+                pb_new_style_id = None
+            else:
+                results_lines.append(
+                    f"#{idx + 1} upsert_production_bible 失败: "
+                    "风格槽位 style_id 传入了媒介体裁卡，请分别传入一风格一体裁"
+                )
+                return None
+        elif resolved_format_c is not None and resolved_format_c.kind == "style":
+            if raw_style_id_arg is None:
+                resolved_style_c = resolved_format_c
+                resolved_format_c = None
+                pb_new_style_id = resolved_style_c.style_id
+                pb_new_format_id = None
+            else:
+                results_lines.append(
+                    f"#{idx + 1} upsert_production_bible 失败: "
+                    "媒介体裁槽位 format_id 传入了美学流派卡，请分别传入一风格一体裁"
+                )
+                return None
+
+        # Retain omitted axis (strictly when None, never when explicitly cleared with "")
+        preserve_unresolvable_style = False
+        preserve_unresolvable_format = False
+        if pb_new_style_id is None and isinstance(prev_bible, dict) and prev_bible.get("preset_style_id"):
+            prev_sid_pb = str(prev_bible.get("preset_style_id") or "").strip()
+            if prev_sid_pb:
+                prev_sc = await resolve_style_card_by_id(
+                    db,
+                    prev_sid_pb,
+                    requester_user_id=deps.requester_user_id,
+                    only_team_id=pb_only_tid,
+                )
+                if prev_sc is not None and prev_sc.kind == "style":
+                    resolved_style_c = prev_sc
+                    pb_new_style_id = prev_sc.style_id
+                elif prev_sc is None:
+                    preserve_unresolvable_style = True
+                else:
+                    pb_new_style_id = ""
+
+        if pb_new_format_id is None and isinstance(prev_bible, dict) and prev_bible.get("preset_format_id"):
+            prev_fid_pb = str(prev_bible.get("preset_format_id") or "").strip()
+            if prev_fid_pb:
+                prev_fc = await resolve_style_card_by_id(
+                    db,
+                    prev_fid_pb,
+                    requester_user_id=deps.requester_user_id,
+                    only_team_id=pb_only_tid,
+                )
+                if prev_fc is not None and prev_fc.kind == "format":
+                    resolved_format_c = prev_fc
+                    pb_new_format_id = prev_fc.style_id
+                elif prev_fc is None:
+                    preserve_unresolvable_format = True
+                else:
+                    pb_new_format_id = ""
+
+        pb_preset_fields = build_production_bible_preset(
+            style_card=resolved_style_c,
+            format_card=resolved_format_c,
+        )
+        if (preserve_unresolvable_style or preserve_unresolvable_format) and isinstance(prev_bible, dict):
+            from app.agents.character_cards import sanitize_production_bible
+
+            prev_san_pb = sanitize_production_bible(prev_bible) or {}
+            raw_prev_mk = {
+                str(mk).strip() for mk in list(prev_san_pb.get("preset_managed_keys") or []) if str(mk or "").strip()
+            }
+            prev_had_fallback_ratio = ("fallback_default_ratio" in raw_prev_mk) or (
+                not prev_san_pb.get("preset_style_id")
+                and not prev_san_pb.get("preset_format_id")
+                and raw_prev_mk == {"default_ratio"}
+                and prev_san_pb.get("default_ratio") == "16:9"
+            )
+            eff_prev_mk = raw_prev_mk or {
+                "visual_style",
+                "color_palette",
+                "camera_language",
+                "default_ratio",
+                "safe_zones",
+                "lighting",
+                "audio_pacing",
+            }
+
+            preserved_prev_vals: dict[str, str] = {
+                fk_p: str(prev_san_pb.get(fk_p) or "").strip()
+                for fk_p in eff_prev_mk
+                if not (fk_p == "default_ratio" and prev_had_fallback_ratio)
+                and str(prev_san_pb.get(fk_p) or "").strip()
+            }
+
+            if preserve_unresolvable_style:
+                for sk in ("visual_style", "color_palette", "camera_language"):
+                    sv = preserved_prev_vals.get(sk, "")
+                    if sv:
+                        pb_preset_fields[sk] = sv
+                cleared_prev_format = bool(pb_new_format_id == "" and prev_san_pb.get("preset_format_id"))
+                for fk in ("default_ratio", "safe_zones", "lighting", "audio_pacing"):
+                    if cleared_prev_format and fk in ("default_ratio", "safe_zones"):
+                        continue
+                    if not pb_preset_fields.get(fk):
+                        fv = preserved_prev_vals.get(fk, "")
+                        if fv:
+                            pb_preset_fields[fk] = fv
+
+            if preserve_unresolvable_format:
+                for fk in ("default_ratio", "safe_zones"):
+                    fv = preserved_prev_vals.get(fk, "")
+                    if fv:
+                        pb_preset_fields[fk] = fv
+                cleared_prev_style = bool(pb_new_style_id == "" and prev_san_pb.get("preset_style_id"))
+                for sk in (
+                    "visual_style",
+                    "color_palette",
+                    "camera_language",
+                    "lighting",
+                    "audio_pacing",
+                ):
+                    if cleared_prev_style and sk in (
+                        "visual_style",
+                        "color_palette",
+                        "camera_language",
+                    ):
+                        continue
+                    if not pb_preset_fields.get(sk):
+                        sv = preserved_prev_vals.get(sk, "")
+                        if sv:
+                            pb_preset_fields[sk] = sv
+    return pb_preset_fields, pb_new_style_id, pb_new_format_id
+
+
 async def execute_canvas_ops_batch(
     *,
     deps: AgentDeps,
@@ -7093,7 +7299,7 @@ async def execute_canvas_ops_batch(
             if not stage_c_loaded_tids:
                 stage_c_loaded_tids = True
                 if deps.requester_user_id:
-                    from app.api.v1.teams import get_user_accessible_team_ids
+                    from app.services.library_ops import get_user_team_ids as get_user_accessible_team_ids
 
                     stage_c_accessible_tids = await get_user_accessible_team_ids(db, deps.requester_user_id)
             return stage_c_accessible_tids
@@ -11560,201 +11766,19 @@ async def execute_canvas_ops_batch(
                 raw_style_id_arg = raw_op.get("style_id")
                 raw_format_id_arg = raw_op.get("format_id")
                 pb_overwrite_preset = bool(raw_op.get("overwrite_preset"))
-                pb_preset_fields: dict[str, str] | None = None
-                pb_new_style_id: str | None = None
-                pb_new_format_id: str | None = None
-                if raw_style_id_arg is not None or raw_format_id_arg is not None:
-                    from app.agents.knowledge.catalog import build_production_bible_preset
-                    from app.services.style_library import resolve_style_card_by_id
-
-                    resolved_style_c = None
-                    resolved_format_c = None
-                    if raw_style_id_arg is not None:
-                        clean_sid_pb = str(raw_style_id_arg or "").strip()
-                        if clean_sid_pb:
-                            resolved_style_c = await resolve_style_card_by_id(
-                                db,
-                                clean_sid_pb,
-                                requester_user_id=deps.requester_user_id,
-                                only_team_id=pb_only_tid,
-                            )
-                            if resolved_style_c is None:
-                                results_lines.append(
-                                    f"#{idx + 1} upsert_production_bible 失败: "
-                                    f"未找到或无权访问风格预设 '{clean_sid_pb}'"
-                                )
-                                continue
-                            pb_new_style_id = resolved_style_c.style_id
-                        else:
-                            pb_new_style_id = ""
-
-                    if raw_format_id_arg is not None:
-                        clean_fid_pb = str(raw_format_id_arg or "").strip()
-                        if clean_fid_pb:
-                            resolved_format_c = await resolve_style_card_by_id(
-                                db,
-                                clean_fid_pb,
-                                requester_user_id=deps.requester_user_id,
-                                only_team_id=pb_only_tid,
-                            )
-                            if resolved_format_c is None:
-                                results_lines.append(
-                                    f"#{idx + 1} upsert_production_bible 失败: "
-                                    f"未找到或无权访问媒介体裁预设 '{clean_fid_pb}'"
-                                )
-                                continue
-                            pb_new_format_id = resolved_format_c.style_id
-                        else:
-                            pb_new_format_id = ""
-
-                    # Symmetric `kind` validation & auto-routing
-                    if (
-                        resolved_style_c is not None
-                        and resolved_format_c is not None
-                        and resolved_style_c.kind == "format"
-                        and resolved_format_c.kind == "style"
-                    ):
-                        resolved_style_c, resolved_format_c = (
-                            resolved_format_c,
-                            resolved_style_c,
-                        )
-                        pb_new_style_id = resolved_style_c.style_id
-                        pb_new_format_id = resolved_format_c.style_id
-                    elif resolved_style_c is not None and resolved_style_c.kind == "format":
-                        if raw_format_id_arg is None:
-                            resolved_format_c = resolved_style_c
-                            resolved_style_c = None
-                            pb_new_format_id = resolved_format_c.style_id
-                            pb_new_style_id = None
-                        else:
-                            results_lines.append(
-                                f"#{idx + 1} upsert_production_bible 失败: "
-                                "风格槽位 style_id 传入了媒介体裁卡，请分别传入一风格一体裁"
-                            )
-                            continue
-                    elif resolved_format_c is not None and resolved_format_c.kind == "style":
-                        if raw_style_id_arg is None:
-                            resolved_style_c = resolved_format_c
-                            resolved_format_c = None
-                            pb_new_style_id = resolved_style_c.style_id
-                            pb_new_format_id = None
-                        else:
-                            results_lines.append(
-                                f"#{idx + 1} upsert_production_bible 失败: "
-                                "媒介体裁槽位 format_id 传入了美学流派卡，请分别传入一风格一体裁"
-                            )
-                            continue
-
-                    # Retain omitted axis (strictly when None, never when explicitly cleared with "")
-                    preserve_unresolvable_style = False
-                    preserve_unresolvable_format = False
-                    if pb_new_style_id is None and isinstance(prev_bible, dict) and prev_bible.get("preset_style_id"):
-                        prev_sid_pb = str(prev_bible.get("preset_style_id") or "").strip()
-                        if prev_sid_pb:
-                            prev_sc = await resolve_style_card_by_id(
-                                db,
-                                prev_sid_pb,
-                                requester_user_id=deps.requester_user_id,
-                                only_team_id=pb_only_tid,
-                            )
-                            if prev_sc is not None and prev_sc.kind == "style":
-                                resolved_style_c = prev_sc
-                                pb_new_style_id = prev_sc.style_id
-                            elif prev_sc is None:
-                                preserve_unresolvable_style = True
-                            else:
-                                pb_new_style_id = ""
-
-                    if pb_new_format_id is None and isinstance(prev_bible, dict) and prev_bible.get("preset_format_id"):
-                        prev_fid_pb = str(prev_bible.get("preset_format_id") or "").strip()
-                        if prev_fid_pb:
-                            prev_fc = await resolve_style_card_by_id(
-                                db,
-                                prev_fid_pb,
-                                requester_user_id=deps.requester_user_id,
-                                only_team_id=pb_only_tid,
-                            )
-                            if prev_fc is not None and prev_fc.kind == "format":
-                                resolved_format_c = prev_fc
-                                pb_new_format_id = prev_fc.style_id
-                            elif prev_fc is None:
-                                preserve_unresolvable_format = True
-                            else:
-                                pb_new_format_id = ""
-
-                    pb_preset_fields = build_production_bible_preset(
-                        style_card=resolved_style_c,
-                        format_card=resolved_format_c,
-                    )
-                    if (preserve_unresolvable_style or preserve_unresolvable_format) and isinstance(prev_bible, dict):
-                        from app.agents.character_cards import sanitize_production_bible
-
-                        prev_san_pb = sanitize_production_bible(prev_bible) or {}
-                        raw_prev_mk = {
-                            str(mk).strip()
-                            for mk in list(prev_san_pb.get("preset_managed_keys") or [])
-                            if str(mk or "").strip()
-                        }
-                        prev_had_fallback_ratio = ("fallback_default_ratio" in raw_prev_mk) or (
-                            not prev_san_pb.get("preset_style_id")
-                            and not prev_san_pb.get("preset_format_id")
-                            and raw_prev_mk == {"default_ratio"}
-                            and prev_san_pb.get("default_ratio") == "16:9"
-                        )
-                        eff_prev_mk = raw_prev_mk or {
-                            "visual_style",
-                            "color_palette",
-                            "camera_language",
-                            "default_ratio",
-                            "safe_zones",
-                            "lighting",
-                            "audio_pacing",
-                        }
-
-                        preserved_prev_vals: dict[str, str] = {
-                            fk_p: str(prev_san_pb.get(fk_p) or "").strip()
-                            for fk_p in eff_prev_mk
-                            if not (fk_p == "default_ratio" and prev_had_fallback_ratio)
-                            and str(prev_san_pb.get(fk_p) or "").strip()
-                        }
-
-                        if preserve_unresolvable_style:
-                            for sk in ("visual_style", "color_palette", "camera_language"):
-                                sv = preserved_prev_vals.get(sk, "")
-                                if sv:
-                                    pb_preset_fields[sk] = sv
-                            cleared_prev_format = bool(pb_new_format_id == "" and prev_san_pb.get("preset_format_id"))
-                            for fk in ("default_ratio", "safe_zones", "lighting", "audio_pacing"):
-                                if cleared_prev_format and fk in ("default_ratio", "safe_zones"):
-                                    continue
-                                if not pb_preset_fields.get(fk):
-                                    fv = preserved_prev_vals.get(fk, "")
-                                    if fv:
-                                        pb_preset_fields[fk] = fv
-
-                        if preserve_unresolvable_format:
-                            for fk in ("default_ratio", "safe_zones"):
-                                fv = preserved_prev_vals.get(fk, "")
-                                if fv:
-                                    pb_preset_fields[fk] = fv
-                            cleared_prev_style = bool(pb_new_style_id == "" and prev_san_pb.get("preset_style_id"))
-                            for sk in (
-                                "visual_style",
-                                "color_palette",
-                                "camera_language",
-                                "lighting",
-                                "audio_pacing",
-                            ):
-                                if cleared_prev_style and sk in (
-                                    "visual_style",
-                                    "color_palette",
-                                    "camera_language",
-                                ):
-                                    continue
-                                if not pb_preset_fields.get(sk):
-                                    sv = preserved_prev_vals.get(sk, "")
-                                    if sv:
-                                        pb_preset_fields[sk] = sv
+                preset = await _resolve_bible_presets(
+                    db,
+                    deps,
+                    idx=idx,
+                    raw_style_id_arg=raw_style_id_arg,
+                    raw_format_id_arg=raw_format_id_arg,
+                    pb_only_tid=pb_only_tid,
+                    prev_bible=prev_bible,
+                    results_lines=results_lines,
+                )
+                if preset is None:
+                    continue
+                pb_preset_fields, pb_new_style_id, pb_new_format_id = preset
 
                 if pb_is_folder and pb_folder is not None:
                     merged_bible = _sanitize_production_bible_merge(

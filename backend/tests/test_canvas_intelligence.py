@@ -61,6 +61,7 @@ async def test_optimistic_ids_lock_preferences_budget_and_assets(tmp_path: Path,
         return "1700000000000-0"
 
     monkeypatch.setattr("app.api.v1.canvases.get_latest_stream_id", _fake_stream_id)
+    monkeypatch.setattr("app.core.redis.get_latest_stream_id", _fake_stream_id)
     monkeypatch.setattr(
         "app.api.v1.assets.get_storage_provider",
         lambda: LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "store"))),

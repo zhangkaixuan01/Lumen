@@ -20,12 +20,15 @@ from app.models.evals import (
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
 from app.models.mcp_connector import UserMcpConnector
+from app.models.pg_indexes import register_pg_indexes
 from app.models.style_card import UserStyleCard
 from app.models.task import AgentRun, TaskItem
 from app.models.team import Team, TeamMember
 from app.models.thread import Message, Thread
 from app.models.user import User
 from app.models.voice_clone import UserVoiceClone
+
+register_pg_indexes(Base.metadata)
 
 __all__ = [
     "AgentRun",

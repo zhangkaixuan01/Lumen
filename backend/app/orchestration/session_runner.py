@@ -2070,6 +2070,255 @@ async def _conclude_run(
     return True
 
 
+async def _summarize_completed_generations(
+    db: AsyncSession,
+    deps: AgentDeps,
+    existing_nodes: list[CanvasNode],
+    t_rows: list[TaskItem],
+) -> tuple[list[CanvasNode], list[str]]:
+    """Build the wake-up report from fresh task results, including nodes absent from the initial graph."""
+    wake_nodes_by_id: dict[str, CanvasNode] = {n.id: n for n in existing_nodes}
+    missing_wake_nids = list(
+        dict.fromkeys(
+            str(tr.target_node_id)
+            for tr in t_rows
+            if tr.target_node_id and str(tr.target_node_id) not in wake_nodes_by_id
+        )
+    )
+    if missing_wake_nids:
+        missing_wake_rows = (
+            await db.scalars(
+                select(CanvasNode).where(CanvasNode.id.in_(missing_wake_nids)).execution_options(populate_existing=True)
+            )
+        ).all()
+        for m_nd in missing_wake_rows:
+            wake_nodes_by_id[m_nd.id] = m_nd
+    done_nodes: list[CanvasNode] = []
+    rep_lines: list[str] = []
+    for tr in t_rows:
+        nd = wake_nodes_by_id.get(str(tr.target_node_id)) if tr.target_node_id else None
+        al = deps.aliases.alias_of(tr.target_node_id or "")
+        tr_pl = dict(tr.result_payload or {})
+        ov_notice = _build_model_override_wake_notice(tr_pl)
+        if tr.status == "failed":
+            if tr.target_node_id:
+                deps.node_retry_counts[tr.target_node_id] = deps.node_retry_counts.get(tr.target_node_id, 0) + 1
+            cnt = deps.node_retry_counts.get(tr.target_node_id or "", 1)
+            cap_note = "（已达单节点重试上限 2 次，禁止继续重试）" if cnt >= 2 else ""
+            err_low = (tr.error_message or "").lower()
+            is_input_portrait_privacy = any(
+                k in err_low
+                for k in (
+                    "privacyinformation",
+                    "privacy_information",
+                    "may contain real person",
+                    "真人人脸",
+                    "真人肖像",
+                    "输入素材含真人",
+                    "肖像",
+                    "人像拒审",
+                    "实名授权",
+                )
+            )
+            is_output_safety = (not is_input_portrait_privacy) and any(
+                k in err_low
+                for k in (
+                    "outputimagesensitivecontentdetected",
+                    "outputvideosensitivecontentdetected",
+                    "outputaudiosensitivecontentdetected",
+                    "outputtextsensitivecontentdetected",
+                    "deepfake",
+                    "输出内容",
+                    "生成结果",
+                )
+            )
+            is_general_policy = (not is_input_portrait_privacy and not is_output_safety) and any(
+                k in err_low
+                for k in (
+                    "policy",
+                    "safety",
+                    "sensitive",
+                    "inputcontentblocked",
+                    "content_filter",
+                    "审核",
+                    "违规",
+                    "moderation",
+                )
+            )
+            failed_mod_hint = nd.node_type if nd is not None else str(tr_pl.get("modality") or "video")
+            failed_model_hint = str(
+                ((nd.config or {}).get("model") if nd is not None else "") or tr_pl.get("model_spec") or ""
+            )
+            m_set_fail = getattr(deps.models, "settings", None)
+            is_task_type_mismatch = (not is_input_portrait_privacy) and any(
+                k in err_low for k in ("tasktypemismatch", "tasktypeconstraint")
+            )
+            is_quota_or_balance = (not is_input_portrait_privacy and not is_task_type_mismatch) and any(
+                k in err_low
+                for k in (
+                    "insufficient",
+                    "arrearage",
+                    "余额不足",
+                    "资源包不足",
+                    "免费额度已用尽",
+                    "额度不足",
+                    "accountquotaexceeded",
+                    "setlimitexceeded",
+                    "(1008)",
+                    "(1100)",
+                    "(1101)",
+                    "(1102)",
+                )
+            )
+            is_timeout_or_congestion = (
+                not is_input_portrait_privacy and not is_task_type_mismatch and not is_quota_or_balance
+            ) and any(
+                k in err_low
+                for k in (
+                    "轮询超时",
+                    "vendorpollingtimeout",
+                    "timed out",
+                    "timeout",
+                    "排队中任务数",
+                    "admissionqueuefull",
+                    "(1302)",
+                    "(1303)",
+                    "rate limit (1002)",
+                )
+            )
+            if is_input_portrait_privacy:
+                dyn_alt_note = _build_dynamic_cross_vendor_recovery_note(
+                    m_set_fail,
+                    modality=failed_mod_hint,
+                    failed_model=failed_model_hint,
+                    err_low=err_low,
+                    reason_kind="portrait_privacy",
+                )
+                policy_note = (
+                    "（输入素材触发火山方舟真人肖像/隐私白名单拒审 PrivacyInformation："
+                    "不论外部实拍还是外部人脸派生的 Seedream I2I 图均会被拦，"
+                    "改提示词或换首尾帧/参考槽位均无效，严禁同一模型重试！"
+                    "止损红线：① 严禁删除已成功生成的高还原图片节点；"
+                    "② 若用户要求保留原参考人物样貌，严禁擅自断线盲抽陌生人纯零图 T2I"
+                    "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
+                    "③ 请立即停止同模型重试，向用户清晰说明方舟仅放行同账号 30 天内"
+                    "纯零图 T2I 原图或已认证 asset:// 资产，"
+                    "并用 suggest_replies 提供当前账号立即可落地的替代方案："
+                    "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
+                    "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
+                    "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
+                    f"{dyn_alt_note}）"
+                )
+            elif is_task_type_mismatch:
+                policy_note = _build_dynamic_cross_vendor_recovery_note(
+                    m_set_fail,
+                    modality=failed_mod_hint,
+                    failed_model=failed_model_hint,
+                    err_low=err_low,
+                    reason_kind="task_type_mismatch",
+                )
+            elif is_quota_or_balance:
+                policy_note = _build_dynamic_cross_vendor_recovery_note(
+                    m_set_fail,
+                    modality=failed_mod_hint,
+                    failed_model=failed_model_hint,
+                    err_low=err_low,
+                    reason_kind="quota_or_balance",
+                )
+            elif is_output_safety:
+                policy_note = (
+                    "（生成输出内容触发安全审核拦截：可适当调整提示词表述、景别构图或动作后重试一次，"
+                    "若仍未通过则直接向用户说明）"
+                )
+            elif is_general_policy:
+                policy_note = (
+                    "（内容审核未通过：请勿用相同提示词原样重试；若系输入素材违规请更换合规素材，"
+                    "若系提示词/构图问题可微调表述后重试一次，或直接向用户说明）"
+                )
+            elif is_timeout_or_congestion:
+                policy_note = _build_dynamic_cross_vendor_recovery_note(
+                    m_set_fail,
+                    modality=failed_mod_hint,
+                    failed_model=failed_model_hint,
+                    err_low=err_low,
+                    reason_kind="timeout_or_congestion",
+                )
+            else:
+                policy_note = ""
+            rep_lines.append(
+                f"- [失败] {al}「{tr.title}」: {tr.error_message or '未知错误'}{ov_notice}{cap_note}{policy_note}"
+            )
+        elif tr.status == "completed" and nd is not None:
+            done_nodes.append(nd)
+            nd_out = dict(nd.output or {})
+            meta_bits_gd: list[str] = [nd.node_type]
+            nd_model_used = str(
+                nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""
+            ).strip()
+            if nd_model_used:
+                meta_bits_gd.append(f"模型 {nd_model_used}")
+            if nd.node_type == "audio":
+                if nd_out.get("duration") is not None:
+                    meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
+                sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
+                sub_nd = next((en for en in existing_nodes if en.id == sub_nid), None) if sub_nid else None
+                if sub_nd is None and sub_nid:
+                    sub_nd = await db.get(CanvasNode, sub_nid)
+                if sub_nd is not None:
+                    sub_al = deps.aliases.register_node(sub_nd)
+                    meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
+                if nd_out.get("spawned_audio_derived_node_ids"):
+                    derived_labels: list[str] = []
+                    for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
+                        dnid_s = str(raw_dnid or "").strip()
+                        if not dnid_s:
+                            continue
+                        d_nd = next((en for en in existing_nodes if en.id == dnid_s), None)
+                        if d_nd is None:
+                            d_nd = await db.get(CanvasNode, dnid_s)
+                        if d_nd is not None:
+                            d_al = deps.aliases.register_node(d_nd)
+                            derived_labels.append(f"{d_al}「{d_nd.title}」")
+                            if all(d.id != d_nd.id for d in done_nodes):
+                                done_nodes.append(d_nd)
+                    if derived_labels:
+                        meta_bits_gd.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
+                if nd_out.get("dubbed_video_error"):
+                    meta_bits_gd.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
+                if nd_out.get("partial_stem_errors"):
+                    meta_bits_gd.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
+            elif nd.node_type == "video":
+                if nd_out.get("duration") is not None:
+                    meta_bits_gd.append(f"{nd_out['duration']}s")
+                if nd_out.get("is_draft"):
+                    meta_bits_gd.append("draft")
+                elif nd_out.get("resolution"):
+                    meta_bits_gd.append(str(nd_out["resolution"]))
+                if nd_out.get("seed") is not None:
+                    meta_bits_gd.append(f"seed={nd_out['seed']}")
+            elif nd.node_type == "image" and nd_out.get("spawned_layer_node_ids"):
+                spawned_labels: list[str] = []
+                for raw_lnid in list(nd_out.get("spawned_layer_node_ids") or []):
+                    lnid_s = str(raw_lnid or "").strip()
+                    if not lnid_s:
+                        continue
+                    l_nd = next((en for en in existing_nodes if en.id == lnid_s), None)
+                    if l_nd is None:
+                        l_nd = await db.get(CanvasNode, lnid_s)
+                    if l_nd is not None:
+                        l_al = deps.aliases.register_node(l_nd)
+                        spawned_labels.append(f"{l_al}「{l_nd.title}」")
+                        if all(d.id != l_nd.id for d in done_nodes):
+                            done_nodes.append(l_nd)
+                if spawned_labels:
+                    meta_bits_gd.append(f"已派生子节点: {'、'.join(spawned_labels)}")
+            rep_lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}")
+        else:
+            err_bit = f": {tr.error_message}" if tr.error_message else ""
+            rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」{err_bit}")
+    return done_nodes, rep_lines
+
+
 async def run_canvas_agent_session(
     *,
     db: AsyncSession,
@@ -2980,252 +3229,7 @@ async def run_canvas_agent_session(
                         )
                     ).all()
                 )
-                wake_nodes_by_id: dict[str, CanvasNode] = {n.id: n for n in existing_nodes}
-                missing_wake_nids = list(
-                    dict.fromkeys(
-                        str(tr.target_node_id)
-                        for tr in t_rows
-                        if tr.target_node_id and str(tr.target_node_id) not in wake_nodes_by_id
-                    )
-                )
-                if missing_wake_nids:
-                    missing_wake_rows = (
-                        await db.scalars(
-                            select(CanvasNode)
-                            .where(CanvasNode.id.in_(missing_wake_nids))
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                    for m_nd in missing_wake_rows:
-                        wake_nodes_by_id[m_nd.id] = m_nd
-                done_nodes: list[CanvasNode] = []
-                rep_lines: list[str] = []
-                for tr in t_rows:
-                    nd = wake_nodes_by_id.get(str(tr.target_node_id)) if tr.target_node_id else None
-                    al = deps.aliases.alias_of(tr.target_node_id or "")
-                    tr_pl = dict(tr.result_payload or {})
-                    ov_notice = _build_model_override_wake_notice(tr_pl)
-                    if tr.status == "failed":
-                        if tr.target_node_id:
-                            deps.node_retry_counts[tr.target_node_id] = (
-                                deps.node_retry_counts.get(tr.target_node_id, 0) + 1
-                            )
-                        cnt = deps.node_retry_counts.get(tr.target_node_id or "", 1)
-                        cap_note = "（已达单节点重试上限 2 次，禁止继续重试）" if cnt >= 2 else ""
-                        err_low = (tr.error_message or "").lower()
-                        is_input_portrait_privacy = any(
-                            k in err_low
-                            for k in (
-                                "privacyinformation",
-                                "privacy_information",
-                                "may contain real person",
-                                "真人人脸",
-                                "真人肖像",
-                                "输入素材含真人",
-                                "肖像",
-                                "人像拒审",
-                                "实名授权",
-                            )
-                        )
-                        is_output_safety = (not is_input_portrait_privacy) and any(
-                            k in err_low
-                            for k in (
-                                "outputimagesensitivecontentdetected",
-                                "outputvideosensitivecontentdetected",
-                                "outputaudiosensitivecontentdetected",
-                                "outputtextsensitivecontentdetected",
-                                "deepfake",
-                                "输出内容",
-                                "生成结果",
-                            )
-                        )
-                        is_general_policy = (not is_input_portrait_privacy and not is_output_safety) and any(
-                            k in err_low
-                            for k in (
-                                "policy",
-                                "safety",
-                                "sensitive",
-                                "inputcontentblocked",
-                                "content_filter",
-                                "审核",
-                                "违规",
-                                "moderation",
-                            )
-                        )
-                        failed_mod_hint = nd.node_type if nd is not None else str(tr_pl.get("modality") or "video")
-                        failed_model_hint = str(
-                            ((nd.config or {}).get("model") if nd is not None else "") or tr_pl.get("model_spec") or ""
-                        )
-                        m_set_fail = getattr(deps.models, "settings", None)
-                        is_task_type_mismatch = (not is_input_portrait_privacy) and any(
-                            k in err_low for k in ("tasktypemismatch", "tasktypeconstraint")
-                        )
-                        is_quota_or_balance = (not is_input_portrait_privacy and not is_task_type_mismatch) and any(
-                            k in err_low
-                            for k in (
-                                "insufficient",
-                                "arrearage",
-                                "余额不足",
-                                "资源包不足",
-                                "免费额度已用尽",
-                                "额度不足",
-                                "accountquotaexceeded",
-                                "setlimitexceeded",
-                                "(1008)",
-                                "(1100)",
-                                "(1101)",
-                                "(1102)",
-                            )
-                        )
-                        is_timeout_or_congestion = (
-                            not is_input_portrait_privacy and not is_task_type_mismatch and not is_quota_or_balance
-                        ) and any(
-                            k in err_low
-                            for k in (
-                                "轮询超时",
-                                "vendorpollingtimeout",
-                                "timed out",
-                                "timeout",
-                                "排队中任务数",
-                                "admissionqueuefull",
-                                "(1302)",
-                                "(1303)",
-                                "rate limit (1002)",
-                            )
-                        )
-                        if is_input_portrait_privacy:
-                            dyn_alt_note = _build_dynamic_cross_vendor_recovery_note(
-                                m_set_fail,
-                                modality=failed_mod_hint,
-                                failed_model=failed_model_hint,
-                                err_low=err_low,
-                                reason_kind="portrait_privacy",
-                            )
-                            policy_note = (
-                                "（输入素材触发火山方舟真人肖像/隐私白名单拒审 PrivacyInformation："
-                                "不论外部实拍还是外部人脸派生的 Seedream I2I 图均会被拦，"
-                                "改提示词或换首尾帧/参考槽位均无效，严禁同一模型重试！"
-                                "止损红线：① 严禁删除已成功生成的高还原图片节点；"
-                                "② 若用户要求保留原参考人物样貌，严禁擅自断线盲抽陌生人纯零图 T2I"
-                                "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
-                                "③ 请立即停止同模型重试，向用户清晰说明方舟仅放行同账号 30 天内"
-                                "纯零图 T2I 原图或已认证 asset:// 资产，"
-                                "并用 suggest_replies 提供当前账号立即可落地的替代方案："
-                                "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
-                                "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
-                                "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
-                                f"{dyn_alt_note}）"
-                            )
-                        elif is_task_type_mismatch:
-                            policy_note = _build_dynamic_cross_vendor_recovery_note(
-                                m_set_fail,
-                                modality=failed_mod_hint,
-                                failed_model=failed_model_hint,
-                                err_low=err_low,
-                                reason_kind="task_type_mismatch",
-                            )
-                        elif is_quota_or_balance:
-                            policy_note = _build_dynamic_cross_vendor_recovery_note(
-                                m_set_fail,
-                                modality=failed_mod_hint,
-                                failed_model=failed_model_hint,
-                                err_low=err_low,
-                                reason_kind="quota_or_balance",
-                            )
-                        elif is_output_safety:
-                            policy_note = (
-                                "（生成输出内容触发安全审核拦截：可适当调整提示词表述、景别构图或动作后重试一次，"
-                                "若仍未通过则直接向用户说明）"
-                            )
-                        elif is_general_policy:
-                            policy_note = (
-                                "（内容审核未通过：请勿用相同提示词原样重试；若系输入素材违规请更换合规素材，"
-                                "若系提示词/构图问题可微调表述后重试一次，或直接向用户说明）"
-                            )
-                        elif is_timeout_or_congestion:
-                            policy_note = _build_dynamic_cross_vendor_recovery_note(
-                                m_set_fail,
-                                modality=failed_mod_hint,
-                                failed_model=failed_model_hint,
-                                err_low=err_low,
-                                reason_kind="timeout_or_congestion",
-                            )
-                        else:
-                            policy_note = ""
-                        rep_lines.append(
-                            f"- [失败] {al}「{tr.title}」: "
-                            f"{tr.error_message or '未知错误'}{ov_notice}{cap_note}{policy_note}"
-                        )
-                    elif tr.status == "completed" and nd is not None:
-                        done_nodes.append(nd)
-                        nd_out = dict(nd.output or {})
-                        meta_bits_gd: list[str] = [nd.node_type]
-                        nd_model_used = str(
-                            nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""
-                        ).strip()
-                        if nd_model_used:
-                            meta_bits_gd.append(f"模型 {nd_model_used}")
-                        if nd.node_type == "audio":
-                            if nd_out.get("duration") is not None:
-                                meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
-                            sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
-                            sub_nd = next((en for en in existing_nodes if en.id == sub_nid), None) if sub_nid else None
-                            if sub_nd is None and sub_nid:
-                                sub_nd = await db.get(CanvasNode, sub_nid)
-                            if sub_nd is not None:
-                                sub_al = deps.aliases.register_node(sub_nd)
-                                meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
-                            if nd_out.get("spawned_audio_derived_node_ids"):
-                                derived_labels: list[str] = []
-                                for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
-                                    dnid_s = str(raw_dnid or "").strip()
-                                    if not dnid_s:
-                                        continue
-                                    d_nd = next((en for en in existing_nodes if en.id == dnid_s), None)
-                                    if d_nd is None:
-                                        d_nd = await db.get(CanvasNode, dnid_s)
-                                    if d_nd is not None:
-                                        d_al = deps.aliases.register_node(d_nd)
-                                        derived_labels.append(f"{d_al}「{d_nd.title}」")
-                                        if all(d.id != d_nd.id for d in done_nodes):
-                                            done_nodes.append(d_nd)
-                                if derived_labels:
-                                    meta_bits_gd.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
-                            if nd_out.get("dubbed_video_error"):
-                                meta_bits_gd.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
-                            if nd_out.get("partial_stem_errors"):
-                                meta_bits_gd.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
-                        elif nd.node_type == "video":
-                            if nd_out.get("duration") is not None:
-                                meta_bits_gd.append(f"{nd_out['duration']}s")
-                            if nd_out.get("is_draft"):
-                                meta_bits_gd.append("draft")
-                            elif nd_out.get("resolution"):
-                                meta_bits_gd.append(str(nd_out["resolution"]))
-                            if nd_out.get("seed") is not None:
-                                meta_bits_gd.append(f"seed={nd_out['seed']}")
-                        elif nd.node_type == "image" and nd_out.get("spawned_layer_node_ids"):
-                            spawned_labels: list[str] = []
-                            for raw_lnid in list(nd_out.get("spawned_layer_node_ids") or []):
-                                lnid_s = str(raw_lnid or "").strip()
-                                if not lnid_s:
-                                    continue
-                                l_nd = next((en for en in existing_nodes if en.id == lnid_s), None)
-                                if l_nd is None:
-                                    l_nd = await db.get(CanvasNode, lnid_s)
-                                if l_nd is not None:
-                                    l_al = deps.aliases.register_node(l_nd)
-                                    spawned_labels.append(f"{l_al}「{l_nd.title}」")
-                                    if all(d.id != l_nd.id for d in done_nodes):
-                                        done_nodes.append(l_nd)
-                            if spawned_labels:
-                                meta_bits_gd.append(f"已派生子节点: {'、'.join(spawned_labels)}")
-                        rep_lines.append(
-                            f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}"
-                        )
-                    else:
-                        err_bit = f": {tr.error_message}" if tr.error_message else ""
-                        rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」{err_bit}")
+                done_nodes, rep_lines = await _summarize_completed_generations(db, deps, existing_nodes, t_rows)
                 all_gen_succeeded = bool(t_rows) and all(tr.status == "completed" for tr in t_rows)
                 turn_has_spatial_annotations = bool(deps.spatial_annotations or steer_anns_now)
                 deps.active_generation_task_ids = []

@@ -90,7 +90,7 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
         if await acquire_leader_lock("orphan_sweep", ttl_seconds=25):
             await recover_orphaned_work()
     except Exception:
-        pass
+        logger.exception("Orphan recovery failed")
 
 
 async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
@@ -99,7 +99,17 @@ async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
         if await acquire_leader_lock("orphan_sweep", ttl_seconds=40):
             await recover_orphaned_work()
     except Exception:
-        pass
+        logger.exception("Orphan recovery failed")
+
+
+async def cron_recover_canvas_edits(ctx: dict[str, Any]) -> None:
+    from app.services.canvas_edits import sweep_canvas_edits
+    from app.services.timeline_jobs import recover_stale_timeline_jobs
+
+    if await acquire_leader_lock("canvas_edit_sweep", ttl_seconds=40):
+        await recover_stale_timeline_jobs()
+        async with get_session_factory()() as db:
+            await sweep_canvas_edits(db)
 
 
 async def cron_cleanup_timeline_previews(ctx: dict[str, Any]) -> dict[str, int]:
@@ -718,6 +728,7 @@ class WorkerSettings:
     ]
     cron_jobs = [
         cron(cron_recover_orphaned_work, second={10, 55}),
+        cron(cron_recover_canvas_edits, second=25),
         cron(cron_cleanup_timeline_previews, minute=15, second=30),
     ]
     on_startup = on_worker_startup
