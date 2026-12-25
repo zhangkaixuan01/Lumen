@@ -204,9 +204,7 @@ def _extract_video_last_frame_sync(
         ("-ss", "0.1"),
         ("-ss", "0"),
     )
-    with tempfile.TemporaryDirectory(
-        prefix="lumen_vid_last_frame_", ignore_cleanup_errors=True
-    ) as td:
+    with tempfile.TemporaryDirectory(prefix="lumen_vid_last_frame_", ignore_cleanup_errors=True) as td:
         out_jpg = Path(td) / "last_frame.jpg"
         for seek_flag, seek_val in seek_attempts:
             try:
@@ -281,9 +279,7 @@ async def _run_ffmpeg_with_cancel_check(
         token.cancel_and_kill_all()
 
 
-def _sync_pending_asset_thumbnail(
-    pending_assets: list[Asset], asset_id: Any, thumbnail_url: str
-) -> None:
+def _sync_pending_asset_thumbnail(pending_assets: list[Asset], asset_id: Any, thumbnail_url: str) -> None:
     if not asset_id or not thumbnail_url:
         return
     aid_s = str(asset_id)
@@ -313,16 +309,12 @@ async def _maybe_extract_video_last_frame(
     vid_url = str(entry.get("url") or "").strip()
     obj_key = str(entry.get("object_key") or "").strip()
     has_local_video = (
-        local_video_path is not None
-        and local_video_path.is_file()
-        and local_video_path.stat().st_size > 0
+        local_video_path is not None and local_video_path.is_file() and local_video_path.stat().st_size > 0
     )
     if not has_local_video and not video_bytes and not obj_key and not vid_url:
         return
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="lumen_vid_lf_", ignore_cleanup_errors=True
-        ) as td:
+        with tempfile.TemporaryDirectory(prefix="lumen_vid_lf_", ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             src_path: Path | None = local_video_path if has_local_video else None
             if src_path is None and video_bytes:
@@ -341,9 +333,7 @@ async def _maybe_extract_video_last_frame(
                     dl_fn = getattr(storage, "download_to_file", None)
                     if callable(dl_fn):
                         dl_path = td_path / "input.mp4"
-                        n_written = await dl_fn(
-                            obj_key, dl_path, max_bytes=350 * 1024 * 1024
-                        )
+                        n_written = await dl_fn(obj_key, dl_path, max_bytes=350 * 1024 * 1024)
                         if n_written and n_written > 0:
                             src_path = dl_path
             if src_path is None and vid_url and db is not None and node is not None:
@@ -372,17 +362,13 @@ async def _maybe_extract_video_last_frame(
                 filename=f"{node_id}_last_frame.jpg",
                 content_type="image/jpeg",
             )
-            stored_lf = await storage.put_bytes(
-                lf_bytes, object_key=lf_key, content_type="image/jpeg"
-            )
+            stored_lf = await storage.put_bytes(lf_bytes, object_key=lf_key, content_type="image/jpeg")
             entry["last_frame_url"] = stored_lf.public_url
             cur_thumb = str(entry.get("thumbnail_url") or "").strip()
             if not cur_thumb or _is_video_url_or_same_as_video(cur_thumb, vid_url):
                 entry["thumbnail_url"] = stored_lf.public_url
                 if pending_assets is not None:
-                    _sync_pending_asset_thumbnail(
-                        pending_assets, entry.get("asset_id"), stored_lf.public_url
-                    )
+                    _sync_pending_asset_thumbnail(pending_assets, entry.get("asset_id"), stored_lf.public_url)
     except Exception as lf_exc:
         logger.debug("Best-effort video last-frame extraction skipped for node %s: %s", node_id, lf_exc)
 
@@ -405,16 +391,12 @@ async def _maybe_extract_video_poster(
         return
     obj_key = str(entry.get("object_key") or "").strip()
     has_local_video = (
-        local_video_path is not None
-        and local_video_path.is_file()
-        and local_video_path.stat().st_size > 0
+        local_video_path is not None and local_video_path.is_file() and local_video_path.stat().st_size > 0
     )
     if not has_local_video and not video_bytes and not obj_key:
         return
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="lumen_vid_poster_", ignore_cleanup_errors=True
-        ) as td:
+        with tempfile.TemporaryDirectory(prefix="lumen_vid_poster_", ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             out_jpg = td_path / "poster.jpg"
             src_path: Path | None = local_video_path if has_local_video else None
@@ -432,9 +414,7 @@ async def _maybe_extract_video_poster(
                         src_path = None
                 if src_path is None:
                     dl_path = td_path / "input.mp4"
-                    n_written = await storage.download_to_file(
-                        obj_key, dl_path, max_bytes=350 * 1024 * 1024
-                    )
+                    n_written = await storage.download_to_file(obj_key, dl_path, max_bytes=350 * 1024 * 1024)
                     if n_written and n_written > 0:
                         src_path = dl_path
             if src_path is None:
@@ -452,14 +432,10 @@ async def _maybe_extract_video_poster(
                 filename=f"{node_id}_poster.jpg",
                 content_type="image/jpeg",
             )
-            stored_poster = await storage.put_bytes(
-                poster_bytes, object_key=p_key, content_type="image/jpeg"
-            )
+            stored_poster = await storage.put_bytes(poster_bytes, object_key=p_key, content_type="image/jpeg")
             entry["thumbnail_url"] = stored_poster.public_url
             if pending_assets is not None:
-                _sync_pending_asset_thumbnail(
-                    pending_assets, entry.get("asset_id"), stored_poster.public_url
-                )
+                _sync_pending_asset_thumbnail(pending_assets, entry.get("asset_id"), stored_poster.public_url)
     except Exception as poster_exc:
         logger.debug("Best-effort video poster extraction skipped for node %s: %s", node_id, poster_exc)
 
@@ -482,13 +458,8 @@ async def _maybe_offload_large_srt(
             filename=f"{node_id}_{suffix}.srt",
             content_type="text/plain; charset=utf-8",
         )
-        stored = await storage.put_bytes(
-            raw_bytes, object_key=key, content_type="text/plain; charset=utf-8"
-        )
-        excerpt = (
-            srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS].rstrip()
-            + "\n\n... (完整 SRT 字幕已转存至 subtitle_srt_url)"
-        )
+        stored = await storage.put_bytes(raw_bytes, object_key=key, content_type="text/plain; charset=utf-8")
+        excerpt = srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS].rstrip() + "\n\n... (完整 SRT 字幕已转存至 subtitle_srt_url)"
         return excerpt, stored.public_url
     except Exception as srt_exc:
         logger.warning("Failed offloading large SRT for node %s: %s", node_id, srt_exc)
@@ -533,6 +504,8 @@ async def _call_persist_media_result(
         prompt=prompt,
         **extra_kw,
     )
+
+
 MAX_VIDEO_MIRROR_BYTES = 350 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEEDANCE = 35 * 1024 * 1024
 MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5 = 60 * 1024 * 1024
@@ -540,18 +513,12 @@ _SEED_AUDIO_1_5_SEPARATE_MAX_BYTES = 90 * 1024 * 1024
 _SEED_AUDIO_1_5_TA2A_MAX_BYTES = 15 * 1024 * 1024
 _SEED_AUDIO_1_5_TI2A_MAX_BYTES = 10 * 1024 * 1024
 _SEED_AUDIO_1_5_MAX_VIDEO_PIXELS = 2_086_876
-MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5_SEPARATE = (
-    int(_SEED_AUDIO_1_5_SEPARATE_MAX_BYTES * 4 / 3) + 4096
-)
-_SA15_SUPPORTED_AUDIO_MIMES = frozenset(
-    {"audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"}
-)
+MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5_SEPARATE = int(_SEED_AUDIO_1_5_SEPARATE_MAX_BYTES * 4 / 3) + 4096
+_SA15_SUPPORTED_AUDIO_MIMES = frozenset({"audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"})
 _SA15_UNSUPPORTED_REMOTE_AUDIO_EXTS = frozenset(
     {".ogg", ".opus", ".oga", ".m4a", ".mp4", ".aac", ".flac", ".webm", ".wma", ".amr", ".aiff", ".aif"}
 )
-_LAYER_DECOMP_UNSUPPORTED_IMAGE_EXTS = frozenset(
-    {".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".avif"}
-)
+_LAYER_DECOMP_UNSUPPORTED_IMAGE_EXTS = frozenset({".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".heif", ".avif"})
 _DEFAULT_AUTO_LAYER_PROMPTS = frozenset(
     {
         "图层拆解",
@@ -590,15 +557,10 @@ _MINIMAX_LOCAL_AUDIO_ERROR = (
     "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网音频链接"
 )
 _LOCAL_INLINE_BUDGET_EXCEEDED_ERROR = (
-    "本地存储模式下当前参考素材总体积超过云端请求体上限，"
-    "请减少参考素材数量或在系统设置中配置 TOS/OSS 公网存储"
+    "本地存储模式下当前参考素材总体积超过云端请求体上限，请减少参考素材数量或在系统设置中配置 TOS/OSS 公网存储"
 )
-_SEED_AUDIO_1_5_TASK_GATE_ERROR = (
-    "音频分轨与视频翻配仅支持 Seed Audio 1.5，请先将音频节点模型切换为 Seed Audio 1.5"
-)
-_RAW_ARK_ASSET_LEAK_RE = re.compile(
-    r"asset://[^\s\"'<>，。,；;）)]+|asset-[0-9]{4,}[^\s\"'<>，。,；;）)]*"
-)
+_SEED_AUDIO_1_5_TASK_GATE_ERROR = "音频分轨与视频翻配仅支持 Seed Audio 1.5，请先将音频节点模型切换为 Seed Audio 1.5"
+_RAW_ARK_ASSET_LEAK_RE = re.compile(r"asset://[^\s\"'<>，。,；;）)]+|asset-[0-9]{4,}[^\s\"'<>，。,；;）)]*")
 _CANONICAL_MODALITY_TOKEN_RE = re.compile(r"^(?:图片|视频|音频)\s*\d+$")
 
 
@@ -614,12 +576,7 @@ def _is_seedream_5_5_model(model_id: str | None) -> bool:
     low = (model_id or "").strip().lower()
     if ":" in low:
         low = low.split(":", 1)[1].strip()
-    return (
-        "seedream-5-5" in low
-        or "seedream-5.5" in low
-        or "seedream5.5" in low
-        or "seedream5-5" in low
-    )
+    return "seedream-5-5" in low or "seedream-5.5" in low or "seedream5.5" in low or "seedream5-5" in low
 
 
 def _is_seedream_5_0_model(model_id: str | None) -> bool:
@@ -634,12 +591,7 @@ def _is_seedream_5_0_model(model_id: str | None) -> bool:
     low = (model_id or "").strip().lower()
     if ":" in low:
         low = low.split(":", 1)[1].strip()
-    return (
-        "seedream-5-0" in low
-        or "seedream-5.0" in low
-        or "seedream5.0" in low
-        or "seedream5-0" in low
-    )
+    return "seedream-5-0" in low or "seedream-5.0" in low or "seedream5.0" in low or "seedream5-0" in low
 
 
 def _is_seedance_2_0_model(model_spec: str | None) -> bool:
@@ -649,12 +601,7 @@ def _is_seedance_2_0_model(model_spec: str | None) -> bool:
         if prov.strip() != "volcengine":
             return False
     low = low.strip()
-    return (
-        "seedance-2-0" in low
-        or "seedance-2.0" in low
-        or "seedance2.0" in low
-        or "seedance2-0" in low
-    )
+    return "seedance-2-0" in low or "seedance-2.0" in low or "seedance2.0" in low or "seedance2-0" in low
 
 
 def _is_seedance_2_5_flash_model(model_spec: str | None) -> bool:
@@ -674,12 +621,7 @@ def _is_seedance_2_6_model(model_spec: str | None) -> bool:
         if prov.strip() not in ("volcengine", "ark", "doubao"):
             return False
     low = low.strip()
-    return (
-        "seedance-2-6" in low
-        or "seedance-2.6" in low
-        or "seedance2.6" in low
-        or "seedance2-6" in low
-    )
+    return "seedance-2-6" in low or "seedance-2.6" in low or "seedance2.6" in low or "seedance2-6" in low
 
 
 def _infer_video_provider_name(model_spec: str | None) -> str:
@@ -732,9 +674,7 @@ def _is_minimax_h3_model(model_spec: str | None) -> bool:
 
 
 def _is_minimax_hailuo_23_model(model_spec: str | None) -> bool:
-    return _infer_video_provider_name(model_spec) == "minimax" and not _is_minimax_h3_model(
-        model_spec
-    )
+    return _infer_video_provider_name(model_spec) == "minimax" and not _is_minimax_h3_model(model_spec)
 
 
 def _is_kling_omni_model(model_spec: str | None) -> bool:
@@ -787,9 +727,7 @@ _CANONICAL_IMAGE_RATIO_BUCKETS: tuple[tuple[str, float], ...] = (
     ("2:3", 2.0 / 3.0),
     ("21:9", 21.0 / 9.0),
 )
-_CANONICAL_IMAGE_RATIO_SET: frozenset[str] = frozenset(
-    k for k, _ in _CANONICAL_IMAGE_RATIO_BUCKETS
-)
+_CANONICAL_IMAGE_RATIO_SET: frozenset[str] = frozenset(k for k, _ in _CANONICAL_IMAGE_RATIO_BUCKETS)
 
 _STUDIO_SKIP_BIBLE_MODES: frozenset[str] = frozenset(
     {
@@ -1175,6 +1113,7 @@ def sort_incoming_edges_deterministically(
     nodes_by_id: dict[str, CanvasNode],
 ) -> list[CanvasEdge]:
     """Sort incoming edges deterministically by `(edge.created_at, source_node.created_at, edge.id)`."""
+
     def _key(e: CanvasEdge) -> tuple[float, float, str]:
         sn = nodes_by_id.get(e.source_node_id)
         return (
@@ -1228,9 +1167,7 @@ def _extract_card_clean_aliases(card: dict[str, Any]) -> list[str]:
     return out
 
 
-def _is_recent_character_card_timestamp(
-    raw_ts: Any, *, max_age_seconds: float = 7200.0
-) -> bool:
+def _is_recent_character_card_timestamp(raw_ts: Any, *, max_age_seconds: float = 7200.0) -> bool:
     s = str(raw_ts or "").strip()
     if not s:
         return False
@@ -1318,10 +1255,7 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
         i
         for i in empty_vc_indices
         if (str(canvas_cards[i].get("id") or "").strip() in matched_ids)
-        or (
-            str(canvas_cards[i].get("name") or "").strip().lstrip("@").strip().lower()
-            in matched_names_low
-        )
+        or (str(canvas_cards[i].get("name") or "").strip().lstrip("@").strip().lower() in matched_names_low)
     ]
     if len(hits_a) == 1:
         return hits_a[0], "a"
@@ -1332,12 +1266,7 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
         for u in (vc_source_url, upstream_raw_audio_url, *extra_ref_urls)
         if u and u.strip() and not u.strip().startswith("data:")
     }
-    ref_keys = {
-        k
-        for u in ref_urls
-        for k in [extract_storage_object_key(u, storage=storage)]
-        if k
-    }
+    ref_keys = {k for u in ref_urls for k in [extract_storage_object_key(u, storage=storage)] if k}
     if ref_urls:
         cand_pool_b = hits_a if len(hits_a) > 1 else empty_vc_indices
         hits_b: list[int] = []
@@ -1346,8 +1275,7 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
             if not c_vref:
                 continue
             if c_vref in ref_urls or (
-                bool(ref_keys)
-                and extract_storage_object_key(c_vref, storage=storage) in ref_keys
+                bool(ref_keys) and extract_storage_object_key(c_vref, storage=storage) in ref_keys
             ):
                 hits_b.append(i)
         if len(hits_b) == 1:
@@ -1384,9 +1312,7 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
         sole_all_names_low = [sole_name_low, *(al.lower() for al in sole_clean_aliases if al)]
         combined_titles_low = f"{node_title}\n{upstream_title}".lower()
         for np_tok in _VC_BACKFILL_NON_PROTAGONIST_TOKENS:
-            if np_tok in combined_titles_low and not any(
-                np_tok in nm for nm in sole_all_names_low
-            ):
+            if np_tok in combined_titles_low and not any(np_tok in nm for nm in sole_all_names_low):
                 return None
 
         distinct_other_cards = [
@@ -1396,10 +1322,7 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
             and str(oc.get("name") or "").strip().lstrip("@").strip()
             and str(oc.get("name") or "").strip().lstrip("@").strip().lower() != sole_name_low
         ]
-        if any(
-            str(oc.get("voice_clone_id") or "").strip() == resolved_voice_clone_id
-            for oc in distinct_other_cards
-        ):
+        if any(str(oc.get("voice_clone_id") or "").strip() == resolved_voice_clone_id for oc in distinct_other_cards):
             return None
         if ref_urls and any(
             (
@@ -1418,24 +1341,16 @@ def _select_unambiguous_card_for_vc_backfill_with_reason(
         ):
             return None
         valid_card_count = sum(
-            1
-            for c in canvas_cards
-            if isinstance(c, dict) and str(c.get("name") or "").strip().lstrip("@").strip()
+            1 for c in canvas_cards if isinstance(c, dict) and str(c.get("name") or "").strip().lstrip("@").strip()
         ) + len(distinct_other_cards)
         if valid_card_count == 1:
             return sole_idx, "c"
-        subject_tokens = [
-            t.lower()
-            for t in (sole_name, *sole_clean_aliases)
-            if t and len(t) >= 2
-        ]
+        subject_tokens = [t.lower() for t in (sole_name, *sole_clean_aliases) if t and len(t) >= 2]
         if any(tok in combined_titles_low for tok in subject_tokens):
             return sole_idx, "c"
         if not any(
             not str(oc.get("voice_clone_id") or "").strip() for oc in distinct_other_cards
-        ) and _is_recent_character_card_timestamp(
-            sole_card.get("updated_at") or sole_card.get("created_at")
-        ):
+        ) and _is_recent_character_card_timestamp(sole_card.get("updated_at") or sole_card.get("created_at")):
             return sole_idx, "c"
 
     return None
@@ -1665,10 +1580,7 @@ def _resolve_param_ref_display_entry(
 
 def _is_derived_provenance_edge(edge: CanvasEdge) -> bool:
     meta = edge.edge_meta
-    return (
-        isinstance(meta, dict)
-        and str(meta.get("relation") or "").strip().lower() == "derived"
-    )
+    return isinstance(meta, dict) and str(meta.get("relation") or "").strip().lower() == "derived"
 
 
 def compute_node_input_ref_mapping(
@@ -1747,9 +1659,7 @@ def compute_node_input_ref_mapping(
                             seen_img_keys_i.add(c_key)
                             img_out_i.append(f"{cname}(角色卡)")
         max_img_map_refs = (
-            1
-            if is_layer_decomp
-            else _image_model_max_refs(eff_model, has_mask=bool(eff_params.get("mask_url")))
+            1 if is_layer_decomp else _image_model_max_refs(eff_model, has_mask=bool(eff_params.get("mask_url")))
         )
         return {
             "images": img_out_i[:max_img_map_refs],
@@ -1766,9 +1676,7 @@ def compute_node_input_ref_mapping(
         is_wan22_s2v_map = vid_prov_map == "dashscope" and _is_wan22_s2v_model(eff_model)
         is_hailuo_23_map = vid_prov_map == "minimax" and _is_minimax_hailuo_23_model(eff_model)
         is_non_omni_i2v_map = _is_non_omni_single_i2v_video_model(eff_model)
-        raw_mode = str(
-            eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
-        ).strip().lower()
+        raw_mode = str(eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or "").strip().lower()
         slot_ff_lbl: str | None = None
         slot_ff_key: str | None = None
         slot_lf_lbl: str | None = None
@@ -1856,16 +1764,12 @@ def compute_node_input_ref_mapping(
         raw_exp_ff = eff_params.get("first_frame_url") or eff_params.get("first_frame")
         raw_exp_lf = eff_params.get("last_frame_url") or eff_params.get("last_frame")
         exp_ff_ent = (
-            _resolve_param_ref_display_entry(
-                raw_exp_ff, nodes_by_id, allow_ark_asset=False, fallback_label="参数首帧"
-            )
+            _resolve_param_ref_display_entry(raw_exp_ff, nodes_by_id, allow_ark_asset=False, fallback_label="参数首帧")
             if raw_exp_ff
             else None
         )
         exp_lf_ent = (
-            _resolve_param_ref_display_entry(
-                raw_exp_lf, nodes_by_id, allow_ark_asset=False, fallback_label="参数尾帧"
-            )
+            _resolve_param_ref_display_entry(raw_exp_lf, nodes_by_id, allow_ark_asset=False, fallback_label="参数尾帧")
             if raw_exp_lf
             else None
         )
@@ -1895,8 +1799,7 @@ def compute_node_input_ref_mapping(
                         continue
                     s_nd = nodes_by_id.get(sid)
                     if s_nd is None or (
-                        s_nd.node_type == "image"
-                        and str((s_nd.output or {}).get("url") or "").strip()
+                        s_nd.node_type == "image" and str((s_nd.output or {}).get("url") or "").strip()
                     ):
                         has_live_card_img = True
                         break
@@ -1961,9 +1864,7 @@ def compute_node_input_ref_mapping(
             return {
                 "images": [],
                 "videos": [],
-                "audios": [lbl for _, lbl in (*param_aud_entries, *edge_aud_entries)][:1]
-                if is_wan22_s2v_map
-                else [],
+                "audios": [lbl for _, lbl in (*param_aud_entries, *edge_aud_entries)][:1] if is_wan22_s2v_map else [],
                 "first_frame": ff_out,
                 "last_frame": None if (is_wan22_s2v_map or is_hailuo_23_map) else lf_out,
                 "use_frame_roles": True,
@@ -1994,8 +1895,7 @@ def compute_node_input_ref_mapping(
             c_refs = [
                 str(u or "").strip()
                 for u in list(mc.get("reference_image_urls") or [])
-                if str(u or "").strip()
-                and (is_seedance or not str(u or "").strip().startswith(("asset://", "asset-")))
+                if str(u or "").strip() and (is_seedance or not str(u or "").strip().startswith(("asset://", "asset-")))
             ]
             unresolved_sids: list[str] = []
             for raw_sid in list(mc.get("source_node_ids") or []):
@@ -2045,13 +1945,7 @@ def compute_node_input_ref_mapping(
                 "audios": aud_out[:max_auds] if is_wan22_s2v_map else [],
                 "first_frame": img_out[0],
                 "last_frame": (
-                    img_out[1]
-                    if (
-                        not is_wan22_s2v_map
-                        and not is_hailuo_23_map
-                        and len(img_out) > 1
-                    )
-                    else None
+                    img_out[1] if (not is_wan22_s2v_map and not is_hailuo_23_map and len(img_out) > 1) else None
                 ),
                 "use_frame_roles": True,
             }
@@ -2099,11 +1993,7 @@ def compute_node_input_ref_mapping(
         raw_param_vids = (
             [raw_ref_vid_single]
             if raw_ref_vid_single
-            else (
-                list(eff_params["reference_videos"])
-                if isinstance(eff_params.get("reference_videos"), list)
-                else []
-            )
+            else (list(eff_params["reference_videos"]) if isinstance(eff_params.get("reference_videos"), list) else [])
         )
         for tok in raw_param_vids:
             ent = _resolve_param_ref_display_entry(
@@ -2117,16 +2007,10 @@ def compute_node_input_ref_mapping(
         raw_param_imgs = (
             [raw_ref_img_single]
             if raw_ref_img_single
-            else (
-                list(eff_params["reference_images"])
-                if isinstance(eff_params.get("reference_images"), list)
-                else []
-            )
+            else (list(eff_params["reference_images"]) if isinstance(eff_params.get("reference_images"), list) else [])
         )
         for tok in raw_param_imgs:
-            ent = _resolve_param_ref_display_entry(
-                tok, nodes_by_id, allow_ark_asset=False, fallback_label="参数参考图"
-            )
+            ent = _resolve_param_ref_display_entry(tok, nodes_by_id, allow_ark_asset=False, fallback_label="参数参考图")
             if ent is not None and ent[0] not in seen_img_keys:
                 seen_img_keys.add(ent[0])
                 img_out.append(ent[1])
@@ -2153,12 +2037,8 @@ def compute_node_input_ref_mapping(
 
         raw_explicit_purpose_m = str(eff_params.get("purpose") or "").strip().lower()
         node_prompt_m = str((node.config or {}).get("prompt") or "")
-        has_quoted_dialogue_m = bool(
-            _SA15_QUOTED_DIALOGUE_RE.search(node_prompt_m) or "{" in node_prompt_m
-        )
-        ignore_stale_voice_m = (
-            raw_explicit_purpose_m in ("music", "sfx") and not has_quoted_dialogue_m
-        )
+        has_quoted_dialogue_m = bool(_SA15_QUOTED_DIALOGUE_RE.search(node_prompt_m) or "{" in node_prompt_m)
+        ignore_stale_voice_m = raw_explicit_purpose_m in ("music", "sfx") and not has_quoted_dialogue_m
 
         explicit_voice = (
             None
@@ -2177,17 +2057,10 @@ def compute_node_input_ref_mapping(
         is_minimax_aud_map = eff_aud_m_low.startswith("minimax:") or eff_aud_m_low.startswith(
             ("speech-2.8", "speech-02", "music-3")
         )
-        is_deepseek_aud_map = (
-            eff_aud_m_low.startswith("deepseek:") or "deepseek-tts" in eff_aud_m_low
-        )
+        is_deepseek_aud_map = eff_aud_m_low.startswith("deepseek:") or "deepseek-tts" in eff_aud_m_low
         is_vc_aud_map = is_voice_clone_audio_model(eff_model)
         is_volc_seed_audio_map = bool(
-            is_sa15
-            or (
-                not is_minimax_aud_map
-                and not is_deepseek_aud_map
-                and not is_vc_aud_map
-            )
+            is_sa15 or (not is_minimax_aud_map and not is_deepseek_aud_map and not is_vc_aud_map)
         )
 
         is_ti2a_image_connected = (
@@ -2398,14 +2271,13 @@ def _normalize_audio_task_token(raw: str) -> str:
         return "generate"
     return ""
 
+
 _SEEDANCE_VIDEO_RATIO_FALLBACKS: dict[str, str] = {
     "2:3": "3:4",
     "4:5": "3:4",
     "3:2": "4:3",
 }
-_SEEDANCE_SUPPORTED_VIDEO_RATIOS = frozenset(
-    {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"}
-)
+_SEEDANCE_SUPPORTED_VIDEO_RATIOS = frozenset({"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"})
 
 
 def _safe_num(val: Any, default: float) -> float:
@@ -2502,17 +2374,13 @@ def _infer_audio_purpose_when_empty(
         return "voice"
     combined_tp = f"{node_title or ''}\n{prompt_text or ''}"
     clean_tp_bgm = _AUDIO_NEGATED_BGM_RE.sub("", combined_tp)
-    if bool(_AUDIO_SFX_CUE_RE.search(combined_tp)) and not bool(
-        _AUDIO_BGM_CUE_RE.search(clean_tp_bgm)
-    ):
+    if bool(_AUDIO_SFX_CUE_RE.search(combined_tp)) and not bool(_AUDIO_BGM_CUE_RE.search(clean_tp_bgm)):
         return "sfx"
     return "music"
-_SA15_SPEAKER_PREFIX_RE = re.compile(
-    r"^\s*(?:@?[^\s：:（(]{1,24})(?:\s*[（(][^）)]{1,40}[）)])?\s*[：:]\s*"
-)
-_SA15_QUOTED_DIALOGUE_RE = re.compile(
-    r"“([^”]+)”|\"([^\"]+)\"|「([^」]+)」|『([^』]+)』"
-)
+
+
+_SA15_SPEAKER_PREFIX_RE = re.compile(r"^\s*(?:@?[^\s：:（(]{1,24})(?:\s*[（(][^）)]{1,40}[）)])?\s*[：:]\s*")
+_SA15_QUOTED_DIALOGUE_RE = re.compile(r"“([^”]+)”|\"([^\"]+)\"|「([^」]+)」|『([^』]+)』")
 _SA15_END_OF_TIMESTAMP_RE = re.compile(r"<\s*end_of_timestamp\s*>", re.IGNORECASE)
 _SA15_PAREN_CUE_RE = re.compile(r"[（(][^）)]{0,80}[）)]")
 _SA15_PUNCT_SPACE_RE = re.compile(r"[\s，,。\.、；;：:！!？\?—\-…·~～/\\|]+")
@@ -2561,8 +2429,7 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
     cleaned = _SA15_CONSTRAINT_LINE_RE.sub("", raw)
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     has_explicit_dialogue_section = any(
-        _SA15_DIALOGUE_HEADER_RE.match(ln) or _SA15_TIMESTAMP_PREFIX_RE.match(ln)
-        for ln in lines
+        _SA15_DIALOGUE_HEADER_RE.match(ln) or _SA15_TIMESTAMP_PREFIX_RE.match(ln) for ln in lines
     )
     in_meta_section = False
     kept_lines: list[str] = []
@@ -2576,13 +2443,10 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
         if in_meta_section:
             # Stay inside metadata block unless a timestamped or genuine untimestamped dialogue line starts
             line_quotes = [
-                next((g for g in m.groups() if g), "").strip()
-                for m in _SA15_QUOTED_DIALOGUE_RE.finditer(st)
+                next((g for g in m.groups() if g), "").strip() for m in _SA15_QUOTED_DIALOGUE_RE.finditer(st)
             ]
             meaningful_quotes = [
-                q
-                for q in line_quotes
-                if q and q not in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读")
+                q for q in line_quotes if q and q not in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读")
             ]
             if not meaningful_quotes:
                 continue
@@ -2592,7 +2456,7 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
                 if has_explicit_dialogue_section:
                     continue
                 after_speaker = _SA15_SPEAKER_PREFIX_RE.sub("", st).strip()
-                if not after_speaker or after_speaker[0] not in ('“', '"', "「", "『"):
+                if not after_speaker or after_speaker[0] not in ("“", '"', "「", "『"):
                     continue
                 outside_full = _SA15_QUOTED_DIALOGUE_RE.sub("", st).strip()
                 if _SA15_META_INSTRUCTION_LINE_RE.search(outside_full):
@@ -2606,22 +2470,17 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
         kept_lines.append(st)
 
     candidate_text = "\n".join(kept_lines).strip()
-    should_extract_quotes_exclusively = has_script_markers or bool(
-        _SA15_SPEAKER_VERB_QUOTE_RE.search(candidate_text)
-    )
+    should_extract_quotes_exclusively = has_script_markers or bool(_SA15_SPEAKER_VERB_QUOTE_RE.search(candidate_text))
     if should_extract_quotes_exclusively:
         extracted_lines: list[str] = []
         for st in kept_lines:
             if st.startswith("[") and st.endswith("]"):
                 continue
             line_quotes = [
-                next((g for g in m.groups() if g), "").strip()
-                for m in _SA15_QUOTED_DIALOGUE_RE.finditer(st)
+                next((g for g in m.groups() if g), "").strip() for m in _SA15_QUOTED_DIALOGUE_RE.finditer(st)
             ]
             meaningful_quotes = [
-                q
-                for q in line_quotes
-                if q and q not in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读")
+                q for q in line_quotes if q and q not in ("只朗读引号内台词", "只朗读引号内台词，其余指示不朗读")
             ]
             if meaningful_quotes:
                 outside_full = _SA15_QUOTED_DIALOGUE_RE.sub("", st).strip()
@@ -2716,9 +2575,7 @@ def _build_subtitle_markdown(
         elif raw_subtitle.get("utterances"):
             utterances = list(raw_subtitle["utterances"])
         else:
-            utterances = list(
-                raw_subtitle.get("segments") or raw_subtitle.get("list") or []
-            )
+            utterances = list(raw_subtitle.get("segments") or raw_subtitle.get("list") or [])
 
     tot_dur_hint = _safe_num(total_duration, 0.0)
 
@@ -2751,11 +2608,7 @@ def _build_subtitle_markdown(
             else:
                 use_ms = False
         else:
-            use_ms = (
-                (any_ms_field and all_raw_int)
-                or (all_raw_int and max_raw_ts >= 100.0)
-                or (max_raw_ts >= 3600.0)
-            )
+            use_ms = (any_ms_field and all_raw_int) or (all_raw_int and max_raw_ts >= 100.0) or (max_raw_ts >= 3600.0)
         for st_f, ed_f, seg_txt, _, _ in raw_entries:
             if use_ms:
                 st_f /= 1000.0
@@ -2776,9 +2629,7 @@ def _build_subtitle_markdown(
             return clean_srt + "\n"
         return "# 音频字幕 (SRT 时间轴)\n\n" + clean_srt + "\n"
 
-    spoken_source = _extract_dialogue_for_subtitle_fallback(
-        text, force_strip=strip_stage_directions
-    )
+    spoken_source = _extract_dialogue_for_subtitle_fallback(text, force_strip=strip_stage_directions)
     clauses = [c.strip() for c in re.split(r"[。！？!?；;\n]+", spoken_source.strip()) if c.strip()]
     if not clauses:
         clauses = [spoken_source.strip() or "（无台词内容）"]
@@ -2855,11 +2706,7 @@ async def _encode_url_for_cloud_provider(
 
     obj_key = _extract_storage_object_key({}, s, storage)
     is_local_backed = _is_local_storage_backed({}, s, storage)
-    is_internal = (
-        is_local_backed
-        or is_internal_storage_url(s, storage=storage)
-        or bool(obj_key)
-    )
+    is_internal = is_local_backed or is_internal_storage_url(s, storage=storage) or bool(obj_key)
     preauth_keys: set[str] | None = None
     if is_internal:
         # 1. Strict cross-tenant ownership authorization on BOTH `allow_base64=True` and `False`.
@@ -2880,17 +2727,11 @@ async def _encode_url_for_cloud_provider(
             if not allow_base64:
                 return None
         else:
-            is_private_bucket = bool(
-                getattr(core_config.get_settings(), "storage_private_bucket", False)
-            )
+            is_private_bucket = bool(getattr(core_config.get_settings(), "storage_private_bucket", False))
             if not is_private_bucket and _is_public_http_url(s):
                 return s
             if is_private_bucket:
-                if (
-                    allow_tos_uri
-                    and getattr(storage, "name", "") == "tos"
-                    and getattr(storage, "bucket", "")
-                ):
+                if allow_tos_uri and getattr(storage, "name", "") == "tos" and getattr(storage, "bucket", ""):
                     return f"tos://{storage.bucket}/{norm_key}"
                 presign_fn = getattr(storage, "create_presigned_get", None)
                 if callable(presign_fn):
@@ -3052,8 +2893,7 @@ async def _resolve_ref_tokens_with_labels(
                 (
                     cn
                     for cn in titled_nodes
-                    if (cn.title or "").strip() == clean_tok
-                    or (cn.title or "").strip().lower() == clean_tok.lower()
+                    if (cn.title or "").strip() == clean_tok or (cn.title or "").strip().lower() == clean_tok.lower()
                 ),
                 None,
             )
@@ -3123,9 +2963,7 @@ async def _resolve_ref_tokens_to_provider_urls(
     return [u for u, _ in pairs]
 
 
-async def fetch_upstream_nodes(
-    db: AsyncSession, canvas_id: str, target_node_id: str
-) -> list[CanvasNode]:
+async def fetch_upstream_nodes(db: AsyncSession, canvas_id: str, target_node_id: str) -> list[CanvasNode]:
     """Return upstream CanvasNode records strictly belonging to `canvas_id` in canonical deterministic order."""
     edges = list(
         (
@@ -3171,15 +3009,9 @@ def _is_uploaded_media_node(nd: CanvasNode) -> bool:
             if isinstance(v_it, dict) and v_it.get("version") == active_ver:
                 active_ver_entry = v_it
                 break
-    gen_prov = str(
-        active_ver_entry.get("generation_provider") or out.get("generation_provider") or ""
-    ).strip()
-    vtid = str(
-        active_ver_entry.get("vendor_task_id") or out.get("vendor_task_id") or ""
-    ).strip()
-    out_src = str(
-        active_ver_entry.get("source") or out.get("source") or ""
-    ).strip().lower()
+    gen_prov = str(active_ver_entry.get("generation_provider") or out.get("generation_provider") or "").strip()
+    vtid = str(active_ver_entry.get("vendor_task_id") or out.get("vendor_task_id") or "").strip()
+    out_src = str(active_ver_entry.get("source") or out.get("source") or "").strip().lower()
     if out_src == "generated" or gen_prov or vtid:
         return False
     cfg_src = str(cfg.get("source") or cfg_params.get("source") or "").strip().lower()
@@ -3197,9 +3029,7 @@ def _is_uploaded_media_node(nd: CanvasNode) -> bool:
         nd.status == "done"
         and str(out.get("url") or "").strip()
         and not str(active_ver_entry.get("model_id") or out.get("model_id") or "").strip()
-        and raw_cfg_prompt.startswith(
-            ("本地上传", "上传素材", "粘贴上传", "Uploaded", "uploaded:")
-        )
+        and raw_cfg_prompt.startswith(("本地上传", "上传素材", "粘贴上传", "Uploaded", "uploaded:"))
     )
 
 
@@ -3319,9 +3149,7 @@ async def _collect_slotted_upstream_context(
                     texts.append(f"[{sn.title or '文本'}]: {sn.summary}")
             else:
                 if _has_valid_media_caption(out):
-                    media_captions.append(
-                        f"[{sn.title or sn.node_type} 多模态解析]: {str(out['media_caption'])[:700]}"
-                    )
+                    media_captions.append(f"[{sn.title or sn.node_type} 多模态解析]: {str(out['media_caption'])[:700]}")
                 elif sn.summary:
                     media_captions.append(f"[{sn.title or sn.node_type}]: {sn.summary}")
 
@@ -3455,9 +3283,7 @@ async def _collect_slotted_upstream_context(
                 ctx.all_edge_images.append(enc_url)
             ctx.edge_image_entries.append((sn_title or "参考图", enc_url))
             sn_params_meta = (
-                dict((sn.config or {}).get("params") or {})
-                if isinstance((sn.config or {}).get("params"), dict)
-                else {}
+                dict((sn.config or {}).get("params") or {}) if isinstance((sn.config or {}).get("params"), dict) else {}
             )
             sn_is_uploaded = _is_uploaded_media_node(sn)
             out_r = str(out.get("ratio") or "").strip().replace("：", ":")
@@ -3470,9 +3296,7 @@ async def _collect_slotted_upstream_context(
                         _safe_num(out.get("height"), 0.0),
                     )
                     or out_r
-                    or str(
-                        sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or ""
-                    )
+                    or str(sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or "")
                     .strip()
                     .replace("：", ":")
                     or None
@@ -3480,9 +3304,7 @@ async def _collect_slotted_upstream_context(
             else:
                 sn_eff_ratio = (
                     out_r
-                    or str(
-                        sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or ""
-                    )
+                    or str(sn_params_meta.get("ratio") or sn_params_meta.get("aspect_ratio") or "")
                     .strip()
                     .replace("：", ":")
                     or None
@@ -3526,8 +3348,7 @@ async def _collect_slotted_upstream_context(
                     "raw_url": url,
                     "width": out.get("width"),
                     "height": out.get("height"),
-                    "resolution": out.get("resolution")
-                    or (sn.config or {}).get("params", {}).get("resolution"),
+                    "resolution": out.get("resolution") or (sn.config or {}).get("params", {}).get("resolution"),
                     "duration": out.get("duration"),
                 }
             )
@@ -3592,9 +3413,7 @@ async def collect_upstream_context(
                 )
             else:
                 enc_url = (
-                    url
-                    if (url.startswith("data:") or _is_public_http_url(url) or "/static/storage/" in url)
-                    else None
+                    url if (url.startswith("data:") or _is_public_http_url(url) or "/static/storage/" in url) else None
                 )
             if enc_url:
                 if sn.node_type == "image":
@@ -3633,9 +3452,7 @@ async def _load_media_bytes_for_processing(
             return None
     try:
         eff_db = (
-            db
-            if (db is not None and not preauthorized_keys and is_internal_storage_url(s, storage=storage))
-            else None
+            db if (db is not None and not preauthorized_keys and is_internal_storage_url(s, storage=storage)) else None
         )
         media = await load_node_media(
             node,
@@ -3692,9 +3509,7 @@ def _run_pillow_inpaint_composite(
         return None
 
 
-def _prepare_layer_decomp_image_sync(
-    raw_bytes: bytes, mime_type: str
-) -> tuple[bytes, str, tuple[int, int] | None]:
+def _prepare_layer_decomp_image_sync(raw_bytes: bytes, mime_type: str) -> tuple[bytes, str, tuple[int, int] | None]:
     """Validate pixel bounds `[512x512, 6000x6000]` and losslessly convert
     non-PNG/JPEG to PNG for layer decomposition.
     """
@@ -3727,9 +3542,7 @@ def _prepare_layer_decomp_image_sync(
         raise
     except Exception as exc:
         if (fmt and fmt not in ("PNG", "JPEG")) or not is_declared_png_or_jpeg:
-            raise ValueError(
-                "图层拆解仅支持 PNG/JPEG 图片，且当前图片格式转换失败，请转为 PNG/JPEG 后重试。"
-            ) from exc
+            raise ValueError("图层拆解仅支持 PNG/JPEG 图片，且当前图片格式转换失败，请转为 PNG/JPEG 后重试。") from exc
     return raw_bytes, (mime_type or "image/png"), None
 
 
@@ -3834,9 +3647,7 @@ async def _ensure_sa15_supported_audio_url(
                 "Seed Audio 1.5 参考音频的 Base64 数据已损坏或格式无效，请重新上传标准 WAV/MP3 音频后重试"
             ) from exc
         if not raw_b:
-            raise ValueError(
-                "Seed Audio 1.5 参考音频的 Base64 数据为空，请重新上传标准 WAV/MP3 音频后重试"
-            )
+            raise ValueError("Seed Audio 1.5 参考音频的 Base64 数据为空，请重新上传标准 WAV/MP3 音频后重试")
         wav_b = await asyncio.to_thread(_convert_audio_bytes_to_wav_sync, raw_b, mime)
         if max_inline_bytes is not None and len(wav_b) > max_inline_bytes:
             limit_mb = max(1, max_inline_bytes // (1024 * 1024))
@@ -4039,9 +3850,7 @@ def _guess_audio_ext_for_vc(url_or_data: str | None, *, fallback: str = ".wav") 
     return fallback
 
 
-def _strip_leading_verbatim_speaker_tag(
-    text: str, matched_cards: Sequence[dict[str, Any]]
-) -> str:
+def _strip_leading_verbatim_speaker_tag(text: str, matched_cards: Sequence[dict[str, Any]]) -> str:
     """Strip a leading `@<card.name>` / `@<alias>` speaker prefix on verbatim TTS."""
     if not text or not matched_cards:
         return text
@@ -4173,8 +3982,7 @@ async def execute_node_directly(
         if (
             graceful_landing_active
             and graceful_landing_last_checked_mono > 0.0
-            and (now_mono - graceful_landing_last_checked_mono)
-            < _GRACEFUL_LANDING_RECHECK_INTERVAL_SEC
+            and (now_mono - graceful_landing_last_checked_mono) < _GRACEFUL_LANDING_RECHECK_INTERVAL_SEC
         ):
             return True
 
@@ -4188,9 +3996,7 @@ async def execute_node_directly(
                     )
                 ).first()
                 node_exists = await db.scalar(
-                    select(CanvasNode.id)
-                    .where(CanvasNode.id == node_id)
-                    .execution_options(populate_existing=True)
+                    select(CanvasNode.id).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
                 )
         except Exception:
             # Fail-safe: once graceful landing was verified True, a transient DB error must
@@ -4205,17 +4011,13 @@ async def execute_node_directly(
             graceful_landing_active = False
             return False
         cur_t_status, cur_t_payload = row
-        if cur_t_status == "running" and bool(
-            isinstance(cur_t_payload, dict) and cur_t_payload.get("stop_after_land")
-        ):
+        if cur_t_status == "running" and bool(isinstance(cur_t_payload, dict) and cur_t_payload.get("stop_after_land")):
             graceful_landing_active = True
             return True
         graceful_landing_active = False
         return False
 
-    async def _abort_if_stopped_before_vendor_call(
-        *, allow_graceful_resume: bool = False
-    ) -> None:
+    async def _abort_if_stopped_before_vendor_call(*, allow_graceful_resume: bool = False) -> None:
         """Prevent spending vendor money if the run/task was stopped before the HTTP call left."""
         if lock_lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired before generation; aborting.")
@@ -4236,9 +4038,7 @@ async def execute_node_directly(
             from app.core.redis import is_run_cancelled
 
             if await is_run_cancelled(run_id):
-                if allow_graceful_resume and await _check_task_graceful_landing(
-                    allow_pre_dispatch=True
-                ):
+                if allow_graceful_resume and await _check_task_graceful_landing(allow_pre_dispatch=True):
                     return
                 raise ExecutionCancelledError("任务在发起模型请求前已停止")
 
@@ -4315,10 +4115,7 @@ async def execute_node_directly(
         )
         has_kling_creds = bool(
             getattr(settings, "kling_api_key", None)
-            or (
-                getattr(settings, "kling_access_key", None)
-                and getattr(settings, "kling_secret_key", None)
-            )
+            or (getattr(settings, "kling_access_key", None) and getattr(settings, "kling_secret_key", None))
         )
         has_ark_cred = bool(settings.volcengine_ark_api_key)
         has_ds_key_cred = bool(settings.dashscope_api_key)
@@ -4349,11 +4146,7 @@ async def execute_node_directly(
             )
             if needs_smart_vendor_fallback:
                 ncfg_init = dict(node.config or {})
-                nparams_init = (
-                    dict(ncfg_init["params"])
-                    if isinstance(ncfg_init.get("params"), dict)
-                    else {}
-                )
+                nparams_init = dict(ncfg_init["params"]) if isinstance(ncfg_init.get("params"), dict) else {}
                 cand_smart_spec = resolve_smart_default_node_model(
                     node.node_type,
                     title=str(node.title or ""),
@@ -4364,9 +4157,7 @@ async def execute_node_directly(
                     dashscope_key_enabled=has_ds_key_cred,
                     ark_enabled=has_ark_cred,
                     speech_enabled=has_volc_speech,
-                    volcengine_icl_enabled=bool(
-                        has_volc_speech and getattr(settings, "volcengine_icl_speaker_id", "")
-                    ),
+                    volcengine_icl_enabled=bool(has_volc_speech and getattr(settings, "volcengine_icl_speaker_id", "")),
                     minimax_enabled=has_mm_cred,
                     kling_enabled=has_kling_creds,
                     deepseek_enabled=has_deepseek_cred,
@@ -4410,45 +4201,28 @@ async def execute_node_directly(
                 raise ValueError(f"不支持的模型提供方: {prov_prefix}")
         explicit_ds_audio = bool(model_spec and model_spec.strip().lower().startswith("deepseek:"))
         eff_audio_spec_pre = (
-            (model_spec or models.default_spec("audio") or "").strip()
-            if node.node_type == "audio"
-            else ""
+            (model_spec or models.default_spec("audio") or "").strip() if node.node_type == "audio" else ""
         )
         eff_audio_spec_low = eff_audio_spec_pre.lower()
         is_ark_audio_15 = node.node_type == "audio" and is_seed_audio_1_5_model(eff_audio_spec_pre)
-        is_dashscope_audio = node.node_type == "audio" and is_dashscope_voice_clone_model(
-            eff_audio_spec_pre
-        )
+        is_dashscope_audio = node.node_type == "audio" and is_dashscope_voice_clone_model(eff_audio_spec_pre)
         is_icl_2_0_audio = node.node_type == "audio" and is_seed_icl_2_0_model(eff_audio_spec_pre)
         is_minimax_audio_pre = node.node_type == "audio" and (
             eff_audio_spec_low.startswith("minimax:")
             or eff_audio_spec_low.startswith(("speech-2", "speech-0", "music-"))
         )
         eff_video_spec_pre = (
-            (model_spec or models.default_spec("video") or "").strip().lower()
-            if node.node_type == "video"
-            else ""
+            (model_spec or models.default_spec("video") or "").strip().lower() if node.node_type == "video" else ""
         )
-        vid_prov_pre = (
-            _infer_video_provider_name(eff_video_spec_pre) if node.node_type == "video" else ""
-        )
+        vid_prov_pre = _infer_video_provider_name(eff_video_spec_pre) if node.node_type == "video" else ""
         is_volc_seedance_video = node.node_type == "video" and vid_prov_pre == "volcengine"
-        draft_task_id_param = (
-            str(popped_draft_task_id or "").strip() or None
-            if node.node_type == "video"
-            else None
-        )
+        draft_task_id_param = str(popped_draft_task_id or "").strip() or None if node.node_type == "video" else None
         eff_image_spec_pre = (
-            (model_spec or models.default_spec("image") or "").strip().lower()
-            if node.node_type == "image"
-            else ""
+            (model_spec or models.default_spec("image") or "").strip().lower() if node.node_type == "image" else ""
         )
         is_dashscope_image_pre = node.node_type == "image" and (
             eff_image_spec_pre.startswith(("dashscope:", "bailian:"))
-            or any(
-                k in eff_image_spec_pre
-                for k in ("qwen-image", "wan2.7-image", "wan-2.7-image", "wanx", "z-image")
-            )
+            or any(k in eff_image_spec_pre for k in ("qwen-image", "wan2.7-image", "wan-2.7-image", "wanx", "z-image"))
         )
         eff_text_spec_low = (model_spec or "").strip().lower() if node.node_type == "text" else ""
         if node.node_type == "text":
@@ -4484,8 +4258,7 @@ async def execute_node_directly(
                 has_real_key_for_node = bool(settings.deepseek_api_key)
             else:
                 has_real_key_for_node = bool(
-                    has_volc_speech
-                    or (settings.deepseek_api_key and (not allow_sandbox or explicit_ds_audio))
+                    has_volc_speech or (settings.deepseek_api_key and (not allow_sandbox or explicit_ds_audio))
                 )
         elif node.node_type == "video":
             if vid_prov_pre == "kling":
@@ -4494,9 +4267,7 @@ async def execute_node_directly(
                 has_real_key_for_node = bool(getattr(settings, "minimax_api_key", None))
             elif vid_prov_pre == "dashscope":
                 if _is_happywan_model(eff_video_spec_pre):
-                    has_real_key_for_node = bool(
-                        settings.dashscope_api_key and settings.dashscope_base_url
-                    )
+                    has_real_key_for_node = bool(settings.dashscope_api_key and settings.dashscope_base_url)
                 else:
                     has_real_key_for_node = bool(settings.dashscope_api_key)
             else:
@@ -4520,8 +4291,7 @@ async def execute_node_directly(
             _norm_t_task = _normalize_audio_task_token(_raw_t)
             if not is_ark_audio_15:
                 if _norm_p_task in ("separate", "dubbing") or (
-                    _norm_t_task in ("separate", "dubbing")
-                    and (not _raw_p or _norm_p_task in ("separate", "dubbing"))
+                    _norm_t_task in ("separate", "dubbing") and (not _raw_p or _norm_p_task in ("separate", "dubbing"))
                 ):
                     raise ValueError(_SEED_AUDIO_1_5_TASK_GATE_ERROR)
                 eff_audio_task_pre = "generate"
@@ -4538,10 +4308,7 @@ async def execute_node_directly(
         eff_client_ip = client_ip
         if not eff_client_ip:
             existing_audit_ctx = current_audit_context_var.get()
-            eff_client_ip = (
-                (existing_audit_ctx.client_ip if existing_audit_ctx else None)
-                or get_current_client_ip()
-            )
+            eff_client_ip = (existing_audit_ctx.client_ip if existing_audit_ctx else None) or get_current_client_ip()
         if not eff_client_ip and run_id:
             try:
                 from app.models.task import AgentRun
@@ -4551,11 +4318,7 @@ async def execute_node_directly(
                     eff_client_ip = (parent_run_ip.state or {}).get("client_ip")
             except Exception:
                 pass
-        folder = (
-            await db.get(CanvasFolder, canvas.folder_id)
-            if (canvas is not None and canvas.folder_id)
-            else None
-        )
+        folder = await db.get(CanvasFolder, canvas.folder_id) if (canvas is not None and canvas.folder_id) else None
         audit_stack.enter_context(
             audit_scope(
                 user_id=owner_user_id,
@@ -4587,9 +4350,7 @@ async def execute_node_directly(
                     if cid_s:
                         combined_char_ids.append(cid_s)
         explicit_char_ids = list(dict.fromkeys(combined_char_ids)) or None
-        is_image_layer_decomp = node.node_type == "image" and _coerce_bool(
-            params.get("layer_decomposition"), False
-        )
+        is_image_layer_decomp = node.node_type == "image" and _coerce_bool(params.get("layer_decomposition"), False)
         transparent_bg = bool(
             _coerce_bool(params.get("transparent_bg"), False)
             or ("抠图" in prompt and "不要抠图" not in prompt and "勿抠图" not in prompt)
@@ -4607,8 +4368,8 @@ async def execute_node_directly(
             .lower()
         )
         if node.node_type == "image":
-            _skip_img_char_cards, _require_at_img_char_cards = (
-                classify_image_studio_char_card_policy(prompt, params, eff_inpaint)
+            _skip_img_char_cards, _require_at_img_char_cards = classify_image_studio_char_card_policy(
+                prompt, params, eff_inpaint
             )
         else:
             _skip_img_char_cards, _require_at_img_char_cards = False, False
@@ -4635,25 +4396,17 @@ async def execute_node_directly(
             elif node.node_type in ("video", "image"):
                 inline_budget = _InlinePayloadBudget(MAX_TOTAL_INLINE_BYTES_SEEDANCE)
 
-        is_explicit_non_ds_text = bool(
-            eff_text_spec_low and not eff_text_spec_low.startswith("deepseek")
-        )
+        is_explicit_non_ds_text = bool(eff_text_spec_low and not eff_text_spec_low.startswith("deepseek"))
         is_deepseek_text_node = node.node_type == "text" and (
             eff_text_spec_low.startswith("deepseek")
-            or (
-                not is_explicit_non_ds_text
-                and not settings.volcengine_ark_api_key
-                and bool(settings.deepseek_api_key)
-            )
+            or (not is_explicit_non_ds_text and not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
         )
         is_minimax_m4_text_node = node.node_type == "text" and (
             eff_text_spec_low.startswith("minimax") or "minimax-m4" in eff_text_spec_low
         )
 
         disallow_vid_b64_pre = (
-            node.node_type == "video"
-            and vid_prov_pre in ("volcengine", "kling", "minimax")
-            and not use_sandbox
+            node.node_type == "video" and vid_prov_pre in ("volcengine", "kling", "minimax") and not use_sandbox
         )
         await release_readonly_tx(db)
         slotted_ctx = (
@@ -4676,9 +4429,7 @@ async def execute_node_directly(
                     else None
                 ),
                 raise_on_audio_too_large=(not use_sandbox and is_ark_audio_15),
-                image_max_inline_bytes=(
-                    _SEED_AUDIO_1_5_TI2A_MAX_BYTES if is_ark_audio_15 else None
-                ),
+                image_max_inline_bytes=(_SEED_AUDIO_1_5_TI2A_MAX_BYTES if is_ark_audio_15 else None),
                 raise_on_image_too_large=(not use_sandbox and is_ark_audio_15),
                 inline_budget=inline_budget,
                 skip_av_encoding=(is_deepseek_text_node or is_minimax_m4_text_node),
@@ -4687,9 +4438,7 @@ async def execute_node_directly(
         # Strictly isolate `upstream_text` (text nodes ONLY) from non-text `media_caption`/`sn.summary`!
         # Only `text` LLM nodes consume upstream media captions; `image`/`video` NEVER receive media captions/summaries.
         if node.node_type == "text":
-            upstream_text = "\n".join(
-                p for p in (slotted_ctx.upstream_text, slotted_ctx.upstream_media_captions) if p
-            )
+            upstream_text = "\n".join(p for p in (slotted_ctx.upstream_text, slotted_ctx.upstream_media_captions) if p)
         else:
             upstream_text = slotted_ctx.upstream_text
         upstream_images = slotted_ctx.all_edge_images
@@ -4719,9 +4468,7 @@ async def execute_node_directly(
         char_aliases_by_name_low: dict[str, list[str]] = {}
         ark_only_unusable_card_names: list[str] = []
 
-        raw_mode_pre = str(
-            params.get("omni_reference_task_type") or params.get("video_mode") or ""
-        ).strip().lower()
+        raw_mode_pre = str(params.get("omni_reference_task_type") or params.get("video_mode") or "").strip().lower()
         if (
             matched_cards
             and node.node_type in ("image", "video")
@@ -4808,15 +4555,16 @@ async def execute_node_directly(
         prev_output = dict(node.output or {})
         prev_versions: list[dict[str, Any]] = list(prev_output.get("versions") or [])
         has_prior_output = bool(prev_versions or prev_output.get("url") or prev_output.get("text"))
-        next_ver = max(
-            int(node.version or 0) if has_prior_output else 0,
-            *(int(v.get("version") or 0) for v in prev_versions if isinstance(v, dict)),
-            0,
-        ) + 1
-
-        await _abort_if_stopped_before_vendor_call(
-            allow_graceful_resume=bool(resume_provider_task_id)
+        next_ver = (
+            max(
+                int(node.version or 0) if has_prior_output else 0,
+                *(int(v.get("version") or 0) for v in prev_versions if isinstance(v, dict)),
+                0,
+            )
+            + 1
         )
+
+        await _abort_if_stopped_before_vendor_call(allow_graceful_resume=bool(resume_provider_task_id))
         node.status = "generating"
         node.execution_mode = execution_mode
         base_cfg_clean = dict(node.config or {})
@@ -4837,11 +4585,7 @@ async def execute_node_directly(
 
         explicit_ratio = str(params.get("ratio") or params.get("aspect_ratio") or "").strip()
         ignore_pb = _coerce_bool(params.get("ignore_production_bible"), False)
-        bible_default_ratio = (
-            ""
-            if ignore_pb
-            else str((production_bible or {}).get("default_ratio") or "").strip()
-        )
+        bible_default_ratio = "" if ignore_pb else str((production_bible or {}).get("default_ratio") or "").strip()
         _pre_is_img_studio_op = node.node_type == "image" and bool(
             transparent_bg
             or _coerce_bool(params.get("cutout"), False)
@@ -4868,20 +4612,16 @@ async def execute_node_directly(
                     raw_param_refs_pre.append(rs_single_pre)
             first_param_ref_pre = raw_param_refs_pre[0] if raw_param_refs_pre else ""
             has_external_param_ref = bool(
-                first_param_ref_pre
-                and (not prev_out_url_pre or first_param_ref_pre != prev_out_url_pre)
+                first_param_ref_pre and (not prev_out_url_pre or first_param_ref_pre != prev_out_url_pre)
             )
             if slotted_ctx.upstream_image_meta:
                 um0 = slotted_ctx.upstream_image_meta[0]
                 um0_r = str(um0.get("ratio") or "").strip().replace("：", ":")
                 if um0.get("width") and um0.get("height"):
-                    inferred_studio_src_ratio = (
-                        _closest_canonical_image_ratio(
-                            _safe_num(um0.get("width"), 0.0),
-                            _safe_num(um0.get("height"), 0.0),
-                        )
-                        or (um0_r if um0_r in _CANONICAL_IMAGE_RATIO_SET else "")
-                    )
+                    inferred_studio_src_ratio = _closest_canonical_image_ratio(
+                        _safe_num(um0.get("width"), 0.0),
+                        _safe_num(um0.get("height"), 0.0),
+                    ) or (um0_r if um0_r in _CANONICAL_IMAGE_RATIO_SET else "")
                 elif um0_r in _CANONICAL_IMAGE_RATIO_SET:
                     inferred_studio_src_ratio = um0_r
             elif not has_external_param_ref:
@@ -4906,17 +4646,11 @@ async def execute_node_directly(
         if raw_wm is not None and not isinstance(raw_wm, dict):
             watermark = _coerce_bool(raw_wm)
         elif isinstance(raw_wm, dict) and ("aigc_watermark" in raw_wm or "enabled" in raw_wm):
-            wm_inner = (
-                raw_wm.get("aigc_watermark")
-                if "aigc_watermark" in raw_wm
-                else raw_wm.get("enabled")
-            )
+            wm_inner = raw_wm.get("aigc_watermark") if "aigc_watermark" in raw_wm else raw_wm.get("enabled")
             watermark = _coerce_bool(wm_inner, False)
         elif owner_user_id:
             owner_user = await db.scalar(
-                select(User)
-                .where(User.id == owner_user_id)
-                .execution_options(populate_existing=True)
+                select(User).where(User.id == owner_user_id).execution_options(populate_existing=True)
             )
             watermark = (
                 _coerce_bool((owner_user.preferences or {}).get("ai_watermark"), False)
@@ -4957,10 +4691,7 @@ async def execute_node_directly(
             try:
                 vid_provider, vid_model_id = models.resolve_video(model_spec)
                 vid_prov_name = (
-                    str(
-                        getattr(vid_provider, "provider_name", "")
-                        or _infer_video_provider_name(vid_model_id)
-                    )
+                    str(getattr(vid_provider, "provider_name", "") or _infer_video_provider_name(vid_model_id))
                     .strip()
                     .lower()
                 )
@@ -4972,25 +4703,17 @@ async def execute_node_directly(
             vid_full_spec = f"{vid_prov_name}:{vid_model_id}" if vid_prov_name else vid_model_id
             is_seedance_provider = vid_prov_name == "volcengine"
             is_seedance_2_0 = is_seedance_provider and _is_seedance_2_0_model(vid_full_spec)
-            is_seedance_2_5_flash = is_seedance_provider and _is_seedance_2_5_flash_model(
-                vid_full_spec
-            )
+            is_seedance_2_5_flash = is_seedance_provider and _is_seedance_2_5_flash_model(vid_full_spec)
             is_seedance_2_6 = is_seedance_provider and _is_seedance_2_6_model(vid_full_spec)
-            is_seedance_2_5_any = (
-                is_seedance_provider and not is_seedance_2_0 and not is_seedance_2_6
-            )
+            is_seedance_2_5_any = is_seedance_provider and not is_seedance_2_0 and not is_seedance_2_6
             is_wan3_video = vid_prov_name == "dashscope" and _is_wan3_video_model(vid_full_spec)
             is_wan22_s2v = vid_prov_name == "dashscope" and _is_wan22_s2v_model(vid_full_spec)
-            is_happywan_provider = (
-                vid_prov_name == "dashscope" and not is_wan3_video and not is_wan22_s2v
-            )
+            is_happywan_provider = vid_prov_name == "dashscope" and not is_wan3_video and not is_wan22_s2v
             is_minimax_h3 = vid_prov_name == "minimax" and _is_minimax_h3_model(vid_full_spec)
             is_minimax_hailuo_23 = vid_prov_name == "minimax" and not is_minimax_h3
             is_kling_omni = vid_prov_name == "kling" and _is_kling_omni_model(vid_full_spec)
             is_kling_45 = vid_prov_name == "kling" and _is_kling_45_model(vid_full_spec)
-            is_kling_v3_std = (
-                vid_prov_name == "kling" and not is_kling_omni and not is_kling_45
-            )
+            is_kling_v3_std = vid_prov_name == "kling" and not is_kling_omni and not is_kling_45
 
             if is_seedance_provider:
                 ratio = _SEEDANCE_VIDEO_RATIO_FALLBACKS.get(ratio, ratio)
@@ -5015,9 +4738,9 @@ async def execute_node_directly(
             if is_seedance_2_0:
                 eff_is_draft = False
                 eff_resolution = raw_param_res
-                if (
-                    ("fast" in vid_model_id.lower() or "mini" in vid_model_id.lower())
-                    and eff_resolution.lower() in ("1080p", "4k")
+                if ("fast" in vid_model_id.lower() or "mini" in vid_model_id.lower()) and eff_resolution.lower() in (
+                    "1080p",
+                    "4k",
                 ):
                     eff_resolution = "720p"
                 video_output_format = "mp4"
@@ -5073,9 +4796,7 @@ async def execute_node_directly(
                 else:
                     eff_resolution = raw_param_res
                 video_output_format = (
-                    "mov"
-                    if (is_seedance_2_5_any and raw_out_fmt == "mov" and not eff_is_draft)
-                    else "mp4"
+                    "mov" if (is_seedance_2_5_any and raw_out_fmt == "mov" and not eff_is_draft) else "mp4"
                 )
             if eff_resolution.lower() == "480p":
                 eff_resolution = "480p"
@@ -5131,11 +4852,7 @@ async def execute_node_directly(
                 node.summary = txt.splitlines()[0].lstrip("# ").strip()[:100]
 
             elif node.node_type in ("image", "video"):
-                tag_prompt = (
-                    f"[Draft 480P] {prompt}"
-                    if (node.node_type == "video" and eff_is_draft)
-                    else prompt
-                )
+                tag_prompt = f"[Draft 480P] {prompt}" if (node.node_type == "video" and eff_is_draft) else prompt
                 svg_bytes = synthesize_sandbox_svg(
                     tag_prompt,
                     kind=node.node_type,
@@ -5183,11 +4900,7 @@ async def execute_node_directly(
                         result_entry["duration"] = sb_dur if sb_dur > 0 else 5
                     else:
                         min_vid_dur_sb, max_vid_dur_sb = (
-                            (2, 45)
-                            if is_happywan_provider
-                            else (4, 15)
-                            if is_seedance_2_0
-                            else (4, 30)
+                            (2, 45) if is_happywan_provider else (4, 15) if is_seedance_2_0 else (4, 30)
                         )
                         has_exp_dur_sb = (
                             "duration" in params
@@ -5204,9 +4917,7 @@ async def execute_node_directly(
                             )
                         else:
                             raw_d_val_sb = params.get("duration")
-                            raw_d_str_sb = str(
-                                raw_d_val_sb if raw_d_val_sb is not None else "5"
-                            ).strip().lower()
+                            raw_d_str_sb = str(raw_d_val_sb if raw_d_val_sb is not None else "5").strip().lower()
                             if raw_d_str_sb in ("-1", "-1s", "auto", "adaptive") or (
                                 isinstance(raw_d_val_sb, (int, float))
                                 and not isinstance(raw_d_val_sb, bool)
@@ -5217,14 +4928,10 @@ async def execute_node_directly(
                                 dur_m_sb = re.search(r"-?\d+", raw_d_str_sb)
                                 parsed_d_sb = int(dur_m_sb.group(0)) if dur_m_sb else 5
                                 sb_dur = (
-                                    5
-                                    if parsed_d_sb <= 0
-                                    else max(min_vid_dur_sb, min(max_vid_dur_sb, parsed_d_sb))
+                                    5 if parsed_d_sb <= 0 else max(min_vid_dur_sb, min(max_vid_dur_sb, parsed_d_sb))
                                 )
                         result_entry["duration"] = sb_dur
-                elif node.node_type == "image" and _coerce_bool(
-                    params.get("layer_decomposition"), False
-                ):
+                elif node.node_type == "image" and _coerce_bool(params.get("layer_decomposition"), False):
                     for l_idx, l_label in enumerate(("主体前景层", "环境背景层"), start=1):
                         layer_svg = synthesize_sandbox_svg(
                             f"{prompt} · {l_label}",
@@ -5265,10 +4972,7 @@ async def execute_node_directly(
                     pending_assets=pending_assets,
                 )
                 sb_voice = resolve_voice_preset(
-                    params.get("voice_id")
-                    or params.get("voice_type")
-                    or params.get("speaker")
-                    or params.get("voice")
+                    params.get("voice_id") or params.get("voice_type") or params.get("speaker") or params.get("voice")
                 )
                 sb_enable_sub = _coerce_bool(params.get("subtitles"), default=False)
                 sb_raw_purpose = str(params.get("purpose") or "").strip().lower()
@@ -5286,9 +4990,7 @@ async def execute_node_directly(
                     else _infer_audio_purpose_when_empty(
                         node_title=node.title,
                         prompt_text=prompt,
-                        has_voice_signal=bool(
-                            sb_voice or sb_has_audio_refs or sb_enable_sub or sb_has_quoted
-                        ),
+                        has_voice_signal=bool(sb_voice or sb_has_audio_refs or sb_enable_sub or sb_has_quoted),
                     )
                 )
                 if eff_audio_task_pre in ("separate", "dubbing"):
@@ -5336,27 +5038,18 @@ async def execute_node_directly(
                 spec_low_txt = (model_spec or "").strip().lower()
                 use_deepseek_llm = bool(
                     spec_low_txt.startswith("deepseek")
-                    or (
-                        not spec_low_txt
-                        and not settings.volcengine_ark_api_key
-                        and bool(settings.deepseek_api_key)
-                    )
+                    or (not spec_low_txt and not settings.volcengine_ark_api_key and bool(settings.deepseek_api_key))
                 )
                 if use_deepseek_llm:
-                    provider, model_id = models.resolve_agent_llm(
-                        model_spec or "deepseek:deepseek-flash"
-                    )
+                    provider, model_id = models.resolve_agent_llm(model_spec or "deepseek:deepseek-flash")
                 else:
                     provider, model_id = models.resolve_llm(model_spec)
                 generated_provider_name = getattr(provider, "provider_name", None)
                 is_pure_text_minimax_llm = (
-                    str(generated_provider_name or "").strip().lower() == "minimax"
-                    or "minimax-m4" in model_id.lower()
+                    str(generated_provider_name or "").strip().lower() == "minimax" or "minimax-m4" in model_id.lower()
                 )
                 thinking_effort = str(params.get("thinking_effort") or "fast")
-                thinking_enabled: bool | None = (
-                    False if thinking_effort in ("off", "none") else True
-                )
+                thinking_enabled: bool | None = False if thinking_effort in ("off", "none") else True
                 llm_extra_params: dict[str, Any] = {}
                 for allowed_key in ("temperature", "top_p", "max_output_tokens", "max_tokens"):
                     if params.get(allowed_key) is not None:
@@ -5397,19 +5090,13 @@ async def execute_node_directly(
                         cap_a = (
                             str(aout_n["media_caption"]).strip()
                             if _has_valid_media_caption(aout_n)
-                            else str(
-                                aout_n.get("transcript")
-                                or aout_n.get("text")
-                                or an.summary
-                                or ""
-                            ).strip()
+                            else str(aout_n.get("transcript") or aout_n.get("text") or an.summary or "").strip()
                         )
                         if cap_a and cap_a[:40] not in text_prompt_for_llm:
                             mm_media_notes.append(f"[{a_title} 音频内容/台词]: {cap_a[:600]}")
                     if mm_media_notes:
-                        text_prompt_for_llm = (
-                            f"{text_prompt_for_llm}\n\n上游多媒体上下文摘要:\n"
-                            + "\n".join(mm_media_notes)
+                        text_prompt_for_llm = f"{text_prompt_for_llm}\n\n上游多媒体上下文摘要:\n" + "\n".join(
+                            mm_media_notes
                         )
                     text_img_urls = []
                     text_vid_urls = []
@@ -5453,9 +5140,7 @@ async def execute_node_directly(
                                     data_u = f"data:{nm};base64,{await _b64encode_async(nb)}"
                                     if data_u not in text_img_urls:
                                         text_img_urls.append(data_u)
-                                        ds_media_notes.append(
-                                            f"[{v_title} 首/中/尾三帧胶片预览已附于参考图]"
-                                        )
+                                        ds_media_notes.append(f"[{v_title} 首/中/尾三帧胶片预览已附于参考图]")
                             except Exception as sheet_exc:
                                 logger.warning(
                                     "Failed extracting 3-frame strip for DeepSeek text node %s from video %s: %s",
@@ -5475,8 +5160,8 @@ async def execute_node_directly(
                             if aud_txt and aud_txt[:40] not in text_prompt_for_llm:
                                 ds_media_notes.append(f"[{a_title} 音频台词/文本]: {aud_txt[:600]}")
                     if ds_media_notes:
-                        text_prompt_for_llm = (
-                            f"{text_prompt_for_llm}\n\n上游音视频上下文:\n" + "\n".join(ds_media_notes)
+                        text_prompt_for_llm = f"{text_prompt_for_llm}\n\n上游音视频上下文:\n" + "\n".join(
+                            ds_media_notes
                         )
                     text_vid_urls = []
                     text_aud_urls = []
@@ -5512,9 +5197,7 @@ async def execute_node_directly(
                                 model_id=model_id,
                                 prompt=text_prompt_for_llm,
                                 system_prompt=(
-                                    str(params["system_prompt"])[:4000]
-                                    if params.get("system_prompt")
-                                    else None
+                                    str(params["system_prompt"])[:4000] if params.get("system_prompt") else None
                                 ),
                                 image_urls=text_img_urls,
                                 video_urls=text_vid_urls,
@@ -5550,9 +5233,7 @@ async def execute_node_directly(
                 node.summary = res.text[:120]
 
             elif node.node_type == "image":
-                dropped_img_refs = [
-                    item for item in slotted_ctx.dropped_media_refs if item[1] == "image"
-                ]
+                dropped_img_refs = [item for item in slotted_ctx.dropped_media_refs if item[1] == "image"]
                 if dropped_img_refs:
                     bad_titles = "、".join(dict.fromkeys(item[0] for item in dropped_img_refs[:3]))
                     raise RuntimeError(
@@ -5564,9 +5245,7 @@ async def execute_node_directly(
                 img_prov_name = str(generated_provider_name or "").strip().lower()
                 layer_decomp = is_image_layer_decomp
                 if layer_decomp and img_prov_name != "volcengine":
-                    raise ValueError(
-                        "图层拆分仅火山方舟 Seedream 5.5 支持，请切换至 Seedream 5.5 后再开启图层拆分"
-                    )
+                    raise ValueError("图层拆分仅火山方舟 Seedream 5.5 支持，请切换至 Seedream 5.5 后再开启图层拆分")
                 raw_refs = params.get("reference_images")
                 explicit_ref_pairs: list[tuple[str, str | None]] = []
                 if isinstance(raw_refs, list) and raw_refs:
@@ -5638,14 +5317,9 @@ async def execute_node_directly(
                                 conv_b, conv_m, _ = await asyncio.to_thread(
                                     _prepare_layer_decomp_image_sync, raw_ld_bytes, mime_ld
                                 )
-                                primary_layer_img = (
-                                    f"data:{conv_m};base64,"
-                                    + await _b64encode_async(conv_b)
-                                )
+                                primary_layer_img = f"data:{conv_m};base64," + await _b64encode_async(conv_b)
                         elif primary_layer_img.startswith(("http://", "https://")):
-                            ld_ext = Path(
-                                primary_layer_img.split("?", 1)[0].split("#", 1)[0]
-                            ).suffix.lower()
+                            ld_ext = Path(primary_layer_img.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
                             if ld_ext in _LAYER_DECOMP_UNSUPPORTED_IMAGE_EXTS:
                                 raw_ld_remote = await _load_media_bytes_for_processing(
                                     primary_layer_img,
@@ -5660,10 +5334,7 @@ async def execute_node_directly(
                                         raw_ld_remote,
                                         f"image/{ld_ext.lstrip('.')}",
                                     )
-                                    primary_layer_img = (
-                                        f"data:{conv_m};base64,"
-                                        + await _b64encode_async(conv_b)
-                                    )
+                                    primary_layer_img = f"data:{conv_m};base64," + await _b64encode_async(conv_b)
                     ref_imgs = [primary_layer_img] if primary_layer_img else []
                     clean_lp = (prompt or "").strip()
                     node_title_clean = (node.title or "").strip()
@@ -5714,9 +5385,7 @@ async def execute_node_directly(
                             ry0 = _safe_num(raw_bbox.get("y0", 0), 0.0)
                             ry1 = _safe_num(raw_bbox.get("y1", 100), 100.0)
                             bbox_vals = (rx0, rx1, ry0, ry1)
-                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(
-                                0.0 < v < 1.0 for v in bbox_vals
-                            )
+                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
                             scale_pct = 100.0 if is_frac_bbox else 1.0
                             x0_f = max(0.0, min(100.0, rx0 * scale_pct))
                             x1_f = max(x0_f, min(100.0, rx1 * scale_pct))
@@ -5728,9 +5397,7 @@ async def execute_node_directly(
                             bw = _safe_num(raw_bbox.get("w", 100), 100.0)
                             bh = _safe_num(raw_bbox.get("h", 100), 100.0)
                             bbox_vals = (bx, by, bw, bh)
-                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(
-                                0.0 < v < 1.0 for v in bbox_vals
-                            )
+                            is_frac_bbox = max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
                             scale_pct = 100.0 if is_frac_bbox else 1.0
                             x0_f = max(0.0, min(100.0, bx * scale_pct))
                             x1_f = max(x0_f, min(100.0, (bx + bw) * scale_pct))
@@ -5754,30 +5421,25 @@ async def execute_node_directly(
                         bbox_postprocess_pct = (x0_f, y0_f, x1_f, y1_f)
 
                     _omit_outpaint_edge_imgs = bool(
-                        _pre_img_studio_mode == "outpaint"
-                        and resolved_mask
-                        and explicit_ref_pairs
+                        _pre_img_studio_mode == "outpaint" and resolved_mask and explicit_ref_pairs
                     )
-                    _eff_edge_img_entries = (
-                        [] if _omit_outpaint_edge_imgs else slotted_ctx.edge_image_entries
-                    )
+                    _eff_edge_img_entries = [] if _omit_outpaint_edge_imgs else slotted_ctx.edge_image_entries
                     base_img_entries_ordered: list[tuple[str, str | None, str | None]] = [
                         *((u, lbl, None) for u, lbl in explicit_ref_pairs),
                         *((u, lbl, None) for lbl, u in _eff_edge_img_entries),
                         *character_ref_entries_standard,
                     ]
                     if resolved_mask or isinstance(raw_bbox, dict) or point_tags:
-                        inpaint_base_raw_url = str(
-                            eff_inpaint.get("source_image_url")
-                            or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
-                            or prev_output.get("url")
-                            or (
-                                slotted_ctx.raw_edge_image_urls[0]
-                                if slotted_ctx.raw_edge_image_urls
-                                else ""
-                            )
-                            or (upstream_images[0] if upstream_images else "")
-                        ).strip() or None
+                        inpaint_base_raw_url = (
+                            str(
+                                eff_inpaint.get("source_image_url")
+                                or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
+                                or prev_output.get("url")
+                                or (slotted_ctx.raw_edge_image_urls[0] if slotted_ctx.raw_edge_image_urls else "")
+                                or (upstream_images[0] if upstream_images else "")
+                            ).strip()
+                            or None
+                        )
                         if inpaint_base_raw_url:
                             base_provider_pairs = await _resolve_ref_tokens_with_labels(
                                 [inpaint_base_raw_url],
@@ -5798,24 +5460,18 @@ async def execute_node_directly(
                                 ]
                             if not explicit_ratio:
                                 prev_out_url_s = str(prev_output.get("url") or "").strip()
-                                prev_out_ratio_s = (
-                                    str(prev_output.get("ratio") or "").strip().replace("：", ":")
-                                )
-                                same_as_prev_out = (
-                                    not prev_out_url_s or inpaint_base_raw_url == prev_out_url_s
-                                )
+                                prev_out_ratio_s = str(prev_output.get("ratio") or "").strip().replace("：", ":")
+                                same_as_prev_out = not prev_out_url_s or inpaint_base_raw_url == prev_out_url_s
                                 inferred_inpaint_ratio: str | None = None
                                 if same_as_prev_out and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET:
                                     inferred_inpaint_ratio = prev_out_ratio_s
                                 if inferred_inpaint_ratio is None:
-                                    inpaint_orig_bytes_cached = (
-                                        await _load_media_bytes_for_processing(
-                                            inpaint_base_raw_url,
-                                            db=db,
-                                            node=node,
-                                            storage=storage,
-                                            requester_user_id=owner_user_id,
-                                        )
+                                    inpaint_orig_bytes_cached = await _load_media_bytes_for_processing(
+                                        inpaint_base_raw_url,
+                                        db=db,
+                                        node=node,
+                                        storage=storage,
+                                        requester_user_id=owner_user_id,
                                     )
                                     await release_readonly_tx(db)
                                     if inpaint_orig_bytes_cached:
@@ -5824,10 +5480,8 @@ async def execute_node_directly(
                                             inpaint_orig_bytes_cached,
                                         )
                                         if orig_dims_pre is not None:
-                                            inferred_inpaint_ratio = (
-                                                _closest_canonical_image_ratio(
-                                                    orig_dims_pre[0], orig_dims_pre[1]
-                                                )
+                                            inferred_inpaint_ratio = _closest_canonical_image_ratio(
+                                                orig_dims_pre[0], orig_dims_pre[1]
                                             )
                                 if (
                                     inferred_inpaint_ratio is None
@@ -5839,10 +5493,7 @@ async def execute_node_directly(
                                         _safe_num(prev_output.get("width"), 0.0),
                                         _safe_num(prev_output.get("height"), 0.0),
                                     )
-                                if (
-                                    inferred_inpaint_ratio is None
-                                    and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET
-                                ):
+                                if inferred_inpaint_ratio is None and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET:
                                     inferred_inpaint_ratio = prev_out_ratio_s
                                 if inferred_inpaint_ratio:
                                     ratio = inferred_inpaint_ratio
@@ -5882,17 +5533,8 @@ async def execute_node_directly(
 
                     preserve_img_tokens = [
                         *slotted_ctx.upstream_node_titles,
-                        *(
-                            str(c.get("name") or "").strip()
-                            for c in all_cards
-                            if isinstance(c, dict)
-                        ),
-                        *(
-                            al
-                            for c in all_cards
-                            if isinstance(c, dict)
-                            for al in _extract_card_clean_aliases(c)
-                        ),
+                        *(str(c.get("name") or "").strip() for c in all_cards if isinstance(c, dict)),
+                        *(al for c in all_cards if isinstance(c, dict) for al in _extract_card_clean_aliases(c)),
                     ]
                     prompt_for_img = prompt
                     if (
@@ -5984,19 +5626,15 @@ async def execute_node_directly(
                         prompt_low_for_anchor = (prompt or "").lower()
                         for mc in matched_cards:
                             cname = str(mc.get("name") or "").strip().lstrip("@").strip()
-                            cdesc = _RAW_ARK_ASSET_LEAK_RE.sub(
-                                "", str(mc.get("description") or "").strip()
-                            ).strip()
-                            cneg = _RAW_ARK_ASSET_LEAK_RE.sub(
-                                "", str(mc.get("negative_prompt") or "").strip()
-                            ).strip()
+                            cdesc = _RAW_ARK_ASSET_LEAK_RE.sub("", str(mc.get("description") or "").strip()).strip()
+                            cneg = _RAW_ARK_ASSET_LEAK_RE.sub("", str(mc.get("negative_prompt") or "").strip()).strip()
                             if not cname or not (cdesc or cneg):
                                 continue
                             c_aliases = _extract_card_clean_aliases(mc)
                             if c_aliases:
                                 ordered_als = sorted(
                                     c_aliases,
-                                    key=lambda a: (0 if a.lower() in prompt_low_for_anchor else 1),
+                                    key=lambda a: 0 if a.lower() in prompt_low_for_anchor else 1,
                                 )
                                 alias_tag = f"（别名：{'/'.join(ordered_als[:6])}）"
                             else:
@@ -6023,9 +5661,7 @@ async def execute_node_directly(
                         or _coerce_bool(params.get("transparent_bg"), False)
                         or str(params.get("background") or "").strip().lower() == "transparent"
                     )
-                    _img_is_cutout = bool(
-                        _coerce_bool(params.get("cutout"), False) or _img_studio_mode == "cutout"
-                    )
+                    _img_is_cutout = bool(_coerce_bool(params.get("cutout"), False) or _img_studio_mode == "cutout")
                     _img_has_annotated_ref = bool(str(params.get("annotated_ref_url") or "").strip())
                     _img_skip_bible = bool(
                         _coerce_bool(params.get("ignore_production_bible"), False)
@@ -6057,11 +5693,7 @@ async def execute_node_directly(
                             or (raw_refs[0] if isinstance(raw_refs, list) and raw_refs else "")
                             or params.get("reference_image_url")
                             or params.get("image_url")
-                            or (
-                                slotted_ctx.raw_edge_image_urls[0]
-                                if slotted_ctx.raw_edge_image_urls
-                                else ""
-                            )
+                            or (slotted_ctx.raw_edge_image_urls[0] if slotted_ctx.raw_edge_image_urls else "")
                             or prev_output.get("url")
                             or ""
                         ).strip()
@@ -6080,9 +5712,7 @@ async def execute_node_directly(
                                     probe_bytes,
                                 )
                                 if probe_dims is not None:
-                                    probed_r = _closest_canonical_image_ratio(
-                                        probe_dims[0], probe_dims[1]
-                                    )
+                                    probed_r = _closest_canonical_image_ratio(probe_dims[0], probe_dims[1])
                                     if probed_r:
                                         ratio = probed_r
 
@@ -6092,9 +5722,7 @@ async def execute_node_directly(
                     if point_tags and img_prov_name == "volcengine":
                         missing_pts = [pt for pt in point_tags if pt not in img_prompt_body]
                         if missing_pts:
-                            img_mandatory_tails.append(
-                                ("\n", f"（定位点：{'、'.join(missing_pts)}）")
-                            )
+                            img_mandatory_tails.append(("\n", f"（定位点：{'、'.join(missing_pts)}）"))
                     if resolved_mask:
                         if _img_studio_mode == "outpaint":
                             inpaint_cn_instruction = (
@@ -6123,9 +5751,7 @@ async def execute_node_directly(
                         body=img_prompt_body,
                         max_chars=_image_vendor_prompt_max_chars(img_prov_name, model_id),
                         upstream_context=(
-                            capped_upstream_text
-                            if (inject_upstream_text and capped_upstream_text)
-                            else ""
+                            capped_upstream_text if (inject_upstream_text and capped_upstream_text) else ""
                         ),
                         anchor_specs=anchor_specs_img,
                         bible_style=img_bible_style,
@@ -6144,9 +5770,7 @@ async def execute_node_directly(
                     else None
                 )
                 raw_explicit_bg = str(params.get("background") or "").strip().lower()
-                explicit_bg = (
-                    raw_explicit_bg if raw_explicit_bg in ("auto", "opaque", "transparent") else ""
-                )
+                explicit_bg = raw_explicit_bg if raw_explicit_bg in ("auto", "opaque", "transparent") else ""
                 is_sr50 = _is_seedream_5_0_model(model_id)
                 is_sr55 = _is_seedream_5_5_model(model_id)
                 if transparent_bg or explicit_bg == "transparent":
@@ -6190,13 +5814,17 @@ async def execute_node_directly(
                 ):
                     if params.get(allowed_key) is not None:
                         img_extra_params[allowed_key] = params[allowed_key]
-                raw_studio_act = str(
-                    params.get("studio_action")
-                    or params.get("action")
-                    or params.get("studio_mode")
-                    or params.get("image_process_mode")
-                    or ""
-                ).strip().lower()
+                raw_studio_act = (
+                    str(
+                        params.get("studio_action")
+                        or params.get("action")
+                        or params.get("studio_mode")
+                        or params.get("image_process_mode")
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
                 if raw_studio_act in ("inpaint", "outpaint", "relight", "upscale"):
                     img_action = raw_studio_act
                 elif layer_decomp:
@@ -6234,9 +5862,7 @@ async def execute_node_directly(
                 gen_img_kwargs: dict[str, Any] = {"on_progress": _report_progress}
                 try:
                     gi_params = inspect.signature(provider.generate_image).parameters
-                    gi_var_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in gi_params.values()
-                    )
+                    gi_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gi_params.values())
                     if gi_var_kw or "cancel_check" in gi_params:
                         gen_img_kwargs["cancel_check"] = _is_execution_cancelled
                 except (TypeError, ValueError):
@@ -6275,11 +5901,7 @@ async def execute_node_directly(
 
                 img_meta = dict(res.metadata or {})
                 img_usage = img_meta.get("usage") if isinstance(img_meta.get("usage"), dict) else None
-                img_req_id = (
-                    getattr(res, "vendor_request_id", None)
-                    or img_meta.get("request_id")
-                    or img_meta.get("id")
-                )
+                img_req_id = getattr(res, "vendor_request_id", None) or img_meta.get("request_id") or img_meta.get("id")
                 img_vtid_pre = (
                     getattr(res, "vendor_task_id", None)
                     or img_meta.get("vendor_task_id")
@@ -6388,9 +6010,7 @@ async def execute_node_directly(
                     result_entry["watermark"] = watermark
                     if img_meta.get("seed") is not None:
                         meta_img_seed = _coerce_seed_int(img_meta["seed"])
-                        result_entry["seed"] = (
-                            meta_img_seed if meta_img_seed is not None else img_meta["seed"]
-                        )
+                        result_entry["seed"] = meta_img_seed if meta_img_seed is not None else img_meta["seed"]
                     elif coerced_img_seed is not None:
                         result_entry["seed"] = coerced_img_seed
                     img_vtid = (
@@ -6403,6 +6023,7 @@ async def execute_node_directly(
                         result_entry["vendor_task_id"] = str(img_vtid)
 
                     if layer_decomp:
+
                         def _safe_layer_z(raw_z: Any, default_z: int) -> int:
                             if raw_z is None or isinstance(raw_z, bool):
                                 return default_z
@@ -6412,9 +6033,7 @@ async def execute_node_directly(
                                 return default_z
 
                         if not sorted_layers_meta:
-                            sorted_layers_meta.append(
-                                {"url": result_entry.get("url") or res.media_url, "z_index": 0}
-                            )
+                            sorted_layers_meta.append({"url": result_entry.get("url") or res.media_url, "z_index": 0})
                             for extra_idx, extra_u in enumerate(res.extra_media_urls, start=1):
                                 if extra_u:
                                     sorted_layers_meta.append({"url": extra_u, "z_index": extra_idx})
@@ -6447,11 +6066,7 @@ async def execute_node_directly(
                                 }
                             )
 
-                        layer_mime = (
-                            res.mime_type
-                            if res.mime_type in ("image/png", "image/jpeg")
-                            else "image/png"
-                        )
+                        layer_mime = res.mime_type if res.mime_type in ("image/png", "image/jpeg") else "image/png"
                         layer_ext = ".jpg" if layer_mime == "image/jpeg" else ".png"
 
                         spawned_layers = sorted_layers_meta[1 : 1 + MAX_SPAWNED_LAYER_NODES]
@@ -6476,9 +6091,7 @@ async def execute_node_directly(
                                     requester_user_id=owner_user_id,
                                 )
                                 await release_readonly_tx(db)
-                                extra_dims = await asyncio.to_thread(
-                                    _probe_image_dimensions_sync, extra_bytes
-                                )
+                                extra_dims = await asyncio.to_thread(_probe_image_dimensions_sync, extra_bytes)
                                 l_entry = await _call_persist_media_result(
                                     db,
                                     node,
@@ -6536,9 +6149,7 @@ async def execute_node_directly(
                             ov_node_id = node.id
                             ov_category = f"canvas/{ov_canvas_id}/layers"
 
-                            async def _mirror_overflow_layer(
-                                ov_idx: int, ov_item: dict[str, Any]
-                            ) -> dict[str, Any]:
+                            async def _mirror_overflow_layer(ov_idx: int, ov_item: dict[str, Any]) -> dict[str, Any]:
                                 extra_u = str(ov_item.get("url") or "").strip()
                                 l_z_index = _safe_layer_z(ov_item.get("z_index"), ov_idx)
                                 l_name = str(ov_item.get("name") or "").strip()
@@ -6556,14 +6167,10 @@ async def execute_node_directly(
                                                 if b64_payload:
                                                     ov_mime = layer_mime
                                                     if ";" in header and header.startswith("data:"):
-                                                        parsed_m = (
-                                                            header[5:].split(";", 1)[0].strip().lower()
-                                                        )
+                                                        parsed_m = header[5:].split(";", 1)[0].strip().lower()
                                                         if parsed_m in ("image/png", "image/jpeg"):
                                                             ov_mime = parsed_m
-                                                    ov_ext = (
-                                                        ".jpg" if ov_mime == "image/jpeg" else ".png"
-                                                    )
+                                                    ov_ext = ".jpg" if ov_mime == "image/jpeg" else ".png"
                                                     ov_bytes = await _b64decode_async(b64_payload)
                                                     ov_key = storage.build_object_key(
                                                         category=ov_category,
@@ -6578,9 +6185,7 @@ async def execute_node_directly(
                                                     persisted_layer_url = ov_stored.public_url
                                             elif extra_u.startswith(
                                                 ("http://", "https://")
-                                            ) and not is_internal_storage_url(
-                                                extra_u, storage=storage
-                                            ):
+                                            ) and not is_internal_storage_url(extra_u, storage=storage):
                                                 ov_stored = await storage.mirror_from_url(
                                                     extra_u,
                                                     category=ov_category,
@@ -6609,9 +6214,7 @@ async def execute_node_directly(
                             overflow_manifest_entries = await asyncio.gather(
                                 *(
                                     _mirror_overflow_layer(ov_idx, ov_item)
-                                    for ov_idx, ov_item in enumerate(
-                                        overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1
-                                    )
+                                    for ov_idx, ov_item in enumerate(overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1)
                                 )
                             )
                             layers_manifest.extend(overflow_manifest_entries)
@@ -6620,17 +6223,11 @@ async def execute_node_directly(
                             result_entry["layers_manifest"] = layers_manifest
                     else:
                         raw_extra_img_urls = [
-                            str(u).strip()
-                            for u in list(res.extra_media_urls or [])
-                            if str(u or "").strip()
+                            str(u).strip() for u in list(res.extra_media_urls or []) if str(u or "").strip()
                         ]
-                        if not raw_extra_img_urls and isinstance(
-                            img_meta.get("extra_image_urls"), list
-                        ):
+                        if not raw_extra_img_urls and isinstance(img_meta.get("extra_image_urls"), list):
                             raw_extra_img_urls = [
-                                str(u).strip()
-                                for u in img_meta["extra_image_urls"]
-                                if str(u or "").strip()
+                                str(u).strip() for u in img_meta["extra_image_urls"] if str(u or "").strip()
                             ]
                         mirrored_extra_urls: list[str] = []
                         for l_idx, extra_u in enumerate(raw_extra_img_urls[:8], start=1):
@@ -6642,9 +6239,7 @@ async def execute_node_directly(
                                 requester_user_id=owner_user_id,
                             )
                             await release_readonly_tx(db)
-                            extra_dims = await asyncio.to_thread(
-                                _probe_image_dimensions_sync, extra_bytes
-                            )
+                            extra_dims = await asyncio.to_thread(_probe_image_dimensions_sync, extra_bytes)
                             l_entry = await _call_persist_media_result(
                                 db,
                                 node,
@@ -6675,11 +6270,7 @@ async def execute_node_directly(
                             result_entry["extra_image_urls"] = mirrored_extra_urls
                     extra_cnt_for_audit = len(
                         list(getattr(res, "extra_media_urls", None) or [])
-                        or (
-                            img_meta["extra_image_urls"]
-                            if isinstance(img_meta.get("extra_image_urls"), list)
-                            else []
-                        )
+                        or (img_meta["extra_image_urls"] if isinstance(img_meta.get("extra_image_urls"), list) else [])
                     )
                     img_media_cnt = (
                         max(1, len(sorted_layers_meta))
@@ -6700,9 +6291,7 @@ async def execute_node_directly(
                         },
                     )
                 except BaseException as post_exc:
-                    is_cancel = isinstance(
-                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
-                    )
+                    is_cancel = isinstance(post_exc, (ExecutionCancelledError, asyncio.CancelledError))
                     img_media_cnt_err = (
                         max(1, len(sorted_layers_meta))
                         if (layer_decomp and sorted_layers_meta)
@@ -6712,9 +6301,7 @@ async def execute_node_directly(
                         await img_audit.finish(
                             status="cancelled" if is_cancel else "failed",
                             usage=img_usage,
-                            vendor_task_id=str(img_vtid or img_vtid_pre)
-                            if (img_vtid or img_vtid_pre)
-                            else None,
+                            vendor_task_id=str(img_vtid or img_vtid_pre) if (img_vtid or img_vtid_pre) else None,
                             vendor_request_id=str(img_req_id) if img_req_id else None,
                             media_count=img_media_cnt_err,
                             error=post_exc,
@@ -6728,11 +6315,7 @@ async def execute_node_directly(
                 else:
                     provider, model_id = models.resolve_video(model_spec)
                 vid_prov_name = (
-                    str(
-                        getattr(provider, "provider_name", "")
-                        or vid_prov_name
-                        or _infer_video_provider_name(model_id)
-                    )
+                    str(getattr(provider, "provider_name", "") or vid_prov_name or _infer_video_provider_name(model_id))
                     .strip()
                     .lower()
                 )
@@ -6745,11 +6328,7 @@ async def execute_node_directly(
                         raise ValueError(
                             "HappyWan 不支持 Seedance 2.5 两步法样片升清 (draft_task_id)，请使用 Seedance 2.5 旗舰版"
                         )
-                    if not (
-                        is_seedance_provider
-                        and is_seedance_2_5_any
-                        and not is_seedance_2_5_flash
-                    ):
+                    if not (is_seedance_provider and is_seedance_2_5_any and not is_seedance_2_5_flash):
                         raise ValueError(
                             "两步法样片升清 (draft_task_id) 仅火山方舟 Seedance 2.5 旗舰版支持，"
                             "请切换至 Seedance 2.5 旗舰版"
@@ -6773,9 +6352,7 @@ async def execute_node_directly(
                     video_extra_params: dict[str, Any] = {}
                     effective_prompt = (prompt or "").strip()
                 else:
-                    max_vid_imgs, max_vid_vids, max_vid_auds = _video_model_ref_limits(
-                        vid_full_spec_exec
-                    )
+                    max_vid_imgs, max_vid_vids, max_vid_auds = _video_model_ref_limits(vid_full_spec_exec)
                     disallow_vid_b64_exec = vid_prov_name in ("volcengine", "kling", "minimax")
                     disallowed_vid_b64_err = (
                         _SEEDANCE_LOCAL_VIDEO_ERROR
@@ -6783,11 +6360,7 @@ async def execute_node_directly(
                         else (
                             _KLING_LOCAL_VIDEO_ERROR
                             if vid_prov_name == "kling"
-                            else (
-                                _MINIMAX_LOCAL_VIDEO_ERROR
-                                if vid_prov_name == "minimax"
-                                else None
-                            )
+                            else (_MINIMAX_LOCAL_VIDEO_ERROR if vid_prov_name == "minimax" else None)
                         )
                     )
                     if slotted_ctx.dropped_local_video_urls and max_vid_vids > 0:
@@ -6818,26 +6391,16 @@ async def execute_node_directly(
                                             "当前视频平台无法解析 asset://，请改传普通参考图片或切换至 Seedance 模型"
                                         )
                     if slotted_ctx.dropped_media_refs:
-                        bad_titles = "、".join(
-                            dict.fromkeys(item[0] for item in slotted_ctx.dropped_media_refs[:3])
-                        )
+                        bad_titles = "、".join(dict.fromkeys(item[0] for item in slotted_ctx.dropped_media_refs[:3]))
                         raise RuntimeError(
                             f"上游参考素材节点「{bad_titles}」读取或编码失败，已中止生成以防退化为纯文生视频，"
                             "请检查原素材是否已失效、格式异常或超出体积上限"
                         )
 
-                    explicit_mode_val = params.get("omni_reference_task_type") or params.get(
-                        "video_mode"
-                    )
+                    explicit_mode_val = params.get("omni_reference_task_type") or params.get("video_mode")
                     raw_mode = str(explicit_mode_val or "").strip().lower()
-                    if raw_mode in ("edit", "extend") and not (
-                        is_seedance_provider or is_wan3_video
-                    ):
-                        mode_cn = (
-                            "原生视频编辑（edit）"
-                            if raw_mode == "edit"
-                            else "原生视频延长（extend）"
-                        )
+                    if raw_mode in ("edit", "extend") and not (is_seedance_provider or is_wan3_video):
+                        mode_cn = "原生视频编辑（edit）" if raw_mode == "edit" else "原生视频延长（extend）"
                         raise ValueError(
                             f"当前视频模型（{vid_full_spec_exec}）不支持{mode_cn}；"
                             "请切换至火山方舟 Seedance（2.0 / 2.5 / 2.5 Flash / 2.6）"
@@ -6847,11 +6410,7 @@ async def execute_node_directly(
                     raw_vref_imgs_list: list[Any] = (
                         list(raw_vref_imgs)
                         if isinstance(raw_vref_imgs, list)
-                        else (
-                            [raw_vref_imgs]
-                            if isinstance(raw_vref_imgs, str) and raw_vref_imgs.strip()
-                            else []
-                        )
+                        else ([raw_vref_imgs] if isinstance(raw_vref_imgs, str) and raw_vref_imgs.strip() else [])
                     )
                     for single_vrk in ("reference_image_url", "image_url"):
                         single_vrv = str(params.get(single_vrk) or "").strip()
@@ -6882,9 +6441,7 @@ async def execute_node_directly(
                     has_nonempty_raw_vref_vids = isinstance(raw_vref_vids, list) and any(
                         str(v or "").strip() for v in raw_vref_vids
                     )
-                    if max_vid_vids == 0 and (
-                        bool(slotted_ctx.raw_upstream_video_urls) or has_nonempty_raw_vref_vids
-                    ):
+                    if max_vid_vids == 0 and (bool(slotted_ctx.raw_upstream_video_urls) or has_nonempty_raw_vref_vids):
                         raise ValueError(
                             f"当前视频模型（{vid_full_spec_exec}）不支持参考视频输入；"
                             "请断开参考视频连线，或切换至支持参考视频的多模态模型"
@@ -6998,20 +6555,14 @@ async def execute_node_directly(
                                     *([slot_first_frame] if slot_first_frame else []),
                                     *safe_ff,
                                     *explicit_vref_imgs,
-                                    *[
-                                        u
-                                        for u in slotted_ctx.all_edge_images
-                                        if not u.startswith("asset://")
-                                    ],
+                                    *[u for u in slotted_ctx.all_edge_images if not u.startswith("asset://")],
                                 ]
                             )
                         )
                         has_any_hailuo_lf = bool(
                             slot_last_frame
                             or safe_lf
-                            or str(
-                                params.get("last_frame_url") or params.get("last_frame") or ""
-                            ).strip()
+                            or str(params.get("last_frame_url") or params.get("last_frame") or "").strip()
                         )
                         if has_any_hailuo_lf or len(non_card_hailuo_imgs) > 1:
                             raise ValueError(
@@ -7024,14 +6575,10 @@ async def execute_node_directly(
                     is_first_last_mode = raw_mode == "first_last"
                     has_explicit_frame_urls = bool(safe_ff or safe_lf)
                     has_frame_slots = bool(slot_first_frame or slot_last_frame)
-                    has_omni_drive_slots = bool(
-                        slotted_ctx.has_slot_audio_drive or slotted_ctx.has_slot_video_ref
-                    )
+                    has_omni_drive_slots = bool(slotted_ctx.has_slot_audio_drive or slotted_ctx.has_slot_video_ref)
 
                     # Route `reference` or `audio_drive`/`video_ref` slots to omni-reference cleanly.
-                    non_asset_char_imgs = [
-                        u for u in character_ref_images if not u.startswith("asset://")
-                    ]
+                    non_asset_char_imgs = [u for u in character_ref_images if not u.startswith("asset://")]
                     has_standalone_char_first_frame = (
                         is_first_last_mode
                         and not has_explicit_frame_urls
@@ -7073,9 +6620,7 @@ async def execute_node_directly(
                             first_frame = non_asset_char_imgs[0]
 
                         manual_unslotted_images = [
-                            u
-                            for u in slotted_ctx.manual_unslotted_edge_images
-                            if not u.startswith("asset://")
+                            u for u in slotted_ctx.manual_unslotted_edge_images if not u.startswith("asset://")
                         ]
                         if slot_last_frame and not slot_last_frame.startswith("asset://"):
                             last_frame = slot_last_frame
@@ -7096,9 +6641,7 @@ async def execute_node_directly(
 
                     # Preserve natural deterministic edge order; NEVER inject stale `first_frame_url` in edit/extend!
                     char_entries_for_vid = (
-                        character_ref_entries_seedance
-                        if is_seedance_provider
-                        else character_ref_entries_standard
+                        character_ref_entries_seedance if is_seedance_provider else character_ref_entries_standard
                     )
                     merged_omni_img_entries = _dedup_labeled_urls(
                         [
@@ -7109,9 +6652,7 @@ async def execute_node_directly(
                     )
                     if not is_seedance_provider:
                         merged_omni_img_entries = [
-                            (u, nts, cns)
-                            for u, nts, cns in merged_omni_img_entries
-                            if not u.startswith("asset://")
+                            (u, nts, cns) for u, nts, cns in merged_omni_img_entries if not u.startswith("asset://")
                         ]
                         if (
                             ark_only_unusable_card_names
@@ -7119,9 +6660,7 @@ async def execute_node_directly(
                             and not last_frame
                             and not merged_omni_img_entries
                         ):
-                            bad_ark_cards = "、".join(
-                                dict.fromkeys(ark_only_unusable_card_names)
-                            )
+                            bad_ark_cards = "、".join(dict.fromkeys(ark_only_unusable_card_names))
                             raise ValueError(
                                 f"角色卡「{bad_ark_cards}」仅绑定了火山方舟专属资产（asset://），"
                                 "当前视频平台无法使用 asset://，"
@@ -7130,12 +6669,7 @@ async def execute_node_directly(
 
                     # Single-image I2V `@角色` / `reference` promotion on non-omni I2V models
                     # (`kling-v3`, `kling-4.5-preview`, `MiniMax-Hailuo-2.3*`, `wan2.2-s2v`)!
-                    is_non_omni_single_i2v = (
-                        is_kling_v3_std
-                        or is_kling_45
-                        or is_minimax_hailuo_23
-                        or is_wan22_s2v
-                    )
+                    is_non_omni_single_i2v = is_kling_v3_std or is_kling_45 or is_minimax_hailuo_23 or is_wan22_s2v
                     if is_wan22_s2v or is_minimax_hailuo_23:
                         last_frame = None
                     if is_non_omni_single_i2v and first_frame is None and merged_omni_img_entries:
@@ -7161,16 +6695,10 @@ async def execute_node_directly(
                         )
 
                     # Model-aware reference caps across all 4 platforms
-                    final_img_entries = (
-                        [] if use_frame_roles else merged_omni_img_entries[:max_vid_imgs]
-                    )
-                    final_vid_entries = (
-                        [] if use_frame_roles else merged_vref_vid_entries[:max_vid_vids]
-                    )
+                    final_img_entries = [] if use_frame_roles else merged_omni_img_entries[:max_vid_imgs]
+                    final_vid_entries = [] if use_frame_roles else merged_vref_vid_entries[:max_vid_vids]
                     final_aud_entries = (
-                        merged_vref_aud_entries[:max_vid_auds]
-                        if (is_wan22_s2v or not use_frame_roles)
-                        else []
+                        merged_vref_aud_entries[:max_vid_auds] if (is_wan22_s2v or not use_frame_roles) else []
                     )
 
                     ref_images = [u for u, _, _ in final_img_entries]
@@ -7186,12 +6714,8 @@ async def execute_node_directly(
                         has_s2v_img = bool(first_frame or ref_images)
                         has_s2v_aud = bool(ref_audios)
                         if not has_s2v_img or not has_s2v_aud:
-                            raise ValueError(
-                                "万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频"
-                            )
-                        s2v_aud_meta_by_url = {
-                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta
-                        }
+                            raise ValueError("万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频")
+                        s2v_aud_meta_by_url = {str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta}
                         known_s2v_aud_dur = 0.0
                         for ra_u in ref_audios:
                             am_s2v = s2v_aud_meta_by_url.get(ra_u)
@@ -7267,9 +6791,7 @@ async def execute_node_directly(
                         )
                     else:
                         raw_dur_val = params.get("duration")
-                        raw_dur_str = str(
-                            raw_dur_val if raw_dur_val is not None else "5"
-                        ).strip().lower()
+                        raw_dur_str = str(raw_dur_val if raw_dur_val is not None else "5").strip().lower()
                         is_auto_dur_req = raw_dur_str in ("-1", "-1s", "auto", "adaptive") or (
                             isinstance(raw_dur_val, (int, float))
                             and not isinstance(raw_dur_val, bool)
@@ -7297,13 +6819,9 @@ async def execute_node_directly(
                         default=True,
                     )
                     want_last_frame = _coerce_bool(params.get("return_last_frame"), True)
-                    is_pure_t2v = not (
-                        first_frame or last_frame or ref_images or ref_videos or ref_audios
-                    )
+                    is_pure_t2v = not (first_frame or last_frame or ref_images or ref_videos or ref_audios)
                     enable_web_search = bool(
-                        is_seedance_provider
-                        and is_pure_t2v
-                        and _coerce_bool(params.get("web_search"), False)
+                        is_seedance_provider and is_pure_t2v and _coerce_bool(params.get("web_search"), False)
                     )
 
                     video_extra_params = {}
@@ -7345,9 +6863,7 @@ async def execute_node_directly(
 
                     # Wan 3.0 reference video duration sum preflight (`sum <= 15s` and `sum + out_dur <= 30s`)
                     if is_wan3_video and ref_videos:
-                        wan3_vmeta_by_url = {
-                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta
-                        }
+                        wan3_vmeta_by_url = {str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta}
                         total_wan3_ref_vid_dur = 0.0
                         for rv_u in ref_videos:
                             vm_w3 = wan3_vmeta_by_url.get(rv_u)
@@ -7363,10 +6879,7 @@ async def execute_node_directly(
                                 f"万相 Wan 3.0 参考视频累计时长（{total_wan3_ref_vid_dur:.1f}s）超出 15 秒上限，"
                                 "请裁剪或减少参考视频后重试"
                             )
-                        if (
-                            total_wan3_ref_vid_dur > 0.0
-                            and (total_wan3_ref_vid_dur + max(2, duration_sec)) > 30.05
-                        ):
+                        if total_wan3_ref_vid_dur > 0.0 and (total_wan3_ref_vid_dur + max(2, duration_sec)) > 30.05:
                             raise ValueError(
                                 f"万相 Wan 3.0 参考视频累计时长（{total_wan3_ref_vid_dur:.1f}s）与输出时长"
                                 f"（{duration_sec}s）之和超出 30 秒上限，请缩短生成时长或裁剪参考视频"
@@ -7375,12 +6888,8 @@ async def execute_node_directly(
                     # Seedance preflight duration validation for known upstream video/audio durations
                     if is_seedance_provider and not use_frame_roles:
                         max_ref_dur_cap = 15.0 if is_seedance_2_0 else 30.0
-                        vid_meta_by_url = {
-                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta
-                        }
-                        aud_meta_by_url = {
-                            str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta
-                        }
+                        vid_meta_by_url = {str(m.get("url") or ""): m for m in slotted_ctx.upstream_video_meta}
+                        aud_meta_by_url = {str(m.get("url") or ""): m for m in slotted_ctx.upstream_audio_meta}
                         total_ref_vid_dur = 0.0
                         for rv_u in ref_videos:
                             vm = vid_meta_by_url.get(rv_u)
@@ -7425,14 +6934,10 @@ async def execute_node_directly(
                     # - Non-omni I2V & MiniMax-H3: clean character name + brief visual anchor (no `@图片1`)
                     raw_vid_prompt = prompt or ""
                     if not is_seedance_provider and raw_vid_prompt:
-                        raw_vid_prompt = _SEEDANCE_CONTROL_BOILERPLATE_RE.sub(
-                            "", raw_vid_prompt
-                        ).strip()
+                        raw_vid_prompt = _SEEDANCE_CONTROL_BOILERPLATE_RE.sub("", raw_vid_prompt).strip()
 
                     is_dashscope_omni_dialect = (
-                        vid_prov_name == "dashscope"
-                        and not is_wan22_s2v
-                        and not use_frame_roles
+                        vid_prov_name == "dashscope" and not is_wan22_s2v and not use_frame_roles
                     )
                     is_kling_omni_dialect = is_kling_omni and not use_frame_roles
 
@@ -7502,12 +7007,7 @@ async def execute_node_directly(
                     preserve_vid_tokens = [
                         *slotted_ctx.upstream_node_titles,
                         *(str(c.get("name") or "").strip() for c in all_cards if isinstance(c, dict)),
-                        *(
-                            al
-                            for c in all_cards
-                            if isinstance(c, dict)
-                            for al in _extract_card_clean_aliases(c)
-                        ),
+                        *(al for c in all_cards if isinstance(c, dict) for al in _extract_card_clean_aliases(c)),
                     ]
                     if (
                         is_seedance_provider or is_kling_omni_dialect or is_dashscope_omni_dialect
@@ -7530,23 +7030,13 @@ async def execute_node_directly(
 
                             def _repl_kling_img(m: re.Match[str]) -> str:
                                 idx_val = int(m.group(1) or m.group(2) or m.group(3) or "0")
-                                return (
-                                    f"<<<image_{idx_val}>>>"
-                                    if 1 <= idx_val <= n_ref_imgs_kl
-                                    else ""
-                                )
+                                return f"<<<image_{idx_val}>>>" if 1 <= idx_val <= n_ref_imgs_kl else ""
 
                             def _repl_kling_vid(m: re.Match[str]) -> str:
                                 idx_val = int(m.group(1) or m.group(2) or m.group(3) or "0")
-                                return (
-                                    f"<<<video_{idx_val}>>>"
-                                    if 1 <= idx_val <= n_ref_vids_kl
-                                    else ""
-                                )
+                                return f"<<<video_{idx_val}>>>" if 1 <= idx_val <= n_ref_vids_kl else ""
 
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"@音频\s*\d+", "", vid_prompt_body
-                            )
+                            vid_prompt_body = _sub_outside_quotes(r"@音频\s*\d+", "", vid_prompt_body)
                             vid_prompt_body = _sub_outside_quotes(
                                 r"<<<image_(\d+)>>>|@?图片\s*(\d+)|(?:(?<=^)|(?<=[\s，,。；;：:！!？?（(【\[、参考见如与和]))图\s*(\d+)",
                                 _repl_kling_img,
@@ -7557,43 +7047,25 @@ async def execute_node_directly(
                                 _repl_kling_vid,
                                 vid_prompt_body,
                             )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
-                            )
+                            vid_prompt_body = _sub_outside_quotes(r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body)
                             vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                         elif is_dashscope_omni_dialect and vid_prompt_body:
                             n_ref_imgs_ds = len(ref_images)
                             n_ref_vids_ds = len(ref_videos)
                             vid_prompt_body = _sub_outside_quotes(
                                 r"<<<image_(\d+)>>>",
-                                lambda m: (
-                                    f"图{int(m.group(1))}"
-                                    if 1 <= int(m.group(1)) <= n_ref_imgs_ds
-                                    else ""
-                                ),
+                                lambda m: f"图{int(m.group(1))}" if 1 <= int(m.group(1)) <= n_ref_imgs_ds else "",
                                 vid_prompt_body,
                             )
                             vid_prompt_body = _sub_outside_quotes(
                                 r"<<<video_(\d+)>>>",
-                                lambda m: (
-                                    f"视频{int(m.group(1))}"
-                                    if 1 <= int(m.group(1)) <= n_ref_vids_ds
-                                    else ""
-                                ),
+                                lambda m: f"视频{int(m.group(1))}" if 1 <= int(m.group(1)) <= n_ref_vids_ds else "",
                                 vid_prompt_body,
                             )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"@图片\s*(\d+)", r"图\1", vid_prompt_body
-                            )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"@视频\s*(\d+)", r"视频\1", vid_prompt_body
-                            )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"@音频\s*(\d+)", r"音频\1", vid_prompt_body
-                            )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
-                            )
+                            vid_prompt_body = _sub_outside_quotes(r"@图片\s*(\d+)", r"图\1", vid_prompt_body)
+                            vid_prompt_body = _sub_outside_quotes(r"@视频\s*(\d+)", r"视频\1", vid_prompt_body)
+                            vid_prompt_body = _sub_outside_quotes(r"@音频\s*(\d+)", r"音频\1", vid_prompt_body)
+                            vid_prompt_body = _sub_outside_quotes(r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body)
                             vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                         elif is_seedance_provider and vid_prompt_body and "<<<" in vid_prompt_body:
                             n_ref_imgs_sd = len(ref_images)
@@ -7605,9 +7077,7 @@ async def execute_node_directly(
                                     return ""
                                 nxt = m.string[m.end() : m.end() + 1]
                                 return (
-                                    f"@图片{idx_n} "
-                                    if (nxt and nxt.isascii() and nxt.isdigit())
-                                    else f"@图片{idx_n}"
+                                    f"@图片{idx_n} " if (nxt and nxt.isascii() and nxt.isdigit()) else f"@图片{idx_n}"
                                 )
 
                             def _repl_sd_vid(m: re.Match[str]) -> str:
@@ -7616,9 +7086,7 @@ async def execute_node_directly(
                                     return ""
                                 nxt = m.string[m.end() : m.end() + 1]
                                 return (
-                                    f"@视频{idx_n} "
-                                    if (nxt and nxt.isascii() and nxt.isdigit())
-                                    else f"@视频{idx_n}"
+                                    f"@视频{idx_n} " if (nxt and nxt.isascii() and nxt.isdigit()) else f"@视频{idx_n}"
                                 )
 
                             vid_prompt_body = _sub_outside_quotes(
@@ -7631,9 +7099,7 @@ async def execute_node_directly(
                                 _repl_sd_vid,
                                 vid_prompt_body,
                             )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
-                            )
+                            vid_prompt_body = _sub_outside_quotes(r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body)
                             vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                     elif not is_seedance_provider and raw_vid_prompt:
                         # Non-Seedance I2V & MiniMax-H3: rewrite `@角色` -> clean name (no `@图片1` or `<<<image_1>>>`)
@@ -7673,9 +7139,7 @@ async def execute_node_directly(
                             "",
                             vid_prompt_body,
                         )
-                        vid_prompt_body = _sub_outside_quotes(
-                            r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
-                        )
+                        vid_prompt_body = _sub_outside_quotes(r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body)
                         vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
                     else:
                         clean_name_map_c: dict[str, str] = {}
@@ -7747,9 +7211,7 @@ async def execute_node_directly(
                                     "",
                                     vid_prompt_body,
                                 )
-                            vid_prompt_body = _sub_outside_quotes(
-                                r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body
-                            )
+                            vid_prompt_body = _sub_outside_quotes(r"[（(]\s*(?:参考|见)?\s*[）)]", "", vid_prompt_body)
                             vid_prompt_body = re.sub(r"[ \t]{2,}", " ", vid_prompt_body).strip()
 
                     is_video_edit_or_extend = raw_mode in ("edit", "extend")
@@ -7757,18 +7219,12 @@ async def execute_node_directly(
                     anchor_specs_vid: list[tuple[str, str, str, str]] = []
                     if matched_cards and not suppress_extra_vid_anchors:
                         allow_seedance_img_hint = (
-                            is_seedance_provider
-                            and not use_frame_roles
-                            and not is_video_edit_or_extend
+                            is_seedance_provider and not use_frame_roles and not is_video_edit_or_extend
                         )
                         for mc in matched_cards:
                             cname = str(mc.get("name") or "").strip().lstrip("@").strip()
-                            cdesc = _RAW_ARK_ASSET_LEAK_RE.sub(
-                                "", str(mc.get("description") or "").strip()
-                            ).strip()
-                            cneg = _RAW_ARK_ASSET_LEAK_RE.sub(
-                                "", str(mc.get("negative_prompt") or "").strip()
-                            ).strip()
+                            cdesc = _RAW_ARK_ASSET_LEAK_RE.sub("", str(mc.get("description") or "").strip()).strip()
+                            cneg = _RAW_ARK_ASSET_LEAK_RE.sub("", str(mc.get("negative_prompt") or "").strip()).strip()
                             if not cname or not (cdesc or cneg):
                                 continue
                             c_idx = char_first_img_idx.get(cname.lower())
@@ -7811,10 +7267,7 @@ async def execute_node_directly(
                         and not suppress_extra_vid_anchors
                     )
                     _vid_base_master_lock = bool(
-                        first_frame
-                        or last_frame
-                        or ref_videos
-                        or (slotted_ctx.has_slot_audio_drive and ref_images)
+                        first_frame or last_frame or ref_videos or (slotted_ctx.has_slot_audio_drive and ref_images)
                     )
                     _vid_uploaded_ref_lock = False
                     if _vid_allow_bible and not _vid_base_master_lock and ref_images:
@@ -7826,9 +7279,9 @@ async def execute_node_directly(
                                 if uk_s:
                                     uploaded_prov_by_url[uk_s] = is_up_m
 
-                        need_canvas_prov_scan = any(
-                            u not in uploaded_prov_by_url for u in ref_images
-                        ) or bool(matched_cards)
+                        need_canvas_prov_scan = any(u not in uploaded_prov_by_url for u in ref_images) or bool(
+                            matched_cards
+                        )
                         canvas_media_nodes_v: list[CanvasNode] = []
                         if need_canvas_prov_scan:
                             canvas_media_nodes_v = list(
@@ -7852,9 +7305,7 @@ async def execute_node_directly(
                             cn_out = dict(cn_v.output or {})
                             cn_title_s = str(cn_v.title or "").strip().lstrip("@").strip()
                             if cn_title_s:
-                                canvas_uploaded_by_title_low.setdefault(
-                                    cn_title_s.lower(), cn_is_up
-                                )
+                                canvas_uploaded_by_title_low.setdefault(cn_title_s.lower(), cn_is_up)
                             for out_uk in ("url", "last_frame_url", "thumbnail_url"):
                                 raw_cu = str(cn_out.get(out_uk) or "").strip()
                                 if not raw_cu:
@@ -7915,17 +7366,13 @@ async def execute_node_directly(
 
                         has_non_uploaded_visual_char_card = False
                         char_entries_active = (
-                            character_ref_entries_seedance
-                            if is_seedance_provider
-                            else character_ref_entries_standard
+                            character_ref_entries_seedance if is_seedance_provider else character_ref_entries_standard
                         )
                         card_status_by_name_low: dict[str, bool] = {}
                         for mc_v in matched_cards or ():
                             if not isinstance(mc_v, dict):
                                 continue
-                            mc_name_low = (
-                                str(mc_v.get("name") or "").strip().lstrip("@").strip().lower()
-                            )
+                            mc_name_low = str(mc_v.get("name") or "").strip().lstrip("@").strip().lower()
                             mc_sids = [
                                 str(s or "").strip()
                                 for s in list(mc_v.get("source_node_ids") or [])
@@ -7942,8 +7389,7 @@ async def execute_node_directly(
                                 or [
                                     u
                                     for u in mc_rurls
-                                    if is_seedance_provider
-                                    or not u.startswith(("asset://", "asset-"))
+                                    if is_seedance_provider or not u.startswith(("asset://", "asset-"))
                                 ]
                                 or (is_seedance_provider and mc_ark)
                             )
@@ -7958,8 +7404,10 @@ async def execute_node_directly(
                                 det_ru = _raw_token_is_uploaded(ru_v)
                                 if det_ru is not None:
                                     src_flags.append(det_ru)
-                            card_is_uploaded = bool(src_flags) and all(src_flags) and not (
-                                is_seedance_provider and mc_ark and not src_flags
+                            card_is_uploaded = (
+                                bool(src_flags)
+                                and all(src_flags)
+                                and not (is_seedance_provider and mc_ark and not src_flags)
                             )
                             if mc_name_low:
                                 card_status_by_name_low[mc_name_low] = card_is_uploaded
@@ -7969,27 +7417,18 @@ async def execute_node_directly(
                         for cu_v, _cnt_v, cc_name_v in char_entries_active:
                             cc_low = str(cc_name_v or "").strip().lstrip("@").strip().lower()
                             if cc_low and cc_low in card_status_by_name_low:
-                                uploaded_prov_by_url.setdefault(
-                                    cu_v, card_status_by_name_low[cc_low]
-                                )
+                                uploaded_prov_by_url.setdefault(cu_v, card_status_by_name_low[cc_low])
 
-                        active_ref_uploaded_flags = [
-                            bool(uploaded_prov_by_url.get(u, False)) for u in ref_images
-                        ]
+                        active_ref_uploaded_flags = [bool(uploaded_prov_by_url.get(u, False)) for u in ref_images]
                         _vid_uploaded_ref_lock = bool(
                             any(active_ref_uploaded_flags)
                             and (
                                 all(active_ref_uploaded_flags)
-                                or (
-                                    active_ref_uploaded_flags[0]
-                                    and not has_non_uploaded_visual_char_card
-                                )
+                                or (active_ref_uploaded_flags[0] and not has_non_uploaded_visual_char_card)
                             )
                         )
 
-                    _vid_has_master_visual_lock = bool(
-                        _vid_base_master_lock or _vid_uploaded_ref_lock
-                    )
+                    _vid_has_master_visual_lock = bool(_vid_base_master_lock or _vid_uploaded_ref_lock)
                     vid_bible_style = (
                         str(production_bible.get("visual_style") or "").strip()
                         if (_vid_allow_bible and not _vid_has_master_visual_lock)
@@ -8062,8 +7501,7 @@ async def execute_node_directly(
                     "provider": getattr(provider, "provider_name", None),
                     "model_id": model_id,
                     "action": vid_action,
-                    "input_summary": prompt
-                    or (f"样片升清({eff_resolution})" if draft_task_id_param else ""),
+                    "input_summary": prompt or (f"样片升清({eff_resolution})" if draft_task_id_param else ""),
                     "input_payload": {
                         "prompt": effective_prompt,
                         "refs": {
@@ -8090,9 +7528,7 @@ async def execute_node_directly(
                     },
                     "parent_vendor_task_id": draft_task_id_param,
                 }
-                await _abort_if_stopped_before_vendor_call(
-                    allow_graceful_resume=bool(resume_provider_task_id)
-                )
+                await _abort_if_stopped_before_vendor_call(allow_graceful_resume=bool(resume_provider_task_id))
                 if resume_provider_task_id:
                     vid_audit = await resume_audit_by_vendor_task(
                         vendor_task_id=resume_provider_task_id,
@@ -8114,9 +7550,7 @@ async def execute_node_directly(
                 supports_on_task_created = False
                 try:
                     gv_params = inspect.signature(provider.generate_video).parameters
-                    gv_var_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in gv_params.values()
-                    )
+                    gv_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gv_params.values())
                     if gv_var_kw or "cancel_check" in gv_params:
                         gen_vid_kwargs["cancel_check"] = _is_execution_cancelled
                     supports_on_task_created = bool(gv_var_kw or "on_task_created" in gv_params)
@@ -8146,9 +7580,7 @@ async def execute_node_directly(
                         )
                     raise
                 vid_meta = dict(res.metadata or {})
-                vid_usage_pre = (
-                    vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else None
-                )
+                vid_usage_pre = vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else None
                 vid_req_id = getattr(res, "vendor_request_id", None) or vid_meta.get("request_id")
                 vid_vtid_pre = (
                     getattr(res, "vendor_task_id", None)
@@ -8184,9 +7616,7 @@ async def execute_node_directly(
                             and not vid_meta.get("last_frame_url")
                         ):
                             shared_td = vid_mirror_stack.enter_context(
-                                tempfile.TemporaryDirectory(
-                                    prefix="lumen_vid_mirror_", ignore_cleanup_errors=True
-                                )
+                                tempfile.TemporaryDirectory(prefix="lumen_vid_mirror_", ignore_cleanup_errors=True)
                             )
                             shared_local_video_path = Path(shared_td) / "mirrored_video.mp4"
 
@@ -8279,9 +7709,7 @@ async def execute_node_directly(
                         )
                     if vid_meta.get("seed") is not None:
                         meta_vid_seed = _coerce_seed_int(vid_meta["seed"])
-                        result_entry["seed"] = (
-                            meta_vid_seed if meta_vid_seed is not None else vid_meta["seed"]
-                        )
+                        result_entry["seed"] = meta_vid_seed if meta_vid_seed is not None else vid_meta["seed"]
                     elif is_happywan_provider and coerced_vid_seed is not None:
                         result_entry["seed"] = coerced_vid_seed
                     vid_vtid = (
@@ -8308,9 +7736,7 @@ async def execute_node_directly(
                         result_entry["draft_task_id"] = draft_task_id_param
                     usage_obj = vid_meta.get("usage") if isinstance(vid_meta.get("usage"), dict) else {}
                     tool_usage_obj = (
-                        usage_obj.get("tool_usage")
-                        if isinstance(usage_obj.get("tool_usage"), dict)
-                        else {}
+                        usage_obj.get("tool_usage") if isinstance(usage_obj.get("tool_usage"), dict) else {}
                     )
                     raw_ws_calls = vid_meta.get("web_search_calls")
                     if raw_ws_calls is None:
@@ -8338,10 +7764,7 @@ async def execute_node_directly(
                             reported_dur_int = 0
                     eff_result_dur = duration_sec
                     if reported_dur_int > 0 and (
-                        draft_task_id_param
-                        or eff_result_dur <= 0
-                        or omni_task_type in ("edit", "auto")
-                        or is_wan22_s2v
+                        draft_task_id_param or eff_result_dur <= 0 or omni_task_type in ("edit", "auto") or is_wan22_s2v
                     ):
                         eff_result_dur = reported_dur_int
                     if eff_result_dur <= 0 and draft_task_id_param:
@@ -8383,8 +7806,7 @@ async def execute_node_directly(
                         parent_vendor_task_id=draft_task_id_param,
                         media_count=1,
                         duration_sec=vid_dur_for_audit,
-                        output_summary=result_entry.get("url")
-                        or (prompt or f"样片升清({eff_resolution})")[:120],
+                        output_summary=result_entry.get("url") or (prompt or f"样片升清({eff_resolution})")[:120],
                         output_payload={
                             "url": result_entry.get("url"),
                             "thumbnail_url": result_entry.get("thumbnail_url"),
@@ -8396,16 +7818,12 @@ async def execute_node_directly(
                         },
                     )
                 except BaseException as post_exc:
-                    is_cancel = isinstance(
-                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
-                    )
+                    is_cancel = isinstance(post_exc, (ExecutionCancelledError, asyncio.CancelledError))
                     with contextlib.suppress(Exception, asyncio.CancelledError):
                         await vid_audit.finish(
                             status="cancelled" if is_cancel else "failed",
                             usage=vid_usage_pre,
-                            vendor_task_id=str(vid_vtid or vid_vtid_pre)
-                            if (vid_vtid or vid_vtid_pre)
-                            else None,
+                            vendor_task_id=str(vid_vtid or vid_vtid_pre) if (vid_vtid or vid_vtid_pre) else None,
                             vendor_request_id=str(vid_req_id) if vid_req_id else None,
                             parent_vendor_task_id=draft_task_id_param,
                             media_count=1,
@@ -8430,17 +7848,9 @@ async def execute_node_directly(
                 is_minimax_music = is_minimax_audio and "music" in model_id.lower()
                 is_minimax_speech = is_minimax_audio and not is_minimax_music
                 is_sa15 = is_seed_audio_1_5_model(model_id)
-                is_vc_dashscope = (
-                    aud_prov_name == "dashscope" and is_dashscope_voice_clone_model(model_id)
-                )
-                is_vc_icl2 = (
-                    aud_prov_name == "volcengine" and is_seed_icl_2_0_model(model_id)
-                )
-                is_vc_model = (
-                    is_vc_dashscope
-                    or is_vc_icl2
-                    or is_voice_clone_audio_model(provider, model_id)
-                )
+                is_vc_dashscope = aud_prov_name == "dashscope" and is_dashscope_voice_clone_model(model_id)
+                is_vc_icl2 = aud_prov_name == "volcengine" and is_seed_icl_2_0_model(model_id)
+                is_vc_model = is_vc_dashscope or is_vc_icl2 or is_voice_clone_audio_model(provider, model_id)
                 audio_task_type: Any = eff_audio_task_pre
                 if not is_sa15 and audio_task_type in ("separate", "dubbing"):
                     raise ValueError(_SEED_AUDIO_1_5_TASK_GATE_ERROR)
@@ -8448,13 +7858,9 @@ async def execute_node_directly(
                     audio_task_type = "generate"
 
                 default_aud_fmt = "mp3" if is_minimax_audio else "wav"
-                raw_fmt = str(
-                    params.get("format") or params.get("audio_format") or default_aud_fmt
-                ).strip().lower()
+                raw_fmt = str(params.get("format") or params.get("audio_format") or default_aud_fmt).strip().lower()
                 allowed_aud_fmts = (
-                    ("wav", "mp3", "flac", "pcm")
-                    if is_minimax_audio
-                    else ("wav", "mp3", "pcm", "ogg_opus")
+                    ("wav", "mp3", "flac", "pcm") if is_minimax_audio else ("wav", "mp3", "pcm", "ogg_opus")
                 )
                 audio_fmt: Any = raw_fmt if raw_fmt in allowed_aud_fmts else default_aud_fmt
                 sample_rate_val = int(round(_safe_num(params.get("sample_rate"), 44100.0)))
@@ -8539,9 +7945,7 @@ async def execute_node_directly(
                         allow_base64=not is_sa15,
                         allow_ark_asset=False,
                         allow_tos_uri=is_sa15,
-                        disallowed_base64_error=(
-                            _SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR if is_sa15 else None
-                        ),
+                        disallowed_base64_error=(_SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR if is_sa15 else None),
                         inline_budget=inline_budget,
                     )
                     if raw_aref_vids
@@ -8552,8 +7956,7 @@ async def execute_node_directly(
                     if not merged_audio_ref_vids or (
                         not explicit_aref_vids
                         and slotted_ctx.raw_upstream_video_urls
-                        and slotted_ctx.raw_upstream_video_urls[0]
-                        in slotted_ctx.dropped_local_video_urls
+                        and slotted_ctx.raw_upstream_video_urls[0] in slotted_ctx.dropped_local_video_urls
                     ):
                         raise ValueError(_SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR)
                 ref_video_for_audio = merged_audio_ref_vids[0] if merged_audio_ref_vids else None
@@ -8565,8 +7968,7 @@ async def execute_node_directly(
                         (
                             vm
                             for vm in slotted_ctx.upstream_video_meta
-                            if vm.get("url") == ref_video_for_audio
-                            or vm.get("raw_url") == ref_video_for_audio
+                            if vm.get("url") == ref_video_for_audio or vm.get("raw_url") == ref_video_for_audio
                         ),
                         None,
                     )
@@ -8581,9 +7983,7 @@ async def execute_node_directly(
                             cand_vd = _safe_num(v_dur_raw, -1.0)
                             if cand_vd > 0.0:
                                 v_dur_f = cand_vd / 1000.0 if cand_vd > 3600.0 else cand_vd
-                        if v_res_str in ("4k", "2160p") or (
-                            v_px > _SEED_AUDIO_1_5_MAX_VIDEO_PIXELS
-                        ):
+                        if v_res_str in ("4k", "2160p") or (v_px > _SEED_AUDIO_1_5_MAX_VIDEO_PIXELS):
                             raise ValueError(
                                 "Seed Audio 1.5 参考视频/翻配仅支持 360p–1080p 分辨率"
                                 f"（总像素不超过 {_SEED_AUDIO_1_5_MAX_VIDEO_PIXELS:,}），"
@@ -8622,17 +8022,11 @@ async def execute_node_directly(
                     if raw_aref_imgs
                     else []
                 )
-                merged_audio_ref_imgs = list(
-                    dict.fromkeys([*explicit_aref_imgs, *upstream_images])
-                )
+                merged_audio_ref_imgs = list(dict.fromkeys([*explicit_aref_imgs, *upstream_images]))
 
                 raw_explicit_purpose = str(params.get("purpose") or "").strip().lower()
-                has_quoted_dialogue_pre = bool(
-                    _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
-                )
-                is_pure_music_or_sfx_pre = (
-                    raw_explicit_purpose in ("music", "sfx") and not has_quoted_dialogue_pre
-                )
+                has_quoted_dialogue_pre = bool(_SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or ""))
+                is_pure_music_or_sfx_pre = raw_explicit_purpose in ("music", "sfx") and not has_quoted_dialogue_pre
                 aud_mid_low = str(model_id or "").strip().lower().replace("_", "-")
                 is_spoken_only_tts = (
                     aud_prov_name == "deepseek"
@@ -8727,15 +8121,11 @@ async def execute_node_directly(
                         is_card_cloned_voice = bool(
                             c_vcl_non_vc
                             or (c_vmodel_non_vc and is_voice_clone_audio_model(c_vmodel_non_vc))
-                            or c_raw_vid_non_vc.startswith(
-                                ("qwen-tts-vc-", "cosyvoice-", "vcl_", "S_")
-                            )
+                            or c_raw_vid_non_vc.startswith(("qwen-tts-vc-", "cosyvoice-", "vcl_", "S_"))
                         )
                         if is_card_cloned_voice:
                             if is_sa15:
-                                c_vref_non_vc = str(
-                                    mc.get("voice_reference_audio_url") or ""
-                                ).strip()
+                                c_vref_non_vc = str(mc.get("voice_reference_audio_url") or "").strip()
                                 if c_vref_non_vc and not c_vref_non_vc.startswith(
                                     ("speaker://", "file://", "asset://", "tos://")
                                 ):
@@ -8755,22 +8145,16 @@ async def execute_node_directly(
                                     except Exception:
                                         enc_c_vref = None
                                     if enc_c_vref:
-                                        cname_vc = (
-                                            str(mc.get("name") or "").strip().lstrip("@").strip()
-                                        )
+                                        cname_vc = str(mc.get("name") or "").strip().lstrip("@").strip()
                                         c_aliases_vc = _extract_card_clean_aliases(mc)
                                         if cname_vc and c_aliases_vc:
-                                            bucket_aud = audio_char_aliases_by_name_low.setdefault(
-                                                cname_vc.lower(), []
-                                            )
+                                            bucket_aud = audio_char_aliases_by_name_low.setdefault(cname_vc.lower(), [])
                                             seen_ab_low = {a.lower() for a in bucket_aud}
                                             for al in c_aliases_vc:
                                                 if al.lower() not in seen_ab_low:
                                                     seen_ab_low.add(al.lower())
                                                     bucket_aud.append(al)
-                                        audio_ref_entries.append(
-                                            (enc_c_vref, None, cname_vc or None)
-                                        )
+                                        audio_ref_entries.append((enc_c_vref, None, cname_vc or None))
                             continue
                         cand_v = resolve_voice_preset(mc.get("voice_id"))
                         if not cand_v:
@@ -8785,9 +8169,7 @@ async def execute_node_directly(
                         cname = str(mc.get("name") or "").strip().lstrip("@").strip()
                         c_aliases = _extract_card_clean_aliases(mc)
                         if cname and c_aliases:
-                            bucket_aud = audio_char_aliases_by_name_low.setdefault(
-                                cname.lower(), []
-                            )
+                            bucket_aud = audio_char_aliases_by_name_low.setdefault(cname.lower(), [])
                             seen_ab_low = {a.lower() for a in bucket_aud}
                             for al in c_aliases:
                                 if al.lower() not in seen_ab_low:
@@ -8830,9 +8212,7 @@ async def execute_node_directly(
                 if is_sa15 and audio_task_type == "generate":
                     if voice_id_val:
                         v_uri_cap = format_seed_audio_1_5_voice_uri(voice_id_val)
-                        if v_uri_cap and v_uri_cap not in [
-                            u for u, _, _ in deduped_audio_ref_entries[:6]
-                        ]:
+                        if v_uri_cap and v_uri_cap not in [u for u, _, _ in deduped_audio_ref_entries[:6]]:
                             deduped_audio_ref_entries = deduped_audio_ref_entries[:5]
                         else:
                             deduped_audio_ref_entries = deduped_audio_ref_entries[:6]
@@ -8844,21 +8224,13 @@ async def execute_node_directly(
                     await release_readonly_tx(db)
                     converted_aud_entries: list[tuple[str, list[str], list[str]]] = []
                     for raw_au, ntitles, cnames in deduped_audio_ref_entries:
-                        norm_au = await _ensure_sa15_supported_audio_url(
-                            raw_au, max_inline_bytes=sa15_aud_max_bytes
-                        )
+                        norm_au = await _ensure_sa15_supported_audio_url(raw_au, max_inline_bytes=sa15_aud_max_bytes)
                         converted_aud_entries.append((norm_au, ntitles, cnames))
                     deduped_audio_ref_entries = converted_aud_entries
                 merged_audio_refs = [u for u, _, _ in deduped_audio_ref_entries]
 
                 had_voice_before_clear = bool(voice_id_val)
-                if (
-                    not is_sa15
-                    and not is_vc_model
-                    and not is_minimax_speech
-                    and merged_audio_refs
-                    and voice_id_val
-                ):
+                if not is_sa15 and not is_vc_model and not is_minimax_speech and merged_audio_refs and voice_id_val:
                     voice_id_val = None
 
                 resolved_voice_clone_id = None
@@ -8923,9 +8295,7 @@ async def execute_node_directly(
                                     voice_id_val = None
                                     mismatched_own_ds_voice = True
                                     if not own_mismatched_clone_ref_url:
-                                        own_mismatched_clone_ref_url = (
-                                            own_ds_row.source_audio_url or ""
-                                        ).strip()
+                                        own_mismatched_clone_ref_url = (own_ds_row.source_audio_url or "").strip()
                             else:
                                 foreign_ds_row = await db.scalar(
                                     select(UserVoiceClone.id)
@@ -8940,9 +8310,7 @@ async def execute_node_directly(
                                 if foreign_ds_row is not None:
                                     voice_id_val = None
 
-                    migrated_own_clone = bool(
-                        (cand_vc is not None and owned_clone is None) or mismatched_own_ds_voice
-                    )
+                    migrated_own_clone = bool((cand_vc is not None and owned_clone is None) or mismatched_own_ds_voice)
 
                     explicit_icl_spk = ""
                     if is_vc_icl2:
@@ -8952,11 +8320,7 @@ async def execute_node_directly(
                                 or (voice_id_val or "").strip()
                                 or card_icl_speaker_id
                             )
-                            if (
-                                cand_icl_spk
-                                and not cand_icl_spk.startswith("vcl_")
-                                and cand_icl_spk.startswith("S_")
-                            ):
+                            if cand_icl_spk and not cand_icl_spk.startswith("vcl_") and cand_icl_spk.startswith("S_"):
                                 explicit_icl_spk = cand_icl_spk
                         if explicit_icl_spk and owner_user_id:
                             own_spk_row = await db.scalar(
@@ -9001,9 +8365,7 @@ async def execute_node_directly(
                         elif first_aref_tok and not first_aref_tok.startswith(
                             ("data:", "asset://", "speaker://", "tos://", "file://")
                         ):
-                            clean_aref_tok = (
-                                first_aref_tok.lstrip("@").strip("[]「」【】").strip()
-                            )
+                            clean_aref_tok = first_aref_tok.lstrip("@").strip("[]「」【】").strip()
                             if clean_aref_tok.startswith("node://"):
                                 clean_aref_tok = clean_aref_tok[7:].strip()
                             if clean_aref_tok:
@@ -9017,9 +8379,7 @@ async def execute_node_directly(
                                     )
                                 )
                                 if cand_aref_nd is not None:
-                                    cand_aref_u = str(
-                                        (cand_aref_nd.output or {}).get("url") or ""
-                                    ).strip()
+                                    cand_aref_u = str((cand_aref_nd.output or {}).get("url") or "").strip()
                                     if cand_aref_u and not cand_aref_u.startswith("data:"):
                                         explicit_raw_audio_url = cand_aref_u
                                 await release_readonly_tx(db)
@@ -9029,9 +8389,7 @@ async def execute_node_directly(
                         else ""
                     )
                     first_merged_raw_audio_url = (
-                        explicit_raw_audio_url
-                        if explicit_aref_aud_pairs
-                        else upstream_raw_audio_url
+                        explicit_raw_audio_url if explicit_aref_aud_pairs else upstream_raw_audio_url
                     )
                     upstream_raw_video_url = (
                         str(slotted_ctx.raw_upstream_video_urls[0] or "").strip()
@@ -9039,17 +8397,13 @@ async def execute_node_directly(
                         else ""
                     )
                     upstream_video_node_vc = (
-                        slotted_ctx.upstream_video_nodes[0]
-                        if slotted_ctx.upstream_video_nodes
-                        else None
+                        slotted_ctx.upstream_video_nodes[0] if slotted_ctx.upstream_video_nodes else None
                     )
                     upstream_title_vc = (
                         str(slotted_ctx.upstream_audio_meta[0].get("title") or "").strip()
                         if slotted_ctx.upstream_audio_meta
                         else (
-                            (upstream_video_node_vc.title or "").strip()
-                            if upstream_video_node_vc is not None
-                            else ""
+                            (upstream_video_node_vc.title or "").strip() if upstream_video_node_vc is not None else ""
                         )
                     )
                     connected_video_ref_vc = (
@@ -9057,21 +8411,11 @@ async def execute_node_directly(
                         if explicit_aref_vids
                         else (upstream_raw_video_url or ref_video_for_audio or "")
                     )
-                    connected_ref_audio = (
-                        merged_audio_refs[0] if merged_audio_refs else connected_video_ref_vc
-                    )
+                    connected_ref_audio = merged_audio_refs[0] if merged_audio_refs else connected_video_ref_vc
                     fallback_ref_audio = (
-                        (
-                            param_ref_audio_url
-                            or own_mismatched_clone_ref_url
-                            or card_voice_ref_audio_url
-                        )
+                        (param_ref_audio_url or own_mismatched_clone_ref_url or card_voice_ref_audio_url)
                         if (explicit_param_vcl or mismatched_own_ds_voice)
-                        else (
-                            param_ref_audio_url
-                            or card_voice_ref_audio_url
-                            or own_mismatched_clone_ref_url
-                        )
+                        else (param_ref_audio_url or card_voice_ref_audio_url or own_mismatched_clone_ref_url)
                     )
 
                     async def _load_first_vc_ref_bytes(
@@ -9122,23 +8466,17 @@ async def execute_node_directly(
                                     else (None if ref_u.startswith("data:") else ref_u)
                                 )
                                 return raw_b, src_ext, rec_url, ref_u
-                        raise ValueError(
-                            "无法读取声音复刻所需的参考音频，请确认参考音频节点或链接有效且有权访问"
-                        )
+                        raise ValueError("无法读取声音复刻所需的参考音频，请确认参考音频节点或链接有效且有权访问")
 
                     if is_vc_dashscope:
                         # Priority (a): explicit/card `voice_clone_id` owned by requester & matching provider/model
                         # (unless it only came from an implicit `@角色` card match while an upstream ref is wired)
-                        if owned_clone is not None and not (
-                            connected_ref_audio and not explicit_param_vcl
-                        ):
+                        if owned_clone is not None and not (connected_ref_audio and not explicit_param_vcl):
                             voice_id_val = owned_clone.vendor_voice_id.strip()
                             resolved_voice_clone_id = owned_clone.id
                             resolved_vc_row = owned_clone
                             resolved_vc_source_url = (owned_clone.source_audio_url or "").strip()
-                            resolved_vc_model_spec = (
-                                f"{owned_clone.provider}:{owned_clone.target_model}"
-                            )
+                            resolved_vc_model_spec = f"{owned_clone.provider}:{owned_clone.target_model}"
                             voice_clone_cache_hit = True
                         else:
                             # Priority (b): fallback cleanly to `voice_reference_audio_url` / `connected_ref_audio`
@@ -9159,9 +8497,7 @@ async def execute_node_directly(
                                     raise ValueError("声音复刻需要有效的用户身份以隔离个人音色缓存")
                                 await _report_progress(20, "正在预处理参考音频并检查个人复刻音色缓存...")
                                 await release_readonly_tx(db)
-                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(
-                                    ref_cands
-                                )
+                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(ref_cands)
                                 if (
                                     chosen_ref_u == connected_ref_audio
                                     and connected_ref_audio != own_mismatched_clone_ref_url
@@ -9182,20 +8518,14 @@ async def execute_node_directly(
                                     node_id=node_id,
                                     storage=storage if is_video_ref_vc else None,
                                     persist_clean_wav_category=(
-                                        f"canvas/{canvas_id}/voice_clones"
-                                        if is_video_ref_vc
-                                        else None
+                                        f"canvas/{canvas_id}/voice_clones" if is_video_ref_vc else None
                                     ),
                                 )
                                 voice_id_val = enrolled_vc.vendor_voice_id.strip()
                                 resolved_voice_clone_id = enrolled_vc.id
                                 resolved_vc_row = enrolled_vc
-                                resolved_vc_source_url = (
-                                    enrolled_vc.source_audio_url or ""
-                                ).strip()
-                                resolved_vc_model_spec = (
-                                    f"{enrolled_vc.provider}:{enrolled_vc.target_model}"
-                                )
+                                resolved_vc_source_url = (enrolled_vc.source_audio_url or "").strip()
+                                resolved_vc_model_spec = f"{enrolled_vc.provider}:{enrolled_vc.target_model}"
                                 voice_clone_cache_hit = hit_vc
                             elif not voice_id_val:
                                 raise ValueError(
@@ -9214,9 +8544,7 @@ async def execute_node_directly(
                             resolved_voice_clone_id = owned_clone.id
                             resolved_vc_row = owned_clone
                             resolved_vc_source_url = (owned_clone.source_audio_url or "").strip()
-                            resolved_vc_model_spec = (
-                                f"{owned_clone.provider}:{owned_clone.target_model}"
-                            )
+                            resolved_vc_model_spec = f"{owned_clone.provider}:{owned_clone.target_model}"
                             voice_clone_cache_hit = True
                         else:
                             icl_ref_cands = [
@@ -9234,9 +8562,7 @@ async def execute_node_directly(
                                     raise ValueError("火山 ICL 2.0 声音复刻需要有效的用户身份")
                                 await _report_progress(20, "正在校验参考音频并检查火山 ICL 2.0 槽位缓存...")
                                 await release_readonly_tx(db)
-                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(
-                                    icl_ref_cands
-                                )
+                                ref_b, ref_ext, rec_url, chosen_ref_u = await _load_first_vc_ref_bytes(icl_ref_cands)
                                 if (
                                     chosen_ref_u == connected_ref_audio
                                     and connected_ref_audio != own_mismatched_clone_ref_url
@@ -9261,16 +8587,12 @@ async def execute_node_directly(
                                         node_id=node_id,
                                         storage=storage if is_video_ref_vc else None,
                                         persist_clean_wav_category=(
-                                            f"canvas/{canvas_id}/voice_clones"
-                                            if is_video_ref_vc
-                                            else None
+                                            f"canvas/{canvas_id}/voice_clones" if is_video_ref_vc else None
                                         ),
                                     )
                                 except VoiceCloneOverwriteConfirmRequiredError as ow_exc:
                                     existing_part = (
-                                        f"（当前音色「{ow_exc.existing_name}」）"
-                                        if ow_exc.existing_name
-                                        else ""
+                                        f"（当前音色「{ow_exc.existing_name}」）" if ow_exc.existing_name else ""
                                     )
                                     raise ValueError(
                                         f"火山 ICL 2.0 音色槽位 `{ow_exc.speaker_id}`{existing_part} 已训练过"
@@ -9283,12 +8605,8 @@ async def execute_node_directly(
                                 voice_id_val = enrolled_vc.vendor_voice_id.strip()
                                 resolved_voice_clone_id = enrolled_vc.id
                                 resolved_vc_row = enrolled_vc
-                                resolved_vc_source_url = (
-                                    enrolled_vc.source_audio_url or ""
-                                ).strip()
-                                resolved_vc_model_spec = (
-                                    f"{enrolled_vc.provider}:{enrolled_vc.target_model}"
-                                )
+                                resolved_vc_source_url = (enrolled_vc.source_audio_url or "").strip()
+                                resolved_vc_model_spec = f"{enrolled_vc.provider}:{enrolled_vc.target_model}"
                                 voice_clone_cache_hit = hit_vc
                             elif eff_icl_speaker:
                                 # Mode A: explicit S_... speaker ID with no new ref audio -> direct synthesis
@@ -9303,16 +8621,11 @@ async def execute_node_directly(
                 if is_vc_model:
                     purpose_val = "voice"
                 elif is_minimax_music:
-                    purpose_val = (
-                        raw_purpose_param
-                        if raw_purpose_param in ("music", "bgm", "song")
-                        else "music"
-                    )
+                    purpose_val = raw_purpose_param if raw_purpose_param in ("music", "bgm", "song") else "music"
                 elif is_minimax_speech:
                     purpose_val = (
                         raw_purpose_param
-                        if raw_purpose_param
-                        in ("voice", "tts", "speech", "narration", "dialogue")
+                        if raw_purpose_param in ("voice", "tts", "speech", "narration", "dialogue")
                         else "voice"
                     )
                 elif raw_purpose_param:
@@ -9322,10 +8635,7 @@ async def execute_node_directly(
                         node_title=node.title,
                         prompt_text=prompt,
                         has_voice_signal=bool(
-                            voice_id_val
-                            or merged_audio_refs
-                            or enable_subtitle
-                            or has_quoted_dialogue_pre
+                            voice_id_val or merged_audio_refs or enable_subtitle or has_quoted_dialogue_pre
                         ),
                     )
                 else:
@@ -9353,9 +8663,7 @@ async def execute_node_directly(
                     "dialogue",
                 )
 
-                is_verbatim_voice_tts = is_vc_model or (
-                    not is_sa15 and is_voice_purpose
-                )
+                is_verbatim_voice_tts = is_vc_model or (not is_sa15 and is_voice_purpose)
                 has_explicit_lyrics = bool(str(params.get("lyrics") or "").strip())
                 is_explicit_vocal = params.get("is_instrumental") is False or (
                     isinstance(params.get("is_instrumental"), str)
@@ -9386,24 +8694,18 @@ async def execute_node_directly(
                 # strictly mirroring `audio.py` (`reference_audio_urls` first 1..K, `voice_id` at K+1, cap 6;
                 # `separate` uses slot 1). NEVER mutate Seed Audio 1.0 `tts_text` or quoted dialogue!
                 if is_sa15 and audio_task_type in ("generate", "separate") and "@" in tts_text:
-                    mirrored_slots: list[tuple[str, list[str], list[str]]] = list(
-                        deduped_audio_ref_entries
-                    )
+                    mirrored_slots: list[tuple[str, list[str], list[str]]] = list(deduped_audio_ref_entries)
                     if voice_id_val and audio_task_type == "generate":
                         v_uri_mirror = format_seed_audio_1_5_voice_uri(voice_id_val)
                         if v_uri_mirror:
-                            existing_slot = next(
-                                (item for item in mirrored_slots if item[0] == v_uri_mirror), None
-                            )
+                            existing_slot = next((item for item in mirrored_slots if item[0] == v_uri_mirror), None)
                             if existing_slot is not None:
                                 for cl in voice_id_char_labels:
                                     if cl not in existing_slot[2]:
                                         existing_slot[2].append(cl)
                             else:
                                 mirrored_slots.append((v_uri_mirror, [], list(voice_id_char_labels)))
-                    mirrored_slots = (
-                        mirrored_slots[:1] if audio_task_type == "separate" else mirrored_slots[:6]
-                    )
+                    mirrored_slots = mirrored_slots[:1] if audio_task_type == "separate" else mirrored_slots[:6]
                     audio_token_map: dict[str, str] = {}
                     audio_char_tokens: set[str] = set()
                     seen_aud_keys_low: set[str] = set()
@@ -9431,17 +8733,8 @@ async def execute_node_directly(
                     if audio_token_map:
                         preserve_aud_tokens = [
                             *slotted_ctx.upstream_node_titles,
-                            *(
-                                str(c.get("name") or "").strip()
-                                for c in all_cards
-                                if isinstance(c, dict)
-                            ),
-                            *(
-                                al
-                                for c in all_cards
-                                if isinstance(c, dict)
-                                for al in _extract_card_clean_aliases(c)
-                            ),
+                            *(str(c.get("name") or "").strip() for c in all_cards if isinstance(c, dict)),
+                            *(al for c in all_cards if isinstance(c, dict) for al in _extract_card_clean_aliases(c)),
                         ]
                         tts_text = _substitute_at_tokens_in_place(
                             tts_text,
@@ -9455,9 +8748,7 @@ async def execute_node_directly(
                 dubbing_cfg: dict[str, Any] | None = None
                 if is_sa15 and audio_task_type == "dubbing":
                     dubbing_cfg = (
-                        dict(params["dubbing_config"])
-                        if isinstance(params.get("dubbing_config"), dict)
-                        else {}
+                        dict(params["dubbing_config"]) if isinstance(params.get("dubbing_config"), dict) else {}
                     )
                     if isinstance(dubbing_cfg.get("custom_subtitle"), str):
                         cs_nested = dubbing_cfg["custom_subtitle"].strip()
@@ -9465,16 +8756,13 @@ async def execute_node_directly(
                             dubbing_cfg["custom_subtitle"] = {"format": "srt", "url": cs_nested}
                         else:
                             dubbing_cfg.pop("custom_subtitle", None)
-                    if params.get("target_language") is not None and str(
-                        params.get("target_language")
-                    ).strip():
+                    if params.get("target_language") is not None and str(params.get("target_language")).strip():
                         dubbing_cfg["target_language"] = str(params["target_language"]).strip()
-                    if params.get("dialogue_enhancement") is not None and str(
-                        params.get("dialogue_enhancement")
-                    ).strip():
-                        dubbing_cfg["dialogue_enhancement"] = str(
-                            params["dialogue_enhancement"]
-                        ).strip()
+                    if (
+                        params.get("dialogue_enhancement") is not None
+                        and str(params.get("dialogue_enhancement")).strip()
+                    ):
+                        dubbing_cfg["dialogue_enhancement"] = str(params["dialogue_enhancement"]).strip()
                     top_nonempty_glossaries = (
                         "glossaries" in params
                         and isinstance(params.get("glossaries"), list)
@@ -9497,8 +8785,7 @@ async def execute_node_directly(
                             if cs_u:
                                 dubbing_cfg["custom_subtitle"] = {
                                     **raw_top_cs,
-                                    "format": str(raw_top_cs.get("format") or "srt").strip().lower()
-                                    or "srt",
+                                    "format": str(raw_top_cs.get("format") or "srt").strip().lower() or "srt",
                                     "url": cs_u,
                                 }
                                 top_nonempty_custom_sub = True
@@ -9515,18 +8802,13 @@ async def execute_node_directly(
                     and isinstance(dubbing_cfg.get("custom_subtitle"), dict)
                     and str(dubbing_cfg["custom_subtitle"].get("url") or "").strip()
                 )
-                has_quoted_dialogue = bool(
-                    _SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or "")
-                )
+                has_quoted_dialogue = bool(_SA15_QUOTED_DIALOGUE_RE.search(prompt or "") or "{" in (prompt or ""))
                 is_pure_music_or_sfx = purpose_val in ("music", "sfx") and not has_quoted_dialogue
-                suppress_subtitle_req = (
-                    audio_task_type == "separate"
-                    or (audio_task_type == "dubbing" and has_dubbing_custom_sub)
+                suppress_subtitle_req = audio_task_type == "separate" or (
+                    audio_task_type == "dubbing" and has_dubbing_custom_sub
                 )
                 suppress_audio_subtitle_fallback = (
-                    suppress_subtitle_req
-                    or (is_sa15 and audio_task_type == "dubbing")
-                    or is_pure_music_or_sfx
+                    suppress_subtitle_req or (is_sa15 and audio_task_type == "dubbing") or is_pure_music_or_sfx
                 )
                 effective_enable_subtitle = False if suppress_subtitle_req else enable_subtitle
 
@@ -9641,26 +8923,16 @@ async def execute_node_directly(
                     raise
                 res_meta = dict(res.metadata or {})
                 aud_usage = res_meta.get("usage") if isinstance(res_meta.get("usage"), dict) else None
-                aud_vtid = (
-                    getattr(res, "vendor_task_id", None)
-                    or res_meta.get("vendor_task_id")
-                    or res_meta.get("id")
-                )
+                aud_vtid = getattr(res, "vendor_task_id", None) or res_meta.get("vendor_task_id") or res_meta.get("id")
                 aud_req_id = (
-                    getattr(res, "vendor_request_id", None)
-                    or res_meta.get("request_id")
-                    or res_meta.get("log_id")
+                    getattr(res, "vendor_request_id", None) or res_meta.get("request_id") or res_meta.get("log_id")
                 )
                 raw_audio_subtitle = res_meta.get("subtitle")
                 srt_tgt = str(res_meta.get("subtitle_srt") or "").strip()
                 srt_src = str(res_meta.get("subtitle_source_srt") or "").strip()
                 if srt_tgt and srt_src:
                     raw_audio_subtitle_srt = (
-                        "# 翻配双语字幕 (SRT)\n\n"
-                        "## 目标语言字幕\n\n"
-                        f"{srt_tgt}\n\n"
-                        "## 源语言字幕\n\n"
-                        f"{srt_src}\n"
+                        f"# 翻配双语字幕 (SRT)\n\n## 目标语言字幕\n\n{srt_tgt}\n\n## 源语言字幕\n\n{srt_src}\n"
                     )
                 elif srt_tgt:
                     raw_audio_subtitle_srt = f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
@@ -9678,20 +8950,14 @@ async def execute_node_directly(
                             afv_pre = float(raw_ad_pre)
                             if math.isfinite(afv_pre) and afv_pre > 0:
                                 vendor_dur_for_audit = (
-                                    round(afv_pre / 1000.0, 2)
-                                    if afv_pre > 3600.0
-                                    else round(afv_pre, 2)
+                                    round(afv_pre / 1000.0, 2) if afv_pre > 3600.0 else round(afv_pre, 2)
                                 )
                                 break
                         except (TypeError, ValueError):
                             pass
                 aud_dur_for_audit: float | None = vendor_dur_for_audit
                 eff_aud_usage: dict[str, Any] | None = aud_usage
-                if (
-                    not eff_aud_usage
-                    and vendor_dur_for_audit is not None
-                    and vendor_dur_for_audit > 0
-                ):
+                if not eff_aud_usage and vendor_dur_for_audit is not None and vendor_dur_for_audit > 0:
                     eff_aud_usage = {"duration": vendor_dur_for_audit}
                 try:
                     result_entry = await _call_persist_media_result(
@@ -9708,9 +8974,8 @@ async def execute_node_directly(
                     )
                     vendor_transcript = str(res_meta.get("transcript") or "").strip()
                     if is_voice_purpose:
-                        result_entry["transcript"] = (
-                            vendor_transcript
-                            or (tts_text if is_verbatim_voice_tts else prompt)
+                        result_entry["transcript"] = vendor_transcript or (
+                            tts_text if is_verbatim_voice_tts else prompt
                         )
                     result_entry["purpose"] = purpose_val
                     result_entry["watermark"] = watermark
@@ -9748,11 +9013,7 @@ async def execute_node_directly(
                         result_entry["track_type"] = res_meta["track_type"]
                     if res_meta.get("track_description"):
                         result_entry["track_description"] = res_meta["track_description"]
-                    main_aud_preauth = (
-                        {str(result_entry["object_key"])}
-                        if result_entry.get("object_key")
-                        else None
-                    )
+                    main_aud_preauth = {str(result_entry["object_key"])} if result_entry.get("object_key") else None
                     await release_readonly_tx(db)
                     aud_dur_sec, aud_dur_source = await _resolve_audio_duration_with_source(
                         vendor_audio_duration,
@@ -9778,9 +9039,7 @@ async def execute_node_directly(
                             afv_res = float(aud_dur_sec)
                             if math.isfinite(afv_res) and afv_res > 0:
                                 aud_dur_for_audit = (
-                                    round(afv_res / 1000.0, 2)
-                                    if afv_res > 3600.0
-                                    else round(afv_res, 2)
+                                    round(afv_res / 1000.0, 2) if afv_res > 3600.0 else round(afv_res, 2)
                                 )
                         except (TypeError, ValueError):
                             pass
@@ -9793,9 +9052,7 @@ async def execute_node_directly(
                         "sfx": "sfx",
                     }
                     partial_stem_errors: list[str] = []
-                    for stem_idx_raw, stem_item in enumerate(
-                        list(res_meta.get("extra_audios") or [])[:5], start=2
-                    ):
+                    for stem_idx_raw, stem_item in enumerate(list(res_meta.get("extra_audios") or [])[:5], start=2):
                         if not isinstance(stem_item, dict):
                             continue
                         s_url = str(stem_item.get("url") or "").strip()
@@ -9819,9 +9076,7 @@ async def execute_node_directly(
                             s_entry["model_id"] = res.model_id or model_id
                             s_entry["watermark"] = watermark
                             s_entry["track_type"] = s_track_type
-                            s_entry["track_description"] = str(
-                                stem_item.get("description") or ""
-                            ).strip()
+                            s_entry["track_description"] = str(stem_item.get("description") or "").strip()
 
                             stem_dur = aud_dur_sec
                             s_persisted_url = str(s_entry.get("url") or "").strip()
@@ -9831,11 +9086,7 @@ async def execute_node_directly(
                                 or is_internal_storage_url(s_persisted_url, storage=storage)
                                 or bool(s_entry.get("object_key"))
                             ):
-                                s_preauth = (
-                                    {str(s_entry["object_key"])}
-                                    if s_entry.get("object_key")
-                                    else None
-                                )
+                                s_preauth = {str(s_entry["object_key"])} if s_entry.get("object_key") else None
                                 stem_bytes = await _load_media_bytes_for_processing(
                                     s_persisted_url,
                                     db=None if s_preauth else db,
@@ -9850,9 +9101,7 @@ async def execute_node_directly(
                                         audio_bytes=stem_bytes,
                                         audio_url=None,
                                         mime_type=str(
-                                            s_entry.get("mime_type")
-                                            or res.mime_type
-                                            or f"audio/{audio_fmt}"
+                                            s_entry.get("mime_type") or res.mime_type or f"audio/{audio_fmt}"
                                         ),
                                         prompt="",
                                         db=None,
@@ -9879,13 +9128,8 @@ async def execute_node_directly(
                     if out_dub_vid_url:
                         try:
                             clean_vid_path = out_dub_vid_url.split("?", 1)[0].strip().lower()
-                            dub_vid_mime = (
-                                "video/quicktime" if clean_vid_path.endswith(".mov") else "video/mp4"
-                            )
-                            dub_vid_prompt = (
-                                prompt
-                                or f"翻配视频 ({(dubbing_cfg or {}).get('target_language', '')})"
-                            )
+                            dub_vid_mime = "video/quicktime" if clean_vid_path.endswith(".mov") else "video/mp4"
+                            dub_vid_prompt = prompt or f"翻配视频 ({(dubbing_cfg or {}).get('target_language', '')})"
                             dubbed_video_entry = await _call_persist_media_result(
                                 db,
                                 node,
@@ -9910,9 +9154,7 @@ async def execute_node_directly(
                             dubbed_video_entry["duration"] = aud_dur_sec
                             dubbed_video_entry["watermark"] = watermark
                             if audio_task_type == "dubbing" and dubbing_cfg:
-                                dubbed_video_title_suffix = (
-                                    f"翻配视频 ({dubbing_cfg.get('target_language', 'en')})"
-                                )
+                                dubbed_video_title_suffix = f"翻配视频 ({dubbing_cfg.get('target_language', 'en')})"
                             else:
                                 dubbed_video_title_suffix = "配音视频"
                         except Exception as vid_exc:
@@ -9936,16 +9178,12 @@ async def execute_node_directly(
                             "duration": aud_dur_sec,
                             "extra_stems": len(extra_audio_stem_entries),
                             "dubbed_video_url": (
-                                dubbed_video_entry.get("url")
-                                if dubbed_video_entry is not None
-                                else None
+                                dubbed_video_entry.get("url") if dubbed_video_entry is not None else None
                             ),
                         },
                     )
                 except BaseException as post_exc:
-                    is_cancel = isinstance(
-                        post_exc, (ExecutionCancelledError, asyncio.CancelledError)
-                    )
+                    is_cancel = isinstance(post_exc, (ExecutionCancelledError, asyncio.CancelledError))
                     with contextlib.suppress(Exception, asyncio.CancelledError):
                         await aud_audit.finish(
                             status="cancelled" if is_cancel else "failed",
@@ -9962,9 +9200,7 @@ async def execute_node_directly(
                 raise ValueError(f"Unsupported node_type: {node.node_type}")
 
         if lock_lost.is_set():
-            raise NodeLockLostError(
-                f"Node {node_id} lock expired during generation; aborting commit."
-            )
+            raise NodeLockLostError(f"Node {node_id} lock expired during generation; aborting commit.")
 
         if await _is_execution_cancelled():
             raise ExecutionCancelledError("任务已取消，放弃写入结果")
@@ -9988,11 +9224,7 @@ async def execute_node_directly(
                 cur_t_pl = cur_t_row[1] if cur_t_row is not None else None
                 if cur_t_status == "cancelled":
                     raise ExecutionCancelledError("任务已取消，放弃写入结果")
-                if (
-                    cur_t_status == "running"
-                    and isinstance(cur_t_pl, dict)
-                    and cur_t_pl.get("stop_after_land")
-                ):
+                if cur_t_status == "running" and isinstance(cur_t_pl, dict) and cur_t_pl.get("stop_after_land"):
                     graceful_landing_active = True
             if run_id:
                 from app.core.redis import is_run_cancelled
@@ -10003,11 +9235,7 @@ async def execute_node_directly(
 
         pending_summary = str(node.summary or "")
         old_next_ver = next_ver
-        fresh_node_stmt = (
-            select(CanvasNode)
-            .where(CanvasNode.id == node_id)
-            .execution_options(populate_existing=True)
-        )
+        fresh_node_stmt = select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
         if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
             fresh_node_stmt = fresh_node_stmt.with_for_update()
         with db.no_autoflush:
@@ -10025,9 +9253,7 @@ async def execute_node_directly(
         fresh_versions: list[dict[str, Any]] = [
             dict(v) for v in list(fresh_output.get("versions") or []) if isinstance(v, dict)
         ]
-        has_fresh_prior = bool(
-            fresh_versions or fresh_output.get("url") or fresh_output.get("text")
-        )
+        has_fresh_prior = bool(fresh_versions or fresh_output.get("url") or fresh_output.get("text"))
         next_ver = (
             max(
                 int(node.version or 0) if has_fresh_prior else 0,
@@ -10038,9 +9264,7 @@ async def execute_node_directly(
         )
         if pending_summary:
             if next_ver != old_next_ver and f" v{old_next_ver}:" in pending_summary:
-                pending_summary = pending_summary.replace(
-                    f" v{old_next_ver}:", f" v{next_ver}:", 1
-                )
+                pending_summary = pending_summary.replace(f" v{old_next_ver}:", f" v{next_ver}:", 1)
             node.summary = pending_summary
 
         if node.node_type in ("image", "video", "audio"):
@@ -10057,9 +9281,7 @@ async def execute_node_directly(
         if "last_skip_reason" in fresh_cfg:
             fresh_cfg.pop("last_skip_reason", None)
             cfg_cleaned = True
-        fresh_params = (
-            dict(fresh_cfg["params"]) if isinstance(fresh_cfg.get("params"), dict) else {}
-        )
+        fresh_params = dict(fresh_cfg["params"]) if isinstance(fresh_cfg.get("params"), dict) else {}
         params_mutated = False
         if (
             "is_uploaded" in fresh_params
@@ -10072,18 +9294,12 @@ async def execute_node_directly(
             fresh_params.pop("confirm_overwrite", None)
             fresh_params.pop("last_skip_reason", None)
             params_mutated = True
-        if (
-            node.node_type == "audio"
-            and params.get("purpose")
-            and not str(fresh_params.get("purpose") or "").strip()
-        ):
+        if node.node_type == "audio" and params.get("purpose") and not str(fresh_params.get("purpose") or "").strip():
             fresh_params["purpose"] = str(params["purpose"])
             params_mutated = True
         if is_vc_model and resolved_voice_clone_id:
             cur_param_vcl = str(fresh_params.get("voice_clone_id") or "").strip()
-            if migrated_own_clone or (
-                not cur_param_vcl and not card_voice_clone_id and not connected_ref_audio
-            ):
+            if migrated_own_clone or (not cur_param_vcl and not card_voice_clone_id and not connected_ref_audio):
                 if cur_param_vcl != resolved_voice_clone_id:
                     fresh_params["voice_clone_id"] = resolved_voice_clone_id
                     params_mutated = True
@@ -10118,9 +9334,7 @@ async def execute_node_directly(
             "error": None,
         }
         prev_derived_vid_ptr = str(
-            prev_output.get("derived_dubbed_video_node_id")
-            or fresh_output.get("derived_dubbed_video_node_id")
-            or ""
+            prev_output.get("derived_dubbed_video_node_id") or fresh_output.get("derived_dubbed_video_node_id") or ""
         ).strip()
         if prev_derived_vid_ptr and node.node_type == "audio":
             merged_output["derived_dubbed_video_node_id"] = prev_derived_vid_ptr
@@ -10132,12 +9346,7 @@ async def execute_node_directly(
 
         candidate_cover_url: str | None = (
             str(result_entry["url"])
-            if (
-                canvas is not None
-                and not canvas.cover_url
-                and node.node_type == "image"
-                and result_entry.get("url")
-            )
+            if (canvas is not None and not canvas.cover_url and node.node_type == "image" and result_entry.get("url"))
             else None
         )
 
@@ -10149,14 +9358,9 @@ async def execute_node_directly(
         updated_subtitle_group_before: dict[str, Any] | None = None
         if node.node_type == "audio" and (
             bool(raw_audio_subtitle_srt)
-            or (
-                _coerce_bool(params.get("subtitles"), default=False)
-                and not suppress_audio_subtitle_fallback
-            )
+            or (_coerce_bool(params.get("subtitles"), default=False) and not suppress_audio_subtitle_fallback)
         ):
-            sub_source_text = (
-                str(result_entry.get("transcript") or "").strip() or prompt
-            )
+            sub_source_text = str(result_entry.get("transcript") or "").strip() or prompt
             sub_text = (
                 raw_audio_subtitle_srt
                 if raw_audio_subtitle_srt
@@ -10401,9 +9605,7 @@ async def execute_node_directly(
             first_px_w = _safe_num(extra_layer_entries[0].get("width"), 0.0)
             first_px_h = _safe_num(extra_layer_entries[0].get("height"), 0.0)
             aspect_f = (
-                (first_px_w / first_px_h)
-                if (first_px_w > 0 and first_px_h > 0)
-                else _ratio_to_aspect_float(ratio)
+                (first_px_w / first_px_h) if (first_px_w > 0 and first_px_h > 0) else _ratio_to_aspect_float(ratio)
             )
             derived_card_h = (
                 float(node.height or 260.0)
@@ -10411,11 +9613,7 @@ async def execute_node_directly(
                 else round(max(180.0, min(500.0, (base_card_w / max(0.3, aspect_f)) + 44.0)), 1)
             )
 
-            non_group_obstacles = [
-                cn
-                for cn in all_cvs_nodes_for_layers
-                if cn.id != node_id and not is_group_node(cn)
-            ]
+            non_group_obstacles = [cn for cn in all_cvs_nodes_for_layers if cn.id != node_id and not is_group_node(cn)]
             strip_y = float(node.position_y)
             layer_base_x = float(node.position_x) + 340.0
             if is_layer_mode and non_group_obstacles:
@@ -10495,9 +9693,7 @@ async def execute_node_directly(
                     px_w = _safe_num(l_entry.get("width"), 0.0)
                     px_h = _safe_num(l_entry.get("height"), 0.0)
                     item_ar = (px_w / px_h) if (px_w > 0 and px_h > 0) else aspect_f
-                    card_h = round(
-                        max(180.0, min(500.0, (card_w / max(0.3, item_ar)) + 44.0)), 1
-                    )
+                    card_h = round(max(180.0, min(500.0, (card_w / max(0.3, item_ar)) + 44.0)), 1)
                     pos_x = round(float(node.position_x) + idx * (card_w + 48.0), 1)
                     pos_y = round(strip_y, 1)
 
@@ -10571,16 +9767,8 @@ async def execute_node_directly(
                     "status": parent_grp_layers.status,
                     "position_x": float(parent_grp_layers.position_x),
                     "position_y": float(parent_grp_layers.position_y),
-                    "width": (
-                        float(parent_grp_layers.width)
-                        if parent_grp_layers.width is not None
-                        else None
-                    ),
-                    "height": (
-                        float(parent_grp_layers.height)
-                        if parent_grp_layers.height is not None
-                        else None
-                    ),
+                    "width": (float(parent_grp_layers.width) if parent_grp_layers.width is not None else None),
+                    "height": (float(parent_grp_layers.height) if parent_grp_layers.height is not None else None),
                     "config": copy.deepcopy(dict(parent_grp_layers.config or {})),
                     "output": copy.deepcopy(dict(parent_grp_layers.output or {})),
                     "summary": parent_grp_layers.summary or "",
@@ -10605,13 +9793,8 @@ async def execute_node_directly(
                             gcfg["member_node_ids"] = mids
                             parent_grp_layers.config = gcfg
                             flag_modified(parent_grp_layers, "config")
-                            by_id_map = {
-                                cn.id: cn
-                                for cn in [*all_cvs_nodes_for_layers, *spawned_layer_nodes]
-                            }
-                            cand_pushed_layers = _recompute_group_bounds(
-                                parent_grp_layers, by_id_map
-                            )
+                            by_id_map = {cn.id: cn for cn in [*all_cvs_nodes_for_layers, *spawned_layer_nodes]}
+                            cand_pushed_layers = _recompute_group_bounds(parent_grp_layers, by_id_map)
                             await db.flush()
                             layer_grp_ok = True
                     except StaleDataError as grp_stale_exc:
@@ -10638,9 +9821,7 @@ async def execute_node_directly(
                             node = rehydrated_layers[node_id]
                         if spawned_layer_node_ids:
                             spawned_layer_nodes = [
-                                rehydrated_layers[nid]
-                                for nid in spawned_layer_node_ids
-                                if nid in rehydrated_layers
+                                rehydrated_layers[nid] for nid in spawned_layer_node_ids if nid in rehydrated_layers
                             ]
                         if spawned_layer_edge_ids:
                             rehydrated_ledges = {
@@ -10654,9 +9835,7 @@ async def execute_node_directly(
                                 ).all()
                             }
                             spawned_layer_edges = [
-                                rehydrated_ledges[eid]
-                                for eid in spawned_layer_edge_ids
-                                if eid in rehydrated_ledges
+                                rehydrated_ledges[eid] for eid in spawned_layer_edge_ids if eid in rehydrated_ledges
                             ]
                     if layer_grp_ok:
                         pushed_nodes_for_layers = cand_pushed_layers
@@ -10719,9 +9898,7 @@ async def execute_node_directly(
                 s_lbl = s_desc or stem_type_labels.get(s_type, f"分轨 #{stem_idx}")
                 s_title = f"{base_aud_title} · {s_lbl}"[:200]
                 raw_stem_model = str(s_entry.get("model_id") or SEED_AUDIO_1_5_MODEL_ID).strip()
-                stem_model_spec = (
-                    raw_stem_model if ":" in raw_stem_model else f"volcengine:{raw_stem_model}"
-                )
+                stem_model_spec = raw_stem_model if ":" in raw_stem_model else f"volcengine:{raw_stem_model}"
                 stem_purpose = stem_purpose_map_spawn.get(s_type, "voice")
                 sx, sy = _compute_semantic_position(
                     placement="below" if stem_idx > 2 else "right_of",
@@ -10840,9 +10017,7 @@ async def execute_node_directly(
                         for cand_nd in out_tgts:
                             if (
                                 not bool((cand_nd.config or {}).get("locked"))
-                                and str(
-                                    (cand_nd.output or {}).get("derived_from_audio_node_id") or ""
-                                ).strip()
+                                and str((cand_nd.output or {}).get("derived_from_audio_node_id") or "").strip()
                                 == node_id
                             ):
                                 existing_dub_vid = cand_nd
@@ -10851,11 +10026,7 @@ async def execute_node_directly(
                 if existing_dub_vid is not None:
                     before_dub_status = str(existing_dub_vid.status or "done")
                     old_dub_out = dict(existing_dub_vid.output or {})
-                    old_dub_vers = [
-                        dict(v)
-                        for v in list(old_dub_out.get("versions") or [])
-                        if isinstance(v, dict)
-                    ]
+                    old_dub_vers = [dict(v) for v in list(old_dub_out.get("versions") or []) if isinstance(v, dict)]
                     has_prior_dub = bool(old_dub_vers or old_dub_out.get("url"))
                     before_dub_ver = int(existing_dub_vid.version or 1) if has_prior_dub else 0
                     before_dub_vlen = len(old_dub_vers)
@@ -10949,12 +10120,8 @@ async def execute_node_directly(
                     merged_output["derived_dubbed_video_node_id"] = dub_vid_nd.id
 
             await db.flush()
-            merged_output["spawned_audio_derived_node_ids"] = [
-                n.id for n in spawned_audio_derived_nodes
-            ]
-            merged_output["spawned_audio_derived_edge_ids"] = [
-                e.id for e in spawned_audio_derived_edges
-            ]
+            merged_output["spawned_audio_derived_node_ids"] = [n.id for n in spawned_audio_derived_nodes]
+            merged_output["spawned_audio_derived_edge_ids"] = [e.id for e in spawned_audio_derived_edges]
             if dubbed_video_entry is not None:
                 merged_output["dubbed_video_url"] = dubbed_video_entry.get("url")
             node.output = merged_output
@@ -10974,12 +10141,8 @@ async def execute_node_directly(
                     "status": parent_grp_aud.status,
                     "position_x": float(parent_grp_aud.position_x),
                     "position_y": float(parent_grp_aud.position_y),
-                    "width": (
-                        float(parent_grp_aud.width) if parent_grp_aud.width is not None else None
-                    ),
-                    "height": (
-                        float(parent_grp_aud.height) if parent_grp_aud.height is not None else None
-                    ),
+                    "width": (float(parent_grp_aud.width) if parent_grp_aud.width is not None else None),
+                    "height": (float(parent_grp_aud.height) if parent_grp_aud.height is not None else None),
                     "config": copy.deepcopy(dict(parent_grp_aud.config or {})),
                     "output": copy.deepcopy(dict(parent_grp_aud.output or {})),
                     "summary": parent_grp_aud.summary or "",
@@ -10996,21 +10159,11 @@ async def execute_node_directly(
                     await db.flush()
                     spawned_aud_node_ids = [adn.id for adn in spawned_audio_derived_nodes]
                     spawned_aud_edge_ids = [ade.id for ade in spawned_audio_derived_edges]
-                    existing_sub_node_id = (
-                        spawned_sub_node.id if spawned_sub_node is not None else None
-                    )
-                    existing_sub_edge_id = (
-                        spawned_sub_edge.id if spawned_sub_edge is not None else None
-                    )
-                    existing_sub_grp_id = (
-                        updated_group_for_sub.id if updated_group_for_sub is not None else None
-                    )
+                    existing_sub_node_id = spawned_sub_node.id if spawned_sub_node is not None else None
+                    existing_sub_edge_id = spawned_sub_edge.id if spawned_sub_edge is not None else None
+                    existing_sub_grp_id = updated_group_for_sub.id if updated_group_for_sub is not None else None
                     existing_pushed_sub_ids = [pn.id for pn in pushed_nodes_for_sub]
-                    updated_dub_vid_id = (
-                        updated_dubbed_video_node.id
-                        if updated_dubbed_video_node is not None
-                        else None
-                    )
+                    updated_dub_vid_id = updated_dubbed_video_node.id if updated_dubbed_video_node is not None else None
                     rehydrate_aud_ids = list(
                         dict.fromkeys(
                             [
@@ -11038,9 +10191,7 @@ async def execute_node_directly(
                             gcfg["member_node_ids"] = mids
                             parent_grp_aud.config = gcfg
                             flag_modified(parent_grp_aud, "config")
-                            by_id_map = {
-                                cn.id: cn for cn in [*all_cvs_aud, *spawned_audio_derived_nodes]
-                            }
+                            by_id_map = {cn.id: cn for cn in [*all_cvs_aud, *spawned_audio_derived_nodes]}
                             cand_pushed_aud = _recompute_group_bounds(parent_grp_aud, by_id_map)
                             await db.flush()
                             aud_grp_ok = True
@@ -11068,9 +10219,7 @@ async def execute_node_directly(
                             node = rehydrated_aud[node_id]
                         if spawned_aud_node_ids:
                             spawned_audio_derived_nodes = [
-                                rehydrated_aud[nid]
-                                for nid in spawned_aud_node_ids
-                                if nid in rehydrated_aud
+                                rehydrated_aud[nid] for nid in spawned_aud_node_ids if nid in rehydrated_aud
                             ]
                         if updated_dub_vid_id and updated_dub_vid_id in rehydrated_aud:
                             updated_dubbed_video_node = rehydrated_aud[updated_dub_vid_id]
@@ -11080,9 +10229,7 @@ async def execute_node_directly(
                             updated_group_for_sub = rehydrated_aud[existing_sub_grp_id]
                         if existing_pushed_sub_ids:
                             pushed_nodes_for_sub = [
-                                rehydrated_aud[nid]
-                                for nid in existing_pushed_sub_ids
-                                if nid in rehydrated_aud
+                                rehydrated_aud[nid] for nid in existing_pushed_sub_ids if nid in rehydrated_aud
                             ]
                         if rehydrate_aud_edge_ids:
                             rehydrated_aedges = {
@@ -11097,9 +10244,7 @@ async def execute_node_directly(
                             }
                             if spawned_aud_edge_ids:
                                 spawned_audio_derived_edges = [
-                                    rehydrated_aedges[eid]
-                                    for eid in spawned_aud_edge_ids
-                                    if eid in rehydrated_aedges
+                                    rehydrated_aedges[eid] for eid in spawned_aud_edge_ids if eid in rehydrated_aedges
                                 ]
                             if existing_sub_edge_id and existing_sub_edge_id in rehydrated_aedges:
                                 spawned_sub_edge = rehydrated_aedges[existing_sub_edge_id]
@@ -11107,9 +10252,7 @@ async def execute_node_directly(
                         pushed_nodes_for_audio_derived = cand_pushed_aud
                         updated_group_for_audio_derived = parent_grp_aud
                         updated_audio_derived_group_before = before_aud_grp
-                        merged_output["updated_audio_derived_group_id"] = (
-                            updated_group_for_audio_derived.id
-                        )
+                        merged_output["updated_audio_derived_group_id"] = updated_group_for_audio_derived.id
                         node.output = merged_output
                         flag_modified(node, "output")
 
@@ -11118,6 +10261,7 @@ async def execute_node_directly(
         backfilled_canvas_cards_sse: list[dict[str, Any]] | None = None
         backfilled_folder_cards_sse: tuple[str, list[dict[str, Any]], list[str]] | None = None
         if is_vc_model and resolved_voice_clone_id:
+
             async def _is_valid_backfill_audio_url(
                 cand_u: str,
                 *,
@@ -11178,14 +10322,10 @@ async def execute_node_directly(
             raw_vc_source_url = resolved_vc_source_url
             vc_model_spec = resolved_vc_model_spec
             if not vc_model_spec or (not raw_vc_source_url and resolved_vc_row is None):
-                vc_stmt = select(UserVoiceClone).where(
-                    UserVoiceClone.id == resolved_voice_clone_id
-                )
+                vc_stmt = select(UserVoiceClone).where(UserVoiceClone.id == resolved_voice_clone_id)
                 if owner_user_id:
                     vc_stmt = vc_stmt.where(UserVoiceClone.user_id == owner_user_id)
-                vc_db_row = await db.scalar(
-                    vc_stmt.execution_options(populate_existing=True)
-                )
+                vc_db_row = await db.scalar(vc_stmt.execution_options(populate_existing=True))
                 if vc_db_row is not None:
                     raw_vc_source_url = (vc_db_row.source_audio_url or "").strip()
                     vc_model_spec = f"{vc_db_row.provider}:{vc_db_row.target_model}"
@@ -11249,9 +10389,7 @@ async def execute_node_directly(
                         break
             if vc_model_spec:
                 fresh_canvas = await db.scalar(
-                    select(Canvas)
-                    .where(Canvas.id == canvas_id)
-                    .execution_options(populate_existing=True)
+                    select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
                 )
                 if fresh_canvas is None:
                     fresh_canvas = await db.get(Canvas, canvas_id)
@@ -11270,9 +10408,7 @@ async def execute_node_directly(
                     if fresh_folder is not None:
                         eff_folder_uid = requester_user_id or owner_user_id
                         if eff_folder_uid:
-                            can_edit_folder, _ = await resolve_folder_access(
-                                db, fresh_folder, eff_folder_uid
-                            )
+                            can_edit_folder, _ = await resolve_folder_access(db, fresh_folder, eff_folder_uid)
                         elif not fresh_folder.user_id and fresh_folder.space_type != "team":
                             can_edit_folder = True
 
@@ -11281,54 +10417,30 @@ async def execute_node_directly(
                     fresh_canvas is not None
                     and (
                         fresh_canvas.space_type == "team"
-                        or (
-                            fresh_canvas.user_id
-                            and owner_user_id
-                            and fresh_canvas.user_id != owner_user_id
-                        )
-                        or (
-                            fresh_canvas.user_id
-                            and eff_actor_uid
-                            and fresh_canvas.user_id != eff_actor_uid
-                        )
+                        or (fresh_canvas.user_id and owner_user_id and fresh_canvas.user_id != owner_user_id)
+                        or (fresh_canvas.user_id and eff_actor_uid and fresh_canvas.user_id != eff_actor_uid)
                     )
                 )
                 is_shared_folder = bool(
                     fresh_folder is not None
                     and (
                         fresh_folder.space_type == "team"
-                        or (
-                            fresh_folder.user_id
-                            and owner_user_id
-                            and fresh_folder.user_id != owner_user_id
-                        )
-                        or (
-                            fresh_folder.user_id
-                            and eff_actor_uid
-                            and fresh_folder.user_id != eff_actor_uid
-                        )
+                        or (fresh_folder.user_id and owner_user_id and fresh_folder.user_id != owner_user_id)
+                        or (fresh_folder.user_id and eff_actor_uid and fresh_folder.user_id != eff_actor_uid)
                     )
                 )
 
                 raw_cvs_cards = (
-                    (fresh_canvas.settings or {}).get("character_cards")
-                    if fresh_canvas is not None
-                    else None
+                    (fresh_canvas.settings or {}).get("character_cards") if fresh_canvas is not None else None
                 )
                 raw_fld_cards = (
-                    (fresh_folder.settings or {}).get("character_cards")
-                    if fresh_folder is not None
-                    else None
+                    (fresh_folder.settings or {}).get("character_cards") if fresh_folder is not None else None
                 )
                 cvs_cards_copy = (
-                    [dict(c) for c in raw_cvs_cards if isinstance(c, dict)]
-                    if isinstance(raw_cvs_cards, list)
-                    else []
+                    [dict(c) for c in raw_cvs_cards if isinstance(c, dict)] if isinstance(raw_cvs_cards, list) else []
                 )
                 fld_cards_copy = (
-                    [dict(c) for c in raw_fld_cards if isinstance(c, dict)]
-                    if isinstance(raw_fld_cards, list)
-                    else []
+                    [dict(c) for c in raw_fld_cards if isinstance(c, dict)] if isinstance(raw_fld_cards, list) else []
                 )
                 target_card_idx: int | None = None
                 if fresh_canvas is not None and cvs_cards_copy:
@@ -11347,9 +10459,7 @@ async def execute_node_directly(
                     if cvs_sel is not None:
                         target_card_idx, cvs_match_reason = cvs_sel
                         matched_card_obj = dict(cvs_cards_copy[target_card_idx])
-                        existing_cvs_vref = str(
-                            matched_card_obj.get("voice_reference_audio_url") or ""
-                        ).strip()
+                        existing_cvs_vref = str(matched_card_obj.get("voice_reference_audio_url") or "").strip()
                         if is_shared_canvas:
                             vc_src_shared_ok = bool(
                                 vc_source_url
@@ -11376,9 +10486,7 @@ async def execute_node_directly(
                         if allow_cvs_backfill:
                             matched_card_obj["voice_clone_id"] = resolved_voice_clone_id
                             matched_card_obj["voice_model_spec"] = vc_model_spec
-                            if can_write_cvs_vref and (
-                                cvs_match_reason == "a" or not existing_cvs_vref
-                            ):
+                            if can_write_cvs_vref and (cvs_match_reason == "a" or not existing_cvs_vref):
                                 matched_card_obj["voice_reference_audio_url"] = vc_source_url
                             matched_card_obj["updated_at"] = datetime.now(UTC).isoformat()
                             cvs_cards_copy[target_card_idx] = matched_card_obj
@@ -11388,12 +10496,7 @@ async def execute_node_directly(
                             fresh_canvas.settings = fresh_cvs_settings
                             flag_modified(fresh_canvas, "settings")
                             backfilled_canvas_cards_sse = sanitized_backfill_cards
-                if (
-                    target_card_idx is None
-                    and fresh_folder is not None
-                    and can_edit_folder
-                    and fld_cards_copy
-                ):
+                if target_card_idx is None and fresh_folder is not None and can_edit_folder and fld_cards_copy:
                     fld_sel = _select_unambiguous_card_for_vc_backfill_with_reason(
                         fld_cards_copy,
                         resolved_voice_clone_id=resolved_voice_clone_id,
@@ -11409,17 +10512,11 @@ async def execute_node_directly(
                     if fld_sel is not None:
                         fld_target_idx, fld_match_reason = fld_sel
                         sibling_cids = list(
-                            (
-                                await db.scalars(
-                                    select(Canvas.id).where(Canvas.folder_id == fresh_folder.id)
-                                )
-                            ).all()
+                            (await db.scalars(select(Canvas.id).where(Canvas.folder_id == fresh_folder.id))).all()
                         )
                         all_folder_cids = list(dict.fromkeys([canvas_id, *sibling_cids]))
                         matched_fld_card = dict(fld_cards_copy[fld_target_idx])
-                        existing_fld_vref = str(
-                            matched_fld_card.get("voice_reference_audio_url") or ""
-                        ).strip()
+                        existing_fld_vref = str(matched_fld_card.get("voice_reference_audio_url") or "").strip()
                         if is_shared_folder:
                             vc_src_fld_shared_ok = bool(
                                 vc_source_url
@@ -11446,9 +10543,7 @@ async def execute_node_directly(
                         if allow_fld_backfill:
                             matched_fld_card["voice_clone_id"] = resolved_voice_clone_id
                             matched_fld_card["voice_model_spec"] = vc_model_spec
-                            if can_write_fld_vref and (
-                                fld_match_reason == "a" or not existing_fld_vref
-                            ):
+                            if can_write_fld_vref and (fld_match_reason == "a" or not existing_fld_vref):
                                 matched_fld_card["voice_reference_audio_url"] = vc_source_url
                             matched_fld_card["updated_at"] = datetime.now(UTC).isoformat()
                             fld_cards_copy[fld_target_idx] = matched_fld_card
@@ -11570,26 +10665,10 @@ async def execute_node_directly(
                 *([updated_dubbed_video_node] if updated_dubbed_video_node is not None else []),
                 *([updated_group_for_sub] if updated_group_for_sub is not None else []),
                 *([updated_group_for_layers] if updated_group_for_layers is not None else []),
-                *(
-                    [updated_group_for_audio_derived]
-                    if updated_group_for_audio_derived is not None
-                    else []
-                ),
-                *[
-                    hydrated_pushed_map[pn.id]
-                    for pn in pushed_nodes_for_sub
-                    if pn.id in hydrated_pushed_map
-                ],
-                *[
-                    hydrated_pushed_map[pn.id]
-                    for pn in pushed_nodes_for_layers
-                    if pn.id in hydrated_pushed_map
-                ],
-                *[
-                    hydrated_pushed_map[pn.id]
-                    for pn in pushed_nodes_for_audio_derived
-                    if pn.id in hydrated_pushed_map
-                ],
+                *([updated_group_for_audio_derived] if updated_group_for_audio_derived is not None else []),
+                *[hydrated_pushed_map[pn.id] for pn in pushed_nodes_for_sub if pn.id in hydrated_pushed_map],
+                *[hydrated_pushed_map[pn.id] for pn in pushed_nodes_for_layers if pn.id in hydrated_pushed_map],
+                *[hydrated_pushed_map[pn.id] for pn in pushed_nodes_for_audio_derived if pn.id in hydrated_pushed_map],
             ]:
                 if sn.id not in seen_patch_nids:
                     seen_patch_nids.add(sn.id)
@@ -11622,9 +10701,7 @@ async def execute_node_directly(
             )
 
         if candidate_cover_url:
-            is_pg_cov = (
-                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-            )
+            is_pg_cov = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
             try:
                 if is_pg_cov:
                     import app.orchestration.agent_runner as _ar
@@ -11660,9 +10737,7 @@ async def execute_node_directly(
                         await db.rollback()
                     with contextlib.suppress(Exception):
                         await db.scalar(
-                            select(CanvasNode)
-                            .where(CanvasNode.id == node_id)
-                            .execution_options(populate_existing=True)
+                            select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
                         )
 
         if (
@@ -11676,9 +10751,7 @@ async def execute_node_directly(
             if updated_subtitle_group_before is not None:
                 ret_out["_updated_subtitle_group_before"] = updated_subtitle_group_before
             if updated_audio_derived_group_before is not None:
-                ret_out["_updated_audio_derived_group_before"] = (
-                    updated_audio_derived_group_before
-                )
+                ret_out["_updated_audio_derived_group_before"] = updated_audio_derived_group_before
             return ret_out
 
         return merged_output
@@ -11698,9 +10771,7 @@ async def execute_node_directly(
         try:
             await db.rollback()
             fresh_node = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id)
-                .execution_options(populate_existing=True)
+                select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
             )
             if fresh_node is not None and fresh_node.status in (
                 "generating",
@@ -11740,9 +10811,7 @@ async def execute_node_directly(
         try:
             await db.rollback()
             fresh_node = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id)
-                .execution_options(populate_existing=True)
+                select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
             )
             if fresh_node is not None and fresh_node.status in ("generating", "queued"):
                 fresh_node.status = "failed"
@@ -11773,9 +10842,7 @@ async def execute_node_directly(
         try:
             await db.rollback()
             fresh_node = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id)
-                .execution_options(populate_existing=True)
+                select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
             )
             if fresh_node is not None and fresh_node.status in ("generating", "queued"):
                 fresh_node.status = "failed"
@@ -11856,9 +10923,7 @@ async def _persist_media_result(
     elif media_url:
         mirror_kwargs: dict[str, Any] = {
             "category": f"canvas/{node.canvas_id}",
-            "fallback_content_type": (
-                mime_type if mime_type and mime_type != "application/octet-stream" else None
-            ),
+            "fallback_content_type": (mime_type if mime_type and mime_type != "application/octet-stream" else None),
         }
         if max_mirror_bytes is not None:
             mirror_kwargs["max_bytes"] = max_mirror_bytes

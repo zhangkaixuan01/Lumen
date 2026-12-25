@@ -24,9 +24,7 @@ from app.providers.registry import get_registry_for_credentials
 from app.storage.local import LocalStorageProvider
 
 
-async def _make_strict_fk_db(
-    tmp_path: Path, filename: str
-) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
+async def _make_strict_fk_db(tmp_path: Path, filename: str) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / filename}")
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -153,12 +151,8 @@ async def test_canvas_ops_strict_fk_create_and_connect_single_commit(
             )
             assert res1["ok"] is True, res1
 
-            nodes_after = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all()
-            )
-            edges_after = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all()
-            )
+            nodes_after = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all())
+            edges_after = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all())
             assert len(nodes_after) == 3
             assert len(edges_after) == 2
 

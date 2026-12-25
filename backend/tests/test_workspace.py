@@ -81,20 +81,14 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
             ).json()
 
             # 3. Verify strict folder isolation ("不同文件夹下的画布不会串台")
-            f1_list = (
-                await client.get(f"/api/v1/canvases?folder_id={f1['id']}", headers=headers)
-            ).json()
+            f1_list = (await client.get(f"/api/v1/canvases?folder_id={f1['id']}", headers=headers)).json()
             assert [c["id"] for c in f1_list] == [c_f1["id"]]
 
-            f2_list = (
-                await client.get(f"/api/v1/canvases?folder_id={f2['id']}", headers=headers)
-            ).json()
+            f2_list = (await client.get(f"/api/v1/canvases?folder_id={f2['id']}", headers=headers)).json()
             assert [c["id"] for c in f2_list] == [c_f2["id"]]
 
             root_list = (
-                await client.get(
-                    "/api/v1/canvases?space_type=personal&root_only=true", headers=headers
-                )
+                await client.get("/api/v1/canvases?space_type=personal&root_only=true", headers=headers)
             ).json()
             assert [c["id"] for c in root_list] == [c_root["id"]]
 
@@ -109,9 +103,7 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
                 headers=headers,
             )
             assert move_res.status_code == 200
-            folders_after = (
-                await client.get("/api/v1/folders?space_type=personal", headers=headers)
-            ).json()
+            folders_after = (await client.get("/api/v1/folders?space_type=personal", headers=headers)).json()
             f1_after = next(x for x in folders_after if x["id"] == f1["id"])
             assert f1_after["canvas_count"] == 2
 
@@ -126,11 +118,7 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
                 headers=headers,
             )
             assert team_res.status_code == 200
-            team_list = (
-                await client.get(
-                    "/api/v1/canvases?space_type=team&root_only=true", headers=headers
-                )
-            ).json()
+            team_list = (await client.get("/api/v1/canvases?space_type=team&root_only=true", headers=headers)).json()
             assert [c["id"] for c in team_list] == [c_f2["id"]]
 
             # 6. Rename folder & Batch delete canvases
@@ -158,15 +146,11 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
             assert default_team["is_default"] is True
 
             # Default team CANNOT be deleted
-            del_default = await client.delete(
-                f"/api/v1/teams/{default_team['id']}", headers=headers
-            )
+            del_default = await client.delete(f"/api/v1/teams/{default_team['id']}", headers=headers)
             assert del_default.status_code == 400
 
             # Create a second team ("sss") and verify strict isolation from "凯旋的团队"
-            t_sss = (
-                await client.post("/api/v1/teams", json={"name": "sss"}, headers=headers)
-            ).json()
+            t_sss = (await client.post("/api/v1/teams", json={"name": "sss"}, headers=headers)).json()
             assert t_sss["name"] == "sss"
             assert t_sss["is_default"] is False
 
@@ -187,9 +171,7 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
 
             # Querying "sss" sees ONLY sss's folder & canvas
             sss_folders = (
-                await client.get(
-                    f"/api/v1/folders?space_type=team&team_id={t_sss['id']}", headers=headers
-                )
+                await client.get(f"/api/v1/folders?space_type=team&team_id={t_sss['id']}", headers=headers)
             ).json()
             assert [f["id"] for f in sss_folders] == [tf_sss["id"]]
 
@@ -334,9 +316,7 @@ async def test_workspace_folders_isolation_and_batch_actions(tmp_path) -> None:
             assert del_tpl.status_code == 200
             assert del_tpl.json()["deleted_count"] == 2
 
-            mine_tpls = (
-                await client.get("/api/v1/library/templates?scope=mine", headers=headers)
-            ).json()
+            mine_tpls = (await client.get("/api/v1/library/templates?scope=mine", headers=headers)).json()
             assert {tpl1["id"], tpl2["id"]}.isdisjoint({t["id"] for t in mine_tpls})
     finally:
         app.dependency_overrides.clear()

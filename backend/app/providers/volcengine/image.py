@@ -126,12 +126,7 @@ def is_seedream_5_0_model(model_id: str | None) -> bool:
     bare = _normalize_image_model_bare(model_id).lower().replace("_", "-").replace(".", "-")
     if not bare:
         return False
-    return (
-        "seedream-5-0" in bare
-        or "seedream5-0" in bare
-        or "5-0-pro" in bare
-        or "5-0-flash" in bare
-    )
+    return "seedream-5-0" in bare or "seedream5-0" in bare or "5-0-pro" in bare or "5-0-flash" in bare
 
 
 def _is_seedream_4_model(model_id: str | None) -> bool:
@@ -167,9 +162,7 @@ def resolve_seedream_pixel_size(
         if w <= 0 or h <= 0:
             raise ValueError("自定义图片尺寸宽高必须为正整数（格式如 2048x2048）。")
         if w * 16 < h or h * 16 < w:
-            raise ValueError(
-                f"自定义图片尺寸 {w}x{h} 的宽高比超出 Seedream 支持范围（1/16 至 16）。"
-            )
+            raise ValueError(f"自定义图片尺寸 {w}x{h} 的宽高比超出 Seedream 支持范围（1/16 至 16）。")
         px = w * h
         if is_4_x:
             max_px = SEEDREAM_4_MAX_PIXELS
@@ -303,10 +296,7 @@ def _parse_layer_z_index(raw_z: Any) -> int | None:
 def sort_seedream_layer_items[T](items: list[T]) -> list[T]:
     """Deterministically sort Seedream layer decomposition items by valid integer `z_index`."""
     indexed = list(enumerate(items))
-    if any(
-        _parse_layer_z_index(_extract_item_field(item, "z_index")) is not None
-        for _, item in indexed
-    ):
+    if any(_parse_layer_z_index(_extract_item_field(item, "z_index")) is not None for _, item in indexed):
         indexed.sort(
             key=lambda pair: (
                 (z_val := _parse_layer_z_index(_extract_item_field(pair[1], "z_index"))) is None,
@@ -343,9 +333,7 @@ class VolcengineImageProvider(ImageGenProvider):
     def _get_ark(self) -> Any:
         if self._ark is None:
             self._ark_http_client = build_volcengine_http_client()
-            self._ark = build_volcengine_ark_client(
-                self.settings, http_client=self._ark_http_client
-            )
+            self._ark = build_volcengine_ark_client(self.settings, http_client=self._ark_http_client)
         return self._ark
 
     async def aclose(self) -> None:
@@ -394,7 +382,8 @@ class VolcengineImageProvider(ImageGenProvider):
             ref_urls = [str(u).strip() for u in req.reference_image_urls if str(u or "").strip()]
             if len(ref_urls) != 1:
                 raise ValueError(
-                    f"图层拆解模式（layer_decomposition）需要且仅支持 1 张 PNG/JPEG 参考图，当前传入了 {len(ref_urls)} 张。"
+                    "图层拆解模式（layer_decomposition）需要且仅支持 1 张 PNG/JPEG 参考图，"
+                    f"当前传入了 {len(ref_urls)} 张。"
                 )
             kwargs: dict[str, Any] = {
                 "model": wire_model_id,
@@ -443,9 +432,7 @@ class VolcengineImageProvider(ImageGenProvider):
         if clean_mask_url:
             ref_urls = [u for u in ref_urls if u != clean_mask_url]
             if len(ref_urls) >= 10:
-                raise ValueError(
-                    "Seedream supports at most 10 reference images (including mask image)."
-                )
+                raise ValueError("Seedream supports at most 10 reference images (including mask image).")
             if ref_urls:
                 ref_urls.insert(1, clean_mask_url)
             else:
@@ -484,9 +471,7 @@ class VolcengineImageProvider(ImageGenProvider):
         if isinstance(raw_opt, dict):
             opt_mode = str(raw_opt.get("mode") or "").strip().lower()
             if opt_mode == "fast":
-                kwargs["optimize_prompt_options"] = {
-                    "mode": "fast" if (is_5_0_pro or is_4_x) else "standard"
-                }
+                kwargs["optimize_prompt_options"] = {"mode": "fast" if (is_5_0_pro or is_4_x) else "standard"}
             elif opt_mode == "standard":
                 kwargs["optimize_prompt_options"] = {"mode": "standard"}
 
@@ -529,11 +514,7 @@ class VolcengineImageProvider(ImageGenProvider):
                 raise friendly from exc
             raise
 
-        items = (
-            response.get("data")
-            if isinstance(response, dict)
-            else getattr(response, "data", None)
-        ) or []
+        items = (response.get("data") if isinstance(response, dict) else getattr(response, "data", None)) or []
 
         structured_entries: list[dict[str, Any]] = []
         for item in items:
@@ -556,11 +537,7 @@ class VolcengineImageProvider(ImageGenProvider):
                     entry[fld] = _to_plain_value(val)
             structured_entries.append(entry)
 
-        sorted_layers = (
-            sort_seedream_layer_items(structured_entries)
-            if req.layer_decomposition
-            else structured_entries
-        )
+        sorted_layers = sort_seedream_layer_items(structured_entries) if req.layer_decomposition else structured_entries
         urls = [entry["url"] for entry in sorted_layers]
         primary_url = urls[0] if urls else None
         extra_urls = urls[1:] if len(urls) > 1 else []
@@ -568,18 +545,12 @@ class VolcengineImageProvider(ImageGenProvider):
         if primary_url is None:
             err_details: list[str] = []
             err_code: str | None = None
-            resp_err = (
-                response.get("error")
-                if isinstance(response, dict)
-                else getattr(response, "error", None)
-            )
+            resp_err = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
             if resp_err:
                 err_details.append(_format_ark_error(resp_err))
                 err_code = err_code or _extract_ark_error_code(resp_err)
             for item in items:
-                item_err = (
-                    item.get("error") if isinstance(item, dict) else getattr(item, "error", None)
-                )
+                item_err = item.get("error") if isinstance(item, dict) else getattr(item, "error", None)
                 if item_err:
                     err_details.append(_format_ark_error(item_err))
                     err_code = err_code or _extract_ark_error_code(item_err)

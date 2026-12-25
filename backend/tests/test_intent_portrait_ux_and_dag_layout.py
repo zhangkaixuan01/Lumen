@@ -141,9 +141,7 @@ async def test_smart_mode_explicit_unconfigured_provider_guard_and_plan_note(
                 canvas_id=canvas.id,
                 db=db,
                 models=ark_only_reg,
-                storage=LocalStorageProvider(
-                    Settings(storage_local_root=str(tmp_path / "media"))
-                ),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
                 run_id=run.id,
                 thread_id=thread.id,
                 requester_user_id=user.id,
@@ -322,12 +320,8 @@ async def test_character_card_visible_reference_auto_edges_and_atomic_rejection_
             deps = AgentDeps(
                 canvas_id=canvas.id,
                 db=db,
-                models=ModelRegistry(
-                    Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")
-                ),
-                storage=LocalStorageProvider(
-                    Settings(storage_local_root=str(tmp_path / "media"))
-                ),
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
                 run_id=run.id,
                 thread_id=thread.id,
                 requester_user_id=user.id,
@@ -353,13 +347,7 @@ async def test_character_card_visible_reference_auto_edges_and_atomic_rejection_
             assert "生成前确认" in out
             assert deps.suspend_reason == "waiting_approval"
 
-            edges_now = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id)
-                    )
-                ).all()
-            )
+            edges_now = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
             edges_for_a = [e for e in edges_now if e.target_node_id == kf_no_edge.id]
             edges_for_b = [e for e in edges_now if e.target_node_id == kf_with_edge.id]
             # kf_no_edge automatically got 2 visible reference edges (p1, p2); kf_with_edge kept its 1 manual edge!
@@ -376,25 +364,17 @@ async def test_character_card_visible_reference_auto_edges_and_atomic_rejection_
             }
             await db.commit()
 
-            rejected = await reject_run_pending_generations(
-                db=db, run=run, requester_user_id=user.id
-            )
+            rejected = await reject_run_pending_generations(db=db, run=run, requester_user_id=user.id)
             assert len(rejected) == 2
 
-            edges_after = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id)
-                    )
-                ).all()
-            )
+            edges_after = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
             assert [e.id for e in edges_after] == [manual_edge.id]
             await db.refresh(run)
             assert (run.state or {}).get("approval_plan_note") == ""
     finally:
         await engine.dispose()
-        
-        
+
+
 @pytest.mark.asyncio
 async def test_three_layer_dag_spatial_layout_and_user_node_protection(
     tmp_path: Path,
@@ -452,9 +432,7 @@ async def test_three_layer_dag_spatial_layout_and_user_node_protection(
                 canvas_id=canvas.id,
                 db=db,
                 models=ModelRegistry(Settings(deepseek_api_key="sk-ds")),
-                storage=LocalStorageProvider(
-                    Settings(storage_local_root=str(tmp_path / "media"))
-                ),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
                 requester_user_id=user.id,
                 selected_node_ids=[p.id for p in photos],
                 viewport_rect={"x": 100.0, "y": 80.0, "w": 1600.0, "h": 950.0},
@@ -649,9 +627,7 @@ async def test_approval_replaced_divider_ordering_superseded_flag_and_ui_dedupe(
             await db.commit()
 
             # Verify snapshot exposes `approval_plan_note` while `waiting_approval`
-            snap_before = await build_canvas_runtime_snapshot(
-                db, canvas, current_user_id=user.id
-            )
+            snap_before = await build_canvas_runtime_snapshot(db, canvas, current_user_id=user.id)
             assert snap_before["active_run"] is not None
             assert "已备好「脚本」" in snap_before["active_run"]["approval_plan_note"]
 
@@ -660,9 +636,7 @@ async def test_approval_replaced_divider_ordering_superseded_flag_and_ui_dedupe(
                 canvas_id=canvas.id,
                 db=db,
                 models=ModelRegistry(Settings(deepseek_api_key="sk-ds")),
-                storage=LocalStorageProvider(
-                    Settings(storage_local_root=str(tmp_path / "media"))
-                ),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
                 run_id=run.id,
                 thread_id=thread.id,
                 requester_user_id=user.id,
@@ -695,9 +669,7 @@ async def test_approval_replaced_divider_ordering_superseded_flag_and_ui_dedupe(
             assert deps_ui.suggestions == []
 
         token = create_access_token("usr_ar")
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             resp = await client.post(
                 "/api/v1/canvases/cvs_ar/runs",
                 headers={"Authorization": f"Bearer {token}"},
@@ -711,9 +683,7 @@ async def test_approval_replaced_divider_ordering_superseded_flag_and_ui_dedupe(
         async with maker() as db:
             cvs_after = await db.get(Canvas, "cvs_ar")
             assert cvs_after is not None
-            snap_after = await build_canvas_runtime_snapshot(
-                db, cvs_after, current_user_id="usr_ar"
-            )
+            snap_after = await build_canvas_runtime_snapshot(db, cvs_after, current_user_id="usr_ar")
             msgs = snap_after["messages_by_thread"]["thd_ar"]
             assert [m["sender_role"] for m in msgs] == ["user", "system_stopped", "user"]
             assert "已取消上一版 1 项待确认生成" in msgs[1]["content"]
@@ -870,17 +840,13 @@ async def test_step1b_skips_layer_decomp_avoids_same_batch_cycle_and_persists_ch
                 goal="测试",
                 state={},
             )
-            db.add_all(
-                [user, canvas, thread, run, c1_a, c1_b, c2_a, decomp_nd, duo_nd, manual_c1_edge]
-            )
+            db.add_all([user, canvas, thread, run, c1_a, c1_b, c2_a, decomp_nd, duo_nd, manual_c1_edge])
             await db.commit()
 
             deps = AgentDeps(
                 canvas_id=canvas.id,
                 db=db,
-                models=ModelRegistry(
-                    Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")
-                ),
+                models=ModelRegistry(Settings(deepseek_api_key="sk-ds", volcengine_ark_api_key="ark-ok")),
                 storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "m"))),
                 run_id=run.id,
                 thread_id=thread.id,
@@ -919,13 +885,7 @@ async def test_step1b_skips_layer_decomp_avoids_same_batch_cycle_and_persists_ch
             assert "生成前确认" in out
             assert "循环依赖" not in out
 
-            all_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id)
-                    )
-                ).all()
-            )
+            all_edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
             # layer_decomposition node MUST have ZERO incoming character edges!
             assert [e for e in all_edges if e.target_node_id == decomp_nd.id] == []
             # c1_a and c1_b were both in the current batch, so neither wired to the other!
@@ -953,13 +913,7 @@ async def test_step1b_skips_layer_decomp_avoids_same_batch_cycle_and_persists_ch
             await db.commit()
             assert (run.state or {}).get("approval_plan_note") == ""
             assert any(ev.type == "canvas.remove" for ev in stop_events)
-            rem_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id)
-                    )
-                ).all()
-            )
+            rem_edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
             assert [e.id for e in rem_edges] == [manual_c1_edge.id]
     finally:
         await engine.dispose()
@@ -1077,9 +1031,7 @@ async def test_group_boundary_portrait_pair_strip_and_cross_modality_model_sourc
                 goal="测试",
                 state={},
             )
-            db.add_all(
-                [user, canvas, thread, run, p_left, p_right, in_grp_kf, grp, ext_ref, manual_aud]
-            )
+            db.add_all([user, canvas, thread, run, p_left, p_right, in_grp_kf, grp, ext_ref, manual_aud])
             await db.commit()
 
             # DashScope-only user (has HappyWan video key, NO Ark key and NO Volcano Speech key)
@@ -1209,8 +1161,8 @@ async def test_audio_clip_concat_and_seed_audio_binding_mismatch_translation(
 
     translated = translate_volcengine_error(
         RuntimeError(
-            'HTTP 400 InvalidParameter.ReferenceAudioBindingMismatch: '
-            'The prompt does not refer to all of the uploaded reference audio.'
+            "HTTP 400 InvalidParameter.ReferenceAudioBindingMismatch: "
+            "The prompt does not refer to all of the uploaded reference audio."
         ),
         model_id="doubao-seed-audio-1-5-261128",
     )
@@ -1344,13 +1296,7 @@ async def test_audio_clip_concat_and_seed_audio_binding_mismatch_translation(
             assert merged_nd.status == "done"
             assert float((merged_nd.output or {}).get("duration") or 0.0) >= 1.6
             # Verify single reference edge merged_ref -> dub_node
-            dub_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.target_node_id == dub_id)
-                    )
-                ).all()
-            )
+            dub_edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.target_node_id == dub_id))).all())
             assert [e.source_node_id for e in dub_edges] == [merged_id]
     finally:
         await engine.dispose()
@@ -1389,13 +1335,8 @@ def _estimate_zero_crossing_hz(wav_bytes: bytes) -> float:
     # Trim edges slightly to avoid filter fade/window transients
     start = n_samples // 6
     end = n_samples - n_samples // 6
-    mono = [
-        struct.unpack_from("<h", raw, i * 2 * nch)[0]
-        for i in range(start, max(start + 2, end))
-    ]
-    crossings = sum(
-        1 for a, b in zip(mono, mono[1:], strict=False) if (a <= 0 < b) or (a >= 0 > b)
-    )
+    mono = [struct.unpack_from("<h", raw, i * 2 * nch)[0] for i in range(start, max(start + 2, end))]
+    crossings = sum(1 for a, b in zip(mono, mono[1:], strict=False) if (a <= 0 < b) or (a >= 0 > b))
     dur = len(mono) / float(rate)
     return (crossings / 2.0) / max(dur, 1e-6)
 

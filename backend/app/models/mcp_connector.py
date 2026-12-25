@@ -21,9 +21,7 @@ class UserMcpConnector(TimestampMixin, Base):
         Index("ix_user_mcp_connectors_user_enabled", "user_id", "is_enabled"),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("mcp")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("mcp"))
     user_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
@@ -33,9 +31,7 @@ class UserMcpConnector(TimestampMixin, Base):
     preset_key: Mapped[str | None] = mapped_column(String(48), nullable=True)
 
     # streamable_http | sse
-    transport: Mapped[str] = mapped_column(
-        String(24), default="streamable_http", nullable=False
-    )
+    transport: Mapped[str] = mapped_column(String(24), default="streamable_http", nullable=False)
     endpoint_url: Mapped[str] = mapped_column(Text, nullable=False)
 
     # none | bearer | api_key_header
@@ -46,24 +42,16 @@ class UserMcpConnector(TimestampMixin, Base):
     custom_headers_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # read_only | confirm_writes | auto
-    permission_mode: Mapped[str] = mapped_column(
-        String(24), default="confirm_writes", nullable=False
-    )
+    permission_mode: Mapped[str] = mapped_column(String(24), default="confirm_writes", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     # Sanitized tool definitions discovered during probe/sync:
     # [{name, description, input_schema, access_kind: "read"|"write", schema_sha256}]
-    tools_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONType, default=list, nullable=False
-    )
+    tools_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list, nullable=False)
     # User-approved tool allowlist (`list[str]`)
-    enabled_tool_names: Mapped[list[str]] = mapped_column(
-        JSONType, default=list, nullable=False
-    )
+    enabled_tool_names: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
 
-    last_tested_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user: Mapped[User] = relationship(

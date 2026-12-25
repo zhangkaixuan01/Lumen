@@ -107,12 +107,8 @@ async def test_upsert_character_card_voice_auth_and_shared_scope(tmp_path: Path)
                 password_hash="x",
             )
             team = Team(id="tm_sec", name="SecTeam", owner_id=owner.id)
-            tm_owner = TeamMember(
-                id="tmm_1", team_id=team.id, user_id=owner.id, role="owner"
-            )
-            tm_other = TeamMember(
-                id="tmm_2", team_id=team.id, user_id=other.id, role="editor"
-            )
+            tm_owner = TeamMember(id="tmm_1", team_id=team.id, user_id=owner.id, role="owner")
+            tm_other = TeamMember(id="tmm_2", team_id=team.id, user_id=other.id, role="editor")
             cvs_owner = Canvas(
                 id="cvs_owner",
                 user_id=owner.id,
@@ -282,11 +278,7 @@ async def test_upsert_character_card_voice_auth_and_shared_scope(tmp_path: Path)
             )
             assert res_tampered_nd["ok"] is True
             await db.refresh(cvs_owner)
-            nd_card = next(
-                c
-                for c in cvs_owner.settings["character_cards"]
-                if c["name"] == "节点越权测试"
-            )
+            nd_card = next(c for c in cvs_owner.settings["character_cards"] if c["name"] == "节点越权测试")
             assert nd_card.get("voice_reference_audio_url") is None
 
             # 5) Allow valid owned `voice_clone_id` + same-canvas audio URL
@@ -304,9 +296,7 @@ async def test_upsert_character_card_voice_auth_and_shared_scope(tmp_path: Path)
             assert res_valid["ok"] is True
             assert "拒绝" not in res_valid["results_text"]
             await db.refresh(cvs_owner)
-            valid_card = next(
-                c for c in cvs_owner.settings["character_cards"] if c["name"] == "合法主角"
-            )
+            valid_card = next(c for c in cvs_owner.settings["character_cards"] if c["name"] == "合法主角")
             assert valid_card["voice_clone_id"] == "vcl_owner_ok"
             assert valid_card["voice_model_spec"] == f"dashscope:{COSYVOICE_V3_FLASH_MODEL_ID}"
             assert valid_card["voice_reference_audio_url"] == stored_same_canvas.public_url
@@ -325,11 +315,7 @@ async def test_upsert_character_card_voice_auth_and_shared_scope(tmp_path: Path)
             )
             assert res_copy["ok"] is True
             await db.refresh(cvs_owner)
-            copied_card = next(
-                c
-                for c in cvs_owner.settings["character_cards"]
-                if c["name"] == "复制净化角色"
-            )
+            copied_card = next(c for c in cvs_owner.settings["character_cards"] if c["name"] == "复制净化角色")
             assert copied_card.get("voice_reference_audio_url") is None
             assert copied_card.get("voice_clone_id") is None
 
@@ -643,10 +629,7 @@ async def test_direct_runner_vc_backfill_team_isolation_and_priority_c_guards(
             await db.refresh(personal_cvs)
             linwan_after_nar = personal_cvs.settings["character_cards"][0]
             assert linwan_after_nar.get("voice_clone_id") is None
-            assert (
-                linwan_after_nar.get("voice_reference_audio_url")
-                == stored_personal_old.public_url
-            )
+            assert linwan_after_nar.get("voice_reference_audio_url") == stored_personal_old.public_url
 
             # 3) Explicit `@林晚` run (Priority a) backfills `voice_clone_id` AND syncs `voice_reference_audio_url`!
             out_hero = await execute_node_directly(
@@ -662,10 +645,7 @@ async def test_direct_runner_vc_backfill_team_isolation_and_priority_c_guards(
             await db.refresh(personal_cvs)
             linwan_after_hero = personal_cvs.settings["character_cards"][0]
             assert linwan_after_hero["voice_clone_id"] == out_hero["voice_clone_id"]
-            assert (
-                linwan_after_hero["voice_reference_audio_url"]
-                == stored_personal_new.public_url
-            )
+            assert linwan_after_hero["voice_reference_audio_url"] == stored_personal_new.public_url
     finally:
         await drain_pending_audit_tasks()
         set_audit_session_factory(None)
@@ -909,9 +889,7 @@ async def test_drain_steers_suffix_whitelists_focused_node_ids(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_sauc_asr_audit_logging_and_clean_audio_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_sauc_asr_audit_logging_and_clean_audio_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P1-5 & P2-2: SAUC 2.0 records `category='asr'` audit row with exact PCM duration,
     and `inspect(detail='video_audio')` on an audio node omits `"未配置火山方舟"` when SAUC 2.0 succeeds.
     """
@@ -998,13 +976,7 @@ async def test_sauc_asr_audit_logging_and_clean_audio_fallback(
             await drain_pending_audit_tasks()
             assert "明天准时出发" in asr_txt
 
-            rows_1 = list(
-                (
-                    await db.scalars(
-                        select(UsageAuditLog).where(UsageAuditLog.category == "asr")
-                    )
-                ).all()
-            )
+            rows_1 = list((await db.scalars(select(UsageAuditLog).where(UsageAuditLog.category == "asr"))).all())
             assert len(rows_1) == 1
             assert rows_1[0].status == "success"
             assert rows_1[0].vendor_request_id == "sauc_log_001"
@@ -1024,19 +996,11 @@ async def test_sauc_asr_audit_logging_and_clean_audio_fallback(
             inspect_res = await inspect_tool(ctx, targets=[al], detail="video_audio")
             await drain_pending_audit_tasks()
 
-            out_text = str(
-                getattr(inspect_res, "return_value", inspect_res)
-            )
+            out_text = str(getattr(inspect_res, "return_value", inspect_res))
             assert "明天准时出发" in out_text
             assert "未配置火山方舟" not in out_text
 
-            rows_2 = list(
-                (
-                    await db.scalars(
-                        select(UsageAuditLog).where(UsageAuditLog.category == "asr")
-                    )
-                ).all()
-            )
+            rows_2 = list((await db.scalars(select(UsageAuditLog).where(UsageAuditLog.category == "asr"))).all())
             assert len(rows_2) == 2
     finally:
         await drain_pending_audit_tasks()
@@ -1103,9 +1067,7 @@ async def test_batch_executor_extract_video_frame_smart_sharp_wiring(
         )
         return png_bytes, 64, 36
 
-    monkeypatch.setattr(
-        video_clip_mod, "extract_video_frame_sync", _fake_extract_video_frame_sync
-    )
+    monkeypatch.setattr(video_clip_mod, "extract_video_frame_sync", _fake_extract_video_frame_sync)
 
     try:
         async with maker() as db:

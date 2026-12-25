@@ -28,9 +28,7 @@ class Settings(BaseSettings):
 
     # --- App ---
     app_name: str = "Lumen"
-    app_env: Literal["development", "dev", "test", "local", "staging", "production"] = (
-        "development"
-    )
+    app_env: Literal["development", "dev", "test", "local", "staging", "production"] = "development"
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     # Comma-separated trusted reverse proxy IPs/CIDRs (in addition to loopback 127.0.0.1, ::1)
     trusted_proxy_ips: str = ""
@@ -158,11 +156,8 @@ class Settings(BaseSettings):
                     "jwt_secret_key must be changed from the default/template secret in non-dev environments"
                 )
             if len(secret) < 32:
-                raise ValueError(
-                    "jwt_secret_key must be at least 32 characters in non-dev environments"
-                )
+                raise ValueError("jwt_secret_key must be at least 32 characters in non-dev environments")
         return self
-
 
 
 @lru_cache(maxsize=1)

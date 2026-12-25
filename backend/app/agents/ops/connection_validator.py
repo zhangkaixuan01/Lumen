@@ -119,12 +119,7 @@ def _needs_text_multimodal_upgrade(raw_model: Any, src_mod: str) -> bool:
         # DeepSeek V4 Flash supports vision; V4 Pro, V3.1 & MiniMax-M4 are text-only.
         return "deepseek-v4-pro" in spec or "deepseek-v3" in spec or is_minimax_m4
     if src_mod in ("video", "audio"):
-        return (
-            spec.startswith("deepseek:")
-            or "deepseek-v3" in spec
-            or "deepseek-v4" in spec
-            or is_minimax_m4
-        )
+        return spec.startswith("deepseek:") or "deepseek-v3" in spec or "deepseek-v4" in spec or is_minimax_m4
     return False
 
 
@@ -167,10 +162,7 @@ def _resolve_effective_audio_purpose(target: CanvasNode) -> str:
         return "sfx"
     if raw_p == "music":
         return "music"
-    if any(
-        params.get(k)
-        for k in ("voice_clone_id", "voice_id", "voice_type", "speaker", "subtitles")
-    ):
+    if any(params.get(k) for k in ("voice_clone_id", "voice_id", "voice_type", "speaker", "subtitles")):
         return "voice"
     return "music"
 
@@ -232,12 +224,7 @@ def _classify_video_model_limits(raw_model: Any) -> tuple[str, str, int, int, in
             MAX_AUDIO_REFS_FOR_VIDEO_OMNI,
             MAX_TOTAL_REFS_FOR_VIDEO_OMNI,
         )
-    if (
-        "seedance-2-0" in spec
-        or "seedance-2.0" in spec
-        or "seedance2.0" in spec
-        or "seedance2-0" in spec
-    ):
+    if "seedance-2-0" in spec or "seedance-2.0" in spec or "seedance2.0" in spec or "seedance2-0" in spec:
         return (
             "seedance_2_0",
             "Seedance 2.0",
@@ -317,9 +304,7 @@ def validate_agent_connection(
             reason="无法连接：会形成循环依赖（环路），请检查上下游节点方向",
         )
 
-    node_by_id: dict[str, CanvasNode] = {
-        n.id: n for n in all_nodes if n.id not in rem_n and not is_group_node(n)
-    }
+    node_by_id: dict[str, CanvasNode] = {n.id: n for n in all_nodes if n.id not in rem_n and not is_group_node(n)}
     node_by_id[source.id] = source
     node_by_id[target.id] = target
 
@@ -332,10 +317,7 @@ def validate_agent_connection(
         if e.target_node_id != target.id:
             continue
         edge_meta = getattr(e, "edge_meta", None)
-        if (
-            isinstance(edge_meta, dict)
-            and str(edge_meta.get("relation") or "").strip().lower() == "derived"
-        ):
+        if isinstance(edge_meta, dict) and str(edge_meta.get("relation") or "").strip().lower() == "derived":
             continue
         sn = node_by_id.get(e.source_node_id)
         if sn is not None:
@@ -368,20 +350,12 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_IMAGE_REFS_FOR_TEXT} 张参考图片",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "image")
-            eff_up = (
-                up_model
-                if (need_up and up_model is not None and cur_norm != up_model)
-                else None
-            )
+            eff_up = up_model if (need_up and up_model is not None and cur_norm != up_model) else None
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
                 upgrade_target_model=eff_up,
-                notice=(
-                    f"已自动将目标文本节点切换为 {up_label} 以支持图像多模态理解"
-                    if eff_up and up_label
-                    else None
-                ),
+                notice=(f"已自动将目标文本节点切换为 {up_label} 以支持图像多模态理解" if eff_up and up_label else None),
             )
         if src_mod == "video":
             vid_cnt = sum(1 for _, sn in incoming if sn.node_type == "video")
@@ -391,20 +365,12 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_VIDEO_REFS_FOR_TEXT} 段参考视频",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "video")
-            eff_up = (
-                up_model
-                if (need_up and up_model is not None and cur_norm != up_model)
-                else None
-            )
+            eff_up = up_model if (need_up and up_model is not None and cur_norm != up_model) else None
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
                 upgrade_target_model=eff_up,
-                notice=(
-                    f"已自动将目标文本节点切换为 {up_label} 以支持视频多模态理解"
-                    if eff_up and up_label
-                    else None
-                ),
+                notice=(f"已自动将目标文本节点切换为 {up_label} 以支持视频多模态理解" if eff_up and up_label else None),
             )
         if src_mod == "audio":
             aud_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
@@ -414,20 +380,12 @@ def validate_agent_connection(
                     reason=f"文本节点最多支持接入 {MAX_AUDIO_REFS_FOR_TEXT} 段参考音频",
                 )
             need_up = _needs_text_multimodal_upgrade((target.config or {}).get("model"), "audio")
-            eff_up = (
-                up_model
-                if (need_up and up_model is not None and cur_norm != up_model)
-                else None
-            )
+            eff_up = up_model if (need_up and up_model is not None and cur_norm != up_model) else None
             return AgentConnectionValidationResult(
                 ok=True,
                 resolved_slot=slot_val,
                 upgrade_target_model=eff_up,
-                notice=(
-                    f"已自动将目标文本节点切换为 {up_label} 以支持音频多模态理解"
-                    if eff_up and up_label
-                    else None
-                ),
+                notice=(f"已自动将目标文本节点切换为 {up_label} 以支持音频多模态理解" if eff_up and up_label else None),
             )
         return AgentConnectionValidationResult(ok=False, reason=f"不支持连接 {src_mod} 到文本节点")
 
@@ -451,9 +409,7 @@ def validate_agent_connection(
         if src_mod == "text":
             return AgentConnectionValidationResult(ok=True, resolved_slot=slot_val)
         if src_mod == "image":
-            img_lbl, max_img_for_target = _classify_image_model_limits(
-                (target.config or {}).get("model")
-            )
+            img_lbl, max_img_for_target = _classify_image_model_limits((target.config or {}).get("model"))
             img_cnt = sum(1 for _, sn in incoming if sn.node_type == "image")
             if img_cnt >= max_img_for_target:
                 return AgentConnectionValidationResult(
@@ -489,13 +445,9 @@ def validate_agent_connection(
             str(getattr(target, "status", None) or "idle").strip().lower() == "idle"
             and str(t_cfg.get("model_source") or "").strip().lower() == "auto"
         )
-        can_auto_upgrade_hailuo_h3 = (
-            can_auto_upgrade_video and vid_family == "hailuo_2_3" and bool(minimax_enabled)
-        )
+        can_auto_upgrade_hailuo_h3 = can_auto_upgrade_video and vid_family == "hailuo_2_3" and bool(minimax_enabled)
         can_auto_upgrade_kling_omni = (
-            can_auto_upgrade_video
-            and vid_family in ("kling_v3", "kling_4_5")
-            and bool(kling_enabled)
+            can_auto_upgrade_video and vid_family in ("kling_v3", "kling_4_5") and bool(kling_enabled)
         )
 
         # Dedicated strict slot rules for `dashscope:wan2.2-s2v`
@@ -506,11 +458,7 @@ def validate_agent_connection(
             can_auto_upgrade_wan30 = can_auto_upgrade_video and bool(dashscope_key_enabled)
             if src_mod == "video":
                 if can_auto_upgrade_wan30 and slot_val != "audio_drive":
-                    res_sl = (
-                        slot_val
-                        if slot_val in ("first_frame", "last_frame")
-                        else (slot_val or "video_ref")
-                    )
+                    res_sl = slot_val if slot_val in ("first_frame", "last_frame") else (slot_val or "video_ref")
                     patch_w3: dict[str, Any] = (
                         {}
                         if res_sl in ("first_frame", "last_frame") and not existing_s2v_auds
@@ -607,15 +555,12 @@ def validate_agent_connection(
                 reason=f"不支持连接 {src_mod} 到 {vid_model_label}",
             )
 
-        raw_vmode = str(
-            t_params.get("omni_reference_task_type") or t_params.get("video_mode") or ""
-        ).strip().lower()
+        raw_vmode = str(t_params.get("omni_reference_task_type") or t_params.get("video_mode") or "").strip().lower()
         ff_edges = [e for e, _ in incoming if _edge_slot(e) == "first_frame"]
         lf_edges = [e for e, _ in incoming if _edge_slot(e) == "last_frame"]
         has_keyframe_edges = bool(ff_edges or lf_edges)
         has_param_frames = bool(
-            str(t_params.get("first_frame_url") or "").strip()
-            or str(t_params.get("last_frame_url") or "").strip()
+            str(t_params.get("first_frame_url") or "").strip() or str(t_params.get("last_frame_url") or "").strip()
         )
         is_first_last = (
             is_keyframe_only_video
@@ -630,22 +575,15 @@ def validate_agent_connection(
             for e, sn in incoming
         )
         img_ref_cnt = sum(
-            1
-            for e, sn in incoming
-            if sn.node_type == "image" and _edge_slot(e) not in ("first_frame", "last_frame")
+            1 for e, sn in incoming if sn.node_type == "image" and _edge_slot(e) not in ("first_frame", "last_frame")
         )
         vid_ref_cnt = sum(
-            1
-            for e, sn in incoming
-            if sn.node_type == "video" and _edge_slot(e) not in ("first_frame", "last_frame")
+            1 for e, sn in incoming if sn.node_type == "video" and _edge_slot(e) not in ("first_frame", "last_frame")
         )
         aud_ref_cnt = sum(1 for _, sn in incoming if sn.node_type == "audio")
         total_ref_cnt = img_ref_cnt + vid_ref_cnt + aud_ref_cnt
         _dur_s2v = _extract_duration_int(t_params.get("duration"))
-        _is_draft_s2v = bool(
-            _coerce_param_bool(t_params.get("is_draft"))
-            or _coerce_param_bool(t_params.get("draft"))
-        )
+        _is_draft_s2v = bool(_coerce_param_bool(t_params.get("is_draft")) or _coerce_param_bool(t_params.get("draft")))
         _fmt_s2v = str(t_params.get("output_format") or "mp4").strip().lower()
         _can_fit_s2v_params = (_dur_s2v <= 20) and not _is_draft_s2v and _fmt_s2v != "mov"
 
@@ -678,9 +616,7 @@ def validate_agent_connection(
                         target_params_patch={"last_frame_url": None},
                         notice="已自动将目标视频节点切换为 万相 Wan 2.2 数字人口型 以支持 1 图 + 1 音口型直驱",
                     )
-                if has_omni_edges or (
-                    not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")
-                ):
+                if has_omni_edges or (not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
@@ -781,9 +717,7 @@ def validate_agent_connection(
 
             # Unslotted `Image -> Video`
             if is_first_last:
-                unslotted_img_edges = [
-                    e for e, sn in incoming if sn.node_type == "image" and _edge_slot(e) is None
-                ]
+                unslotted_img_edges = [e for e, sn in incoming if sn.node_type == "image" and _edge_slot(e) is None]
                 has_ff = bool(ff_edges) or bool(str(t_params.get("first_frame_url") or "").strip())
                 has_lf = bool(lf_edges) or bool(str(t_params.get("last_frame_url") or "").strip())
                 occupied_slots = (1 if has_ff else 0) + (1 if has_lf else 0) + len(unslotted_img_edges)
@@ -835,11 +769,7 @@ def validate_agent_connection(
                     reason=f"音频连线不能绑定为 {slot_val} 槽位（请使用 slot='audio_drive'）",
                 )
             if max_aud_refs <= 0:
-                if (
-                    can_auto_upgrade_hailuo_h3
-                    and not has_keyframe_edges
-                    and raw_vmode != "first_last"
-                ):
+                if can_auto_upgrade_hailuo_h3 and not has_keyframe_edges and raw_vmode != "first_last":
                     return AgentConnectionValidationResult(
                         ok=True,
                         resolved_slot=slot_val or "audio_drive",
@@ -938,9 +868,7 @@ def validate_agent_connection(
                             "首尾帧过渡请切换为 MiniMax-H3"
                         ),
                     )
-                if has_omni_edges or (
-                    not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")
-                ):
+                if has_omni_edges or (not is_keyframe_only_video and raw_vmode in ("reference", "edit", "extend")):
                     return AgentConnectionValidationResult(
                         ok=False,
                         reason=(
@@ -965,11 +893,7 @@ def validate_agent_connection(
                     notice=f"已替换原{slot_cn}连线" if replace_ids else None,
                 )
             if max_vid_refs <= 0:
-                if (
-                    can_auto_upgrade_kling_omni
-                    and not has_keyframe_edges
-                    and raw_vmode != "first_last"
-                ):
+                if can_auto_upgrade_kling_omni and not has_keyframe_edges and raw_vmode != "first_last":
                     return AgentConnectionValidationResult(
                         ok=True,
                         resolved_slot=slot_val or "video_ref",
@@ -977,11 +901,7 @@ def validate_agent_connection(
                         target_params_patch={"video_mode": "reference"},
                         notice="已自动将目标视频节点升级为 可灵 Kling 3.0 Omni 以支持参考视频输入",
                     )
-                if (
-                    can_auto_upgrade_hailuo_h3
-                    and not has_keyframe_edges
-                    and raw_vmode != "first_last"
-                ):
+                if can_auto_upgrade_hailuo_h3 and not has_keyframe_edges and raw_vmode != "first_last":
                     return AgentConnectionValidationResult(
                         ok=True,
                         resolved_slot=slot_val or "video_ref",
@@ -1026,9 +946,7 @@ def validate_agent_connection(
         t_params = dict(t_cfg.get("params") or {})
         norm_aud_m, _ = normalize_node_model_spec("audio", t_cfg.get("model"))
         eff_aud_model = (norm_aud_m or str(t_cfg.get("model") or "")).strip()
-        is_voice_clone = is_voice_clone_audio_model(t_cfg.get("model")) or is_voice_clone_audio_model(
-            eff_aud_model
-        )
+        is_voice_clone = is_voice_clone_audio_model(t_cfg.get("model")) or is_voice_clone_audio_model(eff_aud_model)
         is_audio_1_5 = (not is_voice_clone) and is_seed_audio_1_5_model(eff_aud_model)
         has_explicit_purpose = bool(str(t_params.get("purpose") or "").strip())
         purpose = "voice" if is_voice_clone else _resolve_effective_audio_purpose(target)
@@ -1109,14 +1027,9 @@ def validate_agent_connection(
                         reason="专业声音复刻最多支持接入 1 段参考音频（3~20 秒清晰人声 WAV）",
                     )
                 needs_vc_patch = (
-                    str(t_params.get("purpose") or "").strip().lower() != "voice"
-                    or raw_task_a != "generate"
+                    str(t_params.get("purpose") or "").strip().lower() != "voice" or raw_task_a != "generate"
                 )
-                vc_patch = (
-                    {"purpose": "voice", "audio_task_type": "generate"}
-                    if needs_vc_patch
-                    else {}
-                )
+                vc_patch = {"purpose": "voice", "audio_task_type": "generate"} if needs_vc_patch else {}
                 return AgentConnectionValidationResult(
                     ok=True,
                     resolved_slot=slot_val or "reference",
@@ -1306,11 +1219,7 @@ def validate_agent_connection(
                     ok=True,
                     resolved_slot=slot_val or "reference",
                 )
-            max_aud_refs = (
-                MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5
-                if is_audio_1_5
-                else MAX_AUDIO_REFS_FOR_AUDIO_CLONE
-            )
+            max_aud_refs = MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 if is_audio_1_5 else MAX_AUDIO_REFS_FOR_AUDIO_CLONE
             raw_vid_voice = str(
                 t_params.get("voice_id")
                 or t_params.get("voice_type")

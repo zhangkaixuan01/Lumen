@@ -106,9 +106,7 @@ def _dummy_run_ctx(deps: AgentDeps) -> RunContext[AgentDeps]:
 
 
 @pytest.mark.asyncio
-async def test_tier_a_compaction_spec_meter_cache_reuse_and_pruning(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_tier_a_compaction_spec_meter_cache_reuse_and_pruning(tmp_path: Path, monkeypatch) -> None:
     assert PRECOMPACT_TOKENS == 120_000
     assert HARD_COMPACT_TOKENS == 160_000
     assert KEEP_RECENT_TOKENS == 32_000
@@ -279,9 +277,7 @@ async def test_tier_a_compaction_spec_meter_cache_reuse_and_pruning(
                     finish_reason="length",
                 )
 
-            hist_msgs, umeta = await build_thread_history_messages(
-                db=db, canvas=cvs, thread_id=thd.id
-            )
+            hist_msgs, umeta = await build_thread_history_messages(db=db, canvas=cvs, thread_id=thd.id)
             assert umeta["compacted_count"] == 1
             assert len(hist_msgs) >= 2
 
@@ -371,9 +367,7 @@ async def test_deepseek_vision_grid_math_and_pillow_normalization(tmp_path: Path
     # Opaque 2400x2400 PNG -> resized to 1302x1302 JPEG <= 2 MiB
     opaque_buf = io.BytesIO()
     Image.new("RGB", (2400, 2400), color=(40, 90, 180)).save(opaque_buf, format="PNG")
-    norm_jpg, mime_jpg, tw, th = _normalize_image_for_deepseek_vision(
-        opaque_buf.getvalue(), "image/png"
-    )
+    norm_jpg, mime_jpg, tw, th = _normalize_image_for_deepseek_vision(opaque_buf.getvalue(), "image/png")
     assert (tw, th) == (1302, 1302)
     assert mime_jpg == "image/jpeg"
     assert len(norm_jpg) <= 2 * 1024 * 1024
@@ -381,9 +375,7 @@ async def test_deepseek_vision_grid_math_and_pillow_normalization(tmp_path: Path
     # Transparent 2400x2400 RGBA PNG -> resized to 1302x1302 WEBP preserving alpha
     alpha_buf = io.BytesIO()
     Image.new("RGBA", (2400, 2400), color=(255, 80, 80, 120)).save(alpha_buf, format="PNG")
-    norm_webp, mime_webp, tw_a, th_a = _normalize_image_for_deepseek_vision(
-        alpha_buf.getvalue(), "image/png"
-    )
+    norm_webp, mime_webp, tw_a, th_a = _normalize_image_for_deepseek_vision(alpha_buf.getvalue(), "image/png")
     assert (tw_a, th_a) == (1302, 1302)
     assert mime_webp == "image/webp"
 
@@ -447,9 +439,7 @@ async def test_deepseek_vision_grid_math_and_pillow_normalization(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_escalating_repeat_tool_guard_3_5_8(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0")
-    )
+    monkeypatch.setattr("app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0"))
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'loop.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -542,9 +532,7 @@ async def test_deepseek_audio_provider_wav_framing_and_fallback(monkeypatch) -> 
     assert sr_unpacked == 24000
 
     # Registry fallback when ONLY `deepseek_api_key` is configured
-    ds_only_reg = get_registry_for_credentials(
-        deepseek_api_key="sk-ds-only", ark_api_key="", speech_api_key=""
-    )
+    ds_only_reg = get_registry_for_credentials(deepseek_api_key="sk-ds-only", ark_api_key="", speech_api_key="")
     aud_prov, aud_model = ds_only_reg.resolve_audio()
     assert isinstance(aud_prov, DeepSeekAudioProvider)
     assert aud_model == "deepseek-tts"
@@ -554,9 +542,7 @@ async def test_deepseek_audio_provider_wav_framing_and_fallback(monkeypatch) -> 
     assert aud_model2 == "deepseek-tts"
 
     # When `volcengine_speech_api_key` IS configured, default resolves to Volcengine, explicit `deepseek:` to DeepSeek
-    both_reg = get_registry_for_credentials(
-        deepseek_api_key="sk-ds", ark_api_key="", speech_api_key="volc-sp"
-    )
+    both_reg = get_registry_for_credentials(deepseek_api_key="sk-ds", ark_api_key="", speech_api_key="volc-sp")
     v_prov, v_model = both_reg.resolve_audio()
     assert v_prov.provider_name == "volcengine"
     assert v_model == "seed-audio-1.0"
@@ -628,21 +614,14 @@ async def test_deepseek_audio_provider_wav_framing_and_fallback(monkeypatch) -> 
     # HTTP 200 with `application/json` body MUST raise RuntimeError instead of saving JSON as WAV!
     tts_json_err_mode["active"] = True
     with pytest.raises(RuntimeError, match="text rejected"):
-        await provider.generate_audio(
-            AudioGenerationRequest(model_id="deepseek-tts", text="bad")
-        )
+        await provider.generate_audio(AudioGenerationRequest(model_id="deepseek-tts", text="bad"))
 
     # `/v1/tools/asr` wraps PCM16 stream into RIFF WAVE multipart upload and yields final transcript
     async def _pcm_stream() -> AsyncIterator[bytes]:
         yield b"\x00\x01" * 1600
         yield b"\x02\x03" * 1600
 
-    chunks = [
-        ch
-        async for ch in provider.stream_transcribe(
-            _pcm_stream(), audio_format="pcm", sample_rate=16000
-        )
-    ]
+    chunks = [ch async for ch in provider.stream_transcribe(_pcm_stream(), audio_format="pcm", sample_rate=16000)]
     assert len(chunks) == 1
     assert chunks[0].is_final is True
     assert chunks[0].text == "帮我生成一张赛博雨夜海报"
@@ -657,9 +636,7 @@ async def test_deepseek_audio_provider_wav_framing_and_fallback(monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(tmp_path: Path, monkeypatch) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
 
     async def _pub(_cid: str, ev: Any) -> str:
@@ -670,21 +647,11 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
     monkeypatch.setattr("app.agents.canvas_agent.is_node_locked", lambda *_a, **_k: _async_val(False))
     monkeypatch.setattr("app.orchestration.agent_runner.publish_canvas_event", _pub)
     monkeypatch.setattr("app.api.v1.runs.publish_canvas_event", _pub)
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([])
-    )
+    monkeypatch.setattr("app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None))
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False))
+    monkeypatch.setattr("app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([]))
     monkeypatch.setattr("app.api.v1.runs.is_run_lease_held", lambda *_a, **_k: _async_val(False))
 
     # 5a. Multi-query Rank Round-Robin merge & graceful HTTP 500 fetch
@@ -753,9 +720,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
             0.005,
         )
 
-    monkeypatch.setattr(
-        "app.agents.tools.search_tools.call_deepseek_search_api", _fake_search_api
-    )
+    monkeypatch.setattr("app.agents.tools.search_tools.call_deepseek_search_api", _fake_search_api)
 
     try:
         async with maker() as db:
@@ -802,10 +767,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
                 ],
             )
             assert "规格确认卡片" in spec_out
-            assert any(
-                a["action"] == "ask_specs" and a["questions"][0]["id"] == "ratio"
-                for a in deps.client_actions
-            )
+            assert any(a["action"] == "ask_specs" and a["questions"][0]["id"] == "ratio" for a in deps.client_actions)
 
             deliv_out = await ui_action(
                 ctx,
@@ -923,9 +885,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
             interim_msgs = list(
                 (
                     await db.scalars(
-                        select(Message).where(
-                            Message.thread_id == thd_gen.id, Message.sender_role == "assistant"
-                        )
+                        select(Message).where(Message.thread_id == thd_gen.id, Message.sender_role == "assistant")
                     )
                 ).all()
             )
@@ -988,9 +948,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
                 yield s
 
         app.dependency_overrides[get_db] = _override_db
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             reg_r = await client.post(
                 "/api/v1/auth/register",
                 json={"nickname": "SteerUser", "username": "steeru01", "password": "password123"},
@@ -1069,30 +1027,14 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(
 
 
 @pytest.mark.asyncio
-async def test_crash_recovery_idempotency_and_context_overflow_retry(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(
-        "app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0")
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.publish_canvas_event", lambda *_a, **_k: _async_val("1-0")
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([])
-    )
+async def test_crash_recovery_idempotency_and_context_overflow_retry(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0"))
+    monkeypatch.setattr("app.orchestration.agent_runner.publish_canvas_event", lambda *_a, **_k: _async_val("1-0"))
+    monkeypatch.setattr("app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None))
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False))
+    monkeypatch.setattr("app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([]))
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'crash_ovf.db'}")
     async with engine.begin() as conn:
@@ -1163,14 +1105,8 @@ async def test_crash_recovery_idempotency_and_context_overflow_retry(
             # 2) Context overflow error triggers forced compaction + seamless retry!
             for idx in range(6):
                 db.add(Message(thread_id=thd.id, sender_role="user", content=f"历史提问 {idx} " * 80))
-                db.add(
-                    Message(
-                        thread_id=thd.id, sender_role="assistant", content=f"历史回答 {idx} " * 80
-                    )
-                )
-            ovf_run = AgentRun(
-                canvas_id=cvs.id, thread_id=thd.id, goal="继续推进当前方案", status="planning"
-            )
+                db.add(Message(thread_id=thd.id, sender_role="assistant", content=f"历史回答 {idx} " * 80))
+            ovf_run = AgentRun(canvas_id=cvs.id, thread_id=thd.id, goal="继续推进当前方案", status="planning")
             db.add(ovf_run)
             await db.commit()
 
@@ -1205,9 +1141,7 @@ async def test_crash_recovery_idempotency_and_context_overflow_retry(
 async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> None:
     # 6a. `ImageUrl` quantum-of-4 offloading alongside `BinaryContent`
     url_imgs = [ImageUrl(url=f"https://cdn.example.com/img_{i}.jpg") for i in range(10)]
-    url_msgs: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(content=["审看 10 张外链图", *url_imgs])])
-    ]
+    url_msgs: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=["审看 10 张外链图", *url_imgs])])]
     pruned_urls = prune_large_run_observations(url_msgs, max_obs_tokens=40_000)
     url_content = pruned_urls[0].parts[0].content  # type: ignore[attr-defined]
     rem_url_imgs = [x for x in url_content if isinstance(x, ImageUrl)]
@@ -1244,9 +1178,7 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
     assert is_untitled_canvas_name("赛博霓虹概念设计") is False
 
     # 6c. Colon-less `"deepseek-tts"` / `"deepseek-flash"` credential checks
-    volc_only_reg = get_registry_for_credentials(
-        deepseek_api_key="", ark_api_key="ark-1", speech_api_key="sp-1"
-    )
+    volc_only_reg = get_registry_for_credentials(deepseek_api_key="", ark_api_key="ark-1", speech_api_key="sp-1")
     with pytest.raises(RuntimeError, match="DeepSeek"):
         assert_registry_can_generate(volc_only_reg, modality="audio", model_spec="deepseek-tts")
     with pytest.raises(RuntimeError, match="DeepSeek"):
@@ -1260,9 +1192,7 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
         {"volcengine_ark_api_key": "ark-1", "volcengine_speech_api_key": "sp-1"},
     )
     with pytest.raises(HTTPException) as exc_info:
-        require_user_credentials_for_generation(
-            volc_only_user, modality="audio", model_spec="deepseek-tts"
-        )
+        require_user_credentials_for_generation(volc_only_user, modality="audio", model_spec="deepseek-tts")
     assert exc_info.value.status_code == 400
     assert "DeepSeek" in str(exc_info.value.detail)
 
@@ -1293,48 +1223,24 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
         yield b"\x01\x00" * 800
 
     with pytest.raises(RuntimeError, match="audio corrupt"):
-        _ = [
-            ch
-            async for ch in ds_audio.stream_transcribe(
-                _one_chunk(), audio_format="pcm", sample_rate=192000
-            )
-        ]
+        _ = [ch async for ch in ds_audio.stream_transcribe(_one_chunk(), audio_format="pcm", sample_rate=192000)]
     assert asr_state["wav_sr"] == 48000  # Clamped from 192000 -> 48000!
 
     asr_state["return_error"] = False
-    ok_chunks = [
-        ch
-        async for ch in ds_audio.stream_transcribe(
-            _one_chunk(), audio_format="pcm", sample_rate=2000
-        )
-    ]
+    ok_chunks = [ch async for ch in ds_audio.stream_transcribe(_one_chunk(), audio_format="pcm", sample_rate=2000)]
     assert asr_state["wav_sr"] == 8000  # Clamped from 2000 -> 8000!
     assert ok_chunks[0].text == "采样率钳制成功"
     monkeypatch.setattr(httpx, "AsyncClient", orig_async_client)
 
     # 6e. Steer completion race (`P0-B1`), recalled steer wakeup (`P0-B2`), attachment dedup (`P0-Cross2`)
     #     & mid-run overflow intra-run tool preservation (`P1-B4`)
-    monkeypatch.setattr(
-        "app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0")
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.publish_canvas_event", lambda *_a, **_k: _async_val("1-0")
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([])
-    )
+    monkeypatch.setattr("app.agents.canvas_agent.publish_canvas_event", lambda *_a, **_k: _async_val("1-0"))
+    monkeypatch.setattr("app.orchestration.agent_runner.publish_canvas_event", lambda *_a, **_k: _async_val("1-0"))
+    monkeypatch.setattr("app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None))
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _r: _async_val(False))
+    monkeypatch.setattr("app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([]))
 
     woke_jobs: list[tuple[Any, ...]] = []
 
@@ -1440,9 +1346,7 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
             }
             await db.commit()
 
-            async def _finish_bg_during_steer(
-                _msgs: list[ModelMessage], _info: AgentInfo
-            ) -> ModelResponse:
+            async def _finish_bg_during_steer(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
                 bg_task.status = "completed"
                 t_node.status = "done"
                 t_node.output = {"url": stored_att.public_url, "mime_type": "image/png"}
@@ -1528,11 +1432,7 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
             # P1-B4: Mid-run `context_length_exceeded` after Step 1 tool call preserves intra-run history
             for idx in range(5):
                 db.add(Message(thread_id=thd.id, sender_role="user", content=f"长历史提问 {idx} " * 90))
-                db.add(
-                    Message(
-                        thread_id=thd.id, sender_role="assistant", content=f"长历史回答 {idx} " * 90
-                    )
-                )
+                db.add(Message(thread_id=thd.id, sender_role="assistant", content=f"长历史回答 {idx} " * 90))
             mid_ovf_run = AgentRun(
                 canvas_id=cvs.id,
                 thread_id=thd.id,
@@ -1570,13 +1470,9 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
                 for m in msgs:
                     if isinstance(m, ModelRequest):
                         for p in m.parts:
-                            if isinstance(p, ToolReturnPart) and "不许重复创建的脚本卡" in str(
-                                p.content
-                            ):
+                            if isinstance(p, ToolReturnPart) and "不许重复创建的脚本卡" in str(p.content):
                                 mid_step["saw_tool_return_on_retry"] = True
-                            if isinstance(p, UserPromptPart) and "先新建一个文本节点再回复我" in str(
-                                p.content
-                            ):
+                            if isinstance(p, UserPromptPart) and "先新建一个文本节点再回复我" in str(p.content):
                                 mid_step["goal_occurrences_on_retry"] += 1
                 return ModelResponse(parts=[TextPart(content="压缩后基于已有节点直接完成收尾！")])
 

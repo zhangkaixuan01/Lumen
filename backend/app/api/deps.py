@@ -76,11 +76,7 @@ def _get_perm_cache(db: AsyncSession) -> dict[Any, Any]:
                     c.clear()
 
             def _clear_on_dml(execute_state: Any) -> None:
-                if (
-                    execute_state.is_delete
-                    or execute_state.is_update
-                    or getattr(execute_state, "is_insert", False)
-                ):
+                if execute_state.is_delete or execute_state.is_update or getattr(execute_state, "is_insert", False):
                     c = info.get(_PERM_CACHE_KEY)
                     if isinstance(c, dict):
                         c.clear()
@@ -328,9 +324,7 @@ async def is_team_member_or_owner(
         cache[mkey] = True
         return True
     member_id = await db.scalar(
-        select(TeamMember.id)
-        .where(TeamMember.team_id == team_id, TeamMember.user_id == user_id)
-        .limit(1)
+        select(TeamMember.id).where(TeamMember.team_id == team_id, TeamMember.user_id == user_id).limit(1)
     )
     is_member = member_id is not None
     cache[mkey] = is_member
@@ -684,9 +678,7 @@ async def populate_canvases_access_metadata(
             if tm is not None:
                 team_map[tid] = tm
 
-        missing_member_tids = [
-            tid for tid in team_ids if ("team_member", tid, current_user_id) not in perm_cache
-        ]
+        missing_member_tids = [tid for tid in team_ids if ("team_member", tid, current_user_id) not in perm_cache]
         if missing_member_tids:
             m_rows = (
                 await db.scalars(
@@ -699,9 +691,7 @@ async def populate_canvases_access_metadata(
             found_m = set(m_rows)
             for tid in missing_member_tids:
                 tm = team_map.get(tid)
-                is_mem = bool(
-                    tm is not None and (tm.owner_id == current_user_id or tid in found_m)
-                )
+                is_mem = bool(tm is not None and (tm.owner_id == current_user_id or tid in found_m))
                 perm_cache[("team_member", tid, current_user_id)] = is_mem
         for tid in team_ids:
             if perm_cache.get(("team_member", tid, current_user_id)):
@@ -712,11 +702,7 @@ async def populate_canvases_access_metadata(
     if all_folder_ids:
         missing_folder_ids = [fid for fid in all_folder_ids if ("folder", fid) not in perm_cache]
         if missing_folder_ids:
-            f_rows = (
-                await db.scalars(
-                    select(CanvasFolder).where(CanvasFolder.id.in_(missing_folder_ids))
-                )
-            ).all()
+            f_rows = (await db.scalars(select(CanvasFolder).where(CanvasFolder.id.in_(missing_folder_ids)))).all()
             found_f = {f.id: f for f in f_rows}
             for fid in missing_folder_ids:
                 perm_cache[("folder", fid)] = found_f.get(fid)
@@ -731,9 +717,7 @@ async def populate_canvases_access_metadata(
         if c.space_type == "team":
             if c.team_id:
                 tm = team_map.get(c.team_id)
-                return bool(
-                    tm is not None and (tm.owner_id == current_user_id or c.team_id in member_tids)
-                )
+                return bool(tm is not None and (tm.owner_id == current_user_id or c.team_id in member_tids))
             return c.user_id == current_user_id
         return c.user_id == current_user_id
 
@@ -753,9 +737,7 @@ async def populate_canvases_access_metadata(
     non_managed_team = [
         c
         for c in canvases
-        if c.space_type == "team"
-        and _batch_has_canvas_access(c)
-        and not _batch_can_manage_canvas(c)
+        if c.space_type == "team" and _batch_has_canvas_access(c) and not _batch_can_manage_canvas(c)
     ]
     granted_cids: set[str] = set()
     granted_fids: set[str] = set()
@@ -894,9 +876,7 @@ async def populate_folders_access_metadata(
         if f.space_type == "team":
             if f.team_id:
                 tm = team_map.get(f.team_id)
-                return bool(
-                    tm is not None and (tm.owner_id == current_user_id or f.team_id in member_tids)
-                )
+                return bool(tm is not None and (tm.owner_id == current_user_id or f.team_id in member_tids))
             return f.user_id == current_user_id
         return f.user_id == current_user_id
 
@@ -912,9 +892,7 @@ async def populate_folders_access_metadata(
     non_managed_team_fids = [
         f.id
         for f in folders
-        if f.space_type == "team"
-        and _batch_has_folder_access(f)
-        and not _batch_can_manage_folder(f)
+        if f.space_type == "team" and _batch_has_folder_access(f) and not _batch_can_manage_folder(f)
     ]
     granted_fids: set[str] = set()
     pending_by_folder: dict[str, str] = {}
@@ -965,9 +943,7 @@ async def populate_folders_access_metadata(
         else:
             item.can_edit = False
             item.access_role = "viewer"
-            item.pending_request_id = (
-                pending_by_folder.get(f.id) if f.space_type == "team" else None
-            )
+            item.pending_request_id = pending_by_folder.get(f.id) if f.space_type == "team" else None
 
 
 async def mark_request_notifications_resolved(
@@ -1067,13 +1043,7 @@ async def cleanup_resource_permissions(
         )
 
     revoked_grantees = list(
-        (
-            await db.scalars(
-                select(EditPermissionGrant.grantee_user_id)
-                .distinct()
-                .where(or_(*grant_clauses))
-            )
-        ).all()
+        (await db.scalars(select(EditPermissionGrant.grantee_user_id).distinct().where(or_(*grant_clauses)))).all()
     )
     await db.execute(delete(EditPermissionGrant).where(or_(*grant_clauses)))
     invalidate_perm_cache(db)
@@ -1261,18 +1231,14 @@ async def cancel_agent_run_in_tx(
         if not isinstance(cfm, dict):
             continue
         cfm_status = str(cfm.get("status") or "").strip().lower()
-        if cfm_status == "pending" or (
-            cfm_status == "executing" and is_mcp_confirm_executing_stale(cfm)
-        ):
+        if cfm_status == "pending" or (cfm_status == "executing" and is_mcp_confirm_executing_stale(cfm)):
             cfm["status"] = "cancelled"
             cfm.pop("executing_started_at", None)
             cancelled_cfms.append(
                 {
                     "request_id": str(cfm.get("request_id") or ""),
                     "kind": str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes",
-                    "requester_user_id": (
-                        str(cfm.get("requester_user_id") or "").strip() or run_req_uid_default
-                    ),
+                    "requester_user_id": (str(cfm.get("requester_user_id") or "").strip() or run_req_uid_default),
                     "titles": list(cfm.get("titles") or []),
                 }
             )
@@ -1403,9 +1369,7 @@ async def cancel_agent_run_in_tx(
         stopped_data["reason"] = reason
     if landing_tasks:
         stopped_data["landing_count"] = len(landing_tasks)
-        stopped_data["landing_titles"] = [
-            str(lt.title or "生成任务") for lt in landing_tasks[:6]
-        ]
+        stopped_data["landing_titles"] = [str(lt.title or "生成任务") for lt in landing_tasks[:6]]
     events.append(
         CanvasEvent(
             type="run.stopped",
@@ -1434,9 +1398,7 @@ async def cancel_user_runs_on_canvases(
             await db.scalars(
                 select(AgentRun).where(
                     AgentRun.canvas_id.in_(cids),
-                    AgentRun.status.in_(
-                        ("planning", "running", "waiting_generation", "waiting_approval")
-                    ),
+                    AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
                 )
             )
         ).all()

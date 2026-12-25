@@ -152,9 +152,7 @@ def _acquire_extract_slot(user_id: str) -> None:
     with _GUARD_LOCK:
         if len(_USER_TIMESTAMPS) > 256:
             stale_uids = [
-                uid_k
-                for uid_k, ts_dq in _USER_TIMESTAMPS.items()
-                if not ts_dq or (now - ts_dq[-1]) > _RATE_WINDOW_SEC
+                uid_k for uid_k, ts_dq in _USER_TIMESTAMPS.items() if not ts_dq or (now - ts_dq[-1]) > _RATE_WINDOW_SEC
             ]
             for uid_k in stale_uids:
                 _USER_TIMESTAMPS.pop(uid_k, None)
@@ -191,20 +189,14 @@ def _compress_image_for_vlm_and_thumb(raw_bytes: bytes) -> tuple[str, bytes]:
         warnings.simplefilter("ignore", Image.DecompressionBombWarning)
         im_ctx = Image.open(io.BytesIO(raw_bytes))
     with im_ctx as im:
-        if (
-            im.width <= 0
-            or im.height <= 0
-            or (im.width * im.height) > MAX_STYLE_IMAGE_PIXELS
-        ):
+        if im.width <= 0 or im.height <= 0 or (im.width * im.height) > MAX_STYLE_IMAGE_PIXELS:
             raise Image.DecompressionBombError("image exceeds 64MP")
         if getattr(im, "is_animated", False):
             im.seek(0)
         im_fixed = ImageOps.exif_transpose(im)
         try:
             im_fixed.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-            if im_fixed.mode in ("RGBA", "LA") or (
-                im_fixed.mode == "P" and "transparency" in im_fixed.info
-            ):
+            if im_fixed.mode in ("RGBA", "LA") or (im_fixed.mode == "P" and "transparency" in im_fixed.info):
                 rgba = im_fixed.convert("RGBA")
                 bg = Image.new("RGB", rgba.size, (18, 18, 22))
                 bg.paste(rgba, mask=rgba.split()[3])
@@ -267,9 +259,7 @@ async def collect_authorized_style_images(
     extracting from a canvas.
     """
     clean_cid = str(canvas_id or "").strip()
-    clean_nids = list(
-        dict.fromkeys(str(n).strip() for n in (node_ids or []) if str(n or "").strip())
-    )[:max_images]
+    clean_nids = list(dict.fromkeys(str(n).strip() for n in (node_ids or []) if str(n or "").strip()))[:max_images]
     if clean_nids and not clean_cid:
         raise HTTPException(status_code=400, detail="指定画布节点萃取时必须提供 canvas_id")
 
@@ -280,13 +270,9 @@ async def collect_authorized_style_images(
     loaded_canvas: Canvas | None = None
     loaded_folder: CanvasFolder | None = None
 
-    clean_aids = list(
-        dict.fromkeys(str(a).strip() for a in (asset_ids or []) if str(a or "").strip())
-    )[:max_images]
+    clean_aids = list(dict.fromkeys(str(a).strip() for a in (asset_ids or []) if str(a or "").strip()))[:max_images]
     if clean_aids:
-        assets = (
-            await db.scalars(select(Asset).where(Asset.id.in_(clean_aids)))
-        ).all()
+        assets = (await db.scalars(select(Asset).where(Asset.id.in_(clean_aids)))).all()
         asset_map = {a.id: a for a in assets}
         for aid in clean_aids:
             ast = asset_map.get(aid)
@@ -295,14 +281,12 @@ async def collect_authorized_style_images(
             meta = dict(ast.meta or {})
             is_auth = await is_asset_owner(
                 db, ast, meta, current_user.id, accessible_team_ids=accessible_tids
-            ) or await is_team_asset_visible(
-                db, ast, meta, accessible_tids=accessible_tids
-            )
+            ) or await is_team_asset_visible(db, ast, meta, accessible_tids=accessible_tids)
             if not is_auth:
                 raise HTTPException(status_code=403, detail="无权读取所选参考素材")
-            is_img_asset = str(ast.media_type or "").lower() == "image" or str(
-                ast.mime_type or ""
-            ).lower().startswith("image/")
+            is_img_asset = str(ast.media_type or "").lower() == "image" or str(ast.mime_type or "").lower().startswith(
+                "image/"
+            )
             if not is_img_asset:
                 raise HTTPException(status_code=400, detail="风格萃取仅支持图像类素材")
             obj_key = normalize_storage_object_key(ast.object_key) or extract_storage_object_key(
@@ -310,12 +294,7 @@ async def collect_authorized_style_images(
             )
             if not obj_key:
                 raise HTTPException(status_code=400, detail="素材缺少受控内部存储对象键")
-            raw_lbl = (
-                meta.get("title")
-                or meta.get("original_filename")
-                or meta.get("filename")
-                or ast.id
-            )
+            raw_lbl = meta.get("title") or meta.get("original_filename") or meta.get("filename") or ast.id
             lbl = sanitize_custom_style_text(raw_lbl, 48) or ast.id[:48]
             authorized_targets.append((obj_key, lbl))
 
@@ -370,17 +349,13 @@ async def collect_authorized_style_images(
                 out = dict(nd.output or {})
                 cfg = dict(nd.config or {})
                 nd_title = sanitize_custom_style_text(nd.title, 48) or nd.id[:48]
-                nd_prompt = sanitize_custom_style_text(
-                    cfg.get("prompt") or out.get("text") or nd.summary or "", 260
-                )
+                nd_prompt = sanitize_custom_style_text(cfg.get("prompt") or out.get("text") or nd.summary or "", 260)
                 if nd_prompt:
                     canvas_notes.append(f"节点「{nd_title[:32]}」提示词参考：{nd_prompt}")
 
                 cand_url = ""
                 cand_key = (
-                    normalize_storage_object_key(str(out.get("object_key") or ""))
-                    if nd.node_type == "image"
-                    else None
+                    normalize_storage_object_key(str(out.get("object_key") or "")) if nd.node_type == "image" else None
                 )
                 if nd.node_type == "image":
                     cand_url = str(out.get("url") or out.get("thumbnail_url") or "").strip()
@@ -510,21 +485,17 @@ async def extract_style_card_draft(
     """Run secure multimodal VLM style/format extraction and return `(sanitized_draft_dict, prepared_images)`."""
     uid = str(current_user.id)
     user_creds = (
-        dict(current_user.provider_credentials)
-        if isinstance(current_user.provider_credentials, dict)
-        else None
+        dict(current_user.provider_credentials) if isinstance(current_user.provider_credentials, dict) else None
     )
     _acquire_extract_slot(uid)
     try:
         models = await resolve_user_registry(db, uid)
-        prepared_imgs, canvas_context, loaded_canvas, loaded_folder = (
-            await collect_authorized_style_images(
-                db,
-                current_user,
-                asset_ids=asset_ids,
-                canvas_id=canvas_id,
-                node_ids=node_ids,
-            )
+        prepared_imgs, canvas_context, loaded_canvas, loaded_folder = await collect_authorized_style_images(
+            db,
+            current_user,
+            asset_ids=asset_ids,
+            canvas_id=canvas_id,
+            node_ids=node_ids,
         )
         loaded_canvas_id = str(loaded_canvas.id) if loaded_canvas is not None else None
         clean_hint = sanitize_custom_style_text(hint_text, 800)
@@ -538,9 +509,7 @@ async def extract_style_card_draft(
         has_images = bool(prepared_imgs)
 
         if models.settings.volcengine_ark_api_key:
-            p_ark, m_ark = (
-                models.resolve_vlm() if has_images else models.resolve_llm()
-            )
+            p_ark, m_ark = models.resolve_vlm() if has_images else models.resolve_llm()
             candidates.append((p_ark, m_ark, {}, True))
         if getattr(models.settings, "dashscope_api_key", ""):
             p_qwen, m_qwen = models.resolve_llm("dashscope:qwen3.8-omni-flash")
@@ -565,7 +534,7 @@ async def extract_style_card_draft(
 
         user_prompt_sections: list[str] = []
         if preferred_kind in ("style", "format"):
-            user_prompt_sections.append(f"目标卡片类型（kind）：固定为 \"{preferred_kind}\"。")
+            user_prompt_sections.append(f'目标卡片类型（kind）：固定为 "{preferred_kind}"。')
         if prepared_imgs:
             lbls = "、".join(im.source_label for im in prepared_imgs)
             user_prompt_sections.append(

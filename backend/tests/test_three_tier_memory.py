@@ -192,9 +192,7 @@ async def test_persist_scoped_memory_tiers_fallback_dedup_and_replacement(
         assert len(cvs_in_folder.settings["memories"]) == 1
 
         # Verify SSE `memory.saved` event carries scope, folder_id, user_id, replaced_id
-        user_replace_ev = next(
-            ev for _cid, ev in events if ev["data"].get("replaced_id") == u_mem1["id"]
-        )
+        user_replace_ev = next(ev for _cid, ev in events if ev["data"].get("replaced_id") == u_mem1["id"])
         assert user_replace_ev["type"] == "memory.saved"
         assert user_replace_ev["data"]["scope"] == "user"
         assert user_replace_ev["data"]["user_id"] == user.id
@@ -203,9 +201,7 @@ async def test_persist_scoped_memory_tiers_fallback_dedup_and_replacement(
 
 
 @pytest.mark.asyncio
-async def test_save_memory_learn_from_generations_guard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_save_memory_learn_from_generations_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def _noop_pub(*_args: Any, **_kwargs: Any) -> str:
         return "1-0"
 
@@ -426,8 +422,7 @@ async def test_blackboard_memory_guidance_precedence_escaping_and_independent_bu
         cvs_sec = bb_budget.split('[当前画布记忆 scope="canvas"]\n', 1)[1].split("\n</memory-guidance>", 1)[0]
         assert estimate_tokens_from_text(user_sec) <= MAX_USER_MEMORY_TOKENS
         assert (
-            estimate_tokens_from_text(proj_sec) + estimate_tokens_from_text(cvs_sec)
-            <= MAX_PROJECT_CANVAS_MEMORY_TOKENS
+            estimate_tokens_from_text(proj_sec) + estimate_tokens_from_text(cvs_sec) <= MAX_PROJECT_CANVAS_MEMORY_TOKENS
         )
 
     await engine.dispose()
@@ -455,27 +450,27 @@ async def test_ai_watermark_closed_loop_in_direct_runner_and_volcengine_provider
     img_prov = VolcengineImageProvider(volc_settings)
     vid_prov = VolcengineVideoProvider(volc_settings)
     assert (
-        img_prov.build_request_kwargs(
-            ImageGenerationRequest(model_id="seedream-5.5", prompt="cat", watermark=True)
-        )["watermark"]
+        img_prov.build_request_kwargs(ImageGenerationRequest(model_id="seedream-5.5", prompt="cat", watermark=True))[
+            "watermark"
+        ]
         is True
     )
     assert (
-        img_prov.build_request_kwargs(
-            ImageGenerationRequest(model_id="seedream-5.5", prompt="cat", watermark=False)
-        )["watermark"]
+        img_prov.build_request_kwargs(ImageGenerationRequest(model_id="seedream-5.5", prompt="cat", watermark=False))[
+            "watermark"
+        ]
         is False
     )
     assert (
-        vid_prov.build_create_kwargs(
-            VideoGenerationRequest(model_id="seedance-2.5", prompt="ocean", watermark=True)
-        )["watermark"]
+        vid_prov.build_create_kwargs(VideoGenerationRequest(model_id="seedance-2.5", prompt="ocean", watermark=True))[
+            "watermark"
+        ]
         is True
     )
     assert (
-        vid_prov.build_create_kwargs(
-            VideoGenerationRequest(model_id="seedance-2.5", prompt="ocean", watermark=False)
-        )["watermark"]
+        vid_prov.build_create_kwargs(VideoGenerationRequest(model_id="seedance-2.5", prompt="ocean", watermark=False))[
+            "watermark"
+        ]
         is False
     )
 
@@ -603,9 +598,7 @@ async def test_folder_settings_auth_memories_endpoints_snapshot_and_sqlite_auto_
     monkeypatch.setattr("app.api.v1.canvases.get_latest_stream_id", _fake_stream_id)
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             reg = await client.post(
                 "/api/v1/auth/register",
                 json={"nickname": "阿凯", "username": "akai2026", "password": "password123"},
@@ -875,10 +868,7 @@ async def test_paused_memory_not_resurrected_and_explicit_reenable_in_place(
         assert u_mems[-1]["category"] == "style"
         assert u_mems[-1]["created_at"] == "2026-01-01T00:00:00+00:00"
         assert "updated_at" in u_mems[-1]
-        assert any(
-            ev.get("type") == "memory.saved" and ev["data"]["memory"]["id"] == "mem_paused_1"
-            for ev in events
-        )
+        assert any(ev.get("type") == "memory.saved" and ev["data"]["memory"]["id"] == "mem_paused_1" for ev in events)
 
     await engine.dispose()
 
@@ -891,12 +881,15 @@ def test_word_boundary_english_negation_and_hardening_helpers() -> None:
         ("winter alpine mountain scenery", "winter alpine mountain scenery snow"),
         ("cinematic color grading workflow", "cinematic color grading workflow notes"),
     ):
-        assert _is_near_duplicate(
-            _normalize_mem_key(variant),
-            _normalize_mem_key(base),
-            raw_new=variant,
-            raw_old=base,
-        ) is True
+        assert (
+            _is_near_duplicate(
+                _normalize_mem_key(variant),
+                _normalize_mem_key(base),
+                raw_new=variant,
+                raw_old=base,
+            )
+            is True
+        )
 
     # Real word-boundary English negations ("no", "not", "never", "without") MUST block near-duplicate!
     for pos, neg in (
@@ -905,12 +898,15 @@ def test_word_boundary_english_negation_and_hardening_helpers() -> None:
         ("apply neon cyberpunk palette", "never apply neon cyberpunk palette"),
         ("render background bokeh blur", "without render background bokeh blur"),
     ):
-        assert _is_near_duplicate(
-            _normalize_mem_key(neg),
-            _normalize_mem_key(pos),
-            raw_new=neg,
-            raw_old=pos,
-        ) is False
+        assert (
+            _is_near_duplicate(
+                _normalize_mem_key(neg),
+                _normalize_mem_key(pos),
+                raw_new=neg,
+                raw_old=pos,
+            )
+            is False
+        )
 
     # `sanitize_memory_items`: cap id/created_at/updated_at to 64 chars & deduplicate colliding IDs
     long_id = "x" * 100
@@ -944,17 +940,13 @@ def test_word_boundary_english_negation_and_hardening_helpers() -> None:
     for falsy in ("false", "0", "no", ""):
         assert (
             img_p.build_request_kwargs(
-                ImageGenerationRequest(
-                    model_id="seedream-5.5", prompt="p", params={"watermark": falsy}
-                )
+                ImageGenerationRequest(model_id="seedream-5.5", prompt="p", params={"watermark": falsy})
             )["watermark"]
             is False
         )
         assert (
             vid_p.build_create_kwargs(
-                VideoGenerationRequest(
-                    model_id="seedance-2.5", prompt="p", params={"watermark": falsy}
-                )
+                VideoGenerationRequest(model_id="seedance-2.5", prompt="p", params={"watermark": falsy})
             )["watermark"]
             is False
         )
@@ -975,9 +967,7 @@ async def test_team_folder_collaborator_permissions_cross_team_reset_and_sse_pri
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             reg_a = await client.post(
                 "/api/v1/auth/register",
                 json={"nickname": "队长A", "username": "ownera2026", "password": "password123"},

@@ -113,11 +113,7 @@ def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, A
     m_dur = _FFMPEG_DURATION_RE.search(stderr_txt)
     if m_dur:
         try:
-            d_sec = (
-                int(m_dur.group(1)) * 3600
-                + int(m_dur.group(2)) * 60
-                + float(m_dur.group(3))
-            )
+            d_sec = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
             if d_sec > 0:
                 duration = round(d_sec, 3)
         except Exception:
@@ -135,9 +131,7 @@ def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, A
                 pass
 
         if width is not None and height is not None:
-            m_rot = _FFMPEG_DISPLAYMATRIX_ROT_RE.search(
-                stderr_txt
-            ) or _FFMPEG_ROTATE_TAG_RE.search(stderr_txt)
+            m_rot = _FFMPEG_DISPLAYMATRIX_ROT_RE.search(stderr_txt) or _FFMPEG_ROTATE_TAG_RE.search(stderr_txt)
             if m_rot:
                 try:
                     rot_deg = int(round(float(m_rot.group(1)))) % 360
@@ -214,9 +208,7 @@ def _probe_uploaded_media_meta_sync(
                 input_arg = str(source)
             else:
                 default_name = "upload.mp4" if media_type == "video" else "upload.mp3"
-                ext = Path(
-                    Path((filename or default_name).replace("\\", "/")).name
-                ).suffix.lower()
+                ext = Path(Path((filename or default_name).replace("\\", "/")).name).suffix.lower()
                 if media_type == "video":
                     if ext not in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
                         ext = ".mp4"
@@ -233,6 +225,7 @@ def _probe_uploaded_media_meta_sync(
             stderr_txt = ""
 
             if media_type == "video" and extract_poster:
+
                 def _run_extract(seek_str: str) -> tuple[bytes | None, str]:
                     cmd = [
                         ffmpeg_bin,
@@ -359,9 +352,7 @@ async def _probe_storage_object_graded(
         presigned_url = await storage.create_presigned_get(object_key, expires_seconds=120)
     except Exception:
         presigned_url = None
-    if isinstance(presigned_url, str) and presigned_url.strip().lower().startswith(
-        ("http://", "https://")
-    ):
+    if isinstance(presigned_url, str) and presigned_url.strip().lower().startswith(("http://", "https://")):
         url_probe = await asyncio.to_thread(
             _probe_uploaded_media_meta_sync,
             presigned_url.strip(),
@@ -370,10 +361,7 @@ async def _probe_storage_object_graded(
             extract_poster=(media_type == "video"),
             timeout_sec=timeout_sec,
         )
-        if any(
-            url_probe.get(k) is not None
-            for k in ("duration", "width", "height", "poster_bytes")
-        ):
+        if any(url_probe.get(k) is not None for k in ("duration", "width", "height", "poster_bytes")):
             return url_probe
 
     # Tier 3: Fallback bounded temp download for <= 32MB objects when URL probing is unavailable
@@ -406,6 +394,7 @@ async def _probe_storage_object_graded(
     # Tier 4: >32MB with URL probing unavailable -> graceful skip (frontend backfills via <video onLoadedMetadata>)
     return {}
 
+
 ALLOWED_EXT_BY_TYPE: dict[str, set[str]] = {
     "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
     "video": {".mp4", ".mov", ".webm"},
@@ -418,11 +407,7 @@ _LIMIT_BY_TYPE: dict[str, int] = {
     "audio": MAX_AUDIO_BYTES,
     "text": MAX_DOC_BYTES,
 }
-_EXT_TO_MODALITY: dict[str, str] = {
-    ext: modality
-    for modality, exts in ALLOWED_EXT_BY_TYPE.items()
-    for ext in exts
-}
+_EXT_TO_MODALITY: dict[str, str] = {ext: modality for modality, exts in ALLOWED_EXT_BY_TYPE.items() for ext in exts}
 _DISALLOWED_UPLOAD_MIME_TYPES = frozenset(
     {
         "image/svg+xml",
@@ -515,9 +500,7 @@ _ALLOWED_UPLOAD_MIME_MAP: dict[str, tuple[str, str]] = {
 DIRECT_UPLOAD_PRESIGN_EXPIRES_SEC = 600
 DIRECT_UPLOAD_TOKEN_EXPIRES_SEC = 900
 _DIRECT_UPLOAD_TOKEN_PURPOSE = "asset_direct_upload"
-_UPLOAD_COMPLETE_LOCAL_LOCKS: WeakValueDictionary[tuple[int, str], asyncio.Lock] = (
-    WeakValueDictionary()
-)
+_UPLOAD_COMPLETE_LOCAL_LOCKS: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
 def _get_local_upload_complete_lock(object_key: str) -> asyncio.Lock:
@@ -603,9 +586,7 @@ class UploadCompleteRequest(BaseModel):
     upload_token: str = Field(..., min_length=16, max_length=4096)
 
 
-def _classify_upload_strict(
-    filename: str | None, content_type: str | None
-) -> tuple[str, int, str]:
+def _classify_upload_strict(filename: str | None, content_type: str | None) -> tuple[str, int, str]:
     """Strictly validate filename + MIME against allowlist and return `(media_type, max_bytes, canonical_mime)`."""
     raw_name = filename or ""
     if "\x00" in raw_name or ".." in raw_name.replace("\\", "/").split("/"):
@@ -629,8 +610,7 @@ def _classify_upload_strict(
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、"
-                    "MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）"
+                    "不支持的文件格式（支持 JPG/PNG/WEBP/GIF、MP4/MOV/WEBM、MP3/WAV/FLAC/AAC/OGG/M4A、TXT/MD/CSV/JSON）"
                 ),
             )
         if clean_ct and clean_ct not in ("application/octet-stream", "binary/octet-stream"):
@@ -708,24 +688,14 @@ def _validate_upload_magic_bytes(
         matched = is_isobmff or is_ebml
         invalid_detail = "视频文件内容无效，仅支持有效的 MP4/MOV/WEBM 视频"
     elif media_type == "audio":
-        is_mp3_or_adts = raw.startswith(b"ID3") or (
-            len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0
-        )
+        is_mp3_or_adts = raw.startswith(b"ID3") or (len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
         is_adif = raw.startswith(b"ADIF")
         is_wav = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
         is_ogg = raw.startswith(b"OggS")
         is_flac = raw.startswith(b"fLaC")
         is_m4a = _is_valid_isobmff_header(raw)
         is_webm_audio = raw.startswith(b"\x1a\x45\xdf\xa3")
-        matched = (
-            is_mp3_or_adts
-            or is_adif
-            or is_wav
-            or is_ogg
-            or is_flac
-            or is_m4a
-            or is_webm_audio
-        )
+        matched = is_mp3_or_adts or is_adif or is_wav or is_ogg or is_flac or is_m4a or is_webm_audio
         invalid_detail = "音频文件内容无效，仅支持有效的 MP3/WAV/FLAC/AAC/OGG/M4A 音频"
 
     if matched:
@@ -897,9 +867,7 @@ async def list_user_assets(
                 return []
             if clean_team_id:
                 branches.append(
-                    base_id.where(meta_tid_expr == clean_team_id)
-                    .order_by(Asset.created_at.desc())
-                    .limit(fetch_cap)
+                    base_id.where(meta_tid_expr == clean_team_id).order_by(Asset.created_at.desc()).limit(fetch_cap)
                 )
                 if team_canvas_ids:
                     branches.append(
@@ -927,9 +895,7 @@ async def list_user_assets(
                     )
         else:
             branches.append(
-                base_id.where(meta_uid_expr == current_user.id)
-                .order_by(Asset.created_at.desc())
-                .limit(fetch_cap)
+                base_id.where(meta_uid_expr == current_user.id).order_by(Asset.created_at.desc()).limit(fetch_cap)
             )
             if owned_canvas_ids:
                 branches.append(
@@ -957,13 +923,7 @@ async def list_user_assets(
         else:
             u_subq = union_all(*branches).subquery()
             raw_ids = list(
-                (
-                    await db.scalars(
-                        select(u_subq.c.id)
-                        .order_by(u_subq.c.created_at.desc())
-                        .limit(fetch_cap * 2)
-                    )
-                ).all()
+                (await db.scalars(select(u_subq.c.id).order_by(u_subq.c.created_at.desc()).limit(fetch_cap * 2))).all()
             )
             unique_ids = list(dict.fromkeys(str(i) for i in raw_ids if i))[:fetch_cap]
             if unique_ids:
@@ -980,9 +940,7 @@ async def list_user_assets(
             if clean_team_id:
                 team_scope_clauses: list[Any] = [meta_tid_expr == clean_team_id]
                 if team_canvas_ids:
-                    team_scope_clauses.append(
-                        and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
-                    )
+                    team_scope_clauses.append(and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids)))
                 stmt = stmt.where(or_(*team_scope_clauses))
             else:
                 legacy_own_clause: Any = (
@@ -998,9 +956,7 @@ async def list_user_assets(
                     and_(tid_empty, legacy_own_clause),
                 ]
                 if team_canvas_ids:
-                    team_scope_clauses.append(
-                        and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids))
-                    )
+                    team_scope_clauses.append(and_(tid_empty, Asset.canvas_id.in_(team_canvas_ids)))
                 stmt = stmt.where(or_(*team_scope_clauses))
         else:
             if owned_canvas_ids:
@@ -1039,9 +995,7 @@ async def list_user_assets(
         if space_type == "team":
             if item_space != "team":
                 continue
-            resolved_ast_tid = await resolve_asset_team_id(
-                db, a, meta, canvas_cache=canvas_cache
-            )
+            resolved_ast_tid = await resolve_asset_team_id(db, a, meta, canvas_cache=canvas_cache)
             if clean_team_id:
                 if resolved_ast_tid != clean_team_id:
                     continue
@@ -1107,9 +1061,7 @@ async def create_asset_folder(
     eff_space = payload.space_type if payload.space_type in ("personal", "team") else "personal"
     eff_team_id: str | None = None
     if eff_space == "team":
-        eff_team_id = await resolve_team_id_for_asset_write(
-            db, current_user.id, payload.team_id, raise_http=True
-        )
+        eff_team_id = await resolve_team_id_for_asset_write(db, current_user.id, payload.team_id, raise_http=True)
     try:
         await ensure_user_asset_folder(
             db,
@@ -1188,9 +1140,7 @@ async def upload_asset_file(
             upload_category = f"users/{current_user.id}/ephemeral_masks"
     else:
         if eff_space == "team":
-            eff_team_id = await resolve_team_id_for_asset_write(
-                db, current_user.id, team_id, raise_http=True
-            )
+            eff_team_id = await resolve_team_id_for_asset_write(db, current_user.id, team_id, raise_http=True)
         upload_category = f"users/{current_user.id}"
 
     # Release idle read-only transaction BEFORE streaming up to 500 MB from client & uploading!
@@ -1219,9 +1169,7 @@ async def upload_asset_file(
                 total_size += len(chunk)
                 if total_size > max_bytes:
                     max_mb = max_bytes // (1024 * 1024)
-                    raise HTTPException(
-                        status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
-                    )
+                    raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
                 if len(head_buf) < 512:
                     head_buf.extend(chunk[: 512 - len(head_buf)])
                 await asyncio.to_thread(spool.write, chunk)
@@ -1239,14 +1187,13 @@ async def upload_asset_file(
                     size=total_size,
                 )
             else:
+
                 def _read_spool() -> bytes:
                     spool.seek(0)
                     return bytes(spool.read())
 
                 raw_bytes = await asyncio.to_thread(_read_spool)
-                stored = await storage.put_bytes(
-                    raw_bytes, object_key=object_key, content_type=content_type
-                )
+                stored = await storage.put_bytes(raw_bytes, object_key=object_key, content_type=content_type)
             uploaded_keys.append(stored.object_key)
 
             probe_media_type: str | None = None
@@ -1258,8 +1205,7 @@ async def upload_asset_file(
             if probe_media_type is not None:
                 probe_src: Any = spool
                 if isinstance(storage, LocalStorageProvider) or (
-                    getattr(storage, "name", "") == "local"
-                    and hasattr(storage, "_resolve_safe_path")
+                    getattr(storage, "name", "") == "local" and hasattr(storage, "_resolve_safe_path")
                 ):
                     with contextlib.suppress(Exception):
                         cand_local = storage._resolve_safe_path(stored.object_key)  # type: ignore[attr-defined]
@@ -1356,9 +1302,7 @@ async def create_asset_upload_presign(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Issue a short-lived direct browser PUT URL (e.g. TOS) or signal `mode='proxy'` fallback."""
-    media_type, max_bytes, effective_ct = _classify_upload_strict(
-        payload.filename, payload.content_type
-    )
+    media_type, max_bytes, effective_ct = _classify_upload_strict(payload.filename, payload.content_type)
 
     if payload.file_size <= 0:
         raise HTTPException(status_code=400, detail="上传文件为空")
@@ -1384,9 +1328,7 @@ async def create_asset_upload_presign(
             presign_category = f"users/{current_user.id}/ephemeral_masks"
     else:
         if eff_space == "team":
-            eff_team_id = await resolve_team_id_for_asset_write(
-                db, current_user.id, payload.team_id, raise_http=True
-            )
+            eff_team_id = await resolve_team_id_for_asset_write(db, current_user.id, payload.team_id, raise_http=True)
         presign_category = f"users/{current_user.id}"
 
     await release_readonly_tx(db)
@@ -1542,14 +1484,10 @@ async def complete_asset_direct_upload(
             if head.size > max_bytes:
                 await _cleanup_bad_upload()
                 max_mb = max_bytes // (1024 * 1024)
-                raise HTTPException(
-                    status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB"
-                )
+                raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
             if expected_size > 0 and head.size != expected_size:
                 await _cleanup_bad_upload()
-                raise HTTPException(
-                    status_code=400, detail="上传文件大小与签名信息不一致，请重新上传"
-                )
+                raise HTTPException(status_code=400, detail="上传文件大小与签名信息不一致，请重新上传")
 
             actual_ct = (head.content_type or effective_ct).split(";", 1)[0].strip().lower()
             if actual_ct in _DISALLOWED_UPLOAD_MIME_TYPES:
@@ -1566,11 +1504,9 @@ async def complete_asset_direct_upload(
                 ext = Path(object_key).suffix.lower() or Path(clean_title).suffix.lower() or None
                 prefix = await storage.get_prefix_bytes(object_key, max_bytes=512)
                 if prefix is None:
-                    supports_prefix = (
-                        getattr(type(storage), "get_prefix_bytes", None)
-                        is not StorageProvider.get_prefix_bytes
-                        or "get_prefix_bytes" in getattr(storage, "__dict__", {})
-                    )
+                    supports_prefix = getattr(
+                        type(storage), "get_prefix_bytes", None
+                    ) is not StorageProvider.get_prefix_bytes or "get_prefix_bytes" in getattr(storage, "__dict__", {})
                     if supports_prefix:
                         raise HTTPException(
                             status_code=503,
@@ -1584,9 +1520,7 @@ async def complete_asset_direct_upload(
                         raise
 
             public_url = storage.get_public_url(object_key)
-            thumbnail_url = (
-                storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
-            )
+            thumbnail_url = storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
 
             if is_ephemeral:
                 return {
@@ -1722,9 +1656,9 @@ async def save_node_to_assets(
     else:
         clean_url = url.strip()
         raw_out_obj_key = str(out.get("object_key") or "").strip()
-        url_is_internal = is_internal_storage_url(
-            clean_url, storage=storage
-        ) or not clean_url.lower().startswith(("http://", "https://"))
+        url_is_internal = is_internal_storage_url(clean_url, storage=storage) or not clean_url.lower().startswith(
+            ("http://", "https://")
+        )
         obj_key_is_internal = bool(
             raw_out_obj_key
             and (
@@ -1735,9 +1669,7 @@ async def save_node_to_assets(
         url_key: str | None = None
         explicit_key: str | None = None
         if url_is_internal:
-            url_key = extract_storage_object_key(
-                clean_url, object_key=clean_url, storage=storage
-            )
+            url_key = extract_storage_object_key(clean_url, object_key=clean_url, storage=storage)
             if url_key is None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -1788,9 +1720,7 @@ async def save_node_to_assets(
             or not raw_thumb.lower().startswith(("http://", "https://"))
         )
     ):
-        thumb_key = extract_storage_object_key(
-            raw_thumb, object_key=raw_thumb, storage=storage
-        )
+        thumb_key = extract_storage_object_key(raw_thumb, object_key=raw_thumb, storage=storage)
         if not thumb_key or not await is_storage_object_key_authorized(
             thumb_key,
             db=db,
@@ -1826,9 +1756,7 @@ async def save_node_to_assets(
         meta_dict["team_id"] = eff_team_id
 
     same_space_canvas = (
-        node_cvs is not None
-        and space == node_cvs.space_type
-        and (space != "team" or eff_team_id == node_cvs.team_id)
+        node_cvs is not None and space == node_cvs.space_type and (space != "team" or eff_team_id == node_cvs.team_id)
     )
     asset = Asset(
         canvas_id=node.canvas_id if same_space_canvas else None,
@@ -1909,9 +1837,7 @@ async def _resolve_url_bytes(
     if clean_url.startswith(("http://", "https://")):
         try:
             current_url = clean_url
-            async with create_ssrf_safe_async_client(
-                timeout=20.0, follow_redirects=False
-            ) as client:
+            async with create_ssrf_safe_async_client(timeout=20.0, follow_redirects=False) as client:
                 for _hop in range(4):
                     if is_internal_storage_url(current_url, storage=storage):
                         return None, ""
@@ -1940,9 +1866,7 @@ async def _resolve_url_bytes(
     return None, ""
 
 
-def _build_attachment_content_disposition(
-    raw_filename: str | None, fallback_ext: str = ""
-) -> str:
+def _build_attachment_content_disposition(raw_filename: str | None, fallback_ext: str = "") -> str:
     base = Path((raw_filename or "").replace("\\", "/")).name
     base = re.sub(r'[\x00-\x1f\x7f\\/:*?"<>|]+', "_", base).strip(" .")
     if not base:
@@ -1956,9 +1880,7 @@ def _build_attachment_content_disposition(
     if not re.fullmatch(r"\.[A-Za-z0-9]{1,16}", cur_suffix) and clean_fallback:
         base = f"{base}{clean_fallback}"
     p_base = Path(base)
-    valid_ext = (
-        p_base.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", p_base.suffix) else ""
-    )
+    valid_ext = p_base.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", p_base.suffix) else ""
     if len(base) > 200:
         if valid_ext:
             max_stem_len = max(1, 200 - len(valid_ext))
@@ -1971,7 +1893,7 @@ def _build_attachment_content_disposition(
     ascii_suffix = p.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", p.suffix) else ""
     ascii_name = f"{ascii_stem}{ascii_suffix}"
     utf8_quoted = quote(base, safe="")
-    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_quoted}'
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_quoted}"
 
 
 def _node_output_contains_url(out: Any, target_url: str) -> bool:
@@ -2061,9 +1983,7 @@ async def download_asset_proxy(
 
         hinted_mime = asset.mime_type
         if not fallback_name:
-            fallback_name = str(meta.get("title") or "").strip() or Path(
-                asset.object_key or asset.public_url
-            ).name
+            fallback_name = str(meta.get("title") or "").strip() or Path(asset.object_key or asset.public_url).name
         cand_key = extract_storage_object_key(
             asset.public_url,
             object_key=asset.object_key,
@@ -2081,9 +2001,7 @@ async def download_asset_proxy(
         if low_u.startswith(("javascript:", "vbscript:", "data:", "file:", "blob:", "ftp:")):
             raise HTTPException(status_code=400, detail="不支持的下载地址")
 
-        is_internal = is_internal_storage_url(clean_url, storage=storage) or clean_url.startswith(
-            "/static/storage/"
-        )
+        is_internal = is_internal_storage_url(clean_url, storage=storage) or clean_url.startswith("/static/storage/")
         if is_internal:
             cand_key = extract_storage_object_key(clean_url, storage=storage)
             if cand_key is None:
@@ -2122,11 +2040,7 @@ async def download_asset_proxy(
                             ext_url_authorized = True
                     else:
                         cvs_node_outs = (
-                            await db.scalars(
-                                select(CanvasNode.output).where(
-                                    CanvasNode.canvas_id == clean_canvas_id
-                                )
-                            )
+                            await db.scalars(select(CanvasNode.output).where(CanvasNode.canvas_id == clean_canvas_id))
                         ).all()
                         if any(_node_output_contains_url(o, clean_url) for o in cvs_node_outs):
                             ext_url_authorized = True
@@ -2145,17 +2059,13 @@ async def download_asset_proxy(
                 target_nd = await db.get(CanvasNode, clean_node_id)
                 if target_nd is not None:
                     target_cvs = await db.get(Canvas, target_nd.canvas_id)
-                    if await has_canvas_access(
-                        db, target_cvs, current_user.id
-                    ) and _node_output_contains_url(target_nd.output, clean_url):
+                    if await has_canvas_access(db, target_cvs, current_user.id) and _node_output_contains_url(
+                        target_nd.output, clean_url
+                    ):
                         ext_url_authorized = True
             if not ext_url_authorized:
                 cand_assets = list(
-                    (
-                        await db.scalars(
-                            select(Asset).where(Asset.public_url == clean_url).limit(20)
-                        )
-                    ).all()
+                    (await db.scalars(select(Asset).where(Asset.public_url == clean_url).limit(20))).all()
                 )
                 if cand_assets:
                     accessible_tids = await get_user_team_ids(db, current_user.id)
@@ -2176,9 +2086,7 @@ async def download_asset_proxy(
                             ext_url_authorized = True
                             break
             if not ext_url_authorized:
-                raise HTTPException(
-                    status_code=403, detail="无权代理下载未关联当前账号或画布的外部地址"
-                )
+                raise HTTPException(status_code=403, detail="无权代理下载未关联当前账号或画布的外部地址")
             target_http_url = clean_url
             if not fallback_name:
                 fallback_name = Path(clean_url.split("?", 1)[0]).name or "download"
@@ -2196,9 +2104,7 @@ async def download_asset_proxy(
     if resolved_obj_key is not None:
         obj_ext = Path(resolved_obj_key).suffix.lower()
         eff_mime = _safe_download_mime(hinted_mime, obj_ext)
-        disp = _build_attachment_content_disposition(
-            filename or fallback_name or Path(resolved_obj_key).name, obj_ext
-        )
+        disp = _build_attachment_content_disposition(filename or fallback_name or Path(resolved_obj_key).name, obj_ext)
 
         # 1. Local storage -> direct async chunked disk stream
         if isinstance(storage, LocalStorageProvider) or (
@@ -2236,15 +2142,11 @@ async def download_asset_proxy(
         # 2. Cloud storage -> stream via short-lived presigned GET URL (falls back to get_bytes if unsupported)
         presigned_get: str | None = None
         try:
-            presigned_get = await storage.create_presigned_get(
-                resolved_obj_key, expires_seconds=300
-            )
+            presigned_get = await storage.create_presigned_get(resolved_obj_key, expires_seconds=300)
         except Exception:
             presigned_get = None
 
-        if isinstance(presigned_get, str) and presigned_get.strip().lower().startswith(
-            ("http://", "https://")
-        ):
+        if isinstance(presigned_get, str) and presigned_get.strip().lower().startswith(("http://", "https://")):
             client = create_ssrf_safe_async_client(
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
                 follow_redirects=False,
@@ -2397,9 +2299,7 @@ async def batch_download_zip(
     accessible_tids = await get_user_team_ids(db, current_user.id)
 
     if payload.node_ids:
-        nodes = (
-            await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(payload.node_ids)))
-        ).all()
+        nodes = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(payload.node_ids)))).all()
         for nd in nodes:
             if nd.canvas_id not in canvas_cache:
                 canvas_cache[nd.canvas_id] = await db.get(Canvas, nd.canvas_id)
@@ -2451,9 +2351,7 @@ async def batch_download_zip(
     # Pre-authorize all internal storage targets per (obj_key, src_canvas_id) while DB tx is open,
     # then release the read-only transaction before external storage / remote HTTP I/O.
     preauth_by_target: dict[tuple[str, str | None], bool] = {}
-    targets_with_auth: list[
-        tuple[str | None, str, str | None, str | None, str | None, bool]
-    ] = []
+    targets_with_auth: list[tuple[str | None, str, str | None, str | None, str | None, bool]] = []
     for url, name, txt, src_canvas_id, obj_key in raw_targets:
         target_preauth = False
         if url or obj_key:
@@ -2497,12 +2395,7 @@ async def batch_download_zip(
         for url, name, txt, src_canvas_id, obj_key, target_preauth in targets_with_auth:
             if url or obj_key:
                 dedup_token = (
-                    extract_storage_object_key(
-                        url or "", object_key=obj_key, storage=storage
-                    )
-                    or url
-                    or obj_key
-                    or ""
+                    extract_storage_object_key(url or "", object_key=obj_key, storage=storage) or url or obj_key or ""
                 )
                 if dedup_token and dedup_token in seen_urls:
                     continue
@@ -2626,10 +2519,7 @@ async def update_asset_meta(
             meta.pop("team_id", None)
     eff_space = str(meta.get("space_type") or "personal")
     if eff_space == "team":
-        req_or_existing_tid = (
-            (payload.team_id or "").strip()
-            or (str(meta.get("team_id") or "").strip() or None)
-        )
+        req_or_existing_tid = (payload.team_id or "").strip() or (str(meta.get("team_id") or "").strip() or None)
         eff_tid = await resolve_team_id_for_asset_write(
             db,
             current_user.id,
@@ -2638,9 +2528,7 @@ async def update_asset_meta(
             raise_http=True,
         )
         meta["team_id"] = eff_tid
-        if asset_cvs is not None and (
-            asset_cvs.space_type != "team" or asset_cvs.team_id != eff_tid
-        ):
+        if asset_cvs is not None and (asset_cvs.space_type != "team" or asset_cvs.team_id != eff_tid):
             asset.canvas_id = None
     elif asset_cvs is not None and asset_cvs.space_type == "team":
         asset.canvas_id = None
@@ -2663,9 +2551,7 @@ async def duplicate_asset(
     if src is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     src_meta = dict(src.meta or {})
-    if src_meta.get("team_deleted") or (
-        src_meta.get("deleted_from_library") and src_meta.get("deleted_from_history")
-    ):
+    if src_meta.get("team_deleted") or (src_meta.get("deleted_from_library") and src_meta.get("deleted_from_history")):
         raise HTTPException(status_code=404, detail="素材不存在")
     accessible_tids = await get_user_team_ids(db, current_user.id)
     is_owner = await is_asset_owner(
@@ -2690,9 +2576,7 @@ async def duplicate_asset(
         "title": f"{src_meta.get('title', '素材')} (副本)",
         "saved": True,
     }
-    src_orig_uid = str(
-        src_meta.get("original_user_id") or src_meta.get("user_id") or ""
-    ).strip()
+    src_orig_uid = str(src_meta.get("original_user_id") or src_meta.get("user_id") or "").strip()
     if src_orig_uid and src_orig_uid != current_user.id:
         copy_meta["original_user_id"] = src_orig_uid
     copy_meta.pop("deleted_from_library", None)

@@ -1,4 +1,5 @@
-"""Tests for Usage Audit Center (3-scope RBAC, exact billing, IP privacy, CSV export, Alembic 0005) & Change Password."""
+"""Tests for Usage Audit Center (3-scope RBAC, exact billing, IP privacy, CSV export, Alembic 0005) &
+Change Password."""
 
 from __future__ import annotations
 
@@ -65,22 +66,15 @@ def test_client_ip_extraction_behind_trusted_proxy_only(monkeypatch) -> None:
     )
     assert extract_client_ip_from_headers("::1", multi_xff_headers) == "198.51.100.7"
     # Fall back to X-Real-IP ONLY when X-Forwarded-For is completely absent/blank
+    assert extract_client_ip_from_headers("127.0.0.1", {"x-real-ip": "203.0.113.42"}) == "203.0.113.42"
     assert (
-        extract_client_ip_from_headers("127.0.0.1", {"x-real-ip": "203.0.113.42"})
-        == "203.0.113.42"
-    )
-    assert (
-        extract_client_ip_from_headers(
-            "127.0.0.1", {"x-forwarded-for": "   ", "x-real-ip": "203.0.113.42"}
-        )
+        extract_client_ip_from_headers("127.0.0.1", {"x-forwarded-for": "   ", "x-real-ip": "203.0.113.42"})
         == "203.0.113.42"
     )
     # When X-Forwarded-For is present with unparseable trailing hop or only trusted proxies,
     # NEVER skip left into attacker-controlled entries and NEVER fall back to X-Real-IP!
     assert (
-        extract_client_ip_from_headers(
-            "127.0.0.1", {"x-forwarded-for": "not-an-ip", "x-real-ip": "203.0.113.42"}
-        )
+        extract_client_ip_from_headers("127.0.0.1", {"x-forwarded-for": "not-an-ip", "x-real-ip": "203.0.113.42"})
         == "127.0.0.1"
     )
     assert (
@@ -91,18 +85,14 @@ def test_client_ip_extraction_behind_trusted_proxy_only(monkeypatch) -> None:
         == "127.0.0.1"
     )
     assert (
-        extract_client_ip_from_headers(
-            "127.0.0.1", {"x-forwarded-for": "127.0.0.1", "x-real-ip": "203.0.113.42"}
-        )
+        extract_client_ip_from_headers("127.0.0.1", {"x-forwarded-for": "127.0.0.1", "x-real-ip": "203.0.113.42"})
         == "127.0.0.1"
     )
     # IPv4:port normalization
     assert normalize_ip("203.0.113.5:54321") == "203.0.113.5"
     assert normalize_ip("[2001:db8::1]:8080") == "2001:db8::1"
     assert (
-        extract_client_ip_from_headers(
-            "127.0.0.1", {"x-forwarded-for": "203.0.113.5:54321, 127.0.0.1"}
-        )
+        extract_client_ip_from_headers("127.0.0.1", {"x-forwarded-for": "203.0.113.5:54321, 127.0.0.1"})
         == "203.0.113.5"
     )
     # Direct non-loopback client MUST NOT be allowed to spoof X-Real-IP / X-Forwarded-For
@@ -114,9 +104,7 @@ def test_client_ip_extraction_behind_trusted_proxy_only(monkeypatch) -> None:
         == "198.51.100.99"
     )
     # Invalid spoofed header falls back cleanly to peer
-    assert (
-        extract_client_ip_from_headers("127.0.0.1", {"x-real-ip": "not-an-ip"}) == "127.0.0.1"
-    )
+    assert extract_client_ip_from_headers("127.0.0.1", {"x-real-ip": "not-an-ip"}) == "127.0.0.1"
     # Configured TRUSTED_PROXY_IPS CIDR trusts reverse proxy hops (including IPv4-mapped IPv6 & bracketed IPv6 CIDR)
     monkeypatch.setenv(
         "TRUSTED_PROXY_IPS",
@@ -422,9 +410,7 @@ async def test_audit_three_scope_rbac_ip_privacy_and_csv_export(tmp_path) -> Non
                 ]
             )
 
-            folder = CanvasFolder(
-                user_id=u_owner.id, space_type="team", team_id=team.id, name="商业短片项目"
-            )
+            folder = CanvasFolder(user_id=u_owner.id, space_type="team", team_id=team.id, name="商业短片项目")
             db.add(folder)
             await db.flush()
 
@@ -453,7 +439,7 @@ async def test_audit_three_scope_rbac_ip_privacy_and_csv_export(tmp_path) -> Non
                 provider="volcengine",
                 model_id="doubao-seedance-2-5-260628",
                 action="generate",
-                input_summary="=HYPERLINK(\"http://evil\",\"镜头推进\")",
+                input_summary='=HYPERLINK("http://evil","镜头推进")',
                 input_payload={"prompt": "镜头推进"},
                 params={"resolution": "1080p", "duration": 5},
             )
@@ -526,9 +512,7 @@ async def test_audit_three_scope_rbac_ip_privacy_and_csv_export(tmp_path) -> Non
 
             # Team owner detail view also masks client_ip and includes sibling related_logs via run_id
             vid_id = h_team_vid.audit_id
-            r_team_det = await client.get(
-                f"/api/v1/audit/logs/{vid_id}?scope=team&team_id={team_id}", headers=h_own
-            )
+            r_team_det = await client.get(f"/api/v1/audit/logs/{vid_id}?scope=team&team_id={team_id}", headers=h_own)
             assert r_team_det.status_code == 200
             det = r_team_det.json()
             assert det["client_ip"] is None
@@ -545,9 +529,7 @@ async def test_audit_three_scope_rbac_ip_privacy_and_csv_export(tmp_path) -> Non
             assert r_forbidden_det.status_code == 403
 
             # Team owner CSV export MUST omit client_ip & neutralize formula injection
-            r_team_csv = await client.get(
-                f"/api/v1/audit/export?scope=team&team_id={team_id}", headers=h_own
-            )
+            r_team_csv = await client.get(f"/api/v1/audit/export?scope=team&team_id={team_id}", headers=h_own)
             assert r_team_csv.status_code == 200
             csv_text = r_team_csv.content.decode("utf-8-sig")
             assert "198.51.100.22" not in csv_text
@@ -560,16 +542,12 @@ async def test_audit_three_scope_rbac_ip_privacy_and_csv_export(tmp_path) -> Non
             assert r_glob_all.json()["total"] == 3
             assert r_glob_all.json()["can_view_client_ip"] is True
 
-            r_by_tid = await client.get(
-                "/api/v1/audit/logs?scope=global&q=cgt-20261212-team001", headers=h_adm
-            )
+            r_by_tid = await client.get("/api/v1/audit/logs?scope=global&q=cgt-20261212-team001", headers=h_adm)
             assert r_by_tid.status_code == 200
             assert r_by_tid.json()["total"] == 1
             assert r_by_tid.json()["items"][0]["client_ip"] == "198.51.100.22"
 
-            r_by_ip = await client.get(
-                "/api/v1/audit/logs?scope=global&client_ip=203.0.113.88", headers=h_adm
-            )
+            r_by_ip = await client.get("/api/v1/audit/logs?scope=global&client_ip=203.0.113.88", headers=h_adm)
             assert r_by_ip.status_code == 200
             assert r_by_ip.json()["total"] == 1
             assert r_by_ip.json()["items"][0]["vendor_request_id"] == "req_private_img_1"
@@ -1049,15 +1027,9 @@ async def test_password_change_invalidates_old_and_legacy_jwts_across_http_and_s
             assert (
                 await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_token}"})
             ).status_code == 401
-            assert (
-                await client.get(f"/api/v1/canvases/{canvas_id}/events?token={old_token}")
-            ).status_code == 401
-            assert (
-                await client.get(f"/api/v1/notifications/stream?token={old_token}")
-            ).status_code == 401
-            assert (
-                await client.get(f"/api/v1/notifications/stream?token={legacy_token}")
-            ).status_code == 401
+            assert (await client.get(f"/api/v1/canvases/{canvas_id}/events?token={old_token}")).status_code == 401
+            assert (await client.get(f"/api/v1/notifications/stream?token={old_token}")).status_code == 401
+            assert (await client.get(f"/api/v1/notifications/stream?token={legacy_token}")).status_code == 401
 
             # New token works and PATCH /auth/preferences preserves internal `_password_changed_at`
             new_headers = {"Authorization": f"Bearer {new_token}"}
@@ -1078,15 +1050,11 @@ async def test_password_change_invalidates_old_and_legacy_jwts_across_http_and_s
             old_payload = decode_access_token_payload(old_token)
             new_payload = decode_access_token_payload(new_token)
             assert (
-                await events_route._has_live_canvas_access(
-                    _override_db, canvas_id, user_id, token_payload=old_payload
-                )
+                await events_route._has_live_canvas_access(_override_db, canvas_id, user_id, token_payload=old_payload)
                 is False
             )
             assert (
-                await events_route._has_live_canvas_access(
-                    _override_db, canvas_id, user_id, token_payload=new_payload
-                )
+                await events_route._has_live_canvas_access(_override_db, canvas_id, user_id, token_payload=new_payload)
                 is True
             )
             async with factory() as db:
@@ -1095,9 +1063,7 @@ async def test_password_change_invalidates_old_and_legacy_jwts_across_http_and_s
                 u.must_change_password = True
                 await db.commit()
             assert (
-                await events_route._has_live_canvas_access(
-                    _override_db, canvas_id, user_id, token_payload=new_payload
-                )
+                await events_route._has_live_canvas_access(_override_db, canvas_id, user_id, token_payload=new_payload)
                 is False
             )
     finally:
@@ -1105,9 +1071,7 @@ async def test_password_change_invalidates_old_and_legacy_jwts_across_http_and_s
 
 
 @pytest.mark.asyncio
-async def test_audit_scalability_sql_summary_team_space_parity_and_export_headers(
-    tmp_path, monkeypatch
-) -> None:
+async def test_audit_scalability_sql_summary_team_space_parity_and_export_headers(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "audit_sql_summary.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -1231,9 +1195,7 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             assert r_pers_via_team.status_code == 403
 
             # And related_logs on team detail MUST exclude personal sibling with same run_id
-            r_team_det = await client.get(
-                f"/api/v1/audit/logs/{team_log_id}?scope=team&team_id={tid}", headers=h_own
-            )
+            r_team_det = await client.get(f"/api/v1/audit/logs/{team_log_id}?scope=team&team_id={tid}", headers=h_own)
             assert r_team_det.status_code == 200
             assert r_team_det.json()["related_logs"] == []
 
@@ -1326,9 +1288,7 @@ async def test_sse_token_expiry_and_notification_stream_recheck(tmp_path, monkey
 
     expired_payload = {"sub": "usr_x", "exp": int(time.time()) - 10}
     assert (
-        await events_route._has_live_canvas_access(
-            _fail_if_db_opened, "cvs_x", "usr_x", token_payload=expired_payload
-        )
+        await events_route._has_live_canvas_access(_fail_if_db_opened, "cvs_x", "usr_x", token_payload=expired_payload)
         is False
     )
     assert await notifications_route._is_notification_stream_authorized(
@@ -1463,9 +1423,7 @@ def test_pricing_round2_guards_and_provider_normalization() -> None:
     assert r_sd15_none.pricing_detail["rate_cny_per_1m_tokens"] == 16.0
     assert r_sd15_none.cost_cny == pytest.approx(1.6, rel=1e-4)
 
-    est_default, _ = estimate_generation_cost_cny(
-        "video", "volcengine:doubao-seedance-2-5-260628", {"duration": 5}
-    )
+    est_default, _ = estimate_generation_cost_cny("video", "volcengine:doubao-seedance-2-5-260628", {"duration": 5})
     est_none, _ = estimate_generation_cost_cny(
         "video",
         "volcengine:doubao-seedance-2-5-260628",
@@ -1635,9 +1593,7 @@ async def test_audit_summary_keeps_deleted_canvases_separate_by_folder(tmp_path)
         await engine.dispose()
 
 
-def test_alembic_0005_does_not_repromote_revoked_admin_when_column_exists(
-    tmp_path, monkeypatch
-) -> None:
+def test_alembic_0005_does_not_repromote_revoked_admin_when_column_exists(tmp_path, monkeypatch) -> None:
     from alembic.config import Config
 
     from alembic import command
@@ -1669,9 +1625,7 @@ def test_alembic_0005_does_not_repromote_revoked_admin_when_column_exists(
             )
         )
         conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-        conn.execute(
-            text("INSERT INTO alembic_version (version_num) VALUES ('0004_asset_object_key_indexes')")
-        )
+        conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0004_asset_object_key_indexes')"))
     sync_engine.dispose()
 
     backend_dir = Path(__file__).resolve().parents[1]
@@ -1684,9 +1638,7 @@ def test_alembic_0005_does_not_repromote_revoked_admin_when_column_exists(
         check_engine = create_engine(url)
         try:
             with check_engine.connect() as conn:
-                is_adm = conn.execute(
-                    text("SELECT is_admin FROM users WHERE username = 'admin'")
-                ).scalar_one()
+                is_adm = conn.execute(text("SELECT is_admin FROM users WHERE username = 'admin'")).scalar_one()
                 assert bool(is_adm) is False
         finally:
             check_engine.dispose()

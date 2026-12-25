@@ -89,11 +89,7 @@ class DeltaStreamThrottler:
     def thinking_accum_seconds(self) -> float:
         total = self._thinking_accum_sec
         if self._step_thinking_start is not None:
-            end_t = (
-                self._step_thinking_last
-                if self._step_thinking_last is not None
-                else time.perf_counter()
-            )
+            end_t = self._step_thinking_last if self._step_thinking_last is not None else time.perf_counter()
             total += max(0.0, end_t - self._step_thinking_start)
         return round(total, 4)
 
@@ -110,11 +106,7 @@ class DeltaStreamThrottler:
         end_t = (
             time.perf_counter()
             if use_now
-            else (
-                self._step_thinking_last
-                if self._step_thinking_last is not None
-                else time.perf_counter()
-            )
+            else (self._step_thinking_last if self._step_thinking_last is not None else time.perf_counter())
         )
         self._thinking_accum_sec += max(0.0, end_t - self._step_thinking_start)
         self._step_thinking_start = None
@@ -267,9 +259,7 @@ def _friendly_tool_running_label(tool_name: str) -> str:
     }.get(tool_name, f"正在调用 {tool_name}...")
 
 
-def _extract_latest_step_tokens(
-    messages: list[ModelMessage], fallback_usage: Any
-) -> tuple[int, int, int]:
+def _extract_latest_step_tokens(messages: list[ModelMessage], fallback_usage: Any) -> tuple[int, int, int]:
     """Return `(latest_single_step_input_tokens, latest_cache_read_tokens, total_output_tokens)`."""
     last_in = 0
     last_cache = 0
@@ -364,10 +354,7 @@ async def stream_model_request_step(
                             await throttler.push_thinking(thinking_chunk)
                     elif isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
                         await throttler.push_text(ev.delta.content_delta)
-                    elif (
-                        isinstance(ev.delta, ToolCallPartDelta)
-                        and ev.index in streaming_tc_by_idx
-                    ):
+                    elif isinstance(ev.delta, ToolCallPartDelta) and ev.index in streaming_tc_by_idx:
                         throttler.end_thinking_phase(use_now=True)
                         rec = streaming_tc_by_idx[ev.index]
                         if ev.delta.tool_call_id and not rec[2]:
@@ -386,9 +373,7 @@ async def stream_model_request_step(
                                         rec[5] = m.group(1)
                                         last_end = m.end()
                                         matched_new = True
-                                    trim_to = max(
-                                        last_end, len(rec[3]) - _JSON_TITLE_LOOKBEHIND_CHARS
-                                    )
+                                    trim_to = max(last_end, len(rec[3]) - _JSON_TITLE_LOOKBEHIND_CHARS)
                                     if trim_to > 0:
                                         rec[3] = rec[3][trim_to:]
                                     if matched_new and rec[4] > 0:
@@ -396,10 +381,7 @@ async def stream_model_request_step(
                                         await _emit_step(
                                             deps,
                                             tool=rec[1],
-                                            summary=(
-                                                f"正在构建「{rec[5][:18]}」"
-                                                f"(已规划 {rec[4]} 项)..."
-                                            ),
+                                            summary=(f"正在构建「{rec[5][:18]}」(已规划 {rec[4]} 项)..."),
                                             status="running",
                                             step_id=rec[0],
                                         )

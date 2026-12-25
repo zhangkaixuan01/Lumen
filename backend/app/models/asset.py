@@ -17,9 +17,7 @@ class Asset(TimestampMixin, Base):
     __tablename__ = "assets"
     __table_args__ = (Index("ix_assets_created_at", "created_at"),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("ast")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("ast"))
     canvas_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="SET NULL"), index=True, nullable=True
     )

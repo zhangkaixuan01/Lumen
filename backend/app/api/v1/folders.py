@@ -49,11 +49,7 @@ async def _get_accessible_folder(
     *,
     for_update: bool = False,
 ) -> CanvasFolder:
-    stmt = (
-        select(CanvasFolder)
-        .where(CanvasFolder.id == folder_id)
-        .execution_options(populate_existing=True)
-    )
+    stmt = select(CanvasFolder).where(CanvasFolder.id == folder_id).execution_options(populate_existing=True)
     if for_update and db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
     folder = await db.scalar(stmt)
@@ -73,9 +69,7 @@ async def _serialize_folders(
     fids = [f.id for f in folders]
     count_rows = (
         await db.execute(
-            select(Canvas.folder_id, func.count(Canvas.id))
-            .where(Canvas.folder_id.in_(fids))
-            .group_by(Canvas.folder_id)
+            select(Canvas.folder_id, func.count(Canvas.id)).where(Canvas.folder_id.in_(fids)).group_by(Canvas.folder_id)
         )
     ).all()
     counts_by_fid = {str(fid): int(cnt) for fid, cnt in count_rows if fid}
@@ -264,9 +258,7 @@ async def put_folder_character_cards(
         from app.core.events import CanvasEvent
         from app.core.redis import publish_canvas_event
 
-        sibling_ids = (
-            await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))
-        ).all()
+        sibling_ids = (await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all()
         for cid in sibling_ids:
             await publish_canvas_event(
                 cid,
@@ -376,16 +368,12 @@ async def update_folder(
     if new_folder_pb != prev_pb:
         try:
             child_rows = (
-                await db.execute(
-                    select(Canvas.id, Canvas.settings).where(Canvas.folder_id == folder.id)
-                )
+                await db.execute(select(Canvas.id, Canvas.settings).where(Canvas.folder_id == folder.id))
             ).all()
             for cid, c_settings in child_rows:
                 eff_pb = merge_production_bible(
                     new_folder_pb,
-                    (c_settings or {}).get("production_bible")
-                    if isinstance(c_settings, dict)
-                    else None,
+                    (c_settings or {}).get("production_bible") if isinstance(c_settings, dict) else None,
                 )
                 await publish_canvas_event(
                     cid,
@@ -420,12 +408,8 @@ async def delete_folder(
             raise HTTPException(status_code=403, detail="仅项目创建者可删除该项目文件夹")
         raise HTTPException(status_code=404, detail="文件夹不存在")
 
-    child_cids = list(
-        (await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all()
-    )
-    cancel_events = await cancel_runs_for_revoked_access(
-        db, child_cids, keep_user_ids=None
-    )
+    child_cids = list((await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all())
+    cancel_events = await cancel_runs_for_revoked_access(db, child_cids, keep_user_ids=None)
     await cleanup_resource_permissions(
         db,
         canvas_ids=child_cids,

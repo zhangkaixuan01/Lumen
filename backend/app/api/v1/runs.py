@@ -254,9 +254,7 @@ async def _snapshot_turn_node_refs(
     for nid, title, ntype, is_grp_raw in rows:
         nid_s = str(nid)
         is_grp = (str(ntype or "") == "group") or (
-            is_grp_raw.strip().lower() == "true"
-            if isinstance(is_grp_raw, str)
-            else bool(is_grp_raw)
+            is_grp_raw.strip().lower() == "true" if isinstance(is_grp_raw, str) else bool(is_grp_raw)
         )
         if is_grp:
             group_set.add(nid_s)
@@ -293,9 +291,7 @@ def _run_last_activity_utc_from_parts(
     if hb_s:
         try:
             hb_dt = datetime.fromisoformat(hb_s.replace("Z", "+00:00"))
-            candidates.append(
-                hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC)
-            )
+            candidates.append(hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC))
         except ValueError:
             pass
     upd = updated_at or created_at
@@ -336,11 +332,7 @@ async def _count_user_live_active_runs(
         if is_pg
         else func.json_extract(AgentRun.state, "$.run_config.requester_user_id")
     )
-    hb_expr = (
-        AgentRun.state.op("->>")("heartbeat_at")
-        if is_pg
-        else func.json_extract(AgentRun.state, "$.heartbeat_at")
-    )
+    hb_expr = AgentRun.state.op("->>")("heartbeat_at") if is_pg else func.json_extract(AgentRun.state, "$.heartbeat_at")
     candidate_rows = (
         await db.execute(
             select(
@@ -368,9 +360,7 @@ async def _count_user_live_active_runs(
     my_active_count = 0
     for rid, rstatus, r_upd, r_cre, r_hb in candidate_rows:
         last_ts = _run_last_activity_utc_from_parts(r_hb, r_upd, r_cre)
-        if (last_ts is None or last_ts < dead_cutoff) and not await _check_run_lease_fail_closed(
-            str(rid)
-        ):
+        if (last_ts is None or last_ts < dead_cutoff) and not await _check_run_lease_fail_closed(str(rid)):
             if rstatus in ("planning", "running"):
                 continue
             if rstatus == "waiting_generation":
@@ -388,11 +378,7 @@ async def _count_user_live_active_runs(
                 for rt in r_tasks:
                     rt_ts = rt.updated_at or rt.created_at
                     if rt_ts is not None:
-                        rt_utc = (
-                            rt_ts.replace(tzinfo=UTC)
-                            if rt_ts.tzinfo is None
-                            else rt_ts.astimezone(UTC)
-                        )
+                        rt_utc = rt_ts.replace(tzinfo=UTC) if rt_ts.tzinfo is None else rt_ts.astimezone(UTC)
                         if rt_utc >= dead_cutoff:
                             has_live_task = True
                             break
@@ -525,9 +511,7 @@ async def _validate_request_attachments(
                 status_code=400,
                 detail="不允许附带 SVG/HTML 等可执行文档作为附件",
             )
-        if is_internal_storage_url(clean_u, storage=storage) or not low_u.startswith(
-            ("http://", "https://")
-        ):
+        if is_internal_storage_url(clean_u, storage=storage) or not low_u.startswith(("http://", "https://")):
             url_key = extract_storage_object_key(clean_u, storage=storage)
             if not url_key or _has_forbidden_active_attachment_ext(url_key):
                 raise HTTPException(
@@ -631,9 +615,7 @@ def _run_last_activity_utc(run: AgentRun) -> datetime | None:
     if hb_raw:
         try:
             hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
-            candidates.append(
-                hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC)
-            )
+            candidates.append(hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC))
         except ValueError:
             pass
     upd = run.updated_at or run.created_at
@@ -687,9 +669,7 @@ async def start_reception_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ReceptionRunResponse:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     eff_start_agent_model = _resolve_effective_user_agent_model(
         current_user,
         payload.model or (current_user.preferences or {}).get("agent_model"),
@@ -706,18 +686,12 @@ async def start_reception_run(
     # Validate attachments (may perform DNS checks), snapshot node titles/groups for Zone-3 KV
     # stability, and run the lightweight per-user active-run count BEFORE taking any FOR UPDATE locks!
     clean_viewport_rect = _validate_request_viewport_rect(getattr(payload, "viewport_rect", None))
-    clean_attachments = await _validate_request_attachments(
-        db, canvas, current_user, payload.attachments
-    )
+    clean_attachments = await _validate_request_attachments(db, canvas, current_user, payload.attachments)
     clean_character_ids = [
-        str(cid).strip()[:64]
-        for cid in list(getattr(payload, "character_ids", None) or [])
-        if str(cid or "").strip()
+        str(cid).strip()[:64] for cid in list(getattr(payload, "character_ids", None) or []) if str(cid or "").strip()
     ][:30]
     raw_style_card_ids = [
-        str(sid).strip()[:60]
-        for sid in list(getattr(payload, "style_card_ids", None) or [])
-        if str(sid or "").strip()
+        str(sid).strip()[:60] for sid in list(getattr(payload, "style_card_ids", None) or []) if str(sid or "").strip()
     ][:3]
     clean_style_card_ids: list[str] = []
     clean_style_titles: list[str] = []
@@ -737,9 +711,7 @@ async def start_reception_run(
                 clean_style_titles.append(resolved_sc.title)
     clean_comment_ids = list(
         dict.fromkeys(
-            str(cid).strip()[:64]
-            for cid in list(getattr(payload, "comment_ids", None) or [])
-            if str(cid or "").strip()
+            str(cid).strip()[:64] for cid in list(getattr(payload, "comment_ids", None) or []) if str(cid or "").strip()
         )
     )[:50]
     clean_mcp_ids: list[str] | None = (
@@ -748,15 +720,9 @@ async def start_reception_run(
         else None
     )
     effective_selected_node_ids = list(
-        dict.fromkeys(
-            str(sid).strip()
-            for sid in list(payload.selected_node_ids or [])
-            if str(sid or "").strip()
-        )
+        dict.fromkeys(str(sid).strip() for sid in list(payload.selected_node_ids or []) if str(sid or "").strip())
     )
-    clean_focused_node_ids = _sanitize_focused_node_ids(
-        getattr(payload, "focused_node_ids", None)
-    )
+    clean_focused_node_ids = _sanitize_focused_node_ids(getattr(payload, "focused_node_ids", None))
     if clean_comment_ids:
         comment_by_id = {
             str(c.get("id") or "").strip(): c
@@ -836,9 +802,7 @@ async def start_reception_run(
         else None
     )
     allow_auto_title = bool(
-        title_intent is not None
-        and not title_intent.is_internal_probe
-        and title_intent.label != "chitchat"
+        title_intent is not None and not title_intent.is_internal_probe and title_intent.label != "chitchat"
     )
     fallback_thread_title = ""
     if need_thread_title and allow_auto_title:
@@ -926,15 +890,11 @@ async def start_reception_run(
                 ).all()
             )
             scoped_tasks = select_approval_scoped_tasks(pending_tasks)
-            scoped_target_nids = list(
-                dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id)
-            )
+            scoped_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id))
             scoped_nodes_by_id: dict[str, CanvasNode] = {}
             if scoped_target_nids:
                 scoped_node_rows = (
-                    await db.scalars(
-                        select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids))
-                    )
+                    await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids)))
                 ).all()
                 scoped_nodes_by_id = {n.id: n for n in scoped_node_rows}
             cancelled_tasks_sse: list[TaskItem] = []
@@ -1003,9 +963,7 @@ async def start_reception_run(
             if (payload.model or "").strip():
                 rcfg["model"] = eff_start_agent_model
             elif rcfg.get("model"):
-                rcfg["model"] = _resolve_effective_user_agent_model(
-                    current_user, str(rcfg.get("model"))
-                )
+                rcfg["model"] = _resolve_effective_user_agent_model(current_user, str(rcfg.get("model")))
             if payload.thinking_effort:
                 rcfg["thinking_effort"] = payload.thinking_effort
             if payload.web_search is not None:
@@ -1048,9 +1006,7 @@ async def start_reception_run(
             cancelled_task_ids = {pt.id for pt in cancelled_tasks_sse}
             if st.get("active_generation_task_ids") and cancelled_task_ids:
                 st["active_generation_task_ids"] = [
-                    tid
-                    for tid in list(st.get("active_generation_task_ids") or [])
-                    if tid not in cancelled_task_ids
+                    tid for tid in list(st.get("active_generation_task_ids") or []) if tid not in cancelled_task_ids
                 ]
             cancelled_node_ids = {pt.target_node_id for pt in cancelled_tasks_sse if pt.target_node_id}
             _refresh_changeset_node_timestamps(st, reset_nodes_sse)
@@ -1152,9 +1108,7 @@ async def start_reception_run(
             )
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job(
-                    "job_run_reception", active_run.id, current_user.id, "approval_replaced"
-                )
+                await pool.enqueue_job("job_run_reception", active_run.id, current_user.id, "approval_replaced")
             except Exception as exc:
                 from app.orchestration.lease import (
                     cleanup_run_messages_checkpoints,
@@ -1178,11 +1132,7 @@ async def start_reception_run(
                 status="running",
             )
         # Lost race to `/approve` or `/reject-approval` — re-fetch with `populate_existing=True`!
-        refetch_stmt = (
-            select(AgentRun)
-            .where(AgentRun.id == active_run.id)
-            .execution_options(populate_existing=True)
-        )
+        refetch_stmt = select(AgentRun).where(AgentRun.id == active_run.id).execution_options(populate_existing=True)
         if is_pg:
             refetch_stmt = refetch_stmt.with_for_update()
         active_run = await db.scalar(refetch_stmt)
@@ -1207,11 +1157,7 @@ async def start_reception_run(
                 "style_card_ids": list(clean_style_card_ids),
                 "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
-                **(
-                    {"mcp_connector_ids": list(clean_mcp_ids)}
-                    if clean_mcp_ids is not None
-                    else {}
-                ),
+                **({"mcp_connector_ids": list(clean_mcp_ids)} if clean_mcp_ids is not None else {}),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1225,9 +1171,7 @@ async def start_reception_run(
             rcfg_wg["model"] = eff_start_agent_model
             st_wg["run_config"] = rcfg_wg
         elif rcfg_wg.get("model"):
-            resolved_wg_m = _resolve_effective_user_agent_model(
-                current_user, str(rcfg_wg.get("model"))
-            )
+            resolved_wg_m = _resolve_effective_user_agent_model(current_user, str(rcfg_wg.get("model")))
             if resolved_wg_m != rcfg_wg.get("model"):
                 rcfg_wg["model"] = resolved_wg_m
                 st_wg["run_config"] = rcfg_wg
@@ -1256,24 +1200,14 @@ async def start_reception_run(
                         "thread_id": target_thread.id,
                         "message_id": user_msg.id,
                         "content": payload.message,
-                        **(
-                            {"style_card_ids": list(clean_style_card_ids)}
-                            if clean_style_card_ids
-                            else {}
-                        ),
-                        **(
-                            {"style_titles": list(clean_style_titles)}
-                            if clean_style_titles
-                            else {}
-                        ),
+                        **({"style_card_ids": list(clean_style_card_ids)} if clean_style_card_ids else {}),
+                        **({"style_titles": list(clean_style_titles)} if clean_style_titles else {}),
                     },
                 ),
             )
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job(
-                    "job_run_reception", active_run.id, current_user.id, "user_steer"
-                )
+                await pool.enqueue_job("job_run_reception", active_run.id, current_user.id, "user_steer")
             except Exception as exc:
                 # Never kill a live `waiting_generation` Run on a transient Redis blip!
                 # Restore `waiting_generation` (keeping `queued_steers` durable for cron wake) and return 503.
@@ -1296,11 +1230,7 @@ async def start_reception_run(
                 status="running",
             )
         # Lost race to `_try_wake_run_if_ready` -> re-fetch and fall through to `queued_steers`
-        refetch_wg = (
-            select(AgentRun)
-            .where(AgentRun.id == active_run.id)
-            .execution_options(populate_existing=True)
-        )
+        refetch_wg = select(AgentRun).where(AgentRun.id == active_run.id).execution_options(populate_existing=True)
         if is_pg:
             refetch_wg = refetch_wg.with_for_update()
         active_run = await db.scalar(refetch_wg)
@@ -1321,11 +1251,7 @@ async def start_reception_run(
                 "style_card_ids": list(clean_style_card_ids),
                 "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
-                **(
-                    {"mcp_connector_ids": list(clean_mcp_ids)}
-                    if clean_mcp_ids is not None
-                    else {}
-                ),
+                **({"mcp_connector_ids": list(clean_mcp_ids)} if clean_mcp_ids is not None else {}),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1338,9 +1264,7 @@ async def start_reception_run(
             rcfg_st["model"] = eff_start_agent_model
             st["run_config"] = rcfg_st
         elif rcfg_st.get("model"):
-            resolved_st_m = _resolve_effective_user_agent_model(
-                current_user, str(rcfg_st.get("model"))
-            )
+            resolved_st_m = _resolve_effective_user_agent_model(current_user, str(rcfg_st.get("model")))
             if resolved_st_m != rcfg_st.get("model"):
                 rcfg_st["model"] = resolved_st_m
                 st["run_config"] = rcfg_st
@@ -1364,16 +1288,8 @@ async def start_reception_run(
                     "thread_id": target_thread.id,
                     "message_id": user_msg.id,
                     "content": payload.message,
-                    **(
-                        {"style_card_ids": list(clean_style_card_ids)}
-                        if clean_style_card_ids
-                        else {}
-                    ),
-                    **(
-                        {"style_titles": list(clean_style_titles)}
-                        if clean_style_titles
-                        else {}
-                    ),
+                    **({"style_card_ids": list(clean_style_card_ids)} if clean_style_card_ids else {}),
+                    **({"style_titles": list(clean_style_titles)} if clean_style_titles else {}),
                 },
             ),
         )
@@ -1411,11 +1327,7 @@ async def start_reception_run(
                     if payload.web_search is not None
                     else bool(user_prefs.get("agent_web_search", False))
                 ),
-                **(
-                    {"mcp_connector_ids": list(clean_mcp_ids)}
-                    if clean_mcp_ids is not None
-                    else {}
-                ),
+                **({"mcp_connector_ids": list(clean_mcp_ids)} if clean_mcp_ids is not None else {}),
                 "generation_mode": normalize_generation_mode(
                     next(
                         (
@@ -1452,9 +1364,7 @@ async def start_reception_run(
         sb_mod = sys.modules.get("app.evals.sandbox_context")
         cand_spec_id = sb_mod.get_active_spec_version_id() if sb_mod is not None else None
         if cand_spec_id:
-            spec_exists = await db.scalar(
-                select(AgentSpecVersion.id).where(AgentSpecVersion.id == cand_spec_id)
-            )
+            spec_exists = await db.scalar(select(AgentSpecVersion.id).where(AgentSpecVersion.id == cand_spec_id))
             run_kwargs["agent_spec_version_id"] = spec_exists
         else:
             run_kwargs["agent_spec_version_id"] = None
@@ -1465,11 +1375,7 @@ async def start_reception_run(
     await db.refresh(run)
 
     if (need_canvas_title or need_thread_title) and allow_auto_title:
-        user_creds = (
-            current_user.provider_credentials
-            if isinstance(current_user.provider_credentials, dict)
-            else None
-        )
+        user_creds = current_user.provider_credentials if isinstance(current_user.provider_credentials, dict) else None
         with audit_scope(
             user_id=current_user.id,
             canvas_id=canvas_id,
@@ -1492,9 +1398,7 @@ async def start_reception_run(
     await clear_run_cancelled(run.id)
     try:
         pool = await get_arq_pool()
-        await pool.enqueue_job(
-            "job_run_reception", run.id, current_user.id, _job_id=f"run_{run.id}_init"
-        )
+        await pool.enqueue_job("job_run_reception", run.id, current_user.id, _job_id=f"run_{run.id}_init")
     except Exception as exc:
         run.status = "failed"
         run.summary = f"后台队列连接失败: {exc}"
@@ -1634,9 +1538,7 @@ async def stop_reception_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     effective_force = bool(force or (payload is not None and payload.force))
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -1671,10 +1573,7 @@ async def stop_reception_run(
                 t
                 for t in candidate_tasks
                 if (t.result_payload or {}).get("stop_after_land")
-                and (
-                    t.status == "running"
-                    or bool((t.result_payload or {}).get("provider_task_id"))
-                )
+                and (t.status == "running" or bool((t.result_payload or {}).get("provider_task_id")))
             ]
             if effective_force and candidate_tasks:
                 force_msg = "用户已强制放弃等待"
@@ -1828,9 +1727,7 @@ async def cancel_run_task(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Force-abandon a single stalled, queued, or graceful-landing generation task."""
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
     if is_pg:
@@ -1865,9 +1762,7 @@ async def cancel_node_generation(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Node-level fallback to force-abandon any active or graceful-landing generation on a node."""
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Node not found")
@@ -1902,9 +1797,7 @@ async def cancel_node_generation(
             r_stmt = r_stmt.with_for_update()
         run_obj = await db.scalar(r_stmt)
         task_obj = await db.scalar(
-            select(TaskItem)
-            .where(TaskItem.id == tid, TaskItem.run_id == rid)
-            .execution_options(populate_existing=True)
+            select(TaskItem).where(TaskItem.id == tid, TaskItem.run_id == rid).execution_options(populate_existing=True)
         )
         if run_obj is None or task_obj is None:
             continue
@@ -1981,25 +1874,17 @@ async def approve_reception_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    approve_canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    approve_canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
     _require_run_requester(run, current_user)
     run_state_dict = run.state if isinstance(run.state, dict) else {}
-    run_cfg_dict = (
-        run_state_dict.get("run_config")
-        if isinstance(run_state_dict.get("run_config"), dict)
-        else {}
-    )
+    run_cfg_dict = run_state_dict.get("run_config") if isinstance(run_state_dict.get("run_config"), dict) else {}
     eff_approve_agent_model = _resolve_effective_user_agent_model(
         current_user,
-        run_state_dict.get("model")
-        or run_cfg_dict.get("model")
-        or (current_user.preferences or {}).get("agent_model"),
+        run_state_dict.get("model") or run_cfg_dict.get("model") or (current_user.preferences or {}).get("agent_model"),
     )
     require_user_credentials_for_generation(
         current_user,
@@ -2018,9 +1903,7 @@ async def approve_reception_run(
         if payload is not None and payload.task_models
         else {}
     )
-    clean_task_params = sanitize_approval_task_params(
-        payload.task_params if payload is not None else None
-    )
+    clean_task_params = sanitize_approval_task_params(payload.task_params if payload is not None else None)
     if run.status == "waiting_approval":
         explicit_skip_set = {
             str(tid).strip()
@@ -2046,14 +1929,10 @@ async def approve_reception_run(
         )
         all_pending_ov = [t for t in all_run_tasks if t.status in ("pending", "ready")]
         upstream_bad_ov = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
-        cand_target_nids = list(
-            dict.fromkeys(str(pt.target_node_id) for pt in all_pending_ov if pt.target_node_id)
-        )
+        cand_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in all_pending_ov if pt.target_node_id))
         cand_nodes_by_id: dict[str, CanvasNode] = {}
         if cand_target_nids:
-            cand_node_rows = (
-                await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cand_target_nids)))
-            ).all()
+            cand_node_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cand_target_nids)))).all()
             cand_nodes_by_id = {n.id: n for n in cand_node_rows}
 
         skipped_set: set[str] = set()
@@ -2072,9 +1951,7 @@ async def approve_reception_run(
         while dep_changed:
             dep_changed = False
             for pt_s in all_pending_ov:
-                if pt_s.id not in skipped_set and any(
-                    dep in bad_dep_ov for dep in list(pt_s.depends_on or [])
-                ):
+                if pt_s.id not in skipped_set and any(dep in bad_dep_ov for dep in list(pt_s.depends_on or [])):
                     skipped_set.add(pt_s.id)
                     bad_dep_ov.add(pt_s.id)
                     dep_changed = True
@@ -2092,28 +1969,18 @@ async def approve_reception_run(
         for pt in candidate_tasks:
             pl_ov = dict(pt.result_payload or {})
             nd_ov = cand_nodes_by_id.get(pt.target_node_id) if pt.target_node_id else None
-            eff_mod = (
-                nd_ov.node_type
-                if nd_ov is not None
-                else str(pl_ov.get("modality") or "").strip().lower()
-            )
+            eff_mod = nd_ov.node_type if nd_ov is not None else str(pl_ov.get("modality") or "").strip().lower()
             if eff_mod not in ("image", "video", "audio"):
                 continue
             explicit_override_raw = clean_task_models.get(pt.id)
             param_override_pt = clean_task_params.get(pt.id)
-            canvas_node_model_raw = (
-                (nd_ov.config or {}).get("model") if nd_ov is not None else None
-            )
+            canvas_node_model_raw = (nd_ov.config or {}).get("model") if nd_ov is not None else None
             norm_canvas_m, _ = (
-                normalize_node_model_spec(eff_mod, canvas_node_model_raw)
-                if canvas_node_model_raw
-                else (None, None)
+                normalize_node_model_spec(eff_mod, canvas_node_model_raw) if canvas_node_model_raw else (None, None)
             )
             raw_orig_task_m = str(pl_ov.get("model_spec") or "").strip()
             orig_task_m = (
-                (normalize_node_model_spec(eff_mod, raw_orig_task_m)[0] or raw_orig_task_m)
-                if raw_orig_task_m
-                else ""
+                (normalize_node_model_spec(eff_mod, raw_orig_task_m)[0] or raw_orig_task_m) if raw_orig_task_m else ""
             )
 
             validate_full_override = False
@@ -2124,15 +1991,11 @@ async def approve_reception_run(
                         status_code=400,
                         detail=m_err or f"无效的模型规格: {explicit_override_raw}",
                     )
-                require_user_credentials_for_generation(
-                    current_user, modality=eff_mod, model_spec=norm_m
-                )
+                require_user_credentials_for_generation(current_user, modality=eff_mod, model_spec=norm_m)
                 validate_full_override = True
             elif norm_canvas_m and norm_canvas_m != orig_task_m:
                 norm_m = norm_canvas_m
-                require_user_credentials_for_generation(
-                    current_user, modality=eff_mod, model_spec=norm_m
-                )
+                require_user_credentials_for_generation(current_user, modality=eff_mod, model_spec=norm_m)
                 validate_full_override = True
             else:
                 eff_m = norm_canvas_m or orig_task_m
@@ -2146,9 +2009,7 @@ async def approve_reception_run(
                     continue
 
             ncfg_ov = dict(nd_ov.config or {}) if nd_ov is not None else {}
-            norm_param_override_pt = normalize_modality_approval_param_patch(
-                eff_mod, param_override_pt
-            )
+            norm_param_override_pt = normalize_modality_approval_param_patch(eff_mod, param_override_pt)
             merged_p = {
                 **dict(pl_ov.get("params") or {}),
                 **dict(ncfg_ov.get("params") or {}),
@@ -2173,11 +2034,7 @@ async def approve_reception_run(
                     ).all()
                 )
                 missing_src_ids = list(
-                    {
-                        e.source_node_id
-                        for e in edges_rows
-                        if e.source_node_id and e.source_node_id not in src_by_id
-                    }
+                    {e.source_node_id for e in edges_rows if e.source_node_id and e.source_node_id not in src_by_id}
                 )
                 if missing_src_ids:
                     src_nodes = list(
@@ -2194,12 +2051,9 @@ async def approve_reception_run(
                         src_by_id[sn_r.id] = sn_r
 
             has_audio_media_check = any(
-                eff_m_chk == "audio" and v_full
-                for _, _, eff_m_chk, _, _, v_full in media_checks
+                eff_m_chk == "audio" and v_full for _, _, eff_m_chk, _, _, v_full in media_checks
             )
-            u_creds_ov: dict[str, str] = (
-                read_user_credentials(current_user) if has_audio_media_check else {}
-            )
+            u_creds_ov: dict[str, str] = read_user_credentials(current_user) if has_audio_media_check else {}
             eff_set_ov = (
                 (getattr(registry_for_user(current_user), "settings", None) or get_settings())
                 if has_audio_media_check
@@ -2308,12 +2162,11 @@ async def approve_reception_run(
             pending_video_clamps: list[tuple[TaskItem, CanvasNode | None, str]] = []
             pending_image_clamps: list[tuple[TaskItem, CanvasNode | None]] = []
             for pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override in media_checks:
-                nd_label = (
-                    (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
-                ).strip()
-                eff_prompt_ov = str(pt.instruction or "").strip() or str(
-                    ((nd_ov.config or {}).get("prompt") if nd_ov is not None else "") or ""
-                ).strip()
+                nd_label = ((nd_ov.title if nd_ov is not None else "") or pt.title or pt.id).strip()
+                eff_prompt_ov = (
+                    str(pt.instruction or "").strip()
+                    or str(((nd_ov.config or {}).get("prompt") if nd_ov is not None else "") or "").strip()
+                )
                 if validate_full_override and not eff_prompt_ov:
                     if not allows_empty_generation_prompt(eff_mod, norm_m, merged_p):
                         raise HTTPException(
@@ -2407,9 +2260,7 @@ async def approve_reception_run(
                         img_aliases,
                     ),
                     (
-                        ("reference_videos", "reference_video_url")
-                        if eff_mod == "audio"
-                        else ("reference_videos",),
+                        ("reference_videos", "reference_video_url") if eff_mod == "audio" else ("reference_videos",),
                         vid_keys,
                         vid_aliases,
                     ),
@@ -2459,9 +2310,7 @@ async def approve_reception_run(
                                 clean_tok = tok.lstrip("@").strip("[]「」【】").strip()
                                 if clean_tok.startswith("node://"):
                                     clean_tok = clean_tok[7:].strip()
-                                mapped = mod_aliases.get(clean_tok) or mod_aliases.get(
-                                    clean_tok.lower()
-                                )
+                                mapped = mod_aliases.get(clean_tok) or mod_aliases.get(clean_tok.lower())
                             mod_keys.add(mapped if mapped is not None else tok)
 
                 check_params = dict(merged_p)
@@ -2489,9 +2338,8 @@ async def approve_reception_run(
                                         sm = str(s_out_i.get("mime_type") or "").strip()
                                         if sm:
                                             inferred_src_mime = sm
-                                        if (
-                                            "source_has_alpha" not in check_params
-                                            and isinstance(s_out_i.get("has_alpha"), bool)
+                                        if "source_has_alpha" not in check_params and isinstance(
+                                            s_out_i.get("has_alpha"), bool
                                         ):
                                             check_params["source_has_alpha"] = s_out_i["has_alpha"]
                                         break
@@ -2509,9 +2357,7 @@ async def approve_reception_run(
                                 hdr = ref_low.split(",", 1)[0]
                                 mime_part = hdr[5:].split(";", 1)[0].strip()
                                 if mime_part.startswith("image/"):
-                                    inferred_src_mime = (
-                                        "image/jpeg" if mime_part == "image/jpg" else mime_part
-                                    )
+                                    inferred_src_mime = "image/jpeg" if mime_part == "image/jpg" else mime_part
                             else:
                                 clean_ref_path = ref_low.split("?", 1)[0].split("#", 1)[0]
                                 if clean_ref_path.endswith((".jpg", ".jpeg")):
@@ -2526,11 +2372,7 @@ async def approve_reception_run(
                         pl_im_d_pre = dict(pt.result_payload or {})
                         has_img_refs_chk = bool(
                             img_keys
-                            or str(
-                                check_params.get("mask_url")
-                                or check_params.get("annotated_ref_url")
-                                or ""
-                            ).strip()
+                            or str(check_params.get("mask_url") or check_params.get("annotated_ref_url") or "").strip()
                             or (
                                 isinstance(check_params.get("_ephemeral_inpaint"), dict)
                                 and check_params["_ephemeral_inpaint"].get("mask_url")
@@ -2540,9 +2382,7 @@ async def approve_reception_run(
                                 and pl_im_d_pre["ephemeral_inpaint"].get("mask_url")
                             )
                         )
-                        if not has_img_refs_chk and "wan2.7-image" in norm_m.lower().replace(
-                            "_", "-"
-                        ):
+                        if not has_img_refs_chk and "wan2.7-image" in norm_m.lower().replace("_", "-"):
                             cards_im_ov = await _get_approve_char_cards()
                             if cards_im_ov:
                                 pl_im_d = dict(pt.result_payload or {})
@@ -2550,9 +2390,7 @@ async def approve_reception_run(
                                     dict.fromkeys(
                                         _as_str_list(pl_im_d.get("explicit_character_ids"))
                                         + _as_str_list(check_params.get("character_ids"))
-                                        + _as_str_list(
-                                            check_params.get("_explicit_character_ids")
-                                        )
+                                        + _as_str_list(check_params.get("_explicit_character_ids"))
                                     )
                                 )
                                 matched_im_cards = match_character_cards_in_prompt(
@@ -2562,23 +2400,15 @@ async def approve_reception_run(
                                 )
                                 for mc_im in matched_im_cards:
                                     if isinstance(mc_im, dict) and (
-                                        any(
-                                            str(u or "").strip()
-                                            for u in list(
-                                                mc_im.get("reference_image_urls") or []
-                                            )
-                                        )
+                                        any(str(u or "").strip() for u in list(mc_im.get("reference_image_urls") or []))
                                         or any(
-                                            str(sid or "").strip()
-                                            and (nd_ov is None or str(sid).strip() != nd_ov.id)
+                                            str(sid or "").strip() and (nd_ov is None or str(sid).strip() != nd_ov.id)
                                             for sid in list(mc_im.get("source_node_ids") or [])
                                         )
                                     ):
                                         has_img_refs_chk = True
                                         break
-                        if should_clamp_image_4k_to_2k_for_override(
-                            norm_m, has_reference_images=has_img_refs_chk
-                        ):
+                        if should_clamp_image_4k_to_2k_for_override(norm_m, has_reference_images=has_img_refs_chk):
                             if clamp_image_4k_params_in_place(check_params):
                                 pending_image_clamps.append((pt, nd_ov))
                     ok_down, down_reason = can_downgrade_image_model(
@@ -2588,24 +2418,18 @@ async def approve_reception_run(
                     )
                 elif eff_mod == "video":
                     if norm_m in ("kling:kling-v3", "kling:kling-4.5-preview"):
-                        raw_vmode_kl = str(
-                            check_params.get("omni_reference_task_type")
-                            or check_params.get("video_mode")
-                            or ""
-                        ).strip().lower()
+                        raw_vmode_kl = (
+                            str(check_params.get("omni_reference_task_type") or check_params.get("video_mode") or "")
+                            .strip()
+                            .lower()
+                        )
                         raw_ff_kl = (
-                            str(
-                                merged_p.get("first_frame_url")
-                                or merged_p.get("first_frame")
-                                or ""
-                            ).strip()
+                            str(merged_p.get("first_frame_url") or merged_p.get("first_frame") or "").strip()
                             if raw_vmode_kl not in ("edit", "extend")
                             else ""
                         )
                         raw_lf_kl = (
-                            str(
-                                merged_p.get("last_frame_url") or merged_p.get("last_frame") or ""
-                            ).strip()
+                            str(merged_p.get("last_frame_url") or merged_p.get("last_frame") or "").strip()
                             if raw_vmode_kl not in ("edit", "extend")
                             else ""
                         )
@@ -2622,8 +2446,7 @@ async def approve_reception_run(
                                 has_first_frame_edge
                                 or valid_ff_param_kl
                                 or any(
-                                    k not in lf_all_toks
-                                    and not k.lower().startswith(("asset://", "asset-"))
+                                    k not in lf_all_toks and not k.lower().startswith(("asset://", "asset-"))
                                     for k in img_keys
                                 )
                             )
@@ -2635,9 +2458,7 @@ async def approve_reception_run(
                                         dict.fromkeys(
                                             _as_str_list(pl_kl_d.get("explicit_character_ids"))
                                             + _as_str_list(check_params.get("character_ids"))
-                                            + _as_str_list(
-                                                check_params.get("_explicit_character_ids")
-                                            )
+                                            + _as_str_list(check_params.get("_explicit_character_ids"))
                                         )
                                     )
                                     matched_kl_cards = match_character_cards_in_prompt(
@@ -2650,10 +2471,7 @@ async def approve_reception_run(
                                             continue
                                         if any(
                                             str(u or "").strip()
-                                            and not str(u)
-                                            .strip()
-                                            .lower()
-                                            .startswith(("asset://", "asset-"))
+                                            and not str(u).strip().lower().startswith(("asset://", "asset-"))
                                             and str(u).strip() not in lf_all_toks
                                             for u in list(mc_kl.get("reference_image_urls") or [])
                                         ) or any(
@@ -2698,9 +2516,7 @@ async def approve_reception_run(
                             or str(check_params.get("speaker_id") or "").strip()
                             or str(check_params.get("voice_id") or "")
                             .strip()
-                            .startswith(
-                                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_")
-                            )
+                            .startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
                         )
                         if not has_direct_vc_param:
                             cards_ov = await _get_approve_char_cards()
@@ -2721,14 +2537,10 @@ async def approve_reception_run(
                                 for mc_ov in matched_ov_cards:
                                     if not isinstance(mc_ov, dict):
                                         continue
-                                    mc_vref = str(
-                                        mc_ov.get("voice_reference_audio_url") or ""
-                                    ).strip()
+                                    mc_vref = str(mc_ov.get("voice_reference_audio_url") or "").strip()
                                     mc_vcl = str(mc_ov.get("voice_clone_id") or "").strip()
                                     mc_vid = str(mc_ov.get("voice_id") or "").strip()
-                                    if mc_vref and not check_params.get(
-                                        "voice_reference_audio_url"
-                                    ):
+                                    if mc_vref and not check_params.get("voice_reference_audio_url"):
                                         check_params["voice_reference_audio_url"] = mc_vref
                                     if mc_vcl and not check_params.get("voice_clone_id"):
                                         check_params["voice_clone_id"] = mc_vcl
@@ -2742,10 +2554,7 @@ async def approve_reception_run(
                                         )
                                     ) and (
                                         not str(check_params.get("voice_id") or "").strip()
-                                        or str(check_params.get("voice_id") or "")
-                                        .strip()
-                                        .lower()
-                                        == "auto"
+                                        or str(check_params.get("voice_id") or "").strip().lower() == "auto"
                                     ):
                                         check_params["voice_id"] = mc_vid
                                     if (
@@ -2785,9 +2594,7 @@ async def approve_reception_run(
                                 )
                             )
                         row_vcl_ov = vcl_rows_by_id_ov[raw_vcl_ov]
-                        check_params["_vcl_db_compatible"] = vcl_row_matches_target_audio_model(
-                            row_vcl_ov, norm_m
-                        )
+                        check_params["_vcl_db_compatible"] = vcl_row_matches_target_audio_model(row_vcl_ov, norm_m)
                     ok_down, down_reason = can_downgrade_audio_model(
                         norm_m,
                         ref_image_count=len(img_keys),
@@ -2857,18 +2664,14 @@ async def reject_reception_run_approval(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Run not found")
     _require_run_requester(run, current_user)
 
-    rejected_ids = await reject_run_pending_generations(
-        db=db, run=run, requester_user_id=current_user.id
-    )
+    rejected_ids = await reject_run_pending_generations(db=db, run=run, requester_user_id=current_user.id)
     return {"status": "running", "run_id": run_id, "rejected_task_ids": rejected_ids}
 
 
@@ -2879,9 +2682,7 @@ async def revert_reception_run(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> RunRevertResponse:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
@@ -2906,9 +2707,7 @@ async def confirm_agent_request(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     run = await db.get(AgentRun, run_id)
     if run is None or run.canvas_id != canvas_id:
@@ -2939,9 +2738,7 @@ async def delete_queued_steer(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
     if is_pg:
@@ -2963,9 +2760,7 @@ async def delete_queued_steer(
     removed_item = steers.pop(matched_idx)
     removed_content = str(removed_item.get("content") or "")
     removed_style_card_ids = [
-        str(sid).strip()
-        for sid in (removed_item.get("style_card_ids") or [])
-        if str(sid).strip()
+        str(sid).strip() for sid in (removed_item.get("style_card_ids") or []) if str(sid).strip()
     ]
     st["queued_steers"] = steers
     if not steers and st.get("pending_wake_reason") == "user_steer":
@@ -3010,9 +2805,7 @@ async def compact_canvas_thread(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ThreadCompactResponse:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     thread = await db.get(Thread, thread_id)
     if thread is None or thread.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Thread not found")
@@ -3029,11 +2822,7 @@ async def compact_canvas_thread(
 
     models = registry_for_user(current_user)
     user_prefs = dict(current_user.preferences or {})
-    user_creds = (
-        current_user.provider_credentials
-        if isinstance(current_user.provider_credentials, dict)
-        else None
-    )
+    user_creds = current_user.provider_credentials if isinstance(current_user.provider_credentials, dict) else None
     eff_compact_model = _resolve_effective_user_agent_model(
         current_user,
         (payload.model if payload is not None else None) or user_prefs.get("agent_model"),

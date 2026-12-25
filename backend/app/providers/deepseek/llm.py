@@ -418,9 +418,7 @@ def resolve_adaptive_deepseek_effort(
         return "high"
 
     # `"low"`: single-node quick text/param tweak without spatial annotations
-    if selected_count <= 1 and (
-        any(kw in low_text for kw in _QUICK_EDIT_KEYWORDS) or len(text) <= 36
-    ):
+    if selected_count <= 1 and (any(kw in low_text for kw in _QUICK_EDIT_KEYWORDS) or len(text) <= 36):
         return "low"
 
     return "high"
@@ -435,11 +433,7 @@ def _extract_vendor_request_id(resp: Any) -> str | None:
     if isinstance(resp, dict):
         raw = resp.get("id") or resp.get("request_id")
     else:
-        raw = (
-            getattr(resp, "id", None)
-            or getattr(resp, "request_id", None)
-            or getattr(resp, "_request_id", None)
-        )
+        raw = getattr(resp, "id", None) or getattr(resp, "request_id", None) or getattr(resp, "_request_id", None)
     if isinstance(raw, (str, int)) and not isinstance(raw, bool):
         clean = str(raw).strip()
         if clean:
@@ -457,26 +451,18 @@ def _extract_vendor_request_id(resp: Any) -> str | None:
 
 def _extract_deepseek_text_only(response: Any) -> str:
     parts: list[str] = []
-    output_items = (
-        response.get("output")
-        if isinstance(response, dict)
-        else getattr(response, "output", None)
-    ) or []
+    output_items = (response.get("output") if isinstance(response, dict) else getattr(response, "output", None)) or []
     for item in output_items:
         itype = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
         if itype == "message":
-            contents = (
-                item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
-            ) or []
+            contents = (item.get("content") if isinstance(item, dict) else getattr(item, "content", None)) or []
             for part in contents:
                 ptype = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
                 ptext = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
                 if ptype == "output_text" and ptext:
                     parts.append(str(ptext))
     fallback_txt = (
-        response.get("output_text", "")
-        if isinstance(response, dict)
-        else getattr(response, "output_text", "")
+        response.get("output_text", "") if isinstance(response, dict) else getattr(response, "output_text", "")
     ) or ""
     return ("\n".join(p for p in parts if p) or str(fallback_txt)).strip()
 
@@ -487,32 +473,14 @@ def _check_deepseek_response_error(
     out_text: str | None = None,
 ) -> None:
     """Raise a clear RuntimeError if a non-streaming DeepSeek `/responses` payload failed or is unusable."""
-    resp_status = (
-        response.get("status")
-        if isinstance(response, dict)
-        else getattr(response, "status", None)
-    )
-    resp_err = (
-        response.get("error")
-        if isinstance(response, dict)
-        else getattr(response, "error", None)
-    )
+    resp_status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
+    resp_err = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
     status_str = coerce_enum_str(resp_status)
     status_low = status_str.lower()
     if resp_err is not None or status_low == "failed":
-        err_code = (
-            resp_err.get("code")
-            if isinstance(resp_err, dict)
-            else getattr(resp_err, "code", None)
-        )
-        err_msg = (
-            resp_err.get("message")
-            if isinstance(resp_err, dict)
-            else getattr(resp_err, "message", None)
-        )
-        detail = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
-            resp_err or f"status={status_str}"
-        )
+        err_code = resp_err.get("code") if isinstance(resp_err, dict) else getattr(resp_err, "code", None)
+        err_msg = resp_err.get("message") if isinstance(resp_err, dict) else getattr(resp_err, "message", None)
+        detail = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(resp_err or f"status={status_str}")
         exc = RuntimeError(f"DeepSeek response failed: {detail}")
         req_id = _extract_vendor_request_id(response)
         if req_id:
@@ -527,19 +495,11 @@ def _check_deepseek_response_error(
             else getattr(response, "incomplete_details", None)
         )
         inc_reason = (
-            (
-                inc_details.get("reason")
-                if isinstance(inc_details, dict)
-                else getattr(inc_details, "reason", None)
-            )
+            (inc_details.get("reason") if isinstance(inc_details, dict) else getattr(inc_details, "reason", None))
             if inc_details is not None
             else None
         )
-        effective_text = (
-            out_text.strip()
-            if out_text is not None
-            else _extract_deepseek_text_only(response)
-        )
+        effective_text = out_text.strip() if out_text is not None else _extract_deepseek_text_only(response)
         inc_reason_str = coerce_enum_str(inc_reason)
         if not effective_text or inc_reason_str.lower() == "content_filter":
             detail = inc_reason_str or (str(inc_details) if inc_details else "") or "incomplete"
@@ -614,9 +574,7 @@ class DeepSeekLLMProvider(LLMProvider):
             params={"reasoning_effort": "none", "max_output_tokens": 512},
         )
         try:
-            flash_content: list[dict[str, Any]] = [
-                {"type": "input_image", "image_url": u} for u in valid_urls
-            ]
+            flash_content: list[dict[str, Any]] = [{"type": "input_image", "image_url": u} for u in valid_urls]
             flash_content.append(
                 {
                     "type": "input_text",
@@ -637,13 +595,11 @@ class DeepSeekLLMProvider(LLMProvider):
             for item in getattr(flash_resp, "output", None) or []:
                 if getattr(item, "type", None) == "message":
                     for part in getattr(item, "content", None) or []:
-                        if getattr(part, "type", None) == "output_text" and getattr(
-                            part, "text", None
-                        ):
+                        if getattr(part, "type", None) == "output_text" and getattr(part, "text", None):
                             parts.append(str(part.text))
-            summary = "\n".join(p for p in parts if p).strip() or str(
-                getattr(flash_resp, "output_text", "") or ""
-            ).strip()
+            summary = (
+                "\n".join(p for p in parts if p).strip() or str(getattr(flash_resp, "output_text", "") or "").strip()
+            )
             _check_deepseek_response_error(flash_resp, out_text=summary)
             usage_obj = getattr(flash_resp, "usage", None)
             flash_usage = (

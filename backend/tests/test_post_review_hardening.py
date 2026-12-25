@@ -228,9 +228,7 @@ async def test_r02_r08_r14_blackboard_prompt_pins_and_bible_labels() -> None:
                 production_bible=bible,
             )
             bb_text = bb_res[0]
-            lines_by_title = {
-                ln: ln for ln in bb_text.splitlines() if "未改词节点" in ln or "已改词节点" in ln
-            }
+            lines_by_title = {ln: ln for ln in bb_text.splitlines() if "未改词节点" in ln or "已改词节点" in ln}
             unedit_lines = [ln for ln in lines_by_title if "未改词节点" in ln]
             edit_lines = [ln for ln in lines_by_title if "已改词节点" in ln]
             assert unedit_lines and "⚠️用户已修改待跑新提示词" not in unedit_lines[0]
@@ -323,9 +321,7 @@ def test_r03_r09_r10_r18_r20_r21_pure_unit_invariants() -> None:
         }
     ]
     assert extract_mentioned_character_ref_urls("雨夜街头的少女撑伞走过", cards) == []
-    assert extract_mentioned_character_ref_urls("雨夜街头的 @少女 撑伞走过", cards) == [
-        "https://cdn.test/girl_ref.png"
-    ]
+    assert extract_mentioned_character_ref_urls("雨夜街头的 @少女 撑伞走过", cards) == ["https://cdn.test/girl_ref.png"]
     assert extract_mentioned_character_ref_urls(
         "雨夜街头的少女撑伞走过", cards, explicit_character_ids=["char_sj"]
     ) == ["https://cdn.test/girl_ref.png"]
@@ -408,6 +404,7 @@ async def test_r04_r07_r11_r16_r19_edge_patch_card_gate_and_version_revert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R-04, R-07, R-11, R-16, R-19: Edge slot PATCH API, card gate on queued v2, reopen_comment & object_key sync."""
+
     async def _noop_pub(*_a: Any, **_kw: Any) -> str:
         return "1-0"
 
@@ -1007,10 +1004,7 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
             assert v2_after.config["model"] == "volcengine:doubao-seedance-2-5-flash"
             assert v2_after.config["model_source"] == "user"
             assert t2_after.result_payload["model_spec"] == "volcengine:doubao-seedance-2-5-flash"
-            assert (
-                t2_after.result_payload["user_overrode_model"]
-                == "volcengine:doubao-seedance-2-5-flash"
-            )
+            assert t2_after.result_payload["user_overrode_model"] == "volcengine:doubao-seedance-2-5-flash"
             assert t2_after.result_payload["estimated_cny"] == 1.5
             # Total reserved_cny recomputed to 1.5 + 1.5 = 3.0 (down from 4.0)!
             assert run_after.state["cost"]["reserved_cny"] == 3.0
@@ -1291,14 +1285,10 @@ async def test_video_breakdown_hybrid_magnetic_snap_anti_black_frame_and_apply(
             idle_videos = [
                 n
                 for n in ap_data["nodes"]
-                if not (n.get("config") or {}).get("is_group")
-                and n["node_type"] == "video"
-                and n["status"] == "idle"
+                if not (n.get("config") or {}).get("is_group") and n["node_type"] == "video" and n["status"] == "idle"
             ]
             assert len(idle_videos) == 2
-            ff_edges = [
-                e for e in ap_data["edges"] if (e.get("edge_meta") or {}).get("slot") == "first_frame"
-            ]
+            ff_edges = [e for e in ap_data["edges"] if (e.get("edge_meta") or {}).get("slot") == "first_frame"]
             assert len(ff_edges) == 2
     finally:
         app.dependency_overrides.clear()
@@ -1399,9 +1389,7 @@ async def test_agent_canvas_ops_video_breakdown_and_undo_revert(tmp_path: Path) 
             grp_id = deps.aliases.resolve("vb_grp")
             assert grp_id is not None
 
-            nodes_after = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all()
-            )
+            nodes_after = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all())
             # Source video + Group + Summary + 2 shots * 4 nodes = 11 nodes
             assert len(nodes_after) >= 6
 
@@ -1412,12 +1400,8 @@ async def test_agent_canvas_ops_video_breakdown_and_undo_revert(tmp_path: Path) 
             rev = await revert_run_changeset(db=db, run=run)
             assert rev["reverted"] > 0
 
-            nodes_reverted = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all()
-            )
-            edges_reverted = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == "cvs_avb"))).all()
-            )
+            nodes_reverted = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_avb"))).all())
+            edges_reverted = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == "cvs_avb"))).all())
             assert [n.id for n in nodes_reverted] == ["nod_avb_src"]
             assert edges_reverted == []
     finally:

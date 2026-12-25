@@ -16,9 +16,7 @@ if TYPE_CHECKING:
 class Thread(TimestampMixin, Base):
     __tablename__ = "threads"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("thd")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("thd"))
     canvas_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
     )
@@ -53,12 +51,8 @@ class Message(TimestampMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (Index("ix_messages_thread_created", "thread_id", "created_at"),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("msg")
-    )
-    thread_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("threads.id", ondelete="CASCADE"), nullable=False
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("msg"))
+    thread_id: Mapped[str] = mapped_column(String(64), ForeignKey("threads.id", ondelete="CASCADE"), nullable=False)
     # user | assistant | system | tool
     sender_role: Mapped[str] = mapped_column(String(32), nullable=False)
     content: Mapped[str] = mapped_column(Text, default="", nullable=False)

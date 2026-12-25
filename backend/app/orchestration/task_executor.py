@@ -124,9 +124,7 @@ def _is_transient_generation_error(exc: Exception) -> bool:
             pass
 
     is_kling_err = any(k in low for k in ("kling", "可灵"))
-    is_minimax_err = any(
-        k in low for k in ("minimax", "hailuo", "海螺", "speech-2", "music-3")
-    )
+    is_minimax_err = any(k in low for k in ("minimax", "hailuo", "海螺", "speech-2", "music-3"))
     if vendor_codes:
         if is_kling_err:
             if vendor_codes & {
@@ -163,9 +161,7 @@ def _is_transient_generation_error(exc: Exception) -> bool:
     # never short-circuit to retry!
     if "free trial quota" in low:
         return False
-    if "quotaexceeded" in low and any(
-        k in low for k in ("5-hour", "weekly", "monthly", "usage quota", "reset at")
-    ):
+    if "quotaexceeded" in low and any(k in low for k in ("5-hour", "weekly", "monthly", "usage quota", "reset at")):
         return False
 
     non_retryable_keywords = (
@@ -334,10 +330,7 @@ def _resolve_task_provider_key(node_type: str, raw_model_spec: str | None) -> st
             return prefix
     if "kling" in eff_low:
         return "kling"
-    if any(
-        k in eff_low
-        for k in ("minimax", "hailuo", "speech-2", "speech-0", "music-3", "music-2")
-    ):
+    if any(k in eff_low for k in ("minimax", "hailuo", "speech-2", "speech-0", "music-3", "music-2")):
         return "minimax"
     if any(
         k in eff_low
@@ -357,10 +350,7 @@ def _resolve_task_provider_key(node_type: str, raw_model_spec: str | None) -> st
         return "dashscope"
     if "deepseek" in eff_low:
         return "deepseek"
-    if any(
-        k in eff_low
-        for k in ("seedance", "seedream", "doubao", "seed-audio", "seed-icl", "seed-evolving")
-    ):
+    if any(k in eff_low for k in ("seedance", "seedream", "doubao", "seed-audio", "seed-icl", "seed-evolving")):
         return "volcengine"
     return "default"
 
@@ -427,9 +417,7 @@ async def _try_wake_run_if_ready(run_id: str) -> bool:
             tasks = list(
                 (
                     await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.id.in_(task_ids))
-                        .execution_options(populate_existing=True)
+                        select(TaskItem).where(TaskItem.id.in_(task_ids)).execution_options(populate_existing=True)
                     )
                 ).all()
             )
@@ -509,13 +497,8 @@ async def _cascade_cancel_dependents_and_sync_cost(
                 and bool(db_task_pl.get("stop_after_land"))
             )
             if (
-                (
-                    parent_run is not None
-                    and parent_run.status == "cancelled"
-                    and not is_allowed_graceful_land
-                )
-                or db_task_status != "running"
-            ):
+                parent_run is not None and parent_run.status == "cancelled" and not is_allowed_graceful_land
+            ) or db_task_status != "running":
                 await db.rollback()
                 return False
 
@@ -526,9 +509,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     all_tasks = list(
         (
             await db.scalars(
-                select(TaskItem)
-                .where(TaskItem.run_id == run_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.run_id == run_id).execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -540,9 +521,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     while changed:
         changed = False
         for t in all_tasks:
-            if t.status in ("pending", "ready") and any(
-                d in bad_ids for d in list(t.depends_on or [])
-            ):
+            if t.status in ("pending", "ready") and any(d in bad_ids for d in list(t.depends_on or [])):
                 t.status = "cancelled"
                 t.error_message = f"{reason_prefix}，已自动取消下游任务"
                 t_pl = dict(t.result_payload or {})
@@ -554,15 +533,10 @@ async def _cascade_cancel_dependents_and_sync_cost(
                 cancelled_downstream.append(t)
                 changed = True
 
-    cascade_target_nids = list(
-        dict.fromkeys(str(t.target_node_id) for t in cancelled_downstream if t.target_node_id)
-    )
+    cascade_target_nids = list(dict.fromkeys(str(t.target_node_id) for t in cancelled_downstream if t.target_node_id))
     if cascade_target_nids:
         cascade_nodes_by_id = {
-            n.id: n
-            for n in (
-                await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cascade_target_nids)))
-            ).all()
+            n.id: n for n in (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cascade_target_nids)))).all()
         }
         for t in cancelled_downstream:
             if not t.target_node_id:
@@ -612,35 +586,19 @@ async def _cascade_cancel_dependents_and_sync_cost(
         # Authoritative pruning of `waiting_approval_task_ids` under `AgentRun FOR UPDATE`
         # (removing ALL cascade-cancelled `bad_ids`, not just the root task) and safe exit
         # from `waiting_approval` when zero approval tasks remain.
-        prev_wait_ids = [
-            str(wid)
-            for wid in list(st.get("waiting_approval_task_ids") or [])
-            if str(wid or "").strip()
-        ]
+        prev_wait_ids = [str(wid) for wid in list(st.get("waiting_approval_task_ids") or []) if str(wid or "").strip()]
         active_waiting_approval_set = {
             t.id
             for t in all_tasks
-            if t.id not in bad_ids
-            and t.status == "pending"
-            and bool((t.result_payload or {}).get("awaiting_approval"))
+            if t.id not in bad_ids and t.status == "pending" and bool((t.result_payload or {}).get("awaiting_approval"))
         }
-        remaining_wait_ids = [
-            wid
-            for wid in prev_wait_ids
-            if wid not in bad_ids and wid in active_waiting_approval_set
-        ]
+        remaining_wait_ids = [wid for wid in prev_wait_ids if wid not in bad_ids and wid in active_waiting_approval_set]
         if bad_ids and (prev_wait_ids or parent_run.status == "waiting_approval"):
             st["waiting_approval_task_ids"] = remaining_wait_ids
-            if (
-                parent_run.status == "waiting_approval"
-                and not remaining_wait_ids
-                and not active_waiting_approval_set
-            ):
+            if parent_run.status == "waiting_approval" and not remaining_wait_ids and not active_waiting_approval_set:
                 st["approval_plan_note"] = ""
                 remaining_active_tasks = [
-                    t
-                    for t in all_tasks
-                    if t.id not in bad_ids and t.status in ("pending", "ready", "running")
+                    t for t in all_tasks if t.id not in bad_ids and t.status in ("pending", "ready", "running")
                 ]
                 req_uid_tr = (st.get("run_config") or {}).get("requester_user_id")
                 if remaining_active_tasks:
@@ -662,9 +620,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
                         },
                     )
                 else:
-                    has_completed_task = any(
-                        t.id not in bad_ids and t.status == "completed" for t in all_tasks
-                    )
+                    has_completed_task = any(t.id not in bad_ids and t.status == "completed" for t in all_tasks)
                     if has_completed_task:
                         parent_run.status = "completed"
                         run_transition_event = CanvasEvent(
@@ -699,14 +655,9 @@ async def _cascade_cancel_dependents_and_sync_cost(
                 st["changeset"] = [
                     cs
                     for cs in list(st.get("changeset") or [])
-                    if not (
-                        cs.get("kind") in ("generate", "create_edge")
-                        and cs.get("task_id") in bad_ids
-                    )
+                    if not (cs.get("kind") in ("generate", "create_edge") and cs.get("task_id") in bad_ids)
                 ]
-            prev_pruned = [
-                str(t) for t in list(st.get("pruned_changeset_task_ids") or []) if str(t or "").strip()
-            ]
+            prev_pruned = [str(t) for t in list(st.get("pruned_changeset_task_ids") or []) if str(t or "").strip()]
             st["pruned_changeset_task_ids"] = list(dict.fromkeys([*prev_pruned, *bad_ids]))[-256:]
         node_updates: list[tuple[str, str, int]] = []
         if completed_node_update is not None:
@@ -755,9 +706,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
                     )
                 ).all()
             )
-            matching_msgs = [
-                m for m in recent_asst if (m.metadata_json or {}).get("run_id") == run_id
-            ]
+            matching_msgs = [m for m in recent_asst if (m.metadata_json or {}).get("run_id") == run_id]
             target_msg = next(
                 (m for m in matching_msgs if not (m.metadata_json or {}).get("interim_steer_reply")),
                 matching_msgs[0] if matching_msgs else None,
@@ -820,9 +769,7 @@ async def execute_generation_task(
     run_id = ""
 
     async with factory() as db:
-        task = await db.scalar(
-            select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
-        )
+        task = await db.scalar(select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True))
         if task is None or task.status in ("completed", "cancelled", "failed", "running"):
             return {"status": "skipped", "task_id": task_id}
         run_id = task.run_id
@@ -840,9 +787,7 @@ async def execute_generation_task(
             modality_hc = node.node_type
             eff_model_hc = node_cfg_hc.get("model") or payload.get("model_spec")
             eff_params_hc = dict(node_cfg_hc.get("params") or payload.get("params") or {})
-            if isinstance(payload.get("params"), dict) and isinstance(
-                node_cfg_hc.get("params"), dict
-            ):
+            if isinstance(payload.get("params"), dict) and isinstance(node_cfg_hc.get("params"), dict):
                 eff_params_hc = {**dict(payload["params"]), **dict(node_cfg_hc["params"])}
             if modality_hc == "audio" and not str(eff_params_hc.get("prompt") or "").strip():
                 live_prompt_hc = str(
@@ -850,9 +795,7 @@ async def execute_generation_task(
                 ).strip()
                 if live_prompt_hc:
                     eff_params_hc["prompt"] = live_prompt_hc
-            live_est_cny, _ = estimate_generation_cost_cny(
-                modality_hc, eff_model_hc, eff_params_hc
-            )
+            live_est_cny, _ = estimate_generation_cost_cny(modality_hc, eff_model_hc, eff_params_hc)
             est_cny_check = max(est_cny_check, float(live_est_cny))
         if (
             run_id
@@ -860,14 +803,8 @@ async def execute_generation_task(
             and not payload.get("explicitly_approved")
             and not payload.get("high_cost_approved")
         ):
-            is_pg_hc = (
-                db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-            )
-            run_stmt_hc = (
-                select(AgentRun)
-                .where(AgentRun.id == run_id)
-                .execution_options(populate_existing=True)
-            )
+            is_pg_hc = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+            run_stmt_hc = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
             if is_pg_hc:
                 run_stmt_hc = run_stmt_hc.with_for_update()
             with db.no_autoflush:
@@ -966,17 +903,11 @@ async def execute_generation_task(
                         gated_ids_hc.add(r_sib.id)
                         changed_hc = True
             gated_rows_hc = [r_sib for r_sib in sib_rows_hc if r_sib.id in gated_ids_hc]
-            gated_nids_hc = list(
-                dict.fromkeys(
-                    str(gr.target_node_id) for gr in gated_rows_hc if gr.target_node_id
-                )
-            )
+            gated_nids_hc = list(dict.fromkeys(str(gr.target_node_id) for gr in gated_rows_hc if gr.target_node_id))
             gated_nodes_by_id_hc: dict[str, CanvasNode] = {}
             if node is not None:
                 gated_nodes_by_id_hc[node.id] = node
-            missing_gated_nids_hc = [
-                nid for nid in gated_nids_hc if nid not in gated_nodes_by_id_hc
-            ]
+            missing_gated_nids_hc = [nid for nid in gated_nids_hc if nid not in gated_nodes_by_id_hc]
             if missing_gated_nids_hc:
                 gn_rows_hc = list(
                     (
@@ -992,23 +923,16 @@ async def execute_generation_task(
 
             parked_nodes_sse_hc: list[CanvasNode] = []
             for gr_hc in gated_rows_hc:
-                g_pl_hc = (
-                    dict(payload) if gr_hc.id == task.id else dict(gr_hc.result_payload or {})
-                )
+                g_pl_hc = dict(payload) if gr_hc.id == task.id else dict(gr_hc.result_payload or {})
                 if gr_hc.id == task.id:
                     if live_est_cny > 0:
                         g_pl_hc["estimated_cny"] = round(est_cny_check, 4)
                     if node is not None:
                         ncfg_sync_hc = dict(node.config or {})
                         if ncfg_sync_hc.get("model"):
-                            norm_hc_m, _ = normalize_node_model_spec(
-                                node.node_type, ncfg_sync_hc.get("model")
-                            )
+                            norm_hc_m, _ = normalize_node_model_spec(node.node_type, ncfg_sync_hc.get("model"))
                             g_pl_hc["model_spec"] = norm_hc_m or ncfg_sync_hc.get("model")
-                        if (
-                            isinstance(ncfg_sync_hc.get("params"), dict)
-                            and ncfg_sync_hc.get("params")
-                        ):
+                        if isinstance(ncfg_sync_hc.get("params"), dict) and ncfg_sync_hc.get("params"):
                             g_pl_hc["params"] = {
                                 **dict(g_pl_hc.get("params") or {}),
                                 **dict(ncfg_sync_hc["params"]),
@@ -1039,9 +963,7 @@ async def execute_generation_task(
                         wa_ids_hc.append(gr_hc.id)
                 st_hc["waiting_approval_task_ids"] = wa_ids_hc
                 st_hc["active_generation_task_ids"] = [
-                    tid
-                    for tid in list(st_hc.get("active_generation_task_ids") or [])
-                    if tid not in gated_ids_hc
+                    tid for tid in list(st_hc.get("active_generation_task_ids") or []) if tid not in gated_ids_hc
                 ]
                 hc_note = (
                     f"高成本任务保护：「{task.title}」(约 ¥{est_cny_check:.2f}) "
@@ -1079,8 +1001,7 @@ async def execute_generation_task(
                     [
                         t
                         for t in a_rows_hc
-                        if t.status in ("pending", "ready")
-                        and bool((t.result_payload or {}).get("awaiting_approval"))
+                        if t.status in ("pending", "ready") and bool((t.result_payload or {}).get("awaiting_approval"))
                     ]
                     or [t for t in a_rows_hc if t.status in ("pending", "ready")]
                     or gated_rows_hc
@@ -1103,30 +1024,22 @@ async def execute_generation_task(
                         "waiting_titles": [t.title for t in approval_rows_hc],
                         "approval_plan_note": str(st_hc.get("approval_plan_note") or ""),
                         "high_cost_warning": any(
-                            requires_high_cost_approval(
-                                (t.result_payload or {}).get("estimated_cny")
-                            )
+                            requires_high_cost_approval((t.result_payload or {}).get("estimated_cny"))
                             for t in approval_rows_hc
                         ),
                         "estimated_cny": round(
-                            sum(
-                                float((t.result_payload or {}).get("estimated_cny") or 0.0)
-                                for t in approval_rows_hc
-                            ),
+                            sum(float((t.result_payload or {}).get("estimated_cny") or 0.0) for t in approval_rows_hc),
                             4,
                         ),
                         "tasks": [
                             {
                                 "id": t.id,
                                 "run_id": t.run_id,
-                                "thread_id": (t.result_payload or {}).get("thread_id")
-                                or run_row.thread_id,
+                                "thread_id": (t.result_payload or {}).get("thread_id") or run_row.thread_id,
                                 "title": t.title,
                                 "target_node_id": t.target_node_id,
                                 "status": t.status,
-                                "estimated_cny": float(
-                                    (t.result_payload or {}).get("estimated_cny") or 0.0
-                                ),
+                                "estimated_cny": float((t.result_payload or {}).get("estimated_cny") or 0.0),
                                 "high_cost_warning": requires_high_cost_approval(
                                     (t.result_payload or {}).get("estimated_cny")
                                 ),
@@ -1136,15 +1049,11 @@ async def execute_generation_task(
                                 "model_spec": (t.result_payload or {}).get("model_spec"),
                                 "params": (
                                     (t.result_payload or {}).get("params")
-                                    if isinstance(
-                                        (t.result_payload or {}).get("params"), dict
-                                    )
+                                    if isinstance((t.result_payload or {}).get("params"), dict)
                                     else None
                                 ),
                                 "depends_on": list(t.depends_on or []),
-                                "awaiting_approval": bool(
-                                    (t.result_payload or {}).get("awaiting_approval")
-                                ),
+                                "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
                             }
                             for t in approval_rows_hc
                         ],
@@ -1314,9 +1223,7 @@ async def execute_generation_task(
 
         conc_scope = str(req_uid or task.canvas_id or "anon")
         raw_model_spec_pre = (node.config or {}).get("model") or payload.get("model_spec")
-        norm_spec_pre, norm_err_pre = normalize_node_model_spec(
-            node.node_type, raw_model_spec_pre
-        )
+        norm_spec_pre, norm_err_pre = normalize_node_model_spec(node.node_type, raw_model_spec_pre)
         effective_model_spec_pre = (
             norm_spec_pre
             if (norm_spec_pre and norm_err_pre is None)
@@ -1328,9 +1235,7 @@ async def execute_generation_task(
         )
         provider_key = _resolve_task_provider_key(node.node_type, raw_model_spec_pre)
         limit = resolve_user_concurrency_limit(node.node_type, provider_key)
-        conc_lock = await _acquire_concurrency_claim_lock(
-            conc_scope, task.assigned_agent, provider_key
-        )
+        conc_lock = await _acquire_concurrency_claim_lock(conc_scope, task.assigned_agent, provider_key)
         started_at_iso = datetime.now(UTC).isoformat()
         try:
             is_pg_claim = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -1345,9 +1250,7 @@ async def execute_generation_task(
                         select(TaskItem.result_payload, TaskItem.target_node_id).where(
                             TaskItem.status == "running",
                             TaskItem.assigned_agent == task.assigned_agent,
-                            req_uid_expr == str(req_uid)
-                            if req_uid is not None
-                            else req_uid_expr.is_(None),
+                            req_uid_expr == str(req_uid) if req_uid is not None else req_uid_expr.is_(None),
                         )
                     )
                 ).all()
@@ -1377,11 +1280,7 @@ async def execute_generation_task(
             )
             legacy_nodes_by_id: dict[str, CanvasNode] = {}
             if legacy_node_ids:
-                legacy_nodes = (
-                    await db.scalars(
-                        select(CanvasNode).where(CanvasNode.id.in_(legacy_node_ids))
-                    )
-                ).all()
+                legacy_nodes = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(legacy_node_ids)))).all()
                 legacy_nodes_by_id = {n.id: n for n in legacy_nodes}
 
             user_running = 0
@@ -1402,11 +1301,7 @@ async def execute_generation_task(
             if user_running >= limit:
                 raise Retry(defer=min(20, 4 + max(1, int(job_try))))
 
-            fresh_claim_stmt = (
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
-            )
+            fresh_claim_stmt = select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             if is_pg_claim:
                 fresh_claim_stmt = fresh_claim_stmt.with_for_update()
             fresh_claim_row = await db.scalar(fresh_claim_stmt)
@@ -1533,9 +1428,7 @@ async def execute_generation_task(
                 params_to_run["_explicit_character_ids"] = task_char_ids
             model_spec = node_cfg.get("model") or payload.get("model_spec")
             audio_task_1_5 = (
-                resolve_seed_audio_1_5_task(model_spec, params_to_run)
-                if node.node_type == "audio"
-                else None
+                resolve_seed_audio_1_5_task(model_spec, params_to_run) if node.node_type == "audio" else None
             )
             if audio_task_1_5 == "dubbing":
                 prompt_to_run = ""
@@ -1551,9 +1444,7 @@ async def execute_generation_task(
                     or str(node.title or "").strip()
                 )
             ephemeral_inpaint = (
-                dict(payload["ephemeral_inpaint"])
-                if isinstance(payload.get("ephemeral_inpaint"), dict)
-                else None
+                dict(payload["ephemeral_inpaint"]) if isinstance(payload.get("ephemeral_inpaint"), dict) else None
             )
 
             # If user upgraded model/params in UI while queued, recompute estimate & verify budget before execution!
@@ -1562,21 +1453,15 @@ async def execute_generation_task(
                 if (node.node_type == "audio" and prompt_to_run)
                 else params_to_run
             )
-            recomputed_est, _ = estimate_generation_cost_cny(
-                node.node_type, model_spec, est_params_to_run
-            )
+            recomputed_est, _ = estimate_generation_cost_cny(node.node_type, model_spec, est_params_to_run)
             old_est = float(payload.get("estimated_cny") or 0.0)
             if abs(recomputed_est - old_est) > 1e-6 or model_spec != payload.get("model_spec"):
                 if recomputed_est > old_est + 1e-6:
                     parent_run_chk = await db.scalar(
-                        select(AgentRun)
-                        .where(AgentRun.id == run_id)
-                        .execution_options(populate_existing=True)
+                        select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                     )
                     if parent_run_chk is not None:
-                        cost_chk = RunCostTracker.from_dict(
-                            (parent_run_chk.state or {}).get("cost")
-                        )
+                        cost_chk = RunCostTracker.from_dict((parent_run_chk.state or {}).get("cost"))
                         gen_chk, res_chk = await _recompute_task_costs_ssot(db, run_id)
                         cost_chk.generation_cny = gen_chk
                         cost_chk.reserved_cny = res_chk
@@ -1585,9 +1470,7 @@ async def execute_generation_task(
                             task_cancelled_b = await is_task_cancelled(task_id)
                             run_cancelled_b = await _ar.is_run_cancelled(run_id)
                             await db.refresh(task)
-                            is_stop_after_land_b = bool(
-                                (task.result_payload or {}).get("stop_after_land")
-                            )
+                            is_stop_after_land_b = bool((task.result_payload or {}).get("stop_after_land"))
                             if (
                                 task_cancelled_b
                                 or run_cancelled_b
@@ -1604,10 +1487,7 @@ async def execute_generation_task(
                                 if prev_node_st in ("queued", "needs_review", "generating"):
                                     node.status = _reset_cancelled_node_status(node)
                                     budget_cancel_nodes.append(node)
-                                if (
-                                    prev_node_st in ("queued", "needs_review", "generating")
-                                    or is_stop_after_land_b
-                                ):
+                                if prev_node_st in ("queued", "needs_review", "generating") or is_stop_after_land_b:
                                     budget_cancel_sse.append(
                                         (
                                             task.canvas_id,
@@ -1635,9 +1515,7 @@ async def execute_generation_task(
                                     prune_cancelled_changeset=True,
                                     guard_running_task_id=task.id,
                                     allow_cancelled_parent_for_graceful_land=(
-                                        is_stop_after_land_b
-                                        or run_cancelled_b
-                                        or parent_run_chk.status == "cancelled"
+                                        is_stop_after_land_b or run_cancelled_b or parent_run_chk.status == "cancelled"
                                     ),
                                 )
                                 await _safe_set_task_cancelled(task.id)
@@ -1657,9 +1535,7 @@ async def execute_generation_task(
                                         },
                                     ),
                                 )
-                                if not (
-                                    run_cancelled_b or parent_run_chk.status == "cancelled"
-                                ):
+                                if not (run_cancelled_b or parent_run_chk.status == "cancelled"):
                                     await _try_wake_run_if_ready(run_id)
                                 return {"status": "cancelled", "task_id": task_id}
 
@@ -1708,9 +1584,7 @@ async def execute_generation_task(
                                 if (
                                     task_after_rb is not None
                                     and task_after_rb.status == "running"
-                                    and bool(
-                                        (task_after_rb.result_payload or {}).get("stop_after_land")
-                                    )
+                                    and bool((task_after_rb.result_payload or {}).get("stop_after_land"))
                                 ):
                                     cancel_rb_msg = "任务已手动停止"
                                     task_after_rb.status = "cancelled"
@@ -1797,11 +1671,7 @@ async def execute_generation_task(
                             )
                             await _try_wake_run_if_ready(run_id)
                             return {"status": "failed", "task_id": task_id}
-                est_stmt = (
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id)
-                    .execution_options(populate_existing=True)
-                )
+                est_stmt = select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
                 if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
                     est_stmt = est_stmt.with_for_update()
                 fresh_task_est = await db.scalar(est_stmt)
@@ -1832,10 +1702,7 @@ async def execute_generation_task(
                 except Exception:
                     redis_failed = True
                 now_mono = time.monotonic()
-                if (
-                    not redis_failed
-                    and (now_mono - last_db_cancel_check) < _DB_CANCEL_FALLBACK_INTERVAL_SEC
-                ):
+                if not redis_failed and (now_mono - last_db_cancel_check) < _DB_CANCEL_FALLBACK_INTERVAL_SEC:
                     return False
                 last_db_cancel_check = now_mono
                 try:
@@ -1855,15 +1722,8 @@ async def execute_generation_task(
                     return
                 payload["provider_task_id"] = clean_ptid
                 async with _fresh_db_scope(db) as pdb:
-                    pt_stmt = (
-                        select(TaskItem)
-                        .where(TaskItem.id == task_id)
-                        .execution_options(populate_existing=True)
-                    )
-                    if (
-                        pdb.bind is not None
-                        and getattr(pdb.bind.dialect, "name", "") == "postgresql"
-                    ):
+                    pt_stmt = select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
+                    if pdb.bind is not None and getattr(pdb.bind.dialect, "name", "") == "postgresql":
                         pt_stmt = pt_stmt.with_for_update()
                     pt_row = await pdb.scalar(pt_stmt)
                     if pt_row is not None:
@@ -1906,10 +1766,7 @@ async def execute_generation_task(
                             .where(TaskItem.id == task_id, TaskItem.status == "running")
                             .execution_options(populate_existing=True)
                         )
-                        if (
-                            pdb.bind is not None
-                            and getattr(pdb.bind.dialect, "name", "") == "postgresql"
-                        ):
+                        if pdb.bind is not None and getattr(pdb.bind.dialect, "name", "") == "postgresql":
                             p_stmt = p_stmt.with_for_update()
                         t_row_p = await pdb.scalar(p_stmt)
                         if t_row_p is None:
@@ -1967,9 +1824,7 @@ async def execute_generation_task(
             }
             try:
                 exec_params = inspect.signature(execute_node_directly).parameters
-                exec_var_kw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values()
-                )
+                exec_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values())
                 if exec_var_kw or "run_id" in exec_params:
                     exec_kwargs["run_id"] = run_id
                 if exec_var_kw or "task_id" in exec_params:
@@ -1980,17 +1835,13 @@ async def execute_generation_task(
                     exec_kwargs["on_provider_task_created"] = _persist_provider_task_id
                 if exec_var_kw or "on_progress" in exec_params:
                     exec_kwargs["on_progress"] = _on_task_progress
-                if (exec_var_kw or "resume_provider_task_id" in exec_params) and (
-                    existing_provider_task_id
-                ):
+                if (exec_var_kw or "resume_provider_task_id" in exec_params) and (existing_provider_task_id):
                     exec_kwargs["resume_provider_task_id"] = existing_provider_task_id
             except (TypeError, ValueError):
                 pass
             output = await execute_node_directly(**exec_kwargs)
             task = await db.scalar(
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
             if task is None:
                 return {"status": "skipped", "task_id": task_id}
@@ -2016,9 +1867,7 @@ async def execute_generation_task(
                 post_cancel_sse: list[tuple[str, CanvasEvent]] = []
                 with db.no_autoflush:
                     node_post = await db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == node_id_str)
-                        .execution_options(populate_existing=True)
+                        select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
                     )
                 if node_post is not None:
                     if node_post.status in ("generating", "queued", "needs_review"):
@@ -2068,25 +1917,13 @@ async def execute_generation_task(
                 )
                 await _try_wake_run_if_ready(run_id)
                 return {"status": "cancelled", "task_id": task_id}
-            sub_grp_before = (
-                output.pop("_updated_subtitle_group_before", None)
-                if isinstance(output, dict)
-                else None
-            )
-            layer_grp_before = (
-                output.pop("_updated_layer_group_before", None)
-                if isinstance(output, dict)
-                else None
-            )
+            sub_grp_before = output.pop("_updated_subtitle_group_before", None) if isinstance(output, dict) else None
+            layer_grp_before = output.pop("_updated_layer_group_before", None) if isinstance(output, dict) else None
             audio_derived_grp_before = (
-                output.pop("_updated_audio_derived_group_before", None)
-                if isinstance(output, dict)
-                else None
+                output.pop("_updated_audio_derived_group_before", None) if isinstance(output, dict) else None
             )
             fresh_node_done = await db.scalar(
-                select(CanvasNode)
-                .where(CanvasNode.id == node_id_str)
-                .execution_options(populate_existing=True)
+                select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
             )
             task.status = "completed"
             task.progress = 100
@@ -2102,9 +1939,7 @@ async def execute_generation_task(
             with db.no_autoflush:
                 if isinstance(output, dict) and output.get("spawned_subtitle_node_id"):
                     sub_nd = await db.get(CanvasNode, str(output["spawned_subtitle_node_id"]))
-                    sub_ts = (
-                        sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
-                    )
+                    sub_ts = sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
                     sub_ver = int(sub_nd.version or 1) if sub_nd else 1
                     if output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
                         extra_sub_cs.append(
@@ -2196,16 +2031,12 @@ async def execute_generation_task(
                                 }
                             )
                 updated_dubbed_vid_id = (
-                    str(output.get("updated_dubbed_video_node_id") or "").strip()
-                    if isinstance(output, dict)
-                    else ""
+                    str(output.get("updated_dubbed_video_node_id") or "").strip() if isinstance(output, dict) else ""
                 )
                 if isinstance(output, dict) and output.get("spawned_audio_derived_node_ids"):
                     for a_nid in list(output.get("spawned_audio_derived_node_ids") or []):
                         a_nid_str = str(a_nid or "").strip()
-                        if not a_nid_str or (
-                            updated_dubbed_vid_id and a_nid_str == updated_dubbed_vid_id
-                        ):
+                        if not a_nid_str or (updated_dubbed_vid_id and a_nid_str == updated_dubbed_vid_id):
                             continue
                         a_nd = await db.get(CanvasNode, a_nid_str)
                         a_ts = a_nd.updated_at.isoformat() if a_nd and a_nd.updated_at else ""
@@ -2230,17 +2061,13 @@ async def execute_generation_task(
                         dub_ts = dub_nd.updated_at.isoformat() if dub_nd.updated_at else ""
                         dub_ver = int(dub_nd.version or 1)
                         raw_dub_before_ver = (
-                            output.get("updated_dubbed_video_before_version")
-                            if isinstance(output, dict)
-                            else None
+                            output.get("updated_dubbed_video_before_version") if isinstance(output, dict) else None
                         )
                         if raw_dub_before_ver is None and isinstance(output, dict):
                             raw_dub_before_ver = output.get("_updated_dubbed_video_before_version")
                         try:
                             dub_before_ver = (
-                                int(raw_dub_before_ver)
-                                if raw_dub_before_ver is not None
-                                else max(1, dub_ver - 1)
+                                int(raw_dub_before_ver) if raw_dub_before_ver is not None else max(1, dub_ver - 1)
                             )
                         except (TypeError, ValueError):
                             dub_before_ver = max(1, dub_ver - 1)
@@ -2257,9 +2084,7 @@ async def execute_generation_task(
                             or "done"
                         )
                         dub_before_vlen = (
-                            output.get("updated_dubbed_video_before_versions_len")
-                            if isinstance(output, dict)
-                            else None
+                            output.get("updated_dubbed_video_before_versions_len") if isinstance(output, dict) else None
                         )
                         extra_node_upds.append((dub_nd.id, dub_ts, dub_ver))
                         dub_cs_entry: dict[str, Any] = {
@@ -2302,9 +2127,7 @@ async def execute_generation_task(
         except asyncio.CancelledError:
             await db.rollback()
             task_c = await db.scalar(
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
             if task_c is not None and task_c.status == "running":
                 timeout_err = "生成任务执行超时被系统取消"
@@ -2313,9 +2136,7 @@ async def execute_generation_task(
                 task_c.error_message = timeout_err
                 with db.no_autoflush:
                     node_timeout = await db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == node_id_str)
-                        .execution_options(populate_existing=True)
+                        select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
                     )
                 timeout_sse: list[tuple[str, CanvasEvent]] = []
                 if node_timeout is not None and node_timeout.status in ("queued", "generating"):
@@ -2372,9 +2193,7 @@ async def execute_generation_task(
         except ExecutionCancelledError as exc:
             await db.rollback()
             task = await db.scalar(
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
             if task is None:
                 await _safe_set_task_cancelled(task_id)
@@ -2387,9 +2206,7 @@ async def execute_generation_task(
             cancel_sse: list[tuple[str, CanvasEvent]] = []
             with db.no_autoflush:
                 node_c = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == node_id_str)
-                    .execution_options(populate_existing=True)
+                    select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
                 )
             if node_c is not None:
                 if node_c.status in ("generating", "queued", "needs_review"):
@@ -2445,9 +2262,7 @@ async def execute_generation_task(
         except Exception as exc:
             await db.rollback()
             task = await db.scalar(
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
             if task is None or task.status in ("cancelled", "completed"):
                 return {
@@ -2455,9 +2270,7 @@ async def execute_generation_task(
                     "task_id": task_id,
                 }
             is_graceful_land_exc = bool((task.result_payload or {}).get("stop_after_land"))
-            if await is_task_cancelled(task_id) or (
-                await _ar.is_run_cancelled(run_id) and not is_graceful_land_exc
-            ):
+            if await is_task_cancelled(task_id) or (await _ar.is_run_cancelled(run_id) and not is_graceful_land_exc):
                 if task.status == "running":
                     task.status = "cancelled"
                     task.progress = 0
@@ -2531,8 +2344,7 @@ async def execute_generation_task(
                 payload["stop_after_land"] = True
             lock_retries = int(payload.get("lock_retries") or 0)
             if (
-                isinstance(exc, NodeLockBusyError)
-                or "currently locked by another running task" in str(exc)
+                isinstance(exc, NodeLockBusyError) or "currently locked by another running task" in str(exc)
             ) and lock_retries < 5:
                 payload["lock_retries"] = lock_retries + 1
                 lock_upd = await db.execute(
@@ -2553,13 +2365,8 @@ async def execute_generation_task(
             )
             task_cancelled_retry = await is_task_cancelled(task_id)
             run_cancelled_retry = await _ar.is_run_cancelled(run_id)
-            can_retry_after_cancel = (
-                not run_cancelled_retry and not task_cancelled_retry
-            ) or (
-                is_graceful_land_exc
-                and bool(saved_ptid)
-                and not is_vendor_task_terminal
-                and not task_cancelled_retry
+            can_retry_after_cancel = (not run_cancelled_retry and not task_cancelled_retry) or (
+                is_graceful_land_exc and bool(saved_ptid) and not is_vendor_task_terminal and not task_cancelled_retry
             )
             if (
                 not isinstance(exc, NodeLockLostError)
@@ -2633,14 +2440,10 @@ async def execute_generation_task(
             task.error_message = str(exc)
             with db.no_autoflush:
                 node_fresh = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == node_id_str)
-                    .execution_options(populate_existing=True)
+                    select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
                 )
             if node_fresh is not None:
-                if node_fresh.status != "failed" and not isinstance(
-                    exc, (NodeLockBusyError, NodeLockLostError)
-                ):
+                if node_fresh.status != "failed" and not isinstance(exc, (NodeLockBusyError, NodeLockLostError)):
                     node_fresh.status = "failed"
                     node_fresh.output = {**dict(node_fresh.output or {}), "error": str(exc)}
                     flag_modified(node_fresh, "output")
@@ -2676,9 +2479,7 @@ async def execute_generation_task(
         )
         if not applied and not is_graceful_land:
             task_re = await db.scalar(
-                select(TaskItem)
-                .where(TaskItem.id == task_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
             if (
                 task_re is not None
@@ -2750,11 +2551,7 @@ async def execute_generation_task(
                     "progress": 100 if succeeded else 0,
                     "error": task.error_message,
                     "agent_name": payload.get("agent_name", "Agent"),
-                    **(
-                        {"graceful_landed": True, "title": task.title}
-                        if is_graceful_land and succeeded
-                        else {}
-                    ),
+                    **({"graceful_landed": True, "title": task.title} if is_graceful_land and succeeded else {}),
                 },
             ),
         )
@@ -2783,9 +2580,7 @@ async def execute_generation_task(
                     and not (t.result_payload or {}).get("awaiting_approval")
                 ):
                     fan_res = await db.execute(
-                        update(TaskItem)
-                        .where(TaskItem.id == t.id, TaskItem.status == "pending")
-                        .values(status="ready")
+                        update(TaskItem).where(TaskItem.id == t.id, TaskItem.status == "pending").values(status="ready")
                     )
                     if (fan_res.rowcount or 0) == 1:
                         to_enqueue.append(t.id)

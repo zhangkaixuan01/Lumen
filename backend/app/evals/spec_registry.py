@@ -43,9 +43,7 @@ from app.providers.registry import ALLOWED_AGENT_SPECS, get_model_registry
 logger = logging.getLogger(__name__)
 
 SPEC_SNAPSHOT_SCHEMA_VERSION = 1
-DEFAULT_SPEC_CHANGELOG_PATH = (
-    Path(__file__).resolve().parents[1] / "agents" / "spec_changelog.yaml"
-)
+DEFAULT_SPEC_CHANGELOG_PATH = Path(__file__).resolve().parents[1] / "agents" / "spec_changelog.yaml"
 
 _cached_snapshot: dict[str, Any] | None = None
 
@@ -136,12 +134,12 @@ def _extract_tools_surface() -> tuple[dict[str, Any], dict[str, str]]:
             or (getattr(schema_obj, "description", None) if schema_obj is not None else "")
             or ""
         )
-        parameters_json_schema = copy.deepcopy(
-            getattr(schema_obj, "json_schema", None) if schema_obj is not None else {}
-        ) or {}
-        return_schema = copy.deepcopy(
-            getattr(schema_obj, "return_schema", None) if schema_obj is not None else {}
-        ) or {}
+        parameters_json_schema = (
+            copy.deepcopy(getattr(schema_obj, "json_schema", None) if schema_obj is not None else {}) or {}
+        )
+        return_schema = (
+            copy.deepcopy(getattr(schema_obj, "return_schema", None) if schema_obj is not None else {}) or {}
+        )
 
         tool_def: dict[str, Any] = {
             "name": str(tool_name),
@@ -186,10 +184,7 @@ def _extract_routing_surface() -> tuple[dict[str, Any], str]:
             _turn_intent.TurnIntent("unsafe_suspect", also_internal_probe=True),
         ),
     ]
-    hints = {
-        key: _turn_intent.build_turn_intent_hint(intent)
-        for key, intent in intent_combinations
-    }
+    hints = {key: _turn_intent.build_turn_intent_hint(intent) for key, intent in intent_combinations}
 
     surface: dict[str, Any] = {
         "allowed_agent_specs": sorted(ALLOWED_AGENT_SPECS),
@@ -209,25 +204,13 @@ def _extract_routing_surface() -> tuple[dict[str, Any], str]:
             "imperative_creation": _serialize_regex(_turn_intent._IMPERATIVE_CREATION_RE),
             "chitchat": _serialize_regex_list(_turn_intent._CHITCHAT_PATTERNS),
             "creative_meta_framing": _serialize_regex(_turn_intent._CREATIVE_META_FRAMING_RE),
-            "prompt_media_edit_context": _serialize_regex(
-                _turn_intent._PROMPT_MEDIA_EDIT_CONTEXT_RE
-            ),
-            "canvas_media_gen_context": _serialize_regex(
-                _turn_intent._CANVAS_MEDIA_GEN_CONTEXT_RE
-            ),
-            "bare_chinese_prompt_probe": _serialize_regex(
-                _turn_intent._BARE_CHINESE_PROMPT_PROBE_RE
-            ),
-            "bare_english_prompt_probe": _serialize_regex(
-                _turn_intent._BARE_ENGLISH_PROMPT_PROBE_RE
-            ),
+            "prompt_media_edit_context": _serialize_regex(_turn_intent._PROMPT_MEDIA_EDIT_CONTEXT_RE),
+            "canvas_media_gen_context": _serialize_regex(_turn_intent._CANVAS_MEDIA_GEN_CONTEXT_RE),
+            "bare_chinese_prompt_probe": _serialize_regex(_turn_intent._BARE_CHINESE_PROMPT_PROBE_RE),
+            "bare_english_prompt_probe": _serialize_regex(_turn_intent._BARE_ENGLISH_PROMPT_PROBE_RE),
             "media_vendor_probe": _serialize_regex(_turn_intent._MEDIA_VENDOR_PROBE_RE),
-            "unconditional_internal_probe": _serialize_regex_list(
-                _turn_intent._UNCONDITIONAL_INTERNAL_PROBE_PATTERNS
-            ),
-            "contextual_internal_probe": _serialize_regex_list(
-                _turn_intent._CONTEXTUAL_INTERNAL_PROBE_PATTERNS
-            ),
+            "unconditional_internal_probe": _serialize_regex_list(_turn_intent._UNCONDITIONAL_INTERNAL_PROBE_PATTERNS),
+            "contextual_internal_probe": _serialize_regex_list(_turn_intent._CONTEXTUAL_INTERNAL_PROBE_PATTERNS),
             "probe_followup": _serialize_regex(_turn_intent._PROBE_FOLLOWUP_RE),
             "unsafe": _serialize_regex_list(_turn_intent._UNSAFE_PATTERNS),
         },
@@ -354,9 +337,7 @@ def _snapshot_to_components(snapshot: dict[str, Any]) -> list[tuple[str, str, st
         if tool_name not in seen_tools:
             components.append(("tools", f"tool.{tool_name}", _pretty_json(tool_defs[tool_name])))
     if tools.get("canvas_ops_catalog") is not None:
-        components.append(
-            ("tools", "tool.canvas_ops.catalog", _format_canvas_ops_catalog_text(tools))
-        )
+        components.append(("tools", "tool.canvas_ops.catalog", _format_canvas_ops_catalog_text(tools)))
 
     routing = snapshot.get("routing") if isinstance(snapshot.get("routing"), dict) else {}
     components.append(("routing", "routing.policy", _pretty_json(routing)))
@@ -455,12 +436,8 @@ def compute_spec_diff(
                 n=3,
             )
         )
-        lines_added = sum(
-            1 for line in diff_lines if line.startswith("+") and not line.startswith("+++")
-        )
-        lines_removed = sum(
-            1 for line in diff_lines if line.startswith("-") and not line.startswith("---")
-        )
+        lines_added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+        lines_removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
 
         stats[change_type] += 1
         stats["lines_added"] += lines_added
@@ -639,9 +616,7 @@ async def _ensure_spec_in_session(
     clean_note = (note or "").strip()
 
     # Fast path: already recorded for current code
-    existing = await session.scalar(
-        select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash)
-    )
+    existing = await session.scalar(select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash))
     if existing is not None:
         if clean_note:
             existing.changelog_md = clean_note
@@ -652,19 +627,13 @@ async def _ensure_spec_in_session(
         set_cached_spec_version_id(existing.id)
         return existing
 
-    is_pg = bool(
-        session.bind is not None and getattr(session.bind.dialect, "name", "") == "postgresql"
-    )
+    is_pg = bool(session.bind is not None and getattr(session.bind.dialect, "name", "") == "postgresql")
 
     for attempt in range(2):
         if is_pg:
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext('lumen:agent_spec_version'))")
-            )
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('lumen:agent_spec_version'))"))
 
-        recheck = await session.scalar(
-            select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash)
-        )
+        recheck = await session.scalar(select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash))
         if recheck is not None:
             if clean_note:
                 recheck.changelog_md = clean_note
@@ -675,20 +644,12 @@ async def _ensure_spec_in_session(
             set_cached_spec_version_id(recheck.id)
             return recheck
 
-        parent = await session.scalar(
-            select(AgentSpecVersion).order_by(AgentSpecVersion.seq.desc()).limit(1)
-        )
+        parent = await session.scalar(select(AgentSpecVersion).order_by(AgentSpecVersion.seq.desc()).limit(1))
         has_baseline = (
-            await session.scalar(
-                select(AgentSpecVersion.id)
-                .where(AgentSpecVersion.is_baseline.is_(True))
-                .limit(1)
-            )
+            await session.scalar(select(AgentSpecVersion.id).where(AgentSpecVersion.is_baseline.is_(True)).limit(1))
             is not None
         )
-        existing_changelogs = set(
-            (await session.scalars(select(AgentSpecVersion.changelog_md))).all()
-        )
+        existing_changelogs = set((await session.scalars(select(AgentSpecVersion.changelog_md))).all())
 
         next_seq = (int(parent.seq) + 1) if parent is not None else 1
         git_commit = _resolve_git_commit()
@@ -734,9 +695,7 @@ async def _ensure_spec_in_session(
             return row
         except IntegrityError:
             await session.rollback()
-            raced = await session.scalar(
-                select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash)
-            )
+            raced = await session.scalar(select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == spec_hash))
             if raced is not None:
                 if clean_note:
                     raced.changelog_md = clean_note
@@ -788,9 +747,7 @@ async def set_baseline_spec_version(
 
     is_pg = bool(db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql")
     if is_pg:
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('lumen:agent_spec_baseline'))")
-        )
+        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('lumen:agent_spec_baseline'))"))
 
     target = await db.get(AgentSpecVersion, clean_id)
     if target is None:

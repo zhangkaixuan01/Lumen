@@ -170,48 +170,26 @@ def _attach_stream_err_meta(
 def _extract_response_output(response: Any) -> tuple[list[str], list[str], dict[str, Any]]:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
-    outputs = (
-        response.get("output")
-        if isinstance(response, dict)
-        else getattr(response, "output", None)
-    ) or []
+    outputs = (response.get("output") if isinstance(response, dict) else getattr(response, "output", None)) or []
     for output_item in outputs:
-        item_type = (
-            output_item.get("type")
-            if isinstance(output_item, dict)
-            else getattr(output_item, "type", None)
-        )
+        item_type = output_item.get("type") if isinstance(output_item, dict) else getattr(output_item, "type", None)
         if item_type == "reasoning":
             summaries = (
-                output_item.get("summary")
-                if isinstance(output_item, dict)
-                else getattr(output_item, "summary", None)
+                output_item.get("summary") if isinstance(output_item, dict) else getattr(output_item, "summary", None)
             ) or []
             for summary in summaries:
-                s_type = (
-                    summary.get("type")
-                    if isinstance(summary, dict)
-                    else getattr(summary, "type", None)
-                )
+                s_type = summary.get("type") if isinstance(summary, dict) else getattr(summary, "type", None)
                 if s_type == "summary_text":
-                    s_txt = (
-                        summary.get("text", "")
-                        if isinstance(summary, dict)
-                        else getattr(summary, "text", "")
-                    )
+                    s_txt = summary.get("text", "") if isinstance(summary, dict) else getattr(summary, "text", "")
                     if s_txt:
                         reasoning_parts.append(str(s_txt))
         elif item_type == "message":
             contents = (
-                output_item.get("content")
-                if isinstance(output_item, dict)
-                else getattr(output_item, "content", None)
+                output_item.get("content") if isinstance(output_item, dict) else getattr(output_item, "content", None)
             ) or []
             for content_part in contents:
                 c_type = (
-                    content_part.get("type")
-                    if isinstance(content_part, dict)
-                    else getattr(content_part, "type", None)
+                    content_part.get("type") if isinstance(content_part, dict) else getattr(content_part, "type", None)
                 )
                 if c_type == "output_text":
                     c_txt = (
@@ -222,11 +200,7 @@ def _extract_response_output(response: Any) -> tuple[list[str], list[str], dict[
                     if c_txt:
                         text_parts.append(str(c_txt))
 
-    usage_obj = (
-        response.get("usage")
-        if isinstance(response, dict)
-        else getattr(response, "usage", None)
-    )
+    usage_obj = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
     usage = _normalize_usage_dict(usage_obj)
     return text_parts, reasoning_parts, usage
 
@@ -244,17 +218,13 @@ class VolcengineLLMProvider(LLMProvider):
     def _get_ark(self) -> Any:
         if self._ark is None:
             self._ark_http_client = build_volcengine_http_client()
-            self._ark = build_volcengine_ark_client(
-                self.settings, http_client=self._ark_http_client
-            )
+            self._ark = build_volcengine_ark_client(self.settings, http_client=self._ark_http_client)
         return self._ark
 
     def _get_openai(self) -> Any:
         if self._openai is None:
             self._openai_http_client = build_volcengine_http_client()
-            self._openai = build_volcengine_openai_client(
-                self.settings, http_client=self._openai_http_client
-            )
+            self._openai = build_volcengine_openai_client(self.settings, http_client=self._openai_http_client)
         return self._openai
 
     async def aclose(self) -> None:
@@ -307,9 +277,7 @@ class VolcengineLLMProvider(LLMProvider):
         """Upload large video (up to 512MB/2GB TOS) or audio (up to 512MB) via Ark Files API."""
         kwargs: dict[str, Any] = {"file": file_path, "purpose": "user_data"}
         if video_model_id:
-            kwargs["preprocess_configs"] = {
-                "video": {"model": video_model_id, "fps": video_fps}
-            }
+            kwargs["preprocess_configs"] = {"video": {"model": video_model_id, "fps": video_fps}}
         try:
             ark = self._get_ark()
             uploaded = await ark.files.create(**kwargs)
@@ -321,11 +289,7 @@ class VolcengineLLMProvider(LLMProvider):
             raise
 
         if processed is not None:
-            proc_status = (
-                processed.get("status")
-                if isinstance(processed, dict)
-                else getattr(processed, "status", None)
-            )
+            proc_status = processed.get("status") if isinstance(processed, dict) else getattr(processed, "status", None)
             if proc_status is not None:
                 status_str = coerce_enum_str(proc_status)
                 status_low = status_str.lower()
@@ -333,15 +297,10 @@ class VolcengineLLMProvider(LLMProvider):
                     err_detail = (
                         processed.get("status_details") or processed.get("error")
                         if isinstance(processed, dict)
-                        else (
-                            getattr(processed, "status_details", None)
-                            or getattr(processed, "error", None)
-                        )
+                        else (getattr(processed, "status_details", None) or getattr(processed, "error", None))
                     )
                     detail_suffix = f"：{err_detail}" if err_detail else ""
-                    raise RuntimeError(
-                        f"火山方舟文件预处理未就绪（status={status_str}）{detail_suffix}"
-                    )
+                    raise RuntimeError(f"火山方舟文件预处理未就绪（status={status_str}）{detail_suffix}")
         return str(uploaded.id)
 
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
@@ -382,9 +341,7 @@ class VolcengineLLMProvider(LLMProvider):
         user_content.append({"type": "input_text", "text": req.prompt})
         input_items.append({"role": "user", "content": user_content})
 
-        wire_model_id = (
-            req.model_id.split(":", 1)[1].strip() if ":" in req.model_id else req.model_id.strip()
-        )
+        wire_model_id = req.model_id.split(":", 1)[1].strip() if ":" in req.model_id else req.model_id.strip()
         extra_params = {k: v for k, v in req.params.items() if k != "max_tokens"}
         if (
             "max_tokens" in req.params
@@ -397,16 +354,12 @@ class VolcengineLLMProvider(LLMProvider):
         if raw_effort is None:
             raw_effort = extra_params.pop("thinking_effort", None)
         if raw_effort is None:
-            raw_effort = getattr(req, "reasoning_effort", None) or getattr(
-                req, "thinking_effort", None
-            )
+            raw_effort = getattr(req, "reasoning_effort", None) or getattr(req, "thinking_effort", None)
         resolved_effort = _resolve_ark_reasoning_effort(wire_model_id, raw_effort)
 
         use_stream = bool(extra_params.pop("stream", False))
 
-        is_multimodal = bool(
-            req.image_urls or req.video_urls or req.audio_urls or req.file_ids
-        )
+        is_multimodal = bool(req.image_urls or req.video_urls or req.audio_urls or req.file_ids)
         if is_multimodal:
             for unsupported_key in ("frequency_penalty", "presence_penalty", "n"):
                 extra_params.pop(unsupported_key, None)
@@ -443,9 +396,7 @@ class VolcengineLLMProvider(LLMProvider):
                     try:
                         async for event in stream_resp:
                             ev_resp_obj = (
-                                event.get("response")
-                                if isinstance(event, dict)
-                                else getattr(event, "response", None)
+                                event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
                             )
                             if ev_resp_obj is not None:
                                 cand_rid = _extract_vendor_request_id(ev_resp_obj)
@@ -463,25 +414,13 @@ class VolcengineLLMProvider(LLMProvider):
                                     and str(raw_ev_rid).strip()
                                 ):
                                     stream_request_id = str(raw_ev_rid).strip()
-                            ev_type = (
-                                event.get("type")
-                                if isinstance(event, dict)
-                                else getattr(event, "type", None)
-                            )
+                            ev_type = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
                             if ev_type == "response.output_text.delta":
-                                delta = (
-                                    event.get("delta")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "delta", None)
-                                )
+                                delta = event.get("delta") if isinstance(event, dict) else getattr(event, "delta", None)
                                 if isinstance(delta, str) and delta:
                                     text_deltas.append(delta)
                             elif ev_type == "response.output_text.done":
-                                txt = (
-                                    event.get("text")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "text", None)
-                                )
+                                txt = event.get("text") if isinstance(event, dict) else getattr(event, "text", None)
                                 if isinstance(txt, str) and txt:
                                     text_done_parts.append(txt)
                             elif ev_type in (
@@ -491,9 +430,7 @@ class VolcengineLLMProvider(LLMProvider):
                                 "response.reasoning.delta",
                             ):
                                 r_delta = (
-                                    event.get("delta")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "delta", None)
+                                    event.get("delta") if isinstance(event, dict) else getattr(event, "delta", None)
                                 )
                                 if isinstance(r_delta, str) and r_delta:
                                     reasoning_deltas.append(r_delta)
@@ -502,18 +439,12 @@ class VolcengineLLMProvider(LLMProvider):
                                 "response.reasoning_raw_text.done",
                                 "response.reasoning_text.done",
                             ):
-                                r_txt = (
-                                    event.get("text")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "text", None)
-                                )
+                                r_txt = event.get("text") if isinstance(event, dict) else getattr(event, "text", None)
                                 if isinstance(r_txt, str) and r_txt:
                                     reasoning_done_parts.append(r_txt)
                             elif ev_type == "error":
                                 err_obj = (
-                                    event.get("error")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "error", None)
+                                    event.get("error") if isinstance(event, dict) else getattr(event, "error", None)
                                 )
                                 if err_obj is not None:
                                     err_code = (
@@ -528,25 +459,19 @@ class VolcengineLLMProvider(LLMProvider):
                                     )
                                 else:
                                     err_code = (
-                                        event.get("code")
-                                        if isinstance(event, dict)
-                                        else getattr(event, "code", None)
+                                        event.get("code") if isinstance(event, dict) else getattr(event, "code", None)
                                     )
                                     err_msg = (
                                         event.get("message")
                                         if isinstance(event, dict)
                                         else getattr(event, "message", None)
                                     )
-                                raw_err = (
-                                    f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(event)
-                                )
+                                raw_err = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(event)
                                 err_rid = stream_request_id or _extract_vendor_request_id(event)
                                 friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
                                 if friendly is not None:
                                     already_translated = True
-                                    raise _attach_stream_err_meta(
-                                        friendly, request_id=err_rid, code=err_code
-                                    )
+                                    raise _attach_stream_err_meta(friendly, request_id=err_rid, code=err_code)
                                 raise _attach_stream_err_meta(
                                     RuntimeError(f"Volcengine Ark stream error: {raw_err}"),
                                     request_id=err_rid,
@@ -580,18 +505,15 @@ class VolcengineLLMProvider(LLMProvider):
                                     )
                                 else:
                                     err_code = (
-                                        event.get("code")
-                                        if isinstance(event, dict)
-                                        else getattr(event, "code", None)
+                                        event.get("code") if isinstance(event, dict) else getattr(event, "code", None)
                                     )
                                     err_msg = (
                                         event.get("message")
                                         if isinstance(event, dict)
                                         else getattr(event, "message", None)
                                     )
-                                raw_err = (
-                                    f"{err_code or ''}: {err_msg or ''}".strip(": ")
-                                    or str(resp_err or failed_resp or event)
+                                raw_err = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
+                                    resp_err or failed_resp or event
                                 )
                                 err_rid = (
                                     _extract_vendor_request_id(failed_resp)
@@ -601,9 +523,7 @@ class VolcengineLLMProvider(LLMProvider):
                                 friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
                                 if friendly is not None:
                                     already_translated = True
-                                    raise _attach_stream_err_meta(
-                                        friendly, request_id=err_rid, code=err_code
-                                    )
+                                    raise _attach_stream_err_meta(friendly, request_id=err_rid, code=err_code)
                                 raise _attach_stream_err_meta(
                                     RuntimeError(f"Volcengine Ark response failed: {raw_err}"),
                                     request_id=err_rid,
@@ -627,23 +547,17 @@ class VolcengineLLMProvider(LLMProvider):
                                 # never leak typed non-output-text events (transcription, function args, etc.).
                                 if ev_type is None:
                                     delta = (
-                                        event.get("delta")
-                                        if isinstance(event, dict)
-                                        else getattr(event, "delta", None)
+                                        event.get("delta") if isinstance(event, dict) else getattr(event, "delta", None)
                                     )
                                     if isinstance(delta, str) and delta:
                                         text_deltas.append(delta)
                                 ev_usage = (
-                                    event.get("usage")
-                                    if isinstance(event, dict)
-                                    else getattr(event, "usage", None)
+                                    event.get("usage") if isinstance(event, dict) else getattr(event, "usage", None)
                                 )
                                 if ev_usage is not None:
                                     stream_usage = _normalize_usage_dict(ev_usage)
                     finally:
-                        close_fn = getattr(stream_resp, "close", None) or getattr(
-                            stream_resp, "aclose", None
-                        )
+                        close_fn = getattr(stream_resp, "close", None) or getattr(stream_resp, "aclose", None)
                         if callable(close_fn):
                             with contextlib.suppress(Exception):
                                 close_res = close_fn()
@@ -651,20 +565,14 @@ class VolcengineLLMProvider(LLMProvider):
                                     await close_res
 
                     final_t_parts, final_r_parts, final_usage = (
-                        _extract_response_output(final_response)
-                        if final_response is not None
-                        else ([], [], {})
+                        _extract_response_output(final_response) if final_response is not None else ([], [], {})
                     )
                     if final_usage:
                         stream_usage = final_usage
                     text_out = (
                         "".join(text_deltas)
                         if text_deltas
-                        else (
-                            "\n".join(text_done_parts)
-                            if text_done_parts
-                            else "\n".join(final_t_parts)
-                        )
+                        else ("\n".join(text_done_parts) if text_done_parts else "\n".join(final_t_parts))
                     )
                     if incomplete_response is not None:
                         inc_err = (
@@ -687,18 +595,12 @@ class VolcengineLLMProvider(LLMProvider):
                             else None
                         )
                         inc_reason_str = coerce_enum_str(inc_reason)
-                        if (
-                            inc_err is not None
-                            or not text_out.strip()
-                            or inc_reason_str.lower() == "content_filter"
-                        ):
+                        if inc_err is not None or not text_out.strip() or inc_reason_str.lower() == "content_filter":
                             detail_msg = ""
                             inc_code: Any = None
                             if inc_err is not None:
                                 e_code = (
-                                    inc_err.get("code")
-                                    if isinstance(inc_err, dict)
-                                    else getattr(inc_err, "code", None)
+                                    inc_err.get("code") if isinstance(inc_err, dict) else getattr(inc_err, "code", None)
                                 )
                                 e_msg = (
                                     inc_err.get("message")
@@ -706,9 +608,7 @@ class VolcengineLLMProvider(LLMProvider):
                                     else getattr(inc_err, "message", None)
                                 )
                                 inc_code = coerce_enum_str(e_code) or e_code
-                                detail_msg = f"{inc_code or ''}: {e_msg or ''}".strip(": ") or str(
-                                    inc_err
-                                )
+                                detail_msg = f"{inc_code or ''}: {e_msg or ''}".strip(": ") or str(inc_err)
                             elif inc_reason_str:
                                 inc_code = inc_reason_str
                                 detail_msg = inc_reason_str
@@ -721,29 +621,19 @@ class VolcengineLLMProvider(LLMProvider):
                                 or stream_request_id
                                 or _extract_vendor_request_id(stream_resp)
                             )
-                            friendly = translate_volcengine_error(
-                                detail_msg, model_id=req.model_id
-                            )
+                            friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)
                             if friendly is not None:
                                 already_translated = True
-                                raise _attach_stream_err_meta(
-                                    friendly, request_id=inc_rid, code=inc_code
-                                )
+                                raise _attach_stream_err_meta(friendly, request_id=inc_rid, code=inc_code)
                             raise _attach_stream_err_meta(
-                                RuntimeError(
-                                    f"Volcengine Ark response incomplete: {detail_msg}"
-                                ),
+                                RuntimeError(f"Volcengine Ark response incomplete: {detail_msg}"),
                                 request_id=inc_rid,
                                 code=inc_code,
                             )
                     reasoning_out = (
                         "".join(reasoning_deltas)
                         if reasoning_deltas
-                        else (
-                            "\n".join(reasoning_done_parts)
-                            if reasoning_done_parts
-                            else "\n".join(final_r_parts)
-                        )
+                        else ("\n".join(reasoning_done_parts) if reasoning_done_parts else "\n".join(final_r_parts))
                     )
                     vendor_request_id = (
                         _extract_vendor_request_id(final_response)
@@ -778,32 +668,14 @@ class VolcengineLLMProvider(LLMProvider):
                     raise friendly from exc
                 raise
 
-        resp_status = (
-            response.get("status")
-            if isinstance(response, dict)
-            else getattr(response, "status", None)
-        )
-        resp_err = (
-            response.get("error")
-            if isinstance(response, dict)
-            else getattr(response, "error", None)
-        )
+        resp_status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
+        resp_err = response.get("error") if isinstance(response, dict) else getattr(response, "error", None)
         status_str = coerce_enum_str(resp_status)
         status_low = status_str.lower()
         if resp_err is not None or status_low == "failed":
-            err_code = (
-                resp_err.get("code")
-                if isinstance(resp_err, dict)
-                else getattr(resp_err, "code", None)
-            )
-            err_msg = (
-                resp_err.get("message")
-                if isinstance(resp_err, dict)
-                else getattr(resp_err, "message", None)
-            )
-            raw_err = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(
-                resp_err or f"status={status_str}"
-            )
+            err_code = resp_err.get("code") if isinstance(resp_err, dict) else getattr(resp_err, "code", None)
+            err_msg = resp_err.get("message") if isinstance(resp_err, dict) else getattr(resp_err, "message", None)
+            raw_err = f"{err_code or ''}: {err_msg or ''}".strip(": ") or str(resp_err or f"status={status_str}")
             err_rid = _extract_vendor_request_id(response)
             friendly = translate_volcengine_error(raw_err, model_id=req.model_id)
             if friendly is not None:
@@ -822,19 +694,13 @@ class VolcengineLLMProvider(LLMProvider):
                 else getattr(response, "incomplete_details", None)
             )
             inc_reason = (
-                (
-                    inc_details.get("reason")
-                    if isinstance(inc_details, dict)
-                    else getattr(inc_details, "reason", None)
-                )
+                (inc_details.get("reason") if isinstance(inc_details, dict) else getattr(inc_details, "reason", None))
                 if inc_details is not None
                 else None
             )
             inc_reason_str = coerce_enum_str(inc_reason)
             if not out_text.strip() or inc_reason_str.lower() == "content_filter":
-                detail_msg = (
-                    inc_reason_str or (str(inc_details) if inc_details else "") or "incomplete"
-                )
+                detail_msg = inc_reason_str or (str(inc_details) if inc_details else "") or "incomplete"
                 inc_code = inc_reason_str or None
                 inc_rid = _extract_vendor_request_id(response)
                 friendly = translate_volcengine_error(detail_msg, model_id=req.model_id)

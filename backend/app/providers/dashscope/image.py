@@ -180,9 +180,7 @@ def resolve_dashscope_image_size(
             scale_up = min_dim / float(min(w, h))
             cand_w = int(round(w * scale_up))
             cand_h = int(round(h * scale_up))
-            if max(cand_w, cand_h) <= max_dim and (
-                not has_reference_images or cand_w * cand_h <= _WAN_I2I_MAX_PIXELS
-            ):
+            if max(cand_w, cand_h) <= max_dim and (not has_reference_images or cand_w * cand_h <= _WAN_I2I_MAX_PIXELS):
                 w = cand_w
                 h = cand_h
         w_aligned = _align_16_clamped(w, min_dim, max_dim)
@@ -266,11 +264,7 @@ def _resolve_sequential_count(params: dict[str, Any]) -> tuple[bool, int]:
             count = max(1, min(8, int(raw_cnt)))
         except (TypeError, ValueError):
             count = 1
-    if count > 1 and (
-        enable_seq
-        or "sequential_count" in params
-        or "sequential_image_generation_options" in params
-    ):
+    if count > 1 and (enable_seq or "sequential_count" in params or "sequential_image_generation_options" in params):
         enable_seq = True
     return enable_seq, count
 
@@ -290,20 +284,14 @@ class DashScopeImageProvider(ImageGenProvider):
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
         if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(180.0, connect=20.0), trust_env=False
-            ) as temp_client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0), trust_env=False) as temp_client:
                 yield temp_client
             return
         loop_id = _current_loop_id()
         if (
             self._http_client is None
             or self._http_client.is_closed
-            or (
-                self._http_client_loop_id is not None
-                and loop_id is not None
-                and self._http_client_loop_id != loop_id
-            )
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
         ):
             old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
@@ -328,9 +316,7 @@ class DashScopeImageProvider(ImageGenProvider):
     def _resolve_credentials(self) -> tuple[str, str]:
         api_key = (self.settings.dashscope_api_key or "").strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key"
-            )
+            raise RuntimeError("未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key")
         base_url = resolve_dashscope_flexible_base_url(self.settings.dashscope_base_url)
         return api_key, base_url
 
@@ -341,11 +327,7 @@ class DashScopeImageProvider(ImageGenProvider):
         max_refs = 3 if is_qwen else 4
         params = dict(req.params or {})
 
-        raw_refs = (
-            getattr(req, "reference_image_urls", None)
-            or getattr(req, "reference_images", None)
-            or []
-        )
+        raw_refs = getattr(req, "reference_image_urls", None) or getattr(req, "reference_images", None) or []
         ref_urls = [str(u).strip() for u in raw_refs if str(u or "").strip()]
         clean_mask = str(req.mask_image_url or "").strip()
         if clean_mask:
@@ -356,12 +338,7 @@ class DashScopeImageProvider(ImageGenProvider):
                 ref_urls.append(clean_mask)
         ref_urls = ref_urls[:max_refs]
 
-        eff_ratio = (
-            req.ratio
-            or getattr(req, "aspect_ratio", None)
-            or params.get("aspect_ratio")
-            or params.get("ratio")
-        )
+        eff_ratio = req.ratio or getattr(req, "aspect_ratio", None) or params.get("aspect_ratio") or params.get("ratio")
         eff_size = req.size or str(params.get("size") or "2K")
         wh_star, width, height = resolve_dashscope_image_size(
             eff_size,
@@ -470,8 +447,7 @@ class DashScopeImageProvider(ImageGenProvider):
                     )
 
             if any(
-                isinstance(item, dict)
-                and str(item.get("image") or "").strip().lower().startswith("oss://")
+                isinstance(item, dict) and str(item.get("image") or "").strip().lower().startswith("oss://")
                 for item in first_msg_content
             ):
                 headers["X-DashScope-OssResourceResolve"] = "enable"

@@ -271,9 +271,7 @@ def test_seed_audio_1_5_credentials_routing_probe_and_connection_validator() -> 
         user, modality="audio", model_spec="volcengine:doubao-seed-audio-1-5-261128"
     )
     reg = registry_for_user(user)
-    assert_registry_can_generate(
-        reg, modality="audio", model_spec="volcengine:doubao-seed-audio-1-5-261128"
-    )
+    assert_registry_can_generate(reg, modality="audio", model_spec="volcengine:doubao-seed-audio-1-5-261128")
     prov, mid = reg.resolve_audio("seed-audio-1.5")
     assert prov.provider_name == "volcengine"
     assert mid == SEED_AUDIO_1_5_MODEL_ID
@@ -312,7 +310,10 @@ def test_seed_audio_1_5_credentials_routing_probe_and_connection_validator() -> 
         )
         == "volcengine:doubao-seed-audio-1-5-261128"
     )
-    assert estimate_generation_cost_cny("audio", "volcengine:doubao-seed-audio-1-5-261128", {"purpose": "dubbing"}) == (0.75, False)
+    assert estimate_generation_cost_cny("audio", "volcengine:doubao-seed-audio-1-5-261128", {"purpose": "dubbing"}) == (
+        0.75,
+        False,
+    )
 
     # 4. Connection validator allows 1 video + up to 6 audios on Seed Audio 1.5, rejects video on 1.0
     aud15 = CanvasNode(
@@ -330,10 +331,7 @@ def test_seed_audio_1_5_credentials_routing_probe_and_connection_validator() -> 
         config={"model": "volcengine:seed-audio-1.0", "params": {"purpose": "voice"}},
     )
     vid_src = CanvasNode(id="n_v1", canvas_id="c1", node_type="video", title="源视频")
-    aud_refs = [
-        CanvasNode(id=f"a_{i}", canvas_id="c1", node_type="audio", title=f"音频{i}")
-        for i in range(6)
-    ]
+    aud_refs = [CanvasNode(id=f"a_{i}", canvas_id="c1", node_type="audio", title=f"音频{i}") for i in range(6)]
     edges_5 = [
         CanvasEdge(
             id=f"e_{i}",
@@ -506,9 +504,7 @@ async def test_direct_runner_spawns_seed_audio_1_5_stems_dubbed_video_and_srt(
 
 
 @pytest.mark.asyncio
-async def test_seed_audio_1_5_review_regressions(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_seed_audio_1_5_review_regressions(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression coverage for P0/P1 review fixes:
     - Ark ep-... endpoint IDs & shorthands across is_seed_audio_1_5_model / registry / credentials
     - _resolve_ref_tokens_to_provider_urls preserving tos://, speaker://, file://
@@ -585,15 +581,25 @@ async def test_seed_audio_1_5_review_regressions(
     # 4. Smart routing respects explicit 1.0, routes Ark-only pure BGM to 1.5 (now supported!),
     # and keeps dual-key <=120s unspecified pure BGM on 1.0 for lower cost
     assert (
-        resolve_smart_default_node_model("audio", user_text="请用 Seed Audio 1.0 生成配音", ark_enabled=True, speech_enabled=False)
+        resolve_smart_default_node_model(
+            "audio", user_text="请用 Seed Audio 1.0 生成配音", ark_enabled=True, speech_enabled=False
+        )
         == "volcengine:seed-audio-1.0"
     )
     assert (
-        resolve_smart_default_node_model("audio", user_text="生成一段纯钢琴背景音乐无对白", ark_enabled=True, speech_enabled=False)
+        resolve_smart_default_node_model(
+            "audio", user_text="生成一段纯钢琴背景音乐无对白", ark_enabled=True, speech_enabled=False
+        )
         == "volcengine:doubao-seed-audio-1-5-261128"
     )
     assert (
-        resolve_smart_default_node_model("audio", user_text="生成一段纯钢琴背景音乐无对白", params={"purpose": "music"}, ark_enabled=True, speech_enabled=True)
+        resolve_smart_default_node_model(
+            "audio",
+            user_text="生成一段纯钢琴背景音乐无对白",
+            params={"purpose": "music"},
+            ark_enabled=True,
+            speech_enabled=True,
+        )
         == "volcengine:seed-audio-1.0"
     )
     assert (

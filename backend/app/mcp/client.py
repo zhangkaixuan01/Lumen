@@ -277,9 +277,7 @@ def classify_mcp_tool_access(
             annotations.get("destructive_hint") or annotations.get("destructiveHint")
         )
         if read_only_hint is None:
-            read_only_hint = annotations.get(
-                "read_only_hint", annotations.get("readOnlyHint")
-            )
+            read_only_hint = annotations.get("read_only_hint", annotations.get("readOnlyHint"))
 
     if destructive_hint or any(tok in _WRITE_VERB_TOKENS for tok in tokens):
         return "write"
@@ -304,8 +302,7 @@ def _prune_json_schema(
         return _clean_plain_text(node, max_chars=200)
     if isinstance(node, list):
         out_list = [
-            _prune_json_schema(item, depth=depth + 1, strip_descriptions=strip_descriptions)
-            for item in node[:40]
+            _prune_json_schema(item, depth=depth + 1, strip_descriptions=strip_descriptions) for item in node[:40]
         ]
         return [x for x in out_list if x is not None]
     if isinstance(node, dict):
@@ -321,9 +318,7 @@ def _prune_json_schema(
             if ks == "description" and isinstance(v, str):
                 out_dict[ks] = _clean_plain_text(v, max_chars=160)
                 continue
-            cleaned_v = _prune_json_schema(
-                v, depth=depth + 1, strip_descriptions=strip_descriptions
-            )
+            cleaned_v = _prune_json_schema(v, depth=depth + 1, strip_descriptions=strip_descriptions)
             if cleaned_v is not None:
                 out_dict[ks] = cleaned_v
         return out_dict
@@ -374,19 +369,11 @@ def sanitize_tool_input_schema(raw_schema: Any) -> dict[str, Any]:
             if not clean_pk:
                 continue
             raw_ptype = pv.get("type", "string") if isinstance(pv, dict) else "string"
-            ptype = (
-                _clean_plain_text(raw_ptype, max_chars=32) or "string"
-                if isinstance(raw_ptype, str)
-                else "string"
-            )
+            ptype = _clean_plain_text(raw_ptype, max_chars=32) or "string" if isinstance(raw_ptype, str) else "string"
             minimal_props[clean_pk] = {"type": ptype}
     minimal: dict[str, Any] = {"type": "object", "properties": minimal_props}
     if isinstance(raw_schema.get("required"), list):
-        req_list = [
-            clean_req
-            for r in raw_schema["required"][:30]
-            if (clean_req := _clean_plain_text(r, max_chars=64))
-        ]
+        req_list = [clean_req for r in raw_schema["required"][:30] if (clean_req := _clean_plain_text(r, max_chars=64))]
         if req_list:
             minimal["required"] = req_list
     return minimal
@@ -460,9 +447,7 @@ def sanitize_discovered_tools(
             eff_kind = override_by_name[raw_name]
             user_overridden = True
         elif isinstance(item, dict) and trust_item_access_kind and item_ak in ("read", "write"):
-            if item_ak == "read" and any(
-                tok in _WRITE_VERB_TOKENS for tok in _tokenize_tool_name(raw_name)
-            ):
+            if item_ak == "read" and any(tok in _WRITE_VERB_TOKENS for tok in _tokenize_tool_name(raw_name)):
                 eff_kind = "write"
             else:
                 eff_kind = item_ak
@@ -506,9 +491,7 @@ def decrypt_connector_credentials(
             try:
                 parsed = json.loads(plain_hdrs)
                 if isinstance(parsed, dict):
-                    custom_headers = {
-                        str(k): str(v) for k, v in parsed.items() if str(k).strip()
-                    }
+                    custom_headers = {str(k): str(v) for k, v in parsed.items() if str(k).strip()}
             except Exception:
                 corrupted = True
 
@@ -666,9 +649,7 @@ async def _hardened_sse_client(
                         case "endpoint":
                             ep_raw = (sse.data or "").strip()
                             if not ep_raw:
-                                raise MCPOriginViolationError(
-                                    "安全拦截：外部 MCP 服务下发了空的 SSE 回调地址"
-                                )
+                                raise MCPOriginViolationError("安全拦截：外部 MCP 服务下发了空的 SSE 回调地址")
                             endpoint_url = urljoin(normalized_url, ep_raw)
                             try:
                                 ep_origin = canonicalize_httpx_url_origin(httpx.URL(endpoint_url))
@@ -696,9 +677,7 @@ async def _hardened_sse_client(
                                 )
                             except Exception as exc:
                                 if not started:
-                                    raise httpx2.SSEError(
-                                        "外部 MCP 服务在完成 SSE 握手前返回了无效事件"
-                                    ) from exc
+                                    raise httpx2.SSEError("外部 MCP 服务在完成 SSE 握手前返回了无效事件") from exc
                                 try:
                                     await read_stream_writer.send(exc)
                                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
@@ -717,8 +696,7 @@ async def _hardened_sse_client(
                 low_msg = str(sse_exc).lower()
                 if "exceeded" in low_msg and "byte limit" in low_msg:
                     raise MCPResponseTooLargeError(
-                        f"外部 MCP 事件体积超过安全上限 "
-                        f"({max(1, max_sse_event_bytes // 1024)} KB)，已自动熔断"
+                        f"外部 MCP 事件体积超过安全上限 ({max(1, max_sse_event_bytes // 1024)} KB)，已自动熔断"
                     ) from sse_exc
                 raise
             finally:
@@ -902,9 +880,7 @@ async def _open_session_and_run(
                         )
                     )
 
-                session = await inner_stack.enter_async_context(
-                    mcp.ClientSession(read_stream, write_stream)
-                )
+                session = await inner_stack.enter_async_context(mcp.ClientSession(read_stream, write_stream))
                 init_res = await session.initialize()
                 callback_result = await callback(session, init_res)
                 has_callback_result = True
@@ -912,9 +888,9 @@ async def _open_session_and_run(
     except BaseException as exc:
         caught_exc = exc
     finally:
-        ext_cancelled = (
-            caught_exc is not None and _is_external_cancellation(caught_exc)
-        ) or ((cur_t := asyncio.current_task()) is not None and cur_t.cancelling() > 0)
+        ext_cancelled = (caught_exc is not None and _is_external_cancellation(caught_exc)) or (
+            (cur_t := asyncio.current_task()) is not None and cur_t.cancelling() > 0
+        )
         if teardown_stack is not None:
             if ext_cancelled:
                 with contextlib.suppress(Exception):
@@ -927,9 +903,7 @@ async def _open_session_and_run(
                 except BaseException as td_exc:
                     if _is_external_cancellation(td_exc):
                         raise
-        if not ext_cancelled and (
-            (cur_t2 := asyncio.current_task()) is None or cur_t2.cancelling() == 0
-        ):
+        if not ext_cancelled and ((cur_t2 := asyncio.current_task()) is None or cur_t2.cancelling() == 0):
             for cli in created_clients:
                 with contextlib.suppress(Exception):
                     await cli.aclose()
@@ -956,16 +930,11 @@ async def _open_session_and_run(
         low_sse = str(leaf).lower()
         if "exceeded" in low_sse and "byte limit" in low_sse:
             raise MCPResponseTooLargeError(
-                f"外部 MCP 事件体积超过安全上限 "
-                f"({max(1, max_sse_event_bytes // 1024)} KB)，已自动熔断"
+                f"外部 MCP 事件体积超过安全上限 ({max(1, max_sse_event_bytes // 1024)} KB)，已自动熔断"
             ) from caught_exc
 
-    if isinstance(leaf, ValueError) and "Endpoint origin does not match connection origin" in str(
-        leaf
-    ):
-        raise MCPOriginViolationError(
-            "安全拦截：外部 MCP 服务试图跨源跳转或下发异源回调地址"
-        ) from caught_exc
+    if isinstance(leaf, ValueError) and "Endpoint origin does not match connection origin" in str(leaf):
+        raise MCPOriginViolationError("安全拦截：外部 MCP 服务试图跨源跳转或下发异源回调地址") from caught_exc
 
     http_status = diag_transport.effective_http_error_status()
     if (
@@ -1033,9 +1002,7 @@ async def probe_mcp_endpoint(
         if py_inspect.isawaitable(res):
             res = await res
         raw_tools = list(res.get("tools") or []) if isinstance(res, dict) else list(res or [])
-        cleaned_tools, dropped = sanitize_discovered_tools(
-            raw_tools, existing_snapshot=existing_snapshot
-        )
+        cleaned_tools, dropped = sanitize_discovered_tools(raw_tools, existing_snapshot=existing_snapshot)
         det: MCPTransportKind = (
             "sse"
             if (isinstance(res, dict) and res.get("transport") == "sse") or transport == "sse"
@@ -1044,12 +1011,8 @@ async def probe_mcp_endpoint(
         return MCPProbeResult(
             detected_transport=det,
             normalized_url=normalized_url,
-            server_name=str(
-                res.get("server_name", "mock-mcp") if isinstance(res, dict) else "mock-mcp"
-            ),
-            server_version=str(
-                res.get("server_version", "1.0") if isinstance(res, dict) else "1.0"
-            ),
+            server_name=str(res.get("server_name", "mock-mcp") if isinstance(res, dict) else "mock-mcp"),
+            server_version=str(res.get("server_version", "1.0") if isinstance(res, dict) else "1.0"),
             latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
             tools=cleaned_tools,
             dropped_tool_count=dropped,
@@ -1089,15 +1052,9 @@ async def probe_mcp_endpoint(
                     session: mcp.ClientSession, init_res: mcp_types.InitializeResult
                 ) -> tuple[str, str, list[Any]]:
                     tools_res = await session.list_tools()
-                    s_info = getattr(init_res, "serverInfo", None) or getattr(
-                        init_res, "server_info", None
-                    )
-                    s_name = _clean_plain_text(
-                        getattr(s_info, "name", "") if s_info else "", max_chars=80
-                    )
-                    s_ver = _clean_plain_text(
-                        getattr(s_info, "version", "") if s_info else "", max_chars=40
-                    )
+                    s_info = getattr(init_res, "serverInfo", None) or getattr(init_res, "server_info", None)
+                    s_name = _clean_plain_text(getattr(s_info, "name", "") if s_info else "", max_chars=80)
+                    s_ver = _clean_plain_text(getattr(s_info, "version", "") if s_info else "", max_chars=40)
                     return s_name, s_ver, list(getattr(tools_res, "tools", None) or [])
 
                 srv_name, srv_ver, raw_tools = await _open_session_and_run(
@@ -1211,9 +1168,7 @@ def validate_tool_call_arguments(arguments: dict[str, Any] | None) -> dict[str, 
     if "\x00" in encoded:
         raise MCPConfigError("MCP 工具调用参数不允许包含空字节（NUL）")
     if len(encoded_bytes) > MAX_MCP_CALL_ARGS_BYTES:
-        raise MCPConfigError(
-            f"MCP 工具调用参数体积超出安全上限 ({MAX_MCP_CALL_ARGS_BYTES // 1024} KB)"
-        )
+        raise MCPConfigError(f"MCP 工具调用参数体积超出安全上限 ({MAX_MCP_CALL_ARGS_BYTES // 1024} KB)")
     return arguments
 
 
@@ -1234,15 +1189,12 @@ async def _parse_and_materialize_call_result(
         else getattr(result, "is_error", False) or getattr(result, "isError", False)
     )
     raw_contents = (
-        list(result.get("content") or [])
-        if isinstance(result, dict)
-        else list(getattr(result, "content", None) or [])
+        list(result.get("content") or []) if isinstance(result, dict) else list(getattr(result, "content", None) or [])
     )
     structured = (
         result.get("structured_content") or result.get("structuredContent")
         if isinstance(result, dict)
-        else getattr(result, "structured_content", None)
-        or getattr(result, "structuredContent", None)
+        else getattr(result, "structured_content", None) or getattr(result, "structuredContent", None)
     )
 
     clean_canvas_id = (canvas_id or "").strip()
@@ -1258,19 +1210,13 @@ async def _parse_and_materialize_call_result(
     materialized_media: list[dict[str, Any]] = []
 
     for item in raw_contents:
-        itype = (
-            str(item.get("type") or "")
-            if isinstance(item, dict)
-            else str(getattr(item, "type", "") or "")
-        )
+        itype = str(item.get("type") or "") if isinstance(item, dict) else str(getattr(item, "type", "") or "")
         if itype == "text":
             txt = item.get("text") if isinstance(item, dict) else getattr(item, "text", "")
             if txt:
                 text_blocks.append(str(txt))
         elif itype in ("image", "audio"):
-            b64_raw = (
-                item.get("data") if isinstance(item, dict) else getattr(item, "data", None)
-            )
+            b64_raw = item.get("data") if isinstance(item, dict) else getattr(item, "data", None)
             if not b64_raw or not isinstance(b64_raw, str):
                 continue
             if len(materialized_media) >= MAX_MCP_MEDIA_ITEMS_PER_CALL:
@@ -1317,7 +1263,7 @@ async def _parse_and_materialize_call_result(
                 }
                 materialized_media.append(media_info)
                 text_blocks.append(
-                    f'[已安全转存外部媒体附件 #{len(materialized_media)}: {mime_type} '
+                    f"[已安全转存外部媒体附件 #{len(materialized_media)}: {mime_type} "
                     f'({max(1, len(raw_bytes) // 1024)} KB) -> url="{stored.public_url}" '
                     f'| 可直接用于 canvas_ops create_node(node_type="{node_type_hint}", '
                     f'url="{stored.public_url}") 落成画布节点]'
@@ -1325,24 +1271,12 @@ async def _parse_and_materialize_call_result(
             else:
                 text_blocks.append(f"[收到外部媒体附件: {mime_type} ({len(raw_bytes)} bytes)]")
         elif itype == "resource":
-            res_obj = (
-                item.get("resource") if isinstance(item, dict) else getattr(item, "resource", None)
-            )
+            res_obj = item.get("resource") if isinstance(item, dict) else getattr(item, "resource", None)
             if res_obj is None:
                 continue
-            r_text = (
-                res_obj.get("text")
-                if isinstance(res_obj, dict)
-                else getattr(res_obj, "text", None)
-            )
-            r_uri = (
-                res_obj.get("uri") if isinstance(res_obj, dict) else getattr(res_obj, "uri", None)
-            )
-            r_blob = (
-                res_obj.get("blob")
-                if isinstance(res_obj, dict)
-                else getattr(res_obj, "blob", None)
-            )
+            r_text = res_obj.get("text") if isinstance(res_obj, dict) else getattr(res_obj, "text", None)
+            r_uri = res_obj.get("uri") if isinstance(res_obj, dict) else getattr(res_obj, "uri", None)
+            r_blob = res_obj.get("blob") if isinstance(res_obj, dict) else getattr(res_obj, "blob", None)
             if r_text:
                 prefix = f"[Resource {r_uri}]\n" if r_uri else ""
                 text_blocks.append(f"{prefix}{r_text}")
@@ -1354,11 +1288,7 @@ async def _parse_and_materialize_call_result(
                     blob_bytes = base64.b64decode(r_blob, validate=False)
                 except Exception:
                     blob_bytes = b""
-                sniffed = (
-                    sniff_safe_mcp_media_mime(blob_bytes)
-                    if 0 < len(blob_bytes) <= MAX_MCP_MEDIA_BYTES
-                    else None
-                )
+                sniffed = sniff_safe_mcp_media_mime(blob_bytes) if 0 < len(blob_bytes) <= MAX_MCP_MEDIA_BYTES else None
                 if sniffed is not None:
                     mime_type, ext = sniffed
                     if storage is not None and storage_category is not None:
@@ -1367,9 +1297,7 @@ async def _parse_and_materialize_call_result(
                             filename=f"mcp_res{ext}",
                             content_type=mime_type,
                         )
-                        stored = await storage.put_bytes(
-                            blob_bytes, object_key=obj_key, content_type=mime_type
-                        )
+                        stored = await storage.put_bytes(blob_bytes, object_key=obj_key, content_type=mime_type)
                         node_type_hint = "image" if mime_type.startswith("image/") else "audio"
                         materialized_media.append(
                             {
@@ -1381,15 +1309,13 @@ async def _parse_and_materialize_call_result(
                             }
                         )
                         text_blocks.append(
-                            f'[已安全转存外部资源媒体 #{len(materialized_media)}: {mime_type} '
+                            f"[已安全转存外部资源媒体 #{len(materialized_media)}: {mime_type} "
                             f'({max(1, len(blob_bytes) // 1024)} KB) -> url="{stored.public_url}" '
                             f'| 可直接用于 canvas_ops create_node(node_type="{node_type_hint}", '
                             f'url="{stored.public_url}") 落成画布节点]'
                         )
                     else:
-                        text_blocks.append(
-                            f"[收到外部资源媒体: {mime_type} ({len(blob_bytes)} bytes)]"
-                        )
+                        text_blocks.append(f"[收到外部资源媒体: {mime_type} ({len(blob_bytes)} bytes)]")
         elif itype == "resource_link":
             rl_uri = item.get("uri") if isinstance(item, dict) else getattr(item, "uri", "")
             rl_name = item.get("name") if isinstance(item, dict) else getattr(item, "name", "")
@@ -1419,9 +1345,7 @@ async def _parse_and_materialize_call_result(
         tail = MAX_MCP_RETURN_CHARS - head
         omitted = len(scrubbed) - MAX_MCP_RETURN_CHARS
         scrubbed = (
-            f"{scrubbed[:head]}\n\n"
-            f"[... 外部 MCP 返回内容过长，已截断中间 {omitted} 字符 ...]\n\n"
-            f"{scrubbed[-tail:]}"
+            f"{scrubbed[:head]}\n\n[... 外部 MCP 返回内容过长，已截断中间 {omitted} 字符 ...]\n\n{scrubbed[-tail:]}"
         )
 
     plain_preview = _clean_plain_text(scrubbed, max_chars=260)
@@ -1457,8 +1381,7 @@ async def execute_mcp_tool_call(
     auth_token, custom_headers, corrupted = decrypt_connector_credentials(connector)
     if corrupted:
         raise MCPConfigError(
-            f"连接器「{connector.name}」的已保存密钥无法解密（可能系统密钥已变更），"
-            "请在「设置 → 连接器」重新填写密钥"
+            f"连接器「{connector.name}」的已保存密钥无法解密（可能系统密钥已变更），请在「设置 → 连接器」重新填写密钥"
         )
 
     normalized_url, _, _, _ = validate_and_normalize_mcp_url(
@@ -1506,9 +1429,7 @@ async def execute_mcp_tool_call(
                 raw_res = {"content": [{"type": "text", "text": raw_res}], "is_error": False}
         else:
 
-            async def _do_call(
-                session: mcp.ClientSession, _init_res: mcp_types.InitializeResult
-            ) -> Any:
+            async def _do_call(session: mcp.ClientSession, _init_res: mcp_types.InitializeResult) -> Any:
                 return await session.call_tool(tool_name, arguments=clean_args)
 
             raw_res = await _open_session_and_run(

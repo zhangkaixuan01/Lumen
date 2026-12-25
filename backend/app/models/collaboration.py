@@ -24,9 +24,7 @@ class EditPermissionGrant(TimestampMixin, Base):
         ),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("epg")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("epg"))
     # "canvas" | "folder"
     resource_type: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
     resource_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -54,9 +52,7 @@ class EditPermissionGrant(TimestampMixin, Base):
 class EditPermissionRequest(TimestampMixin, Base):
     __tablename__ = "edit_permission_requests"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("epr")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("epr"))
     # "canvas" | "folder"
     resource_type: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
     resource_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -68,9 +64,7 @@ class EditPermissionRequest(TimestampMixin, Base):
     )
     message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     # "pending" | "approved" | "rejected"
-    status: Mapped[str] = mapped_column(
-        String(24), default="pending", index=True, nullable=False
-    )
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True, nullable=False)
     resolved_scope: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     requester_user: Mapped[User] = relationship(
@@ -103,9 +97,7 @@ class UserNotification(TimestampMixin, Base):
         ),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("ntf")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("ntf"))
     recipient_user_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )

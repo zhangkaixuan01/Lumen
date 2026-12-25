@@ -132,9 +132,7 @@ def _parse_iso_datetime(raw: str | None, *, is_end: bool = False) -> datetime | 
                 detail=f"无效的日期格式: {clean}",
             ) from exc
         if is_end:
-            return datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=_CN_TZ).astimezone(
-                UTC
-            )
+            return datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=_CN_TZ).astimezone(UTC)
         return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=_CN_TZ).astimezone(UTC)
     try:
         parsed = datetime.fromisoformat(clean)
@@ -477,39 +475,23 @@ async def get_audit_summary(
             zero_dec,
         ).label("platform_cost_cny"),
         func.coalesce(
-            func.sum(
-                case((basis_low == "exact_usage", UsageAuditLog.cost_cny), else_=zero_dec)
-            ),
+            func.sum(case((basis_low == "exact_usage", UsageAuditLog.cost_cny), else_=zero_dec)),
             zero_dec,
         ).label("exact_cost_cny"),
         func.coalesce(
             func.sum(case((basis_low == "estimated", UsageAuditLog.cost_cny), else_=zero_dec)),
             zero_dec,
         ).label("estimated_cost_cny"),
-        func.coalesce(func.sum(case((status_low == "success", 1), else_=0)), 0).label(
-            "success_calls"
-        ),
-        func.coalesce(func.sum(case((status_low == "failed", 1), else_=0)), 0).label(
-            "failed_calls"
-        ),
-        func.coalesce(func.sum(case((status_low == "cancelled", 1), else_=0)), 0).label(
-            "cancelled_calls"
-        ),
-        func.coalesce(func.sum(case((status_low == "running", 1), else_=0)), 0).label(
-            "running_calls"
-        ),
+        func.coalesce(func.sum(case((status_low == "success", 1), else_=0)), 0).label("success_calls"),
+        func.coalesce(func.sum(case((status_low == "failed", 1), else_=0)), 0).label("failed_calls"),
+        func.coalesce(func.sum(case((status_low == "cancelled", 1), else_=0)), 0).label("cancelled_calls"),
+        func.coalesce(func.sum(case((status_low == "running", 1), else_=0)), 0).label("running_calls"),
         func.coalesce(func.sum(UsageAuditLog.input_tokens), 0).label("total_input_tokens"),
-        func.coalesce(func.sum(UsageAuditLog.cache_read_tokens), 0).label(
-            "total_cache_read_tokens"
-        ),
+        func.coalesce(func.sum(UsageAuditLog.cache_read_tokens), 0).label("total_cache_read_tokens"),
         func.coalesce(func.sum(UsageAuditLog.output_tokens), 0).label("total_output_tokens"),
         func.coalesce(func.sum(UsageAuditLog.billing_tokens), 0).label("total_billing_tokens"),
-        func.coalesce(
-            func.sum(case((cat_low == "image", UsageAuditLog.media_count), else_=0)), 0
-        ).label("image_count"),
-        func.coalesce(
-            func.sum(case((cat_low == "video", UsageAuditLog.media_count), else_=0)), 0
-        ).label("video_count"),
+        func.coalesce(func.sum(case((cat_low == "image", UsageAuditLog.media_count), else_=0)), 0).label("image_count"),
+        func.coalesce(func.sum(case((cat_low == "video", UsageAuditLog.media_count), else_=0)), 0).label("video_count"),
         func.coalesce(
             func.sum(
                 case(
@@ -520,9 +502,7 @@ async def get_audit_summary(
             0.0,
         ).label("video_duration_sec"),
         func.coalesce(
-            func.sum(
-                case((cat_low.in_(("audio", "asr")), UsageAuditLog.media_count), else_=0)
-            ),
+            func.sum(case((cat_low.in_(("audio", "asr")), UsageAuditLog.media_count), else_=0)),
             0,
         ).label("audio_count"),
         func.coalesce(
@@ -560,19 +540,13 @@ async def get_audit_summary(
     video_duration_sec = float(kpi_row.video_duration_sec or 0.0)
     audio_count = int(kpi_row.audio_count or 0)
     audio_duration_sec = float(kpi_row.audio_duration_sec or 0.0)
-    avg_latency_ms = (
-        int(round(float(kpi_row.avg_latency_ms))) if kpi_row.avg_latency_ms is not None else 0
-    )
+    avg_latency_ms = int(round(float(kpi_row.avg_latency_ms))) if kpi_row.avg_latency_ms is not None else 0
 
     # Success rate is computed over terminal non-cancelled outcomes (`success + failed`) so
     # user-cancelled runs and still-running jobs do not distort reliability metrics.
     outcome_calls = success_calls + failed_calls
     success_rate = round(success_calls / outcome_calls, 4) if outcome_calls > 0 else 0.0
-    cache_hit_rate = (
-        round(min(1.0, total_cache_read_tokens / total_input_tokens), 4)
-        if total_input_tokens > 0
-        else 0.0
-    )
+    cache_hit_rate = round(min(1.0, total_cache_read_tokens / total_input_tokens), 4) if total_input_tokens > 0 else 0.0
 
     # Query 2: Daily trend grouped in Asia/Shanghai (UTC+8) by category bucket
     if _dialect_name(db) == "postgresql":
@@ -696,12 +670,8 @@ async def get_audit_summary(
     ]
 
     # Query 5: Top canvases by cost desc — include deleted canvases grouped by snapshot label & folder
-    trimmed_canvas_snap = func.nullif(
-        func.trim(func.coalesce(UsageAuditLog.canvas_title_snapshot, "")), ""
-    )
-    trimmed_folder_snap = func.nullif(
-        func.trim(func.coalesce(UsageAuditLog.folder_name_snapshot, "")), ""
-    )
+    trimmed_canvas_snap = func.nullif(func.trim(func.coalesce(UsageAuditLog.canvas_title_snapshot, "")), "")
+    trimmed_folder_snap = func.nullif(func.trim(func.coalesce(UsageAuditLog.folder_name_snapshot, "")), "")
     deleted_canvas_label = case(
         (UsageAuditLog.canvas_id.is_(None), func.coalesce(trimmed_canvas_snap, "已删除画布")),
         else_=cast(None, String),
@@ -776,9 +746,7 @@ async def get_audit_summary(
     # Query 6: Top users by cost desc (team & global scopes only — include deleted user snapshots)
     by_user: list[dict[str, Any]] = []
     if resolved.scope in ("team", "global"):
-        trimmed_user_snap = func.nullif(
-            func.trim(func.coalesce(UsageAuditLog.username_snapshot, "")), ""
-        )
+        trimmed_user_snap = func.nullif(func.trim(func.coalesce(UsageAuditLog.username_snapshot, "")), "")
         deleted_user_label = case(
             (UsageAuditLog.user_id.is_(None), func.coalesce(trimmed_user_snap, "已删除用户")),
             else_=cast(None, String),
@@ -911,9 +879,7 @@ async def list_audit_logs(
         q=q,
     )
 
-    total = int(
-        (await db.scalar(select(func.count()).select_from(UsageAuditLog).where(*conditions))) or 0
-    )
+    total = int((await db.scalar(select(func.count()).select_from(UsageAuditLog).where(*conditions))) or 0)
 
     cursor_dt = _parse_iso_datetime(before_started_at, is_end=False) if before_started_at else None
     clean_before_id = (before_id or "").strip()
@@ -932,15 +898,11 @@ async def list_audit_logs(
             )
         else:
             stmt = stmt.where(UsageAuditLog.started_at < cursor_dt)
-        stmt = stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc()).limit(
-            page_size + 1
-        )
+        stmt = stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc()).limit(page_size + 1)
     else:
         offset = (page - 1) * page_size
         stmt = (
-            stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc())
-            .offset(offset)
-            .limit(page_size + 1)
+            stmt.order_by(UsageAuditLog.started_at.desc(), UsageAuditLog.id.desc()).offset(offset).limit(page_size + 1)
         )
 
     rows = list((await db.scalars(stmt)).all())
@@ -957,10 +919,7 @@ async def list_audit_logs(
     )
 
     return {
-        "items": [
-            _serialize_log_item(row, can_view_client_ip=resolved.can_view_client_ip)
-            for row in rows
-        ],
+        "items": [_serialize_log_item(row, can_view_client_ip=resolved.can_view_client_ip) for row in rows],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1067,13 +1026,9 @@ async def get_audit_log_detail(
         agent_spec_version_id = row.agent_spec_version_id
         if agent_spec_version_id:
             agent_spec_version_tag = await db.scalar(
-                select(AgentSpecVersion.version_tag)
-                .where(AgentSpecVersion.id == agent_spec_version_id)
-                .limit(1)
+                select(AgentSpecVersion.version_tag).where(AgentSpecVersion.id == agent_spec_version_id).limit(1)
             )
-        existing_eval_case_id = await db.scalar(
-            select(EvalCase.id).where(EvalCase.source_audit_id == row.id).limit(1)
-        )
+        existing_eval_case_id = await db.scalar(select(EvalCase.id).where(EvalCase.source_audit_id == row.id).limit(1))
 
     item = _serialize_log_item(row, can_view_client_ip=can_view_client_ip)
     item.update(
@@ -1088,10 +1043,7 @@ async def get_audit_log_detail(
             "agent_spec_version_tag": agent_spec_version_tag,
             "existing_eval_case_id": existing_eval_case_id,
             "can_view_client_ip": can_view_client_ip,
-            "related_logs": [
-                _serialize_log_item(rel, can_view_client_ip=can_view_client_ip)
-                for rel in related_rows
-            ],
+            "related_logs": [_serialize_log_item(rel, can_view_client_ip=can_view_client_ip) for rel in related_rows],
         }
     )
     return item
@@ -1267,9 +1219,7 @@ async def get_audit_filters(
     if resolved.scope == "global":
         all_teams = (
             await db.execute(
-                select(Team.id, Team.name)
-                .order_by(Team.name.asc(), Team.id.asc())
-                .limit(_FACET_ENTITY_LIMIT)
+                select(Team.id, Team.name).order_by(Team.name.asc(), Team.id.asc()).limit(_FACET_ENTITY_LIMIT)
             )
         ).all()
         for tid, tname in all_teams:

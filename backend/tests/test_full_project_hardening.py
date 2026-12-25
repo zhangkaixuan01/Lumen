@@ -140,28 +140,18 @@ async def test_p0_1_jwt_purpose_isolation_and_legacy_compat(tmp_path: Path) -> N
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
-            r_scoped = await client.get(
-                "/api/v1/auth/me", headers={"Authorization": f"Bearer {scoped}"}
-            )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            r_scoped = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {scoped}"})
             assert r_scoped.status_code == 401
 
-            r_legacy_up = await client.get(
-                "/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_upload_jwt}"}
-            )
+            r_legacy_up = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_upload_jwt}"})
             assert r_legacy_up.status_code == 401
 
-            r_legacy_acc = await client.get(
-                "/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_access_jwt}"}
-            )
+            r_legacy_acc = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_access_jwt}"})
             assert r_legacy_acc.status_code == 200
             assert r_legacy_acc.json()["id"] == u.id
 
-            r_new_acc = await client.get(
-                "/api/v1/auth/me", headers={"Authorization": f"Bearer {new_access_jwt}"}
-            )
+            r_new_acc = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new_access_jwt}"})
             assert r_new_acc.status_code == 200
     finally:
         app.dependency_overrides.pop(get_db, None)
@@ -223,9 +213,7 @@ async def test_p0_2_reject_approval_strictly_requester_only(tmp_path: Path) -> N
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             resp = await client.post(
                 f"/api/v1/canvases/{cvs.id}/runs/{run.id}/reject-approval",
                 headers={"Authorization": f"Bearer {alice_tok}"},
@@ -238,15 +226,9 @@ async def test_p0_2_reject_approval_strictly_requester_only(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_p0_3_direct_job_max_tries_1_and_no_reraise(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_p0_3_direct_job_max_tries_1_and_no_reraise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 1. WorkerSettings registers job_execute_node_direct with max_tries == 1
-    direct_entries = [
-        fn
-        for fn in WorkerSettings.functions
-        if getattr(fn, "coroutine", fn) is job_execute_node_direct
-    ]
+    direct_entries = [fn for fn in WorkerSettings.functions if getattr(fn, "coroutine", fn) is job_execute_node_direct]
     assert len(direct_entries) == 1
     assert getattr(direct_entries[0], "max_tries", None) == 1
 
@@ -399,9 +381,7 @@ async def test_p0_4_departed_member_loses_team_assets_and_templates(tmp_path: Pa
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             # Verify P1-6: POST /api/v1/teams & reset invite code generate 128-bit `inv_` entropy
             r_new_tm = await client.post(
                 "/api/v1/teams",
@@ -626,9 +606,7 @@ async def test_p0_5_canvas_settings_allowlist_and_comment_text_edit(tmp_path: Pa
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             # 1. PATCH /canvases/{id} strips comments, thread_summaries & unknown keys while keeping allowlisted keys
             r_patch = await client.patch(
                 f"/api/v1/canvases/{cvs.id}",
@@ -722,9 +700,7 @@ async def test_p0_6_runs_reject_unsafe_attachments(tmp_path: Path) -> None:
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             for bad_att, expected_status in (
                 ({"url": "http://127.0.0.1:8000/secret.png", "mime_type": "image/png"}, 400),
                 ({"url": "https://cdn.example.com/xss.svg", "mime_type": "image/svg+xml"}, 400),
@@ -865,12 +841,8 @@ async def test_p1_4_team_asset_folders_isolated_by_team_id(tmp_path: Path) -> No
             db.add_all([u, t1, t2])
             await db.commit()
 
-            await ensure_user_asset_folder(
-                db, u.id, "分镜A", space_type="team", team_id=t1.id, commit=True
-            )
-            await ensure_user_asset_folder(
-                db, u.id, "分镜B", space_type="team", team_id=t2.id, commit=True
-            )
+            await ensure_user_asset_folder(db, u.id, "分镜A", space_type="team", team_id=t1.id, commit=True)
+            await ensure_user_asset_folder(db, u.id, "分镜B", space_type="team", team_id=t2.id, commit=True)
 
             u_fresh = await db.get(User, u.id)
             assert u_fresh is not None
@@ -880,12 +852,8 @@ async def test_p1_4_team_asset_folders_isolated_by_team_id(tmp_path: Path) -> No
             assert "分镜A" in af_map[f"team:{t1.id}"]
             assert "分镜B" in af_map[f"team:{t2.id}"]
 
-            t1_folders = await list_user_asset_folder_names(
-                db, u.id, space_type="team", team_id=t1.id
-            )
-            t2_folders = await list_user_asset_folder_names(
-                db, u.id, space_type="team", team_id=t2.id
-            )
+            t1_folders = await list_user_asset_folder_names(db, u.id, space_type="team", team_id=t1.id)
+            t2_folders = await list_user_asset_folder_names(db, u.id, space_type="team", team_id=t2.id)
             assert "分镜A" in t1_folders and "分镜B" not in t1_folders
             assert "分镜B" in t2_folders and "分镜A" not in t2_folders
     finally:
@@ -908,9 +876,7 @@ async def test_p1_1_image_studio_legacy_local_and_port_guard(tmp_path: Path) -> 
     )
     # Fail-closed when authorized_internal=False
     with pytest.raises(ValueError):
-        resolve_internal_storage_path(
-            "/static/storage/users/u1/uploads/old.png", storage=fake_tos
-        )
+        resolve_internal_storage_path("/static/storage/users/u1/uploads/old.png", storage=fake_tos)
     resolved = resolve_internal_storage_path(
         "/static/storage/users/u1/uploads/old.png",
         storage=fake_tos,
@@ -939,9 +905,7 @@ async def test_p1_9_audit_resume_preserves_success_and_sa15_pricing_aligned(
     )
     assert est_std == pytest.approx(act_std.cost_cny, rel=1e-4) == pytest.approx(0.50, rel=1e-4)
 
-    est_dub, _ = estimate_generation_cost_cny(
-        "audio", "volcengine:seed-audio-1.5", {"purpose": "dubbing"}
-    )
+    est_dub, _ = estimate_generation_cost_cny("audio", "volcengine:seed-audio-1.5", {"purpose": "dubbing"})
     act_dub = calculate_actual_cost_cny(
         category="audio",
         provider="volcengine",
@@ -1054,17 +1018,13 @@ async def test_p1_redis_cursor_tuple_and_tos_download_to_file(tmp_path: Path) ->
     provider._client = _FakeTosClient()
 
     dest_ok = tmp_path / "stream_ok.bin"
-    written = await provider.download_to_file(
-        "users/u1/uploads/clip.mp4", dest_ok, max_bytes=30_000
-    )
+    written = await provider.download_to_file("users/u1/uploads/clip.mp4", dest_ok, max_bytes=30_000)
     assert written == len(payload)
     assert dest_ok.read_bytes() == payload
 
     dest_big = tmp_path / "stream_big.bin"
     with pytest.raises(StorageObjectTooLargeError):
-        await provider.download_to_file(
-            "users/u1/uploads/clip.mp4", dest_big, max_bytes=10_000
-        )
+        await provider.download_to_file("users/u1/uploads/clip.mp4", dest_big, max_bytes=10_000)
     assert not dest_big.exists()
     await asyncio.sleep(0)
 
@@ -1141,9 +1101,7 @@ async def test_p1_5_p2_2_p2_3_folder_aggregation_presence_clamp_and_magic_bytes(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             r_create = await client.post(
                 "/api/v1/assets/folders",
                 headers={"Authorization": f"Bearer {alice_tok}"},

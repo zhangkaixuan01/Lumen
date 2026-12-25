@@ -49,9 +49,7 @@ async def _async_val(val: Any) -> Any:
     return val
 
 
-async def _make_isolated_db(
-    tmp_path: Path, filename: str
-) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
+async def _make_isolated_db(tmp_path: Path, filename: str) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     db_file = tmp_path / filename
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -98,9 +96,7 @@ def _extract_model_messages_text(msgs: list[Any]) -> list[tuple[str, str]]:
 
 # 1. GZip compresses large JSON responses & never compresses/buffers text/event-stream SSE
 @pytest.mark.asyncio
-async def test_gzip_compresses_large_json_and_skips_sse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_gzip_compresses_large_json_and_skips_sse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, maker = await _make_isolated_db(tmp_path, "gzip_sse.db")
 
     async def _override_db():
@@ -411,12 +407,8 @@ async def test_zone3_kv_cache_snapshot_invariance_after_rename_delete_ungroup(
 
             cvs_obj = await db.get(Canvas, cid)
             assert cvs_obj is not None
-            hist1_before, _ = await build_thread_history_messages(
-                db=db, canvas=cvs_obj, thread_id=main_tid
-            )
-            hist2_before, _ = await build_thread_history_messages(
-                db=db, canvas=cvs_obj, thread_id=second_tid
-            )
+            hist1_before, _ = await build_thread_history_messages(db=db, canvas=cvs_obj, thread_id=main_tid)
+            hist2_before, _ = await build_thread_history_messages(db=db, canvas=cvs_obj, thread_id=second_tid)
             rendered1_before = _extract_model_messages_text(hist1_before)
             rendered2_before = _extract_model_messages_text(hist2_before)
             assert rendered1_before and "「原版雨夜海报」" in rendered1_before[0][1]
@@ -445,12 +437,8 @@ async def test_zone3_kv_cache_snapshot_invariance_after_rename_delete_ungroup(
         async with maker() as db2:
             cvs_obj2 = await db2.get(Canvas, cid)
             assert cvs_obj2 is not None
-            hist1_after, _ = await build_thread_history_messages(
-                db=db2, canvas=cvs_obj2, thread_id=main_tid
-            )
-            hist2_after, _ = await build_thread_history_messages(
-                db=db2, canvas=cvs_obj2, thread_id=second_tid
-            )
+            hist1_after, _ = await build_thread_history_messages(db=db2, canvas=cvs_obj2, thread_id=main_tid)
+            hist2_after, _ = await build_thread_history_messages(db=db2, canvas=cvs_obj2, thread_id=second_tid)
             rendered1_after = _extract_model_messages_text(hist1_after)
             rendered2_after = _extract_model_messages_text(hist2_after)
 
@@ -698,9 +686,7 @@ async def test_bootstrap_messages_limit_and_thread_cursor_pagination(
 
 # 7. Batch node PATCH + Batch node delete with edge removal and group member_node_ids cleanup
 @pytest.mark.asyncio
-async def test_batch_node_patch_batch_delete_and_group_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_batch_node_patch_batch_delete_and_group_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, maker = await _make_isolated_db(tmp_path, "batch_nodes.db")
     published_events: list[tuple[str, Any]] = []
 
@@ -831,9 +817,7 @@ async def test_batch_node_patch_batch_delete_and_group_cleanup(
 
 # 8. DELETE /threads/{tid} prunes canvas.settings['thread_summaries'][tid] while preserving sibling threads
 @pytest.mark.asyncio
-async def test_delete_thread_prunes_thread_summaries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_delete_thread_prunes_thread_summaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, maker = await _make_isolated_db(tmp_path, "del_thread_summary.db")
 
     async def _override_db():
@@ -960,11 +944,7 @@ async def test_sse_omits_id_for_ephemeral_deltas_and_preserves_durable_id(
             resp = await client.get(f"/api/v1/canvases/{cid}/events", headers=headers)
             assert resp.status_code == 200
 
-            blocks = [
-                blk
-                for blk in resp.text.split("\n\n")
-                if blk.strip() and not blk.strip().startswith(":")
-            ]
+            blocks = [blk for blk in resp.text.split("\n\n") if blk.strip() and not blk.strip().startswith(":")]
             assert len(blocks) == 4, f"Expected 4 SSE event frames, got {blocks!r}"
 
             # Frame 0: reception.message.delta (None ID) -> NO `id:` line
@@ -1112,8 +1092,7 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
             check=False,
         )
         assert proc.returncode == 0, (
-            f"alembic {' '.join(args)} failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"alembic {' '.join(args)} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
 
     def _inspect_db() -> tuple[str, set[str]]:
@@ -1121,9 +1100,7 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
         try:
             ver_row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
             assert ver_row is not None
-            idx_rows = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'"
-            ).fetchall()
+            idx_rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
             return str(ver_row[0]), {str(r[0]) for r in idx_rows}
         finally:
             conn.close()
@@ -1169,9 +1146,7 @@ async def test_batch_executor_create_and_delete_same_batch_and_audit_keyset(
             yield s
 
     monkeypatch.setattr("app.agents.ops.batch_executor._safe_publish", lambda *_a, **_kw: _async_val(None))
-    monkeypatch.setattr(
-        "app.agents.ops.batch_executor._refresh_active_node_ids", lambda *_a, **_kw: _async_val(None)
-    )
+    monkeypatch.setattr("app.agents.ops.batch_executor._refresh_active_node_ids", lambda *_a, **_kw: _async_val(None))
     app.dependency_overrides[get_db] = _override_db
     try:
         # 12a. Direct unit checks for _delete_or_expunge on persistent, pending, and detached ORM objects
@@ -1243,15 +1218,11 @@ async def test_batch_executor_create_and_delete_same_batch_and_audit_keyset(
             )
             assert batch_res["ok"] is True
 
-            remaining_nodes = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all()
-            )
+            remaining_nodes = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all())
             remaining_titles = {n.title for n in remaining_nodes}
             assert "临时草稿图" not in remaining_titles
             assert "保留视频节点" in remaining_titles
-            remaining_edges = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all()
-            )
+            remaining_edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all())
             assert remaining_edges == []
 
         # 12c. GET /api/v1/audit/logs keyset cursor pagination (before_started_at + before_id)
@@ -1535,10 +1506,7 @@ async def test_p0_2_and_p0_4_hub_overflow_drains_queue_xrange_paginates_and_no_z
     assert q.get_nowait() is redis_mod._HUB_RECONNECTED_SENTINEL
 
     # 14b. _xrange_catchup paginates across multiple pages using exclusive `({cursor}` until exhausted / max_replay
-    all_entries = [
-        (f"1000-{i}", {"payload": json.dumps({"seq": i})})
-        for i in range(1, 8)
-    ]
+    all_entries = [(f"1000-{i}", {"payload": json.dumps({"seq": i})}) for i in range(1, 8)]
     xrange_calls: list[tuple[str, str, int]] = []
 
     class _FakeXRangeRedis:
@@ -1674,9 +1642,7 @@ async def test_p0_5_epoch_scoped_checkpoint_isolates_zombie_worker(
                 requester_user_id=uid,
             )
             live_msgs = [ModelRequest(parts=[UserPromptPart(content="live-epoch-2-message")])]
-            ok_live, state_live = await _persist_run_state(
-                rid, deps_live, messages=live_msgs, lease_epoch=2
-            )
+            ok_live, state_live = await _persist_run_state(rid, deps_live, messages=live_msgs, lease_epoch=2)
             assert ok_live is True
             assert state_live["messages_json"] is None
             assert state_live["messages_checkpoint_in_redis"] is True
@@ -1709,18 +1675,14 @@ async def test_p0_5_epoch_scoped_checkpoint_isolates_zombie_worker(
             assert "CORRUPT-ZOMBIE-EPOCH-1" not in loaded_ep2
 
             # Zombie worker on stale epoch 1 tries prune_messages=True -> MUST NOT delete ep2 in Redis!
-            ok_zombie_prune, _ = await _persist_run_state(
-                rid, deps_live, prune_messages=True, lease_epoch=1
-            )
+            ok_zombie_prune, _ = await _persist_run_state(rid, deps_live, prune_messages=True, lease_epoch=1)
             assert ok_zombie_prune is False
             assert len(kv_store) == 1
             assert ep2_key in kv_store
 
             # Live worker on epoch 2 rotates immutable token & deletes previous token after commit
             live_msgs_2 = [ModelRequest(parts=[UserPromptPart(content="live-epoch-2-step-2")])]
-            ok_live2, state_live2 = await _persist_run_state(
-                rid, deps_live, messages=live_msgs_2, lease_epoch=2
-            )
+            ok_live2, state_live2 = await _persist_run_state(rid, deps_live, messages=live_msgs_2, lease_epoch=2)
             assert ok_live2 is True
             ep2_tok_2 = state_live2.get("messages_checkpoint_token")
             assert isinstance(ep2_tok_2, str) and ep2_tok_2 != ep2_tok
@@ -1760,9 +1722,7 @@ async def test_p0_5_epoch_scoped_checkpoint_isolates_zombie_worker(
             assert ep2_key_3 in kv_store
             assert len(kv_store) == 1
 
-            ok_live_prune, state_pruned = await _persist_run_state(
-                rid, deps_live, prune_messages=True, lease_epoch=2
-            )
+            ok_live_prune, state_pruned = await _persist_run_state(rid, deps_live, prune_messages=True, lease_epoch=2)
             assert ok_live_prune is True
             assert "messages_checkpoint_epoch" not in state_pruned
             assert "messages_checkpoint_token" not in state_pruned
@@ -1805,9 +1765,7 @@ async def test_p1_6_core_dml_invalidates_perm_cache_and_p1_2_revocation_helpers(
             assert cvs_obj is not None
             assert await has_canvas_access(db, cvs_obj, mid) is True
             # Core DELETE statement (no ORM session.delete / no explicit invalidate_perm_cache)
-            await db.execute(
-                delete(TeamMember).where(TeamMember.team_id == tid, TeamMember.user_id == mid)
-            )
+            await db.execute(delete(TeamMember).where(TeamMember.team_id == tid, TeamMember.user_id == mid))
             # Permission cache MUST have been cleared by do_orm_execute listener!
             assert await has_canvas_access(db, cvs_obj, mid) is False
     finally:
@@ -1918,7 +1876,8 @@ async def test_p0_1_get_node_dimensions_handles_load_only_and_stubs(tmp_path: Pa
     assert get_node_dimensions(stub_no_output) == (336.0, 212.0)
 
 
-# 18. P2-2: release_readonly_tx refuses to commit dirty/locked transactions across savepoint, flush+GC, Core DML & FOR UPDATE
+# 18. P2-2: release_readonly_tx refuses to commit dirty/locked transactions across savepoint, flush+GC, Core
+# DML & FOR UPDATE
 @pytest.mark.asyncio
 async def test_p2_2_release_readonly_tx_guards_writes_and_row_locks(tmp_path: Path) -> None:
     engine, maker = await _make_isolated_db(tmp_path, "p2_2_readonly_tx.db")
@@ -2365,9 +2324,7 @@ async def test_round2_p1_4_pop_run_messages_checkpoint_meta_and_cleanup(
     # Post-commit cleanup tolerates Redis failures and continues through all unique targets
     calls: list[tuple[str, int | None, str | None]] = []
 
-    async def _fake_delete_cp(
-        run_id: str, *, epoch: int | None = None, token: str | None = None
-    ) -> None:
+    async def _fake_delete_cp(run_id: str, *, epoch: int | None = None, token: str | None = None) -> None:
         calls.append((run_id, epoch, token))
         if len(calls) == 1:
             raise RuntimeError("simulated redis outage")

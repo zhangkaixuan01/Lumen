@@ -102,22 +102,14 @@ async def stream_asr_websocket(
     factory = get_session_factory()
     async with factory() as db:
         user = await db.get(User, user_id) if isinstance(user_id, str) else None
-        if (
-            user is None
-            or not user.is_active
-            or not verify_token_password_fingerprint(token_payload, user)
-        ):
+        if user is None or not user.is_active or not verify_token_password_fingerprint(token_payload, user):
             await websocket.close(code=4401)
             return
         if bool(getattr(user, "must_change_password", False)):
             await websocket.close(code=4403)
             return
         auth_user_id = user.id
-        user_creds = (
-            dict(user.provider_credentials)
-            if isinstance(user.provider_credentials, dict)
-            else None
-        )
+        user_creds = dict(user.provider_credentials) if isinstance(user.provider_credentials, dict) else None
         registry = registry_for_user(user)
         clean_cid = str(canvas_id or "").strip()
         if clean_cid:
@@ -156,10 +148,7 @@ async def stream_asr_websocket(
 
         has_volc_speech = bool(
             registry.settings.volcengine_speech_api_key
-            or (
-                registry.settings.volcengine_speech_app_id
-                and registry.settings.volcengine_speech_access_token
-            )
+            or (registry.settings.volcengine_speech_app_id and registry.settings.volcengine_speech_access_token)
         )
         has_deepseek = bool(registry.settings.deepseek_api_key)
         if not (has_volc_speech or has_deepseek):
@@ -340,9 +329,7 @@ async def stream_asr_websocket(
                 exc,
             )
             with contextlib.suppress(Exception):
-                await websocket.send_json(
-                    {"error": "语音识别服务暂时不可用，请稍后重试", "is_final": True}
-                )
+                await websocket.send_json({"error": "语音识别服务暂时不可用，请稍后重试", "is_final": True})
         finally:
             receiver_task.cancel()
             with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -363,11 +350,7 @@ async def stream_asr_websocket(
             else:
                 duration_sec = 0.0
 
-            vendor_processed = (
-                asr_status == "success"
-                or last_log_id is not None
-                or max_utterance_end_sec > 0.0
-            )
+            vendor_processed = asr_status == "success" or last_log_id is not None or max_utterance_end_sec > 0.0
             eff_usage = (
                 {
                     "duration_sec": duration_sec,

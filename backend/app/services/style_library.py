@@ -99,19 +99,13 @@ def sanitize_recommended_models_dict(raw: Any) -> dict[str, list[str]]:
             "audio": [],
         }
     img = [
-        str(x).strip()
-        for x in list(raw.get("image") or [])
-        if str(x or "").strip() in VALID_RECOMMENDED_IMAGE_MODELS
+        str(x).strip() for x in list(raw.get("image") or []) if str(x or "").strip() in VALID_RECOMMENDED_IMAGE_MODELS
     ][:4]
     vid = [
-        str(x).strip()
-        for x in list(raw.get("video") or [])
-        if str(x or "").strip() in VALID_RECOMMENDED_VIDEO_MODELS
+        str(x).strip() for x in list(raw.get("video") or []) if str(x or "").strip() in VALID_RECOMMENDED_VIDEO_MODELS
     ][:5]
     aud = [
-        str(x).strip()
-        for x in list(raw.get("audio") or [])
-        if str(x or "").strip() in VALID_RECOMMENDED_AUDIO_MODELS
+        str(x).strip() for x in list(raw.get("audio") or []) if str(x or "").strip() in VALID_RECOMMENDED_AUDIO_MODELS
     ][:4]
     if not img and not vid and not aud:
         for v in raw.values():
@@ -133,9 +127,7 @@ async def get_user_admin_team_ids(db: AsyncSession, user_id: str | None) -> set[
     uid = str(user_id or "").strip()
     if not uid:
         return set()
-    owned_ids = set(
-        (await db.scalars(select(Team.id).where(Team.owner_id == uid))).all()
-    )
+    owned_ids = set((await db.scalars(select(Team.id).where(Team.owner_id == uid))).all())
     admin_member_ids = set(
         (
             await db.scalars(
@@ -195,8 +187,8 @@ def build_clean_card_payload(
     fallback_summary: str = "",
 ) -> dict[str, Any]:
     """Normalize and sanitize `card_payload` dictionary for safe persistence & runtime rendering."""
-    eff_cat: StyleCategory = "media_format" if kind == "format" else (
-        "commercial_tvc" if category == "media_format" else category
+    eff_cat: StyleCategory = (
+        "media_format" if kind == "format" else ("commercial_tvc" if category == "media_format" else category)
     )
     anchor = sanitize_custom_style_text(
         raw_payload.get("bible_medium_anchor") or fallback_summary or fallback_title,
@@ -297,9 +289,7 @@ def user_style_row_to_archetype(row: UserStyleCard) -> StyleArchetypeCard | None
     """Convert an ORM `UserStyleCard` row into a validated `StyleArchetypeCard`."""
     try:
         kind: StyleKind = "format" if row.kind == "format" else "style"
-        norm_cat = normalize_style_category(row.category) or (
-            "media_format" if kind == "format" else "commercial_tvc"
-        )
+        norm_cat = normalize_style_category(row.category) or ("media_format" if kind == "format" else "commercial_tvc")
         raw_payload = dict(row.card_payload or {})
         title_clean = sanitize_custom_style_text(row.title, 120)
         if len(title_clean) < 2:
@@ -314,9 +304,7 @@ def user_style_row_to_archetype(row: UserStyleCard) -> StyleArchetypeCard | None
             if len(anchor_hint) >= 8:
                 summary_clean = anchor_hint[:136]
             else:
-                summary_clean = (
-                    f"{title_clean} · {anchor_hint or '统一电影级写实色彩与自然光影质感'}"[:136]
-                )
+                summary_clean = f"{title_clean} · {anchor_hint or '统一电影级写实色彩与自然光影质感'}"[:136]
 
         clean_payload = build_clean_card_payload(
             kind=kind,
@@ -344,9 +332,7 @@ def user_style_row_to_archetype(row: UserStyleCard) -> StyleArchetypeCard | None
             safe_zones_and_specs=clean_payload["safe_zones_and_specs"],
             shot_prompt_formula=clean_payload["shot_prompt_formula"],
             positive_guardrails=clean_payload["positive_guardrails"],
-            recommended_models=RecommendedModelsSpec.model_validate(
-                clean_payload["recommended_models"]
-            ),
+            recommended_models=RecommendedModelsSpec.model_validate(clean_payload["recommended_models"]),
             inspect_checklist=clean_payload["inspect_checklist"],
             space_type="team" if row.space_type == "team" else "personal",
             owner_user_id=row.user_id,
@@ -374,9 +360,7 @@ async def load_accessible_user_style_cards(
     clean_only_tid = str(only_team_id or "").strip()
     if clean_only_tid:
         accessible_tids = accessible_tids & {clean_only_tid}
-    clauses = [
-        and_(UserStyleCard.user_id == uid, UserStyleCard.space_type == "personal")
-    ]
+    clauses = [and_(UserStyleCard.user_id == uid, UserStyleCard.space_type == "personal")]
     if accessible_tids:
         clauses.append(
             and_(
@@ -433,11 +417,7 @@ async def resolve_style_card_by_id(
     row = await db.get(UserStyleCard, sid)
     if row is None:
         return None
-    accessible_tids = (
-        set(accessible_team_ids)
-        if accessible_team_ids is not None
-        else await get_user_team_ids(db, uid)
-    )
+    accessible_tids = set(accessible_team_ids) if accessible_team_ids is not None else await get_user_team_ids(db, uid)
     clean_only_tid = str(only_team_id or "").strip()
     if clean_only_tid:
         accessible_tids = accessible_tids & {clean_only_tid}

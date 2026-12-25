@@ -261,9 +261,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
 
     if "versions" in patch and isinstance(patch["versions"], list):
         incoming_versions = [dict(v) for v in patch["versions"] if isinstance(v, dict)]
-        existing_versions = [
-            dict(v) for v in list(cur.get("versions") or []) if isinstance(v, dict)
-        ]
+        existing_versions = [dict(v) for v in list(cur.get("versions") or []) if isinstance(v, dict)]
         if replace_versions:
             ex_by_key: dict[str, dict[str, Any]] = {}
             ex_by_ver: dict[int, dict[str, Any]] = {}
@@ -382,11 +380,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
     if "active_version" in patch and next_active_ver is not None:
         final_versions = [v for v in list(merged.get("versions") or []) if isinstance(v, dict)]
         matched = next(
-            (
-                v
-                for v in reversed(final_versions)
-                if _coerce_int_version(v.get("version")) == next_active_ver
-            ),
+            (v for v in reversed(final_versions) if _coerce_int_version(v.get("version")) == next_active_ver),
             None,
         )
         if matched is not None:
@@ -395,11 +389,7 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
                 merged["active_version_id"] = matched_id
             else:
                 merged.pop("active_version_id", None)
-        elif (
-            next_active_ver != cur_active_ver
-            or bool(remapped_versions)
-            or patch.get("active_version_id") is None
-        ):
+        elif next_active_ver != cur_active_ver or bool(remapped_versions) or patch.get("active_version_id") is None:
             merged.pop("active_version_id", None)
     elif "active_version_id" in patch and patch.get("active_version_id") is None:
         merged.pop("active_version_id", None)
@@ -477,17 +467,11 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                 or (next_active_vid is not None and next_active_vid != prev_active_vid)
             )
             if switched_active:
-                final_versions = [
-                    v for v in list(merged_out.get("versions") or []) if isinstance(v, dict)
-                ]
+                final_versions = [v for v in list(merged_out.get("versions") or []) if isinstance(v, dict)]
                 matched_ver: dict[str, Any] | None = None
                 if next_active_vid and "active_version" not in raw_out:
                     matched_ver = next(
-                        (
-                            v
-                            for v in reversed(final_versions)
-                            if str(v.get("id") or "").strip() == next_active_vid
-                        ),
+                        (v for v in reversed(final_versions) if str(v.get("id") or "").strip() == next_active_vid),
                         None,
                     )
                 if matched_ver is None and next_active_ver is not None:
@@ -501,11 +485,7 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                     )
                 if matched_ver is None and next_active_vid:
                     matched_ver = next(
-                        (
-                            v
-                            for v in reversed(final_versions)
-                            if str(v.get("id") or "").strip() == next_active_vid
-                        ),
+                        (v for v in reversed(final_versions) if str(v.get("id") or "").strip() == next_active_vid),
                         None,
                     )
                 if matched_ver is not None:
@@ -532,8 +512,7 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         )
                         snap_rev = (
                             int(snap.get("revision") or 0)
-                            if isinstance(snap.get("revision"), int)
-                            and not isinstance(snap.get("revision"), bool)
+                            if isinstance(snap.get("revision"), int) and not isinstance(snap.get("revision"), bool)
                             else 0
                         )
                         restored_spec = copy.deepcopy(snap)
@@ -570,11 +549,7 @@ async def create_canvas_thread(
     else:
         existing_titles = set(
             (
-                await db.scalars(
-                    select(Thread.title).where(
-                        Thread.canvas_id == canvas_id, Thread.role == "general"
-                    )
-                )
+                await db.scalars(select(Thread.title).where(Thread.canvas_id == canvas_id, Thread.role == "general"))
             ).all()
         )
         if "新对话" not in existing_titles:
@@ -647,17 +622,14 @@ async def delete_canvas_thread(
             await db.scalars(
                 select(AgentRun).where(
                     AgentRun.thread_id == thread_id,
-                    AgentRun.status.in_(
-                        ("planning", "running", "waiting_generation", "waiting_approval")
-                    ),
+                    AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
                 )
             )
         ).all()
     )
     if active_runs:
         has_foreign_run = any(
-            ((ar.state or {}).get("run_config") or {}).get("requester_user_id")
-            not in (None, "", current_user.id)
+            ((ar.state or {}).get("run_config") or {}).get("requester_user_id") not in (None, "", current_user.id)
             for ar in active_runs
         )
         if has_foreign_run and not await can_manage_canvas(db, canvas, current_user.id):
@@ -707,9 +679,7 @@ async def list_thread_messages(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Cursor-paginated messages for a thread, returned in ascending `(created_at, id)` order."""
-    await get_accessible_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    await get_accessible_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     thread = await db.get(Thread, thread_id)
     if thread is None or thread.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -726,13 +696,7 @@ async def list_thread_messages(
             )
         )
 
-    rows = list(
-        (
-            await db.scalars(
-                stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit + 1)
-            )
-        ).all()
-    )
+    rows = list((await db.scalars(stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit + 1))).all())
     has_more = len(rows) > limit
     if has_more:
         rows = rows[:limit]
@@ -752,9 +716,7 @@ async def create_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NodeRead:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     node_id = payload.id or generate_id("nod")
     existing = await db.get(CanvasNode, node_id)
@@ -775,11 +737,7 @@ async def create_node(
                     clean_cfg.pop("model", None)
                 else:
                     clean_cfg["model"] = norm_m
-        if (
-            payload.node_type == "video"
-            and clean_cfg.get("model")
-            and isinstance(clean_cfg.get("params"), dict)
-        ):
+        if payload.node_type == "video" and clean_cfg.get("model") and isinstance(clean_cfg.get("params"), dict):
             clamped_create_params = dict(clean_cfg["params"])
             clamp_video_params_for_model(str(clean_cfg["model"]), clamped_create_params)
             clean_cfg["params"] = clamped_create_params
@@ -791,8 +749,7 @@ async def create_node(
     clean_out = dict(payload.output or {})
     if isinstance(clean_out.get("versions"), list):
         clean_out["versions"] = [
-            _sanitize_unmatched_version_entry(v) if isinstance(v, dict) else v
-            for v in clean_out["versions"]
+            _sanitize_unmatched_version_entry(v) if isinstance(v, dict) else v for v in clean_out["versions"]
         ]
 
     cfg_params = clean_cfg.get("params") if isinstance(clean_cfg.get("params"), dict) else {}
@@ -846,17 +803,14 @@ async def create_node(
                 for bk in backfill_keys:
                     if clean_out.get(bk) is None and ast_meta.get(bk) is not None:
                         clean_out[bk] = ast_meta[bk]
-                if (
-                    payload.node_type == "video"
-                    and not clean_out.get("thumbnail_url")
-                    and src_asset.thumbnail_url
-                ):
+                if payload.node_type == "video" and not clean_out.get("thumbnail_url") and src_asset.thumbnail_url:
                     clean_out["thumbnail_url"] = src_asset.thumbnail_url
                 if isinstance(clean_out.get("versions"), list):
                     for v_entry in clean_out["versions"]:
-                        if isinstance(v_entry, dict) and str(
-                            v_entry.get("asset_id") or ""
-                        ).strip() in ("", raw_asset_id):
+                        if isinstance(v_entry, dict) and str(v_entry.get("asset_id") or "").strip() in (
+                            "",
+                            raw_asset_id,
+                        ):
                             for bk in backfill_keys:
                                 if v_entry.get(bk) is None and clean_out.get(bk) is not None:
                                     v_entry[bk] = clean_out[bk]
@@ -893,9 +847,7 @@ async def batch_update_nodes(
     """Batch-patch up to 500 canvas nodes in a single transaction + single SSE `canvas.patch`."""
     import app.api.v1.canvases as _canvases_api
 
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     req_ids = list(dict.fromkeys(item.id for item in payload.nodes if item.id))
     if not req_ids:
         return BatchNodePatchResponse(updated=[])
@@ -946,9 +898,7 @@ async def batch_update_nodes(
         except Exception:
             pass
 
-    return BatchNodePatchResponse(
-        updated=[_node_read_stripped(n) for n in updated_nodes]
-    )
+    return BatchNodePatchResponse(updated=[_node_read_stripped(n) for n in updated_nodes])
 
 
 @router.post("/{canvas_id}/nodes/batch-delete", response_model=BatchNodeDeleteResponse)
@@ -961,9 +911,7 @@ async def batch_delete_nodes(
     """Batch-delete canvas nodes, cancel active tasks, clean group references & emit 1 SSE event."""
     import app.api.v1.canvases as _canvases_api
 
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     req_ids = list(dict.fromkeys(nid.strip() for nid in payload.node_ids if nid and nid.strip()))
     if not req_ids:
         return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
@@ -1116,9 +1064,7 @@ async def get_node_versions(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Return full version history for a canvas node (supports trimmed `/bootstrap` lazy load)."""
-    await get_accessible_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    await get_accessible_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Node not found")
@@ -1141,9 +1087,7 @@ async def update_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NodeRead:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
@@ -1165,9 +1109,7 @@ async def delete_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
@@ -1258,19 +1200,12 @@ async def create_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EdgeRead:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     # Verify BOTH endpoint nodes exist and belong to `canvas_id` (prevents cross-tenant node exfiltration!)
     src_node = await db.get(CanvasNode, payload.source_node_id)
     dst_node = await db.get(CanvasNode, payload.target_node_id)
-    if (
-        src_node is None
-        or dst_node is None
-        or src_node.canvas_id != canvas_id
-        or dst_node.canvas_id != canvas_id
-    ):
+    if src_node is None or dst_node is None or src_node.canvas_id != canvas_id or dst_node.canvas_id != canvas_id:
         raise HTTPException(status_code=400, detail="连线源节点或目标节点不存在于当前画布")
     if src_node.id == dst_node.id:
         raise HTTPException(status_code=400, detail="禁止节点自环连线")
@@ -1287,9 +1222,7 @@ async def create_edge(
         else:
             norm_slot, slot_err = normalize_edge_slot(raw_slot)
             if slot_err is not None or norm_slot is None:
-                raise HTTPException(
-                    status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
-                )
+                raise HTTPException(status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}")
             edge_meta_in["slot"] = norm_slot
 
     edge = CanvasEdge(
@@ -1316,9 +1249,7 @@ async def update_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EdgeRead:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     edge = await db.get(CanvasEdge, edge_id)
     if edge is None or edge.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Edge not found")
@@ -1335,9 +1266,7 @@ async def update_edge(
                 else:
                     norm_slot, slot_err = normalize_edge_slot(raw_slot)
                     if slot_err is not None or norm_slot is None:
-                        raise HTTPException(
-                            status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}"
-                        )
+                        raise HTTPException(status_code=400, detail=slot_err or f"不支持的连线槽位类型: {raw_slot}")
                     merged_meta["slot"] = norm_slot
             edge.edge_meta = merged_meta
             flag_modified(edge, "edge_meta")
@@ -1357,9 +1286,7 @@ async def delete_edge(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    canvas = await get_editable_canvas(
-        db, canvas_id, current_user.id, not_found_detail="Canvas not found"
-    )
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
 
     edge = await db.get(CanvasEdge, edge_id)
     if edge is not None and edge.canvas_id == canvas_id:

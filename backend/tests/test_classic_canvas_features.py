@@ -22,9 +22,7 @@ from app.storage.local import LocalStorageProvider
 
 
 @pytest.mark.asyncio
-async def test_share_clone_templates_elements_and_batch_zip(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_share_clone_templates_elements_and_batch_zip(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "classic_canvas.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -237,9 +235,7 @@ async def test_share_clone_templates_elements_and_batch_zip(
 
             # 5. Thread create, rename & delete (protecting reception_desk)
             reception_tid = cvs.json()["threads"][0]["id"]
-            del_reception = await client.delete(
-                f"/api/v1/canvases/{cid}/threads/{reception_tid}", headers=h1
-            )
+            del_reception = await client.delete(f"/api/v1/canvases/{cid}/threads/{reception_tid}", headers=h1)
             assert del_reception.status_code == 400
 
             t_res = await client.post(f"/api/v1/canvases/{cid}/threads", headers=h1)
@@ -267,9 +263,7 @@ async def test_share_clone_templates_elements_and_batch_zip(
 
 
 @pytest.mark.asyncio
-async def test_audio_subtitles_auto_node_and_video_draft_mode(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_audio_subtitles_auto_node_and_video_draft_mode(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "audio_sub_draft.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -331,9 +325,7 @@ async def test_audio_subtitles_auto_node_and_video_draft_mode(
             params={"subtitles": True, "purpose": "voice"},
             allow_sandbox=True,
         )
-        all_nodes = (
-            await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == c.id))
-        ).all()
+        all_nodes = (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == c.id))).all()
         assert len(all_nodes) == 3
         sub_nodes = [n for n in all_nodes if n.node_type == "text"]
         assert len(sub_nodes) == 1

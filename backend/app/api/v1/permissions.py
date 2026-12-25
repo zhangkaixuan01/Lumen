@@ -102,9 +102,7 @@ async def create_edit_permission_request(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     if payload.resource_type == "canvas":
-        canvas = await get_accessible_canvas(
-            db, payload.resource_id, current_user.id, for_update=True
-        )
+        canvas = await get_accessible_canvas(db, payload.resource_id, current_user.id, for_update=True)
         folder = await db.get(CanvasFolder, canvas.folder_id) if canvas.folder_id else None
         owner_id = canvas.user_id
         space_type = canvas.space_type
@@ -121,9 +119,7 @@ async def create_edit_permission_request(
             folder.user_id if folder else None,
         ]
     else:
-        folder = await _get_accessible_folder(
-            db, payload.resource_id, current_user, for_update=True
-        )
+        folder = await _get_accessible_folder(db, payload.resource_id, current_user, for_update=True)
         owner_id = folder.user_id
         space_type = folder.space_type
         team_id = folder.team_id
@@ -133,9 +129,7 @@ async def create_edit_permission_request(
         canvas_title_val = None
         folder_id_val = folder.id
         folder_name_val = folder.name
-        notify_canvas_ids = list(
-            (await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all()
-        )
+        notify_canvas_ids = list((await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all())
         raw_manager_candidates = [folder.user_id]
 
     if space_type != "team":
@@ -217,10 +211,7 @@ async def create_edit_permission_request(
             )
         ).all()
         for n in mgr_notifs:
-            if (
-                (n.payload or {}).get("request_id") == req.id
-                and n.recipient_user_id not in existing_notifs_by_mgr
-            ):
+            if (n.payload or {}).get("request_id") == req.id and n.recipient_user_id not in existing_notifs_by_mgr:
                 existing_notifs_by_mgr[n.recipient_user_id] = n
 
     now_utc = datetime.now(UTC)
@@ -353,9 +344,7 @@ async def resolve_edit_permission_request(
         canvas_title_val: str | None = canvas.title if canvas else None
         res_space_type = fld.space_type
         team_id = fld.team_id
-        affected_canvases = list(
-            (await db.scalars(select(Canvas).where(Canvas.folder_id == fld.id))).all()
-        )
+        affected_canvases = list((await db.scalars(select(Canvas).where(Canvas.folder_id == fld.id))).all())
         if canvas is not None and all(c.id != canvas.id for c in affected_canvases):
             affected_canvases.append(canvas)
     else:
@@ -667,9 +656,7 @@ async def list_resource_collaborators(
     grants = list(
         (
             await db.scalars(
-                select(EditPermissionGrant)
-                .where(or_(*grant_clauses))
-                .order_by(EditPermissionGrant.created_at.asc())
+                select(EditPermissionGrant).where(or_(*grant_clauses)).order_by(EditPermissionGrant.created_at.asc())
             )
         ).all()
     )
@@ -704,9 +691,7 @@ async def list_resource_collaborators(
             ).all()
         )
 
-    lookup_uids = list(
-        {g.grantee_user_id for g in grants} | {r.requester_user_id for r in pending_rows}
-    )
+    lookup_uids = list({g.grantee_user_id for g in grants} | {r.requester_user_id for r in pending_rows})
     users_by_id: dict[str, User] = {}
     if lookup_uids:
         u_rows = (await db.scalars(select(User).where(User.id.in_(lookup_uids)))).all()
@@ -727,9 +712,7 @@ async def list_resource_collaborators(
                 "nickname": u.nickname,
                 "avatar_url": u.avatar_url,
                 "scope": g.resource_type,
-                "inherited_from_folder": bool(
-                    resource_type == "canvas" and g.resource_type == "folder"
-                ),
+                "inherited_from_folder": bool(resource_type == "canvas" and g.resource_type == "folder"),
                 "granted_at": g.created_at,
             }
         )
@@ -792,9 +775,7 @@ async def grant_edit_permission_direct(
         canvas_title_val = None
         folder_id_val = folder.id
         folder_name_val = folder.name
-        affected_cids = list(
-            (await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all()
-        )
+        affected_cids = list((await db.scalars(select(Canvas.id).where(Canvas.folder_id == folder.id))).all())
 
     if payload.user_id == current_user.id:
         raise HTTPException(status_code=400, detail="不能向自己授予权限")
@@ -1017,9 +998,7 @@ async def revoke_edit_permission_grant(
         folder_id_val = folder.id
         folder_name_val = folder.name
         team_id = folder.team_id
-        affected_canvases = list(
-            (await db.scalars(select(Canvas).where(Canvas.folder_id == folder.id))).all()
-        )
+        affected_canvases = list((await db.scalars(select(Canvas).where(Canvas.folder_id == folder.id))).all())
 
     owner_name = user_display_name(current_user) or "作者"
     await db.delete(grant)

@@ -208,16 +208,12 @@ async def test_p0_storage_auth_fail_closed_ssrf_pinning_and_local_path(tmp_path:
                 storage_public_base_url="http://localhost:8000/static/storage",
             )
         )
-        stored = await store.put_bytes(
-            TINY_PNG, object_key="users/victim/secret.png", content_type="image/png"
-        )
+        stored = await store.put_bytes(TINY_PNG, object_key="users/victim/secret.png", content_type="image/png")
         assert is_internal_storage_url(stored.public_url, store)
         assert extract_storage_object_key(stored.public_url, storage=store) == "users/victim/secret.png"
         with pytest.raises(ValueError):
             resolve_internal_storage_path(stored.public_url, storage=store)
-        ok_path = resolve_internal_storage_path(
-            stored.public_url, storage=store, authorized_internal=True
-        )
+        ok_path = resolve_internal_storage_path(stored.public_url, storage=store, authorized_internal=True)
         assert ok_path is not None and ok_path.is_file()
 
         # 4. DNS-rebinding SSRF pinning blocks private/loopback resolution at TCP connect time
@@ -247,9 +243,7 @@ async def test_p0_storage_auth_fail_closed_ssrf_pinning_and_local_path(tmp_path:
             )
         )
         assert tos.endpoint == "tos-cn-beijing.volces.com"
-        assert tos.get_public_url("canvas/c1/a.png") == (
-            "https://my-bucket.tos-cn-beijing.volces.com/canvas/c1/a.png"
-        )
+        assert tos.get_public_url("canvas/c1/a.png") == ("https://my-bucket.tos-cn-beijing.volces.com/canvas/c1/a.png")
 
         oss = AliyunOSSProvider(
             Settings(
@@ -261,9 +255,7 @@ async def test_p0_storage_auth_fail_closed_ssrf_pinning_and_local_path(tmp_path:
             )
         )
         assert oss.endpoint == "oss-cn-hangzhou.aliyuncs.com"
-        assert oss.get_public_url("canvas/c1/a.png") == (
-            "https://my-oss.oss-cn-hangzhou.aliyuncs.com/canvas/c1/a.png"
-        )
+        assert oss.get_public_url("canvas/c1/a.png") == ("https://my-oss.oss-cn-hangzhou.aliyuncs.com/canvas/c1/a.png")
     finally:
         await engine.dispose()
 
@@ -302,9 +294,7 @@ async def test_p0_svg_xss_headers_missing_sub_401_and_team_asset_isolation(tmp_p
                 get_settings().jwt_secret_key,
                 algorithm=get_settings().jwt_algorithm,
             )
-            r_bad_jwt = await client.get(
-                "/api/v1/auth/me", headers={"Authorization": f"Bearer {bad_token}"}
-            )
+            r_bad_jwt = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {bad_token}"})
             assert r_bad_jwt.status_code == 401
 
             # Register user & verify SVG upload rejected with 400
@@ -333,12 +323,8 @@ async def test_p0_svg_xss_headers_missing_sub_401_and_team_asset_isolation(tmp_p
                 files={"file": ("ok.png", TINY_PNG, "image/png")},
             )
             assert r_up.status_code == 201
-            a_t1 = (
-                await client.get(f"/api/v1/assets?space_type=team&team_id={t1['id']}", headers=headers)
-            ).json()
-            a_t2 = (
-                await client.get(f"/api/v1/assets?space_type=team&team_id={t2['id']}", headers=headers)
-            ).json()
+            a_t1 = (await client.get(f"/api/v1/assets?space_type=team&team_id={t1['id']}", headers=headers)).json()
+            a_t2 = (await client.get(f"/api/v1/assets?space_type=team&team_id={t2['id']}", headers=headers)).json()
             assert len(a_t1) == 1
             assert len(a_t2) == 0
     finally:
@@ -376,12 +362,8 @@ async def test_p0_p1_perception_crop_anns_idor_target_node_id_and_memory_acl(tmp
             db.add(folder)
             await db.flush()
 
-            cvs_owner = Canvas(
-                user_id=owner.id, folder_id=folder.id, space_type="personal", title="Owner Cvs"
-            )
-            cvs_intruder = Canvas(
-                user_id=intruder.id, folder_id=folder.id, space_type="personal", title="Other Cvs"
-            )
+            cvs_owner = Canvas(user_id=owner.id, folder_id=folder.id, space_type="personal", title="Owner Cvs")
+            cvs_intruder = Canvas(user_id=intruder.id, folder_id=folder.id, space_type="personal", title="Other Cvs")
             db.add_all([cvs_owner, cvs_intruder])
             await db.flush()
 
@@ -458,7 +440,8 @@ async def test_p0_p1_perception_crop_anns_idor_target_node_id_and_memory_acl(tmp
             )
             assert [n.id for n in picked_title] == [img_same.id]
 
-            # 3. Project memory write/delete ACL: intruder falls back to canvas scope & cannot delete owner's project memory
+            # 3. Project memory write/delete ACL: intruder falls back to canvas scope & cannot delete owner's
+            # project memory
             res_save = await persist_scoped_memory(
                 db=db,
                 canvas=cvs_intruder,
@@ -567,9 +550,7 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
             await db.flush()
 
             # Create erase target node with `mask_url` & `mask_bbox_pct` in `config["params"]`
-            own_img = await storage.put_bytes(
-                TINY_PNG, object_key=f"canvas/{cvs.id}/src.png", content_type="image/png"
-            )
+            own_img = await storage.put_bytes(TINY_PNG, object_key=f"canvas/{cvs.id}/src.png", content_type="image/png")
             erase_nd = CanvasNode(
                 canvas_id=cvs.id,
                 node_type="image",
@@ -611,9 +592,7 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
                 thread_id=thd.id,
                 run_id=run.id,
                 db=db,
-                models=ModelRegistry(
-                    Settings(deepseek_api_key="sk-test", volcengine_ark_api_key="ark-test")
-                ),
+                models=ModelRegistry(Settings(deepseek_api_key="sk-test", volcengine_ark_api_key="ark-test")),
                 storage=storage,
                 cost=RunCostTracker(budget_cny=50.0),
                 aliases=aliases,
@@ -676,9 +655,7 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
 
             # 4d. save_to_assets recorded `create_asset` in changeset and Revert cleans up the Asset row!
             assert any(e.get("kind") == "create_asset" for e in deps.changeset)
-            created_ast_id = next(
-                e["asset_id"] for e in deps.changeset if e.get("kind") == "create_asset"
-            )
+            created_ast_id = next(e["asset_id"] for e in deps.changeset if e.get("kind") == "create_asset")
             assert await db.get(Asset, created_ast_id) is not None
 
             run.status = "completed"
@@ -698,7 +675,8 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
 async def test_p1_p2_runtime_snapshot_anonymous_fail_closed_errors_and_registry_aclose(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """P1/P2: Anonymous runtime_snapshot `folder_can_edit=False`, lock exception hierarchy, registry loop-key & aclose."""
+    """P1/P2: Anonymous runtime_snapshot `folder_can_edit=False`, lock exception hierarchy, registry
+    loop-key & aclose."""
     assert issubclass(NodeLockBusyError, RuntimeError)
     assert issubclass(NodeLockLostError, RuntimeError)
     assert issubclass(ExecutionCancelledError, Exception)

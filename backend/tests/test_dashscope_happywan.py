@@ -35,10 +35,7 @@ from app.providers.registry import ModelRegistry, get_registry_for_credentials
 
 
 def test_resolve_dashscope_base_url_normalization_and_ssrf_guard() -> None:
-    assert (
-        resolve_dashscope_base_url("llm-abc123def")
-        == "https://llm-abc123def.cn-beijing.maas.aliyuncs.com"
-    )
+    assert resolve_dashscope_base_url("llm-abc123def") == "https://llm-abc123def.cn-beijing.maas.aliyuncs.com"
     assert (
         resolve_dashscope_base_url("llm-abc123.ap-southeast-1.maas.aliyuncs.com")
         == "https://llm-abc123.ap-southeast-1.maas.aliyuncs.com"
@@ -205,7 +202,9 @@ async def test_happywan_generate_video_async_polling_and_probe(
             nonlocal poll_count
             calls.append(("GET", url, headers))
             if "00000000-0000-0000-0000-000000000000" in url:
-                return _FakeResp(400, {"request_id": "req_probe_1", "code": "InvalidParameter", "message": "task_id invalid"})
+                return _FakeResp(
+                    400, {"request_id": "req_probe_1", "code": "InvalidParameter", "message": "task_id invalid"}
+                )
             poll_count += 1
             if poll_count == 1:
                 return _FakeResp(200, {"output": {"task_id": "hw_task_001", "task_status": "RUNNING"}})
@@ -246,7 +245,10 @@ async def test_happywan_generate_video_async_polling_and_probe(
     assert res.vendor_task_id == "hw_task_001"
     assert res.extra_media_urls == ["https://oss.example.com/happywan_last.jpg"]
     assert res.metadata["last_frame_url"] == "https://oss.example.com/happywan_last.jpg"
-    assert calls[0][1] == "https://llm-ws123.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis"
+    assert (
+        calls[0][1]
+        == "https://llm-ws123.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis"
+    )
     assert calls[1][1] == "https://llm-ws123.cn-beijing.maas.aliyuncs.com/api/v1/tasks/hw_task_001"
 
     # Probe generic domain rejected upfront
@@ -293,11 +295,24 @@ def test_happywan_credentials_pricing_routing_and_connection_limits() -> None:
         assert_registry_can_generate(reg_no_ep, modality="video", model_spec="dashscope:happywan")
 
     # 2. Pricing matches official Bailian per-second rates
-    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 10, "resolution": "480p"}) == (3.0, False)
-    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 10, "resolution": "720p"}) == (6.0, False)
-    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 45, "resolution": "1080p"}) == (54.0, False)
-    assert estimate_generation_cost_cny("video", "dashscope:happywan-prime", {"duration": 10, "resolution": "720p"}) == (9.0, False)
-    assert estimate_generation_cost_cny("video", "dashscope:happywan-prime", {"duration": 10, "resolution": "1080p"}) == (18.0, False)
+    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 10, "resolution": "480p"}) == (
+        3.0,
+        False,
+    )
+    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 10, "resolution": "720p"}) == (
+        6.0,
+        False,
+    )
+    assert estimate_generation_cost_cny("video", "dashscope:happywan", {"duration": 45, "resolution": "1080p"}) == (
+        54.0,
+        False,
+    )
+    assert estimate_generation_cost_cny(
+        "video", "dashscope:happywan-prime", {"duration": 10, "resolution": "720p"}
+    ) == (9.0, False)
+    assert estimate_generation_cost_cny(
+        "video", "dashscope:happywan-prime", {"duration": 10, "resolution": "1080p"}
+    ) == (18.0, False)
 
     # 3. Shorthands, registry alias resolution, smart routing & economy guard
     assert normalize_node_model_spec("video", "happywan") == ("dashscope:happywan", None)
@@ -306,14 +321,8 @@ def test_happywan_credentials_pricing_routing_and_connection_limits() -> None:
     prov_alias, mid_alias = user_reg.resolve_video("bailian:happywan-prime")
     assert prov_alias.provider_name == "dashscope"
     assert mid_alias == "happywan-prime"
-    assert (
-        resolve_smart_default_node_model("video", user_text="请用 happywan 生成 20 秒宣传片")
-        == "dashscope:happywan"
-    )
-    assert (
-        resolve_smart_default_node_model("video", user_text="请用阿里云百炼生成视频")
-        == "dashscope:happywan"
-    )
+    assert resolve_smart_default_node_model("video", user_text="请用 happywan 生成 20 秒宣传片") == "dashscope:happywan"
+    assert resolve_smart_default_node_model("video", user_text="请用阿里云百炼生成视频") == "dashscope:happywan"
     assert (
         resolve_smart_default_node_model("video", user_text="用 happywan prime 极速出一条视频")
         == "dashscope:happywan-prime"
@@ -373,10 +382,7 @@ def test_happywan_credentials_pricing_routing_and_connection_limits() -> None:
         title="HappyWan 节点",
         config={"model": "dashscope:happywan", "params": {"video_mode": "reference"}},
     )
-    existing_imgs = [
-        CanvasNode(id=f"img_{i}", canvas_id="c1", node_type="image", title=f"图{i}")
-        for i in range(8)
-    ]
+    existing_imgs = [CanvasNode(id=f"img_{i}", canvas_id="c1", node_type="image", title=f"图{i}") for i in range(8)]
     existing_edges = [
         CanvasEdge(
             id=f"edg_{i}",

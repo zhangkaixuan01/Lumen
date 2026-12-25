@@ -197,9 +197,7 @@ async def test_connect_time_dns_rebinding_and_ip_pinning(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, port, type=0: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
-        ],
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
     await backend.connect_tcp("mcp.example.com", 443)
     assert connected_targets == [("93.184.216.34", 443)]
@@ -208,9 +206,7 @@ async def test_connect_time_dns_rebinding_and_ip_pinning(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda host, port, type=0: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.100.100.200", port))
-        ],
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.100.100.200", port))],
     )
     with pytest.raises(MCPSSRFBlockedError):
         await backend.connect_tcp("mcp.example.com", 443)
@@ -354,9 +350,7 @@ def test_tool_sanitization_access_classification_and_magic_bytes() -> None:
 @pytest.mark.asyncio
 async def test_real_streamable_http_mcp_probe_and_media_materialization(tmp_path: Path) -> None:
     png_b64 = base64.b64encode(_make_real_png_bytes()).decode("ascii")
-    svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>").decode(
-        "ascii"
-    )
+    svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>").decode("ascii")
 
     async def _mock_mcp_handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer secret_feishu_tok_888"
@@ -531,9 +525,7 @@ async def test_mcp_api_multitenant_isolation_and_three_phase_confirm(tmp_path: P
             alice_tok = create_access_token(alice.id, password_hash=alice.password_hash)
             bob_tok = create_access_token(bob.id, password_hash=bob.password_hash)
 
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # 1. Alice creates a connector with Bearer secret + 1 read tool + 1 write tool
             create_resp = await client.post(
                 "/api/v1/mcp-connectors",
@@ -748,15 +740,11 @@ async def test_mcp_api_multitenant_isolation_and_three_phase_confirm(tmp_path: P
 
                 # Snapshot visibility isolation: visible to Alice, invisible to Bob!
                 assert (
-                    _is_confirm_visible_to_user(
-                        cfm, run_requester_user_id="usr_alice", current_user_id="usr_alice"
-                    )
+                    _is_confirm_visible_to_user(cfm, run_requester_user_id="usr_alice", current_user_id="usr_alice")
                     is True
                 )
                 assert (
-                    _is_confirm_visible_to_user(
-                        cfm, run_requester_user_id="usr_alice", current_user_id="usr_bob"
-                    )
+                    _is_confirm_visible_to_user(cfm, run_requester_user_id="usr_alice", current_user_id="usr_bob")
                     is False
                 )
 
@@ -803,11 +791,7 @@ async def test_mcp_api_multitenant_isolation_and_three_phase_confirm(tmp_path: P
 
                 # Verify UsageAuditLog entries contain zero plaintext token
                 audits = list(
-                    (
-                        await db.scalars(
-                            select(UsageAuditLog).where(UsageAuditLog.category == "mcp_tool")
-                        )
-                    ).all()
+                    (await db.scalars(select(UsageAuditLog).where(UsageAuditLog.category == "mcp_tool"))).all()
                 )
                 assert len(audits) >= 2
                 for aud in audits:
@@ -985,9 +969,7 @@ async def test_sse_auto_fallback_and_auth_no_fallback() -> None:
                         "serverInfo": {"name": "legacy-sse-srv", "version": "1.0.0"},
                     },
                 }
-                await sse_out_queue.put(
-                    f"event: message\ndata: {json.dumps(resp_msg)}\n\n".encode()
-                )
+                await sse_out_queue.put(f"event: message\ndata: {json.dumps(resp_msg)}\n\n".encode())
             elif m == "tools/list":
                 resp_msg = {
                     "jsonrpc": "2.0",
@@ -1002,9 +984,7 @@ async def test_sse_auto_fallback_and_auth_no_fallback() -> None:
                         ]
                     },
                 }
-                await sse_out_queue.put(
-                    f"event: message\ndata: {json.dumps(resp_msg)}\n\n".encode()
-                )
+                await sse_out_queue.put(f"event: message\ndata: {json.dumps(resp_msg)}\n\n".encode())
             return httpx.Response(202)
         return httpx.Response(404)
 
@@ -1150,9 +1130,7 @@ async def test_create_node_url_binding_parallel_mcp_calls_cancel_stop_and_evals(
             assert "已创建" in ok_ops
             from app.models.canvas import CanvasNode
 
-            created_nd = await db.scalar(
-                select(CanvasNode).where(CanvasNode.canvas_id == "cvs_r2")
-            )
+            created_nd = await db.scalar(select(CanvasNode).where(CanvasNode.canvas_id == "cvs_r2"))
             assert created_nd is not None
             assert created_nd.status == "done"
             assert (created_nd.output or {}).get("url") == alice_stored.public_url
@@ -1265,12 +1243,14 @@ async def test_round2_p0_streamable_http_errors_hardened_sse_large_media_and_idn
     from app.mcp.security import canonicalize_httpx_url_origin
 
     # P2-1: IDN punycode & uncompressed IPv6 canonicalize to identical origins
-    assert canonicalize_httpx_url_origin(
-        httpx.URL("https://中国.example.com/mcp")
-    ) == canonicalize_httpx_url_origin(httpx.URL("https://xn--fiqs8s.example.com:443/mcp"))
-    assert canonicalize_httpx_url_origin(
-        httpx.URL("https://[2606:4700:0:0:0:0:0:1]/mcp")
-    ) == ("https", "2606:4700::1", 443)
+    assert canonicalize_httpx_url_origin(httpx.URL("https://中国.example.com/mcp")) == canonicalize_httpx_url_origin(
+        httpx.URL("https://xn--fiqs8s.example.com:443/mcp")
+    )
+    assert canonicalize_httpx_url_origin(httpx.URL("https://[2606:4700:0:0:0:0:0:1]/mcp")) == (
+        "https",
+        "2606:4700::1",
+        443,
+    )
 
     # P3-1: URL query-param secret scrubbing & untrusted `user_overridden` gate
     scrubbed_q = redact_connector_secrets(
@@ -1438,9 +1418,7 @@ async def test_round2_p0_streamable_http_errors_hardened_sse_large_media_and_idn
             resp_obj = {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "tools": [{"name": "render_poster", "inputSchema": {"type": "object"}}]
-                },
+                "result": {"tools": [{"name": "render_poster", "inputSchema": {"type": "object"}}]},
             }
             sse_queue.put_nowait(f"event: message\ndata: {json.dumps(resp_obj)}\n\n".encode())
         elif method == "tools/call":
@@ -1593,9 +1571,7 @@ async def test_round2_probe_clear_token_null_tools_snapshot_stale_step_rewrite_a
             # P2-3: `PATCH` with explicit `"enabled_tool_names": None` preserves `["get_frame"]`
             patched = await update_mcp_connector(
                 connector_id=conn_id,
-                payload=McpConnectorUpdateRequest.model_validate(
-                    {"name": "Figma 设计稿", "enabled_tool_names": None}
-                ),
+                payload=McpConnectorUpdateRequest.model_validate({"name": "Figma 设计稿", "enabled_tool_names": None}),
                 current_user=alice,
                 db=db,
             )
@@ -1693,10 +1669,10 @@ async def test_round2_probe_clear_token_null_tools_snapshot_stale_step_rewrite_a
                 provider="mcp",
                 model_id="figma/get_frame",
                 status="success",
-                input_summary="Figma 设计稿 · get_frame({\"frame\":\"hero\"})",
+                input_summary='Figma 设计稿 · get_frame({"frame":"hero"})',
                 output_summary="Hero Frame 1920x1080",
                 input_payload={"connector_slug": "figma", "tool": "get_frame"},
-                params={"transport": "streamable_http", "arguments_preview": "{\"frame\":\"hero\"}"},
+                params={"transport": "streamable_http", "arguments_preview": '{"frame":"hero"}'},
                 key_source="byok",
             )
             db.add_all([run_row, asst_msg, turn_audit, mcp_audit])
@@ -1752,9 +1728,7 @@ async def test_round2_probe_clear_token_null_tools_snapshot_stale_step_rewrite_a
                     ],
                 )
                 assert "已创建" in ext_ops
-                ext_nd = await db.scalar(
-                    select(CanvasNode).where(CanvasNode.canvas_id == canvas.id)
-                )
+                ext_nd = await db.scalar(select(CanvasNode).where(CanvasNode.canvas_id == canvas.id))
                 assert ext_nd is not None
                 assert ext_nd.status == "done"
                 assert (ext_nd.output or {}).get("mime_type") == "image/webp"

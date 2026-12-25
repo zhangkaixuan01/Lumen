@@ -74,19 +74,11 @@ def strip_leading_think_blocks(raw_content: str) -> tuple[str, str]:
 def _extract_reasoning_from_message(msg: Any) -> str:
     if msg is None:
         return ""
-    direct = (
-        msg.get("reasoning_content")
-        if isinstance(msg, dict)
-        else getattr(msg, "reasoning_content", None)
-    )
+    direct = msg.get("reasoning_content") if isinstance(msg, dict) else getattr(msg, "reasoning_content", None)
     if isinstance(direct, str) and direct.strip():
         return direct.strip()
 
-    details = (
-        msg.get("reasoning_details")
-        if isinstance(msg, dict)
-        else getattr(msg, "reasoning_details", None)
-    )
+    details = msg.get("reasoning_details") if isinstance(msg, dict) else getattr(msg, "reasoning_details", None)
     if isinstance(details, list):
         parts: list[str] = []
         for item in details:
@@ -138,8 +130,7 @@ class MiniMaxLLMProvider(LLMProvider):
 
     def _resolve_openai_base_url(self) -> str:
         raw_base = str(
-            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL)
-            or DEFAULT_MINIMAX_BASE_URL
+            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL) or DEFAULT_MINIMAX_BASE_URL
         ).strip()
         root_url = resolve_minimax_root_url(raw_base)
         return f"{root_url}/v1"
@@ -153,9 +144,7 @@ class MiniMaxLLMProvider(LLMProvider):
         cache_key = (_current_loop_id(), eff_key, compat_base)
         if self._openai is None or self._cached_client_key != cache_key:
             old_openai, old_http = self._openai, self._http_client
-            old_loop_id = (
-                self._cached_client_key[0] if self._cached_client_key is not None else None
-            )
+            old_loop_id = self._cached_client_key[0] if self._cached_client_key is not None else None
             self._http_client = _RealHttpxAsyncClient(
                 timeout=httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0),
                 trust_env=False,
@@ -198,9 +187,7 @@ class MiniMaxLLMProvider(LLMProvider):
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
         api_key = str(getattr(self.settings, "minimax_api_key", "") or "").strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key"
-            )
+            raise RuntimeError("未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key")
 
         wire_model = normalize_minimax_llm_model_id(req.model_id)
         messages: list[dict[str, Any]] = []
@@ -259,9 +246,7 @@ class MiniMaxLLMProvider(LLMProvider):
                 if not _is_http_400_param_rejection(exc):
                     raise
                 fallback_extra = {
-                    k: v
-                    for k, v in user_extra_body.items()
-                    if k not in ("reasoning_split", "reasoning_effort")
+                    k: v for k, v in user_extra_body.items() if k not in ("reasoning_split", "reasoning_effort")
                 }
                 retry_kwargs = dict(base_kwargs)
                 if fallback_extra:
@@ -281,37 +266,29 @@ class MiniMaxLLMProvider(LLMProvider):
                 raise translated_exc from api_exc
             raise
 
-        raw_dump = response.model_dump() if hasattr(response, "model_dump") else (
-            dict(response) if isinstance(response, dict) else {}
+        raw_dump = (
+            response.model_dump()
+            if hasattr(response, "model_dump")
+            else (dict(response) if isinstance(response, dict) else {})
         )
         if isinstance(raw_dump, dict) and isinstance(raw_dump.get("base_resp"), dict):
             _check_minimax_base_resp(raw_dump)
 
-        choices = (
-            response.get("choices")
-            if isinstance(response, dict)
-            else getattr(response, "choices", None)
-        ) or []
+        choices = (response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)) or []
         first_choice = choices[0] if choices else None
         msg = (
-            first_choice.get("message")
-            if isinstance(first_choice, dict)
-            else getattr(first_choice, "message", None)
-        ) if first_choice is not None else None
-
-        raw_content = str(
-            (msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")) or ""
+            (first_choice.get("message") if isinstance(first_choice, dict) else getattr(first_choice, "message", None))
+            if first_choice is not None
+            else None
         )
+
+        raw_content = str((msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", "")) or "")
         reasoning_text = _extract_reasoning_from_message(msg)
         clean_text, stripped_thought = strip_leading_think_blocks(raw_content)
         if not reasoning_text and stripped_thought:
             reasoning_text = stripped_thought
 
-        usage_obj = (
-            response.get("usage")
-            if isinstance(response, dict)
-            else getattr(response, "usage", None)
-        )
+        usage_obj = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
         if hasattr(usage_obj, "model_dump"):
             usage = usage_obj.model_dump()
         elif isinstance(usage_obj, dict):
@@ -319,11 +296,7 @@ class MiniMaxLLMProvider(LLMProvider):
         else:
             usage = {}
 
-        req_id_raw = (
-            response.get("id")
-            if isinstance(response, dict)
-            else getattr(response, "id", None)
-        )
+        req_id_raw = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
         vendor_request_id = str(req_id_raw).strip() if req_id_raw else None
 
         return TextGenerationResult(

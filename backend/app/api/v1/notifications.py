@@ -91,9 +91,7 @@ async def _is_notification_stream_authorized(
             return False, None
         if bool(getattr(user, "must_change_password", False)):
             return False, None
-        if token_payload is not None and not verify_token_password_fingerprint(
-            token_payload, user
-        ):
+        if token_payload is not None and not verify_token_password_fingerprint(token_payload, user):
             return False, None
         unread = await _count_unread(db, user_id) if include_unread else None
         return True, unread
@@ -304,9 +302,7 @@ async def list_notifications(
     actor_ids = list({n.actor_user_id for n in rows if n.actor_user_id})
     actor_avatars: dict[str, str | None] = {}
     if actor_ids:
-        av_rows = (
-            await db.execute(select(User.id, User.avatar_url).where(User.id.in_(actor_ids)))
-        ).all()
+        av_rows = (await db.execute(select(User.id, User.avatar_url).where(User.id.in_(actor_ids)))).all()
         actor_avatars = {str(uid): av for uid, av in av_rows}
     return {
         "unread_count": unread_count,

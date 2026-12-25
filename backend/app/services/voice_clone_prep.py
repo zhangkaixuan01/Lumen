@@ -66,6 +66,7 @@ VOICE_CLONE_BEST_WINDOW_SEC = 15.0
 VOICE_CLONE_MAX_WAV_BYTES = 5 * 1024 * 1024
 VOLCENGINE_ICL_MAX_TRAIN_COUNT = 10
 
+
 class _LocalLockEntry:
     __slots__ = ("lock", "waiters")
 
@@ -74,9 +75,7 @@ class _LocalLockEntry:
         self.waiters = 0
 
 
-_LOCAL_FALLBACK_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _LocalLockEntry]] = (
-    WeakKeyDictionary()
-)
+_LOCAL_FALLBACK_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _LocalLockEntry]] = WeakKeyDictionary()
 _PENDING_FAIL_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
 _STALE_ENROLLING_FALLBACK_AGE_SECONDS = 360
 
@@ -315,11 +314,7 @@ def prepare_voice_clone_sample_sync(
             timeout=60,
             check=False,
         )
-        if (
-            proc_trim.returncode == 0
-            and trimmed_wav_path.is_file()
-            and trimmed_wav_path.stat().st_size > 44
-        ):
+        if proc_trim.returncode == 0 and trimmed_wav_path.is_file() and trimmed_wav_path.stat().st_size > 44:
             _, _, trimmed_dur = _read_wav_pcm16_mono_info(trimmed_wav_path)
             if trimmed_dur >= VOICE_CLONE_MIN_DURATION_SEC:
                 chosen_wav_path = trimmed_wav_path
@@ -333,8 +328,7 @@ def prepare_voice_clone_sample_sync(
     # Step 3: verify minimum 3.0s duration
     if chosen_dur < VOICE_CLONE_MIN_DURATION_SEC - 1e-3:
         raise ValueError(
-            f"声音复刻参考音频有效时长不足 3 秒（当前仅 {chosen_dur:.1f} 秒），"
-            "请提供 3~20 秒清晰连续的人声音频后重试"
+            f"声音复刻参考音频有效时长不足 3 秒（当前仅 {chosen_dur:.1f} 秒），请提供 3~20 秒清晰连续的人声音频后重试"
         )
 
     wav_bytes = chosen_wav_path.read_bytes()
@@ -342,15 +336,11 @@ def prepare_voice_clone_sample_sync(
 
     # Step 4: if > 20.0s, pick best 15.0s speech-energy window
     if actual_dur > VOICE_CLONE_MAX_DURATION_SEC:
-        wav_bytes, actual_dur = _select_best_pcm16_window_bytes(
-            wav_bytes, window_sec=VOICE_CLONE_BEST_WINDOW_SEC
-        )
+        wav_bytes, actual_dur = _select_best_pcm16_window_bytes(wav_bytes, window_sec=VOICE_CLONE_BEST_WINDOW_SEC)
 
     if len(wav_bytes) > VOICE_CLONE_MAX_WAV_BYTES:
         actual_mb = round(len(wav_bytes) / (1024 * 1024), 2)
-        raise ValueError(
-            f"预处理后的参考音频体积（{actual_mb} MB）超过 5 MB 限制，请缩短参考音频至 15 秒以内"
-        )
+        raise ValueError(f"预处理后的参考音频体积（{actual_mb} MB）超过 5 MB 限制，请缩短参考音频至 15 秒以内")
 
     sha256_hex = hashlib.sha256(wav_bytes).hexdigest()
     return wav_bytes, round(float(actual_dur), 2), sha256_hex
@@ -456,9 +446,7 @@ async def _acquire_distributed_lock(
             bucket.pop(lock_key, None)
 
 
-def _normalize_enroll_provider_and_model(
-    provider_name: str, target_model: str
-) -> tuple[str, str]:
+def _normalize_enroll_provider_and_model(provider_name: str, target_model: str) -> tuple[str, str]:
     prov = (provider_name or "").strip().lower()
     if prov == "bailian":
         prov = "dashscope"
@@ -489,11 +477,7 @@ async def _find_cached_ready_clone(
     clean_speaker = (speaker_id or "").strip()
     if provider == "volcengine" and clean_speaker:
         stmt = stmt.where(UserVoiceClone.vendor_voice_id == clean_speaker)
-    stmt = (
-        stmt.execution_options(populate_existing=True)
-        .order_by(UserVoiceClone.updated_at.desc())
-        .limit(1)
-    )
+    stmt = stmt.execution_options(populate_existing=True).order_by(UserVoiceClone.updated_at.desc()).limit(1)
     row = await db.scalar(stmt)
     if row is None:
         return None
@@ -544,9 +528,7 @@ async def resolve_or_enroll_voice_clone(
 
     prov, bare_model = _normalize_enroll_provider_and_model(provider_name, target_model)
     eff_speaker_id = (
-        (speaker_id or models.settings.volcengine_icl_speaker_id or "").strip()
-        if prov == "volcengine"
-        else ""
+        (speaker_id or models.settings.volcengine_icl_speaker_id or "").strip() if prov == "volcengine" else ""
     )
     if prov == "volcengine" and not eff_speaker_id:
         raise ValueError(
@@ -593,9 +575,7 @@ async def resolve_or_enroll_voice_clone(
 
     sha_lock_key = f"lumen:voice_clone:lock:{uid}:{prov}:{bare_model}:{sha256_hex}"
     slot_lock_key = (
-        f"lumen:voice_clone:slot:{uid}:{eff_speaker_id}"
-        if prov == "volcengine" and eff_speaker_id
-        else None
+        f"lumen:voice_clone:slot:{uid}:{eff_speaker_id}" if prov == "volcengine" and eff_speaker_id else None
     )
 
     async with contextlib.AsyncExitStack() as lock_stack:
@@ -629,7 +609,8 @@ async def resolve_or_enroll_voice_clone(
             if not volc_app_id or not volc_access_token:
                 raise ValueError(
                     "应用内训练火山 ICL 2.0 音色需要先在「个人设置 → 模型服务 → 火山语音」中填写"
-                    "「App ID」与「Access Token」（如您已在火山控制台完成训练，可直接填 `S_...` 音色 ID 免训练直连合成）"
+                    "「App ID」与「Access Token」"
+                    "（如您已在火山控制台完成训练，可直接填 `S_...` 音色 ID 免训练直连合成）"
                 )
 
         # Reap orphaned/stale `enrolling` rows while exclusively holding the SHA/slot lock
@@ -645,12 +626,9 @@ async def resolve_or_enroll_voice_clone(
             stale_stmt = stale_stmt.where(UserVoiceClone.source_audio_sha256 == sha256_hex)
         if not is_distributed:
             stale_stmt = stale_stmt.where(
-                UserVoiceClone.updated_at
-                < datetime.now(UTC) - timedelta(seconds=_STALE_ENROLLING_FALLBACK_AGE_SECONDS)
+                UserVoiceClone.updated_at < datetime.now(UTC) - timedelta(seconds=_STALE_ENROLLING_FALLBACK_AGE_SECONDS)
             )
-        stale_rows = list(
-            (await db.scalars(stale_stmt.execution_options(populate_existing=True))).all()
-        )
+        stale_rows = list((await db.scalars(stale_stmt.execution_options(populate_existing=True))).all())
         if stale_rows:
             reaped_at = datetime.now(UTC).isoformat()
             for stale_r in stale_rows:
@@ -741,11 +719,7 @@ async def resolve_or_enroll_voice_clone(
         enroll_started_at = datetime.now(UTC)
         enroll_mono = time.monotonic()
         if prov == "dashscope":
-            enroll_audit_model = (
-                "qwen-voice-enrollment"
-                if is_qwen_tts_vc_model(bare_model)
-                else "voice-enrollment"
-            )
+            enroll_audit_model = "qwen-voice-enrollment" if is_qwen_tts_vc_model(bare_model) else "voice-enrollment"
         else:
             enroll_audit_model = SEED_ICL_2_0_MODEL_ID
 
@@ -799,18 +773,14 @@ async def resolve_or_enroll_voice_clone(
             enroll_latency_ms = int((time.monotonic() - enroll_mono) * 1000)
             captured_exc = exc
             captured_err_str = str(captured_exc)[:500] or type(captured_exc).__name__
-            captured_status = (
-                "cancelled" if isinstance(captured_exc, asyncio.CancelledError) else "failed"
-            )
+            captured_status = "cancelled" if isinstance(captured_exc, asyncio.CancelledError) else "failed"
             cleanup_engine = _resolve_isolated_async_engine(db)
 
             async def _mark_enroll_failed(err_text: str) -> None:
                 if cleanup_engine is None:
                     return
                 try:
-                    async with AsyncSession(
-                        bind=cleanup_engine, expire_on_commit=False
-                    ) as cleanup_db:
+                    async with AsyncSession(bind=cleanup_engine, expire_on_commit=False) as cleanup_db:
                         failed_row = await cleanup_db.get(UserVoiceClone, clone_id)
                         if failed_row is not None and failed_row.status == "enrolling":
                             failed_row.status = "failed"
@@ -822,9 +792,7 @@ async def resolve_or_enroll_voice_clone(
                             flag_modified(failed_row, "meta")
                             await cleanup_db.commit()
                 except Exception:
-                    logger.debug(
-                        "Failed to mark voice clone %s as failed", clone_id, exc_info=True
-                    )
+                    logger.debug("Failed to mark voice clone %s as failed", clone_id, exc_info=True)
 
             async def _run_mark_failed_bounded(err_text: str) -> None:
                 try:
@@ -917,21 +885,9 @@ async def resolve_or_enroll_voice_clone(
                     **dict(fresh_row.meta or {}),
                     "request_id": vendor_req_id,
                     "enrolled_at": datetime.now(UTC).isoformat(),
-                    **(
-                        {"clean_wav_object_key": persisted_clean_wav_key}
-                        if persisted_clean_wav_key
-                        else {}
-                    ),
-                    **(
-                        {"demo_audio": enroll_res.get("demo_audio")}
-                        if enroll_res.get("demo_audio")
-                        else {}
-                    ),
-                    **(
-                        {"version": enroll_res.get("version")}
-                        if enroll_res.get("version") is not None
-                        else {}
-                    ),
+                    **({"clean_wav_object_key": persisted_clean_wav_key} if persisted_clean_wav_key else {}),
+                    **({"demo_audio": enroll_res.get("demo_audio")} if enroll_res.get("demo_audio") else {}),
+                    **({"version": enroll_res.get("version")} if enroll_res.get("version") is not None else {}),
                 }
                 flag_modified(fresh_row, "meta")
 

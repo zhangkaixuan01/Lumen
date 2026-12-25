@@ -51,9 +51,7 @@ class S3CompatibleStorageProvider(StorageProvider):
             try:
                 import aioboto3  # type: ignore[import-not-found]
             except ImportError as exc:
-                raise RuntimeError(
-                    "aioboto3 not installed. Run: uv sync --extra s3"
-                ) from exc
+                raise RuntimeError("aioboto3 not installed. Run: uv sync --extra s3") from exc
             session = aioboto3.Session(
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
@@ -78,9 +76,7 @@ class S3CompatibleStorageProvider(StorageProvider):
         if inner_session is not None and getattr(inner_session, "closed", False):
             return True
         inner_sessions = getattr(http_session, "_sessions", None)
-        if isinstance(inner_sessions, dict) and any(
-            getattr(s, "closed", False) for s in inner_sessions.values()
-        ):
+        if isinstance(inner_sessions, dict) and any(getattr(s, "closed", False) for s in inner_sessions.values()):
             return True
         return False
 
@@ -141,9 +137,7 @@ class S3CompatibleStorageProvider(StorageProvider):
             self._client = None
             self._client_cm = None
             self._client_loop_id = None
-            if cm is not None and (
-                old_loop_id == loop_id or loop_id is None or old_loop_id is None
-            ):
+            if cm is not None and (old_loop_id == loop_id or loop_id is None or old_loop_id is None):
                 with contextlib.suppress(Exception):
                     await cm.__aexit__(None, None, None)
 
@@ -231,10 +225,7 @@ class S3CompatibleStorageProvider(StorageProvider):
             raise ValueError(f"Invalid storage object key: {object_key!r}")
         if content_length <= 0:
             return None
-        clean_ct = (
-            (content_type or "application/octet-stream").split(";", 1)[0].strip()
-            or "application/octet-stream"
-        )
+        clean_ct = (content_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
         client = await self._get_client()
         signed_url = await client.generate_presigned_url(
             "put_object",
@@ -254,9 +245,7 @@ class S3CompatibleStorageProvider(StorageProvider):
             expires_seconds=int(expires_seconds),
         )
 
-    async def create_presigned_get(
-        self, object_key: str, *, expires_seconds: int = 900
-    ) -> str | None:
+    async def create_presigned_get(self, object_key: str, *, expires_seconds: int = 900) -> str | None:
         clean_key = normalize_storage_object_key(object_key)
         if clean_key is None:
             return None
@@ -384,10 +373,7 @@ class S3CompatibleStorageProvider(StorageProvider):
                 http_status = (err_resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
                 if err_code == "InvalidRange" or http_status == 416:
                     return b""
-            if (
-                getattr(exc, "status_code", None) == 416
-                or str(getattr(exc, "code", "") or "") == "InvalidRange"
-            ):
+            if getattr(exc, "status_code", None) == 416 or str(getattr(exc, "code", "") or "") == "InvalidRange":
                 return b""
             return None
 

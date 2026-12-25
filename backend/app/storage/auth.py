@@ -47,14 +47,7 @@ def normalize_storage_object_key(raw: str | None) -> str | None:
     """
     if not raw or not isinstance(raw, str):
         return None
-    if (
-        "\x00" in raw
-        or "\\" in raw
-        or ":" in raw
-        or "\r" in raw
-        or "\n" in raw
-        or raw.startswith("//")
-    ):
+    if "\x00" in raw or "\\" in raw or ":" in raw or "\r" in raw or "\n" in raw or raw.startswith("//"):
         return None
     clean = raw[1:] if raw.startswith("/") else raw
     if not clean:
@@ -120,11 +113,7 @@ def _append_endpoint_bases(bases: list[str], raw_endpoint: str, bucket: str = ""
     if clean_bucket:
         _append_base(bases, f"{canonical_ep}/{clean_bucket}")
         if not _is_ip_literal(host):
-            vhost_netloc = (
-                f"{clean_bucket}.{host}:{raw_port}"
-                if raw_port is not None
-                else f"{clean_bucket}.{host}"
-            )
+            vhost_netloc = f"{clean_bucket}.{host}:{raw_port}" if raw_port is not None else f"{clean_bucket}.{host}"
             _append_base(bases, f"{scheme}://{vhost_netloc}")
     else:
         _append_base(bases, canonical_ep)
@@ -146,9 +135,7 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
     if storage is not None:
         for attr in ("public_base_url", "cdn_domain"):
             _append_base(bases, str(getattr(storage, attr, "") or ""))
-        inst_bucket = str(
-            getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or ""
-        ).strip()
+        inst_bucket = str(getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or "").strip()
         for ep_attr in ("endpoint_url", "endpoint"):
             ep_val = str(getattr(storage, ep_attr, "") or "").strip()
             if ep_val and (inst_bucket or not _is_default_tos_endpoint(ep_val)):
@@ -188,10 +175,7 @@ def _collect_storage_base_urls(storage: StorageProvider | None) -> list[str]:
 
         tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
         tos_ep = str(getattr(s, "tos_endpoint", "") or "").strip()
-        if tos_ep and (
-            tos_bucket
-            or (active_provider == "tos" and not _is_default_tos_endpoint(tos_ep))
-        ):
+        if tos_ep and (tos_bucket or (active_provider == "tos" and not _is_default_tos_endpoint(tos_ep))):
             _append_endpoint_bases(bases, tos_ep, tos_bucket)
     except Exception:
         pass
@@ -504,9 +488,7 @@ async def is_storage_object_key_authorized(
             if canvas_id and ast.canvas_id == canvas_id:
                 if requester_user_id:
                     if has_active_canvas_access is None:
-                        has_active_canvas_access = await has_canvas_access(
-                            db, cvs, requester_user_id
-                        )
+                        has_active_canvas_access = await has_canvas_access(db, cvs, requester_user_id)
                     if has_active_canvas_access:
                         return True
                 elif allow_unauthenticated_same_canvas:
@@ -627,11 +609,7 @@ async def is_storage_object_key_authorized(
                         if ast.canvas_id not in canvas_cache:
                             canvas_cache[ast.canvas_id] = await db.get(Canvas, ast.canvas_id)
                         ast_cvs = canvas_cache[ast.canvas_id]
-                        if (
-                            ast_cvs is not None
-                            and ast_cvs.space_type == "team"
-                            and ast_cvs.team_id
-                        ):
+                        if ast_cvs is not None and ast_cvs.space_type == "team" and ast_cvs.team_id:
                             ast_team_id = ast_cvs.team_id
                     if ast_team_id:
                         if ast_team_id not in team_access_cache:
@@ -656,22 +634,12 @@ async def is_storage_object_key_authorized(
                 and target_canvas.folder_id == node_canvas.folder_id
                 and node_canvas.space_type == target_canvas.space_type
                 and (
-                    (
-                        node_canvas.space_type == "team"
-                        and node_canvas.team_id == target_canvas.team_id
-                    )
-                    or (
-                        node_canvas.space_type == "personal"
-                        and node_canvas.user_id == target_canvas.user_id
-                    )
+                    (node_canvas.space_type == "team" and node_canvas.team_id == target_canvas.team_id)
+                    or (node_canvas.space_type == "personal" and node_canvas.user_id == target_canvas.user_id)
                 )
             ):
                 return True
-            if (
-                node_canvas is not None
-                and node_canvas.space_type == "team"
-                and node_canvas.team_id
-            ):
+            if node_canvas is not None and node_canvas.space_type == "team" and node_canvas.team_id:
                 matching_assets = (
                     await db.scalars(
                         select(Asset).where(
@@ -698,19 +666,15 @@ async def is_storage_object_key_authorized(
                             for uid_cand in (ast_owner_uid, ast_orig_uid):
                                 if uid_cand and uid_cand not in candidate_uids_unauth:
                                     candidate_uids_unauth.append(uid_cand)
-                            if (
-                                not candidate_uids_unauth
-                                and ast.canvas_id == target_cid
-                                and target_canvas.user_id
-                            ):
+                            if not candidate_uids_unauth and ast.canvas_id == target_cid and target_canvas.user_id:
                                 candidate_uids_unauth.append(str(target_canvas.user_id))
                             if not candidate_uids_unauth:
                                 continue
                             owner_has_access_unauth = False
                             for cand_uid in candidate_uids_unauth:
                                 if cand_uid not in owner_canvas_access_cache_unauth:
-                                    owner_canvas_access_cache_unauth[cand_uid] = (
-                                        await has_canvas_access(db, target_canvas, cand_uid)
+                                    owner_canvas_access_cache_unauth[cand_uid] = await has_canvas_access(
+                                        db, target_canvas, cand_uid
                                     )
                                 if owner_canvas_access_cache_unauth[cand_uid]:
                                     owner_has_access_unauth = True
@@ -722,11 +686,7 @@ async def is_storage_object_key_authorized(
                             if ast.canvas_id not in canvas_cache:
                                 canvas_cache[ast.canvas_id] = await db.get(Canvas, ast.canvas_id)
                             ast_cvs = canvas_cache[ast.canvas_id]
-                            if (
-                                ast_cvs is not None
-                                and ast_cvs.space_type == "team"
-                                and ast_cvs.team_id
-                            ):
+                            if ast_cvs is not None and ast_cvs.space_type == "team" and ast_cvs.team_id:
                                 ast_team_id = ast_cvs.team_id
                         if ast_team_id and ast_team_id == node_canvas.team_id:
                             return True
@@ -736,11 +696,7 @@ async def is_storage_object_key_authorized(
         return bool(len(parts) >= 3 and requester_user_id and parts[1] == requester_user_id)
 
     if prefix == "previews":
-        if (
-            len(parts) < 4
-            or parts[1].lower() not in ("timeline", "timeline_bundles")
-            or not parts[2]
-        ):
+        if len(parts) < 4 or parts[1].lower() not in ("timeline", "timeline_bundles") or not parts[2]:
             return False
         target_canvas_id = parts[2]
         if requester_user_id:
@@ -780,9 +736,7 @@ async def is_storage_object_key_authorized(
         if style_row.space_type == "personal":
             return bool(style_row.user_id == requester_user_id)
         if style_row.space_type == "team" and style_row.team_id:
-            return bool(
-                await is_team_member_or_owner(db, str(style_row.team_id), requester_user_id)
-            )
+            return bool(await is_team_member_or_owner(db, str(style_row.team_id), requester_user_id))
         return False
 
     # All other prefixes fail closed

@@ -38,24 +38,16 @@ USER_CREDENTIAL_KEYS: tuple[str, ...] = (
     "kling_secret_key",
 )
 
-MISSING_DEEPSEEK_KEY_DETAIL = (
-    "未配置 DeepSeek API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
-)
-MISSING_ARK_KEY_DETAIL = (
-    "未配置火山方舟 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
-)
+MISSING_DEEPSEEK_KEY_DETAIL = "未配置 DeepSeek API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
+MISSING_ARK_KEY_DETAIL = "未配置火山方舟 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
 MISSING_AGENT_ARK_KEY_DETAIL = (
     "当前所选 Agent 主脑需要火山方舟 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
 )
-MISSING_SPEECH_KEY_DETAIL = (
-    "未配置豆包语音 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
-)
+MISSING_SPEECH_KEY_DETAIL = "未配置豆包语音 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
 MISSING_DASHSCOPE_KEY_DETAIL = (
     "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中填写你的百炼 API Key 与业务空间 ID"
 )
-MISSING_DASHSCOPE_KEY_ONLY_DETAIL = (
-    "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务配置」中填写你的百炼 API Key"
-)
+MISSING_DASHSCOPE_KEY_ONLY_DETAIL = "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务配置」中填写你的百炼 API Key"
 MISSING_DASHSCOPE_AUDIO_KEY_DETAIL = (
     "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中填写你的百炼 API Key"
     "（Qwen3-TTS-VC / CosyVoice v3 声音复刻无需强制填写业务空间域名）"
@@ -64,15 +56,11 @@ MISSING_DASHSCOPE_ENDPOINT_DETAIL = (
     "未配置阿里云百炼业务空间 ID 或专属域名（HappyWan 必须使用 "
     "https://{WorkspaceId}.{region}.maas.aliyuncs.com），请先在「个人设置 → 模型服务」中补充"
 )
-MISSING_MINIMAX_KEY_DETAIL = (
-    "未配置 MiniMax API Key，请先在「个人设置 → 模型服务配置」中填写你的 MiniMax API Key"
-)
+MISSING_MINIMAX_KEY_DETAIL = "未配置 MiniMax API Key，请先在「个人设置 → 模型服务配置」中填写你的 MiniMax API Key"
 MISSING_KLING_KEY_DETAIL = (
     "未配置快手可灵凭证（API Key 或 Access Key + Secret Key），请先在「个人设置 → 模型服务配置」中填写"
 )
-MISSING_OPENAI_KEY_DETAIL = (
-    "未配置 OpenAI / OpenAI 兼容 API Key，请先配置对应的 API Key"
-)
+MISSING_OPENAI_KEY_DETAIL = "未配置 OpenAI / OpenAI 兼容 API Key，请先配置对应的 API Key"
 
 
 def read_user_credentials(user: User | None) -> dict[str, str]:
@@ -183,9 +171,7 @@ def _extract_provider_prefix(model_spec: str | None) -> str:
         if prov in ("ark", "doubao"):
             return "volcengine"
         return prov
-    if raw in ("deepseek", "deepseek-tts", "deepseek-flash", "deepseek-v4-pro") or raw.startswith(
-        "deepseek-"
-    ):
+    if raw in ("deepseek", "deepseek-tts", "deepseek-flash", "deepseek-v4-pro") or raw.startswith("deepseek-"):
         return "deepseek"
     if raw == "volcengine" or raw.startswith(
         ("doubao-", "seed-", "seedream-", "seedance-", "seed-icl-", "icl-2", "icl2")
@@ -224,9 +210,7 @@ def _extract_provider_prefix(model_spec: str | None) -> str:
         or "happy-wan" in raw
     ):
         return "dashscope"
-    if raw in ("minimax", "hailuo") or raw.startswith(
-        ("minimax", "hailuo", "speech-2", "speech-0", "music-")
-    ):
+    if raw in ("minimax", "hailuo") or raw.startswith(("minimax", "hailuo", "speech-2", "speech-0", "music-")):
         return "minimax"
     if raw == "kling" or raw.startswith("kling"):
         return "kling"
@@ -287,9 +271,7 @@ def _resolve_restricted_agent_provider(
     if norm_default not in ALLOWED_AGENT_SPECS:
         norm_default = "deepseek:deepseek-flash"
     if not raw_clean:
-        if norm_default == "volcengine:doubao-seed-evolving" or (
-            not has_deepseek_key and has_ark_key
-        ):
+        if norm_default == "volcengine:doubao-seed-evolving" or (not has_deepseek_key and has_ark_key):
             return "volcengine"
         return _extract_provider_prefix(norm_default) or "deepseek"
     normalized = _normalize_agent_spec_alias(raw_clean)
@@ -370,10 +352,7 @@ def require_user_credentials_for_generation(
     elif modality == "audio":
         has_volc_speech = bool(
             creds.get("volcengine_speech_api_key")
-            or (
-                creds.get("volcengine_speech_app_id")
-                and creds.get("volcengine_speech_access_token")
-            )
+            or (creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token"))
         )
         if prefix == "minimax":
             if not creds.get("minimax_api_key"):
@@ -420,9 +399,7 @@ def assert_registry_can_generate(
             if not eff_prefix:
                 try:
                     resolved_prov, _ = models.resolve_agent_llm(norm_unres)
-                    eff_prefix = str(
-                        getattr(resolved_prov, "provider_name", "") or ""
-                    ).strip().lower()
+                    eff_prefix = str(getattr(resolved_prov, "provider_name", "") or "").strip().lower()
                 except Exception:
                     eff_prefix = ""
             if eff_prefix == "volcengine":
@@ -502,10 +479,7 @@ def assert_registry_can_generate(
     elif modality == "audio":
         has_volc_speech = bool(
             models.settings.volcengine_speech_api_key
-            or (
-                models.settings.volcengine_speech_app_id
-                and models.settings.volcengine_speech_access_token
-            )
+            or (models.settings.volcengine_speech_app_id and models.settings.volcengine_speech_access_token)
         )
         if prefix == "minimax":
             if not models.settings.minimax_api_key:

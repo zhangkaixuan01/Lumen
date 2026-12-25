@@ -98,10 +98,7 @@ MAX_TURN_AUDIO_VOICE_DISPATCHES = 2
 def _has_kling_creds_in_settings(m_settings: Any) -> bool:
     return bool(
         getattr(m_settings, "kling_api_key", None)
-        or (
-            getattr(m_settings, "kling_access_key", None)
-            and getattr(m_settings, "kling_secret_key", None)
-        )
+        or (getattr(m_settings, "kling_access_key", None) and getattr(m_settings, "kling_secret_key", None))
     )
 
 
@@ -145,6 +142,7 @@ def _has_any_media_provider_key(m_settings: Any) -> bool:
         )
     )
 
+
 _MASK_RATIO_DIMS: dict[str, tuple[int, int]] = {
     "16:9": (1280, 720),
     "9:16": (720, 1280),
@@ -183,11 +181,7 @@ def _compute_effective_prompt_for_node(
     if nd_it.node_type == "video" and _is_wan22_s2v_spec(cand_m):
         # Wan 2.2 S2V is purely portrait + audio driven; allow empty prompt (never stuff node title!)
         return raw_prompt or existing_prompt
-    audio_task_1_5 = (
-        resolve_seed_audio_1_5_task(cand_m, merged_p)
-        if nd_it.node_type == "audio"
-        else None
-    )
+    audio_task_1_5 = resolve_seed_audio_1_5_task(cand_m, merged_p) if nd_it.node_type == "audio" else None
     if audio_task_1_5 == "dubbing":
         return ""
     if not raw_prompt:
@@ -196,10 +190,7 @@ def _compute_effective_prompt_for_node(
         if (
             nd_it.node_type == "audio"
             and _is_minimax_music_spec(cand_m)
-            and (
-                bool(str(merged_p.get("lyrics") or "").strip())
-                or _coerce_param_bool(merged_p.get("is_instrumental"))
-            )
+            and (bool(str(merged_p.get("lyrics") or "").strip()) or _coerce_param_bool(merged_p.get("is_instrumental")))
         ):
             return existing_prompt
         return existing_prompt or str(nd_it.title or "").strip()
@@ -238,9 +229,7 @@ def _fuzzy_missing_target_hint(deps: AgentDeps, token: str) -> str:
 
 
 async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any]]:
-    fallback_cards = [
-        dict(c) for c in list(getattr(deps, "character_cards", None) or []) if isinstance(c, dict)
-    ]
+    fallback_cards = [dict(c) for c in list(getattr(deps, "character_cards", None) or []) if isinstance(c, dict)]
     if deps.db is None or not deps.canvas_id:
         return fallback_cards
     cvs = await deps.db.scalar(
@@ -252,19 +241,12 @@ async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any
     folder_cards: list[dict[str, Any]] = []
     if cvs.folder_id:
         fld = await deps.db.scalar(
-            select(CanvasFolder)
-            .where(CanvasFolder.id == cvs.folder_id)
-            .execution_options(populate_existing=True)
+            select(CanvasFolder).where(CanvasFolder.id == cvs.folder_id).execution_options(populate_existing=True)
         )
         if fld is not None:
             folder_cards = list((fld.settings or {}).get("character_cards") or [])
     fresh_cards = merge_character_cards(folder_cards, canvas_cards, include_scope=True)
-    if (
-        not fresh_cards
-        and fallback_cards
-        and "character_cards" not in (cvs.settings or {})
-        and not folder_cards
-    ):
+    if not fresh_cards and fallback_cards and "character_cards" not in (cvs.settings or {}) and not folder_cards:
         return fallback_cards
     deps.character_cards = fresh_cards
     return fresh_cards
@@ -280,11 +262,7 @@ def _term_in_prompt_safe(term_low: str, text_low: str) -> bool:
     need_right = bool(re.match(r"[0-9a-z_]", term_low[-1]))
     if not need_left and not need_right:
         return term_low in text_low
-    pat = (
-        (r"(?<![0-9a-z_])" if need_left else "")
-        + re.escape(term_low)
-        + (r"(?![0-9a-z_])" if need_right else "")
-    )
+    pat = (r"(?<![0-9a-z_])" if need_left else "") + re.escape(term_low) + (r"(?![0-9a-z_])" if need_right else "")
     return bool(re.search(pat, text_low))
 
 
@@ -301,9 +279,7 @@ def _resolve_item_character_ids(
 ) -> list[str]:
     """Isolate character injection per-shot in multi-shot batches and on BGM/SFX audio nodes."""
     cards_by_id: dict[str, dict[str, Any]] = {
-        str(c.get("id") or "").strip(): c
-        for c in cards
-        if isinstance(c, dict) and str(c.get("id") or "").strip()
+        str(c.get("id") or "").strip(): c for c in cards if isinstance(c, dict) and str(c.get("id") or "").strip()
     }
     cards_by_name_low: dict[str, str] = {}
     for c in cards:
@@ -344,9 +320,7 @@ def _resolve_item_character_ids(
     aud_purpose = str(params_val.get("purpose") or "").strip().lower()
     is_bgm_or_sfx = nd.node_type == "audio" and aud_purpose in ("music", "sfx")
     if nd.node_type == "image":
-        _item_skip_cc, _item_req_at_cc = classify_image_studio_char_card_policy(
-            prompt_val, params_val
-        )
+        _item_skip_cc, _item_req_at_cc = classify_image_studio_char_card_policy(prompt_val, params_val)
     else:
         _item_skip_cc, _item_req_at_cc = False, False
     if _item_skip_cc:
@@ -356,15 +330,11 @@ def _resolve_item_character_ids(
     raw_item_cid_tokens = explicit_item_tokens + (
         [] if _item_req_at_cc else _as_str_list(params_val.get("character_ids"))
     )
-    raw_item_cids = [
-        _normalize_item_cid(tok) for tok in raw_item_cid_tokens if tok.strip()
-    ]
+    raw_item_cids = [_normalize_item_cid(tok) for tok in raw_item_cid_tokens if tok.strip()]
     if not raw_item_cid_tokens and persisted_cids and not is_bgm_or_sfx and not _item_req_at_cc:
         has_override_prompt = bool(str(raw_item.get("prompt") or "").strip())
         override_matched = (
-            match_character_cards_in_prompt(prompt_val, cards, explicit_ids=[])
-            if has_override_prompt
-            else []
+            match_character_cards_in_prompt(prompt_val, cards, explicit_ids=[]) if has_override_prompt else []
         )
         if has_override_prompt and override_matched:
             raw_item_cids = [
@@ -373,17 +343,11 @@ def _resolve_item_character_ids(
                 if isinstance(c, dict) and str(c.get("id") or "").strip()
             ]
         else:
-            raw_item_cids = [
-                _normalize_item_cid(tok) for tok in persisted_cids if str(tok or "").strip()
-            ]
+            raw_item_cids = [_normalize_item_cid(tok) for tok in persisted_cids if str(tok or "").strip()]
     elif not raw_item_cid_tokens and _item_req_at_cc:
-        at_matched = match_character_cards_in_prompt(
-            prompt_val, cards, explicit_ids=None, require_at_prefix=True
-        )
+        at_matched = match_character_cards_in_prompt(prompt_val, cards, explicit_ids=None, require_at_prefix=True)
         raw_item_cids = [
-            str(c.get("id") or "").strip()
-            for c in at_matched
-            if isinstance(c, dict) and str(c.get("id") or "").strip()
+            str(c.get("id") or "").strip() for c in at_matched if isinstance(c, dict) and str(c.get("id") or "").strip()
         ]
     item_explicit: list[str] = list(dict.fromkeys(c for c in raw_item_cids if c))
 
@@ -415,9 +379,7 @@ def _resolve_item_character_ids(
             raw_aliases = card.get("aliases")
             if isinstance(raw_aliases, (list, tuple)):
                 for ra in raw_aliases:
-                    al_low = (
-                        re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip().lower()
-                    )
+                    al_low = re.sub(r"\s+", " ", str(ra or "").strip()).lstrip("@").strip().lower()
                     if al_low and al_low not in card_terms:
                         card_terms.append(al_low)
             if any(_term_in_prompt_safe(term, prompt_low) for term in card_terms):
@@ -577,22 +539,14 @@ async def _maybe_inherit_spatial_annotation_mask(
         return None
 
     cfg_ep = dict(pending_cfg_ephemeral) if isinstance(pending_cfg_ephemeral, dict) else {}
-    eff_mask_u = (
-        explicit_mask_u
-        or str(pending_cfg_mask_url or "").strip()
-        or str(cfg_ep.get("mask_url") or "").strip()
-    )
+    eff_mask_u = explicit_mask_u or str(pending_cfg_mask_url or "").strip() or str(cfg_ep.get("mask_url") or "").strip()
     eff_bbox = (
         explicit_bbox
         if explicit_bbox is not None
         else (
             dict(pending_cfg_mask_bbox)
             if isinstance(pending_cfg_mask_bbox, dict)
-            else (
-                dict(cfg_ep["mask_bbox_pct"])
-                if isinstance(cfg_ep.get("mask_bbox_pct"), dict)
-                else None
-            )
+            else (dict(cfg_ep["mask_bbox_pct"]) if isinstance(cfg_ep.get("mask_bbox_pct"), dict) else None)
         )
     )
     point_tags: list[str] = []
@@ -619,7 +573,7 @@ async def _maybe_inherit_spatial_annotation_mask(
     matched_anns: list[dict[str, Any]] = []
     matched_point_anns: list[dict[str, Any]] = []
     matched_source_nids: list[str] = []
-    for ann in (deps.spatial_annotations or ()):
+    for ann in deps.spatial_annotations or ():
         if not isinstance(ann, dict):
             continue
         has_region = (
@@ -629,10 +583,7 @@ async def _maybe_inherit_spatial_annotation_mask(
             or bool(str(ann.get("mask_url") or "").strip())
             or isinstance(ann.get("mask_bbox_pct"), dict)
         )
-        has_point = (
-            str(ann.get("kind") or "").strip().lower() == "point"
-            and isinstance(ann.get("point_norm"), dict)
-        )
+        has_point = str(ann.get("kind") or "").strip().lower() == "point" and isinstance(ann.get("point_norm"), dict)
         if not has_region and not has_point:
             continue
         ann_targets: set[str] = set()
@@ -703,10 +654,7 @@ async def _maybe_inherit_spatial_annotation_mask(
 
     source_image_url = str(cfg_ep.get("source_image_url") or (nd.output or {}).get("url") or "").strip()
     source_ratio_hint = str(
-        merged_params.get("ratio")
-        or merged_params.get("aspect_ratio")
-        or (nd.output or {}).get("ratio")
-        or ""
+        merged_params.get("ratio") or merged_params.get("aspect_ratio") or (nd.output or {}).get("ratio") or ""
     ).strip()
     if not source_ratio_hint:
         nd_ow = float((nd.output or {}).get("width") or 0.0)
@@ -718,21 +666,14 @@ async def _maybe_inherit_spatial_annotation_mask(
             if cand_nid == nd.id:
                 continue
             src_nd = await deps.db.get(CanvasNode, cand_nid)
-            if (
-                src_nd is not None
-                and src_nd.canvas_id == deps.canvas_id
-                and src_nd.node_type == "image"
-            ):
+            if src_nd is not None and src_nd.canvas_id == deps.canvas_id and src_nd.node_type == "image":
                 s_out = dict(src_nd.output or {})
                 if not source_image_url and s_out.get("url"):
                     source_image_url = str(s_out["url"]).strip()
                 if not source_ratio_hint:
                     s_params = dict((src_nd.config or {}).get("params") or {})
                     source_ratio_hint = str(
-                        s_out.get("ratio")
-                        or s_params.get("ratio")
-                        or s_params.get("aspect_ratio")
-                        or ""
+                        s_out.get("ratio") or s_params.get("ratio") or s_params.get("aspect_ratio") or ""
                     ).strip()
                     if not source_ratio_hint:
                         s_ow = float(s_out.get("width") or 0.0)
@@ -766,17 +707,12 @@ async def _maybe_inherit_spatial_annotation_mask(
                         filename=f"union_mask_{nd.id}.png",
                         content_type="image/png",
                     )
-                    stored_m = await deps.storage.put_bytes(
-                        unioned_png, object_key=key, content_type="image/png"
-                    )
+                    stored_m = await deps.storage.put_bytes(unioned_png, object_key=key, content_type="image/png")
                     final_mask_url = stored_m.public_url
                     if uploaded_keys_out is not None and stored_m.object_key:
                         uploaded_keys_out.append(stored_m.object_key)
                 except Exception:
-                    final_mask_url = (
-                        "data:image/png;base64,"
-                        + base64.b64encode(unioned_png).decode("ascii")
-                    )
+                    final_mask_url = "data:image/png;base64," + base64.b64encode(unioned_png).decode("ascii")
         if not final_mask_url and mask_urls:
             final_mask_url = mask_urls[-1]
 
@@ -915,9 +851,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if overflow_items:
             total_in = len(all_input_items)
             ovf_preview = "、".join(
-                f"#{idx}({str(it.get('target') or '?').strip()})"
-                if isinstance(it, dict)
-                else f"#{idx}"
+                f"#{idx}({str(it.get('target') or '?').strip()})" if isinstance(it, dict) else f"#{idx}"
                 for idx, it in enumerate(overflow_items[:12], start=MAX_GENERATE_BATCH_ITEMS + 1)
             )
             if len(overflow_items) > 12:
@@ -929,9 +863,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
 
         pref_ids = deps.selected_node_ids or None
-        batch_raw_items = [
-            raw for raw in all_input_items[:MAX_GENERATE_BATCH_ITEMS] if isinstance(raw, dict)
-        ]
+        batch_raw_items = [raw for raw in all_input_items[:MAX_GENERATE_BATCH_ITEMS] if isinstance(raw, dict)]
         item_resolved_nids: list[tuple[dict[str, Any], str, str | None]] = []
         unique_target_nids: list[str] = []
         seen_uq_nids: set[str] = set()
@@ -998,15 +930,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 continue
             if deps.node_retry_counts.get(nd.id, 0) >= MAX_NODE_AUTO_RETRIES:
                 errors.append(
-                    f"节点「{nd.title}」在本轮已失败 {MAX_NODE_AUTO_RETRIES} 次，"
-                    "达到单节点自动重试上限，禁止重复重试"
+                    f"节点「{nd.title}」在本轮已失败 {MAX_NODE_AUTO_RETRIES} 次，达到单节点自动重试上限，禁止重复重试"
                 )
                 continue
             nd_out = dict(nd.output or {})
-            has_done_output = bool(
-                nd.status == "done"
-                and (nd_out.get("url") or str(nd_out.get("text") or "").strip())
-            )
+            has_done_output = bool(nd.status == "done" and (nd_out.get("url") or str(nd_out.get("text") or "").strip()))
             next_reroll: int | None = None
             if has_done_output:
                 next_reroll = deps.node_aesthetic_reroll_counts.get(nd.id, 0) + 1
@@ -1033,13 +961,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
         upstream_by_target: dict[str, set[str]] = {}
         edge_slots_by_target: dict[str, list[tuple[str, str]]] = {}
-        cvs_edges_all = list(
-            (
-                await db.scalars(
-                    select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id)
-                )
-            ).all()
-        )
+        cvs_edges_all = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id))).all())
         for ce in cvs_edges_all:
             if _is_derived_provenance_edge(ce):
                 continue
@@ -1048,11 +970,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             ce_slot = str(ce_meta.get("slot") or "").strip().lower()
             edge_slots_by_target.setdefault(ce.target_node_id, []).append((ce.source_node_id, ce_slot))
 
-        all_upstream_ids = {
-            src_id
-            for _, nd in resolved_items
-            for src_id in upstream_by_target.get(nd.id, set())
-        }
+        all_upstream_ids = {src_id for _, nd in resolved_items for src_id in upstream_by_target.get(nd.id, set())}
         for raw, _ in resolved_items:
             for dep_tok in _as_str_list(raw.get("depends_on")):
                 dep_nid_u = deps.aliases.resolve(dep_tok, preferred_ids=pref_ids)
@@ -1116,9 +1034,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             eff_model: str | None = None,
             eff_params: dict[str, Any] | None = None,
         ) -> str:
-            return _compute_effective_prompt_for_node(
-                raw_it, nd_it, eff_model=eff_model, eff_params=eff_params
-            )
+            return _compute_effective_prompt_for_node(raw_it, nd_it, eff_model=eff_model, eff_params=eff_params)
 
         def _resolve_item_effective_model(
             raw_it: dict[str, Any],
@@ -1186,12 +1102,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             eff_prompt = str(raw_it.get("prompt") or cfg_it.get("prompt") or "")
             matched_char_ref_cnt = 0
             if nd_it.node_type == "image" and eff_char_cards:
-                eff_char_prompt = _compute_effective_prompt(
-                    raw_it, nd_it, eff_params=merged_p_it
-                )
-                _cnt_skip_cc, _cnt_req_at_cc = classify_image_studio_char_card_policy(
-                    eff_char_prompt, merged_p_it
-                )
+                eff_char_prompt = _compute_effective_prompt(raw_it, nd_it, eff_params=merged_p_it)
+                _cnt_skip_cc, _cnt_req_at_cc = classify_image_studio_char_card_policy(eff_char_prompt, merged_p_it)
                 matched_ccs_m = (
                     []
                     if _cnt_skip_cc
@@ -1209,9 +1121,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     if not isinstance(cc_m, dict):
                         continue
                     new_u = {
-                        str(u).strip()
-                        for u in list(cc_m.get("reference_image_urls") or [])
-                        if str(u or "").strip()
+                        str(u).strip() for u in list(cc_m.get("reference_image_urls") or []) if str(u or "").strip()
                     } - seen_cc_urls
                     new_s = {
                         str(s).strip()
@@ -1225,17 +1135,12 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
             locked_models_map = getattr(deps, "approval_user_locked_models", None) or {}
             if nd_it.id in locked_models_map and str(locked_models_map[nd_it.id] or "").strip():
-                norm_usr_lock, _ = normalize_node_model_spec(
-                    nd_it.node_type, locked_models_map[nd_it.id]
-                )
+                norm_usr_lock, _ = normalize_node_model_spec(nd_it.node_type, locked_models_map[nd_it.id])
                 return norm_usr_lock or str(locked_models_map[nd_it.id]).strip(), False
 
-            has_ff_p_it = bool(
-                str(merged_p_it.get("first_frame_url") or merged_p_it.get("first_frame") or "").strip()
-            )
+            has_ff_p_it = bool(str(merged_p_it.get("first_frame_url") or merged_p_it.get("first_frame") or "").strip())
             has_lf_p_it = bool(
-                has_lf_edge_it
-                or str(merged_p_it.get("last_frame_url") or merged_p_it.get("last_frame") or "").strip()
+                has_lf_edge_it or str(merged_p_it.get("last_frame_url") or merged_p_it.get("last_frame") or "").strip()
             )
             eff_guard_img_cnt = (
                 max(
@@ -1247,21 +1152,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
             guard_p_it = (
                 {**merged_p_it, "last_frame_url": "__connected_last_frame__"}
-                if (
-                    nd_it.node_type == "video"
-                    and has_lf_edge_it
-                    and not merged_p_it.get("last_frame_url")
-                )
+                if (nd_it.node_type == "video" and has_lf_edge_it and not merged_p_it.get("last_frame_url"))
                 else merged_p_it
             )
             has_img_refs_it = bool(
                 eff_guard_img_cnt > 0
                 or has_ff_p_it
                 or has_lf_p_it
-                or (
-                    isinstance(merged_p_it.get("reference_images"), list)
-                    and len(merged_p_it["reference_images"]) > 0
-                )
+                or (isinstance(merged_p_it.get("reference_images"), list) and len(merged_p_it["reference_images"]) > 0)
             )
 
             if raw_it.get("model"):
@@ -1302,34 +1200,21 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 return norm_other, False
 
             nd_out_it = dict(nd_it.output or {})
-            is_refining = bool(
-                nd_it.status == "done" and (nd_out_it.get("url") or nd_out_it.get("versions"))
-            )
+            is_refining = bool(nd_it.status == "done" and (nd_out_it.get("url") or nd_out_it.get("versions")))
             m_settings = getattr(getattr(deps, "models", None), "settings", None)
             has_dashscope_cfg = (
-                bool(m_settings.dashscope_api_key and m_settings.dashscope_base_url)
-                if m_settings is not None
-                else None
+                bool(m_settings.dashscope_api_key and m_settings.dashscope_base_url) if m_settings is not None else None
             )
-            has_dashscope_audio_cfg = (
-                bool(m_settings.dashscope_api_key) if m_settings is not None else None
-            )
+            has_dashscope_audio_cfg = bool(m_settings.dashscope_api_key) if m_settings is not None else None
             has_dashscope_key_cfg = bool(m_settings and m_settings.dashscope_api_key)
             has_minimax_cfg = bool(m_settings and getattr(m_settings, "minimax_api_key", None))
             has_kling_cfg = bool(m_settings and _has_kling_creds_in_settings(m_settings))
-            has_deepseek_cfg = (
-                bool(m_settings.deepseek_api_key) if m_settings is not None else None
-            )
-            has_ark_cfg = (
-                bool(m_settings.volcengine_ark_api_key) if m_settings is not None else None
-            )
+            has_deepseek_cfg = bool(m_settings.deepseek_api_key) if m_settings is not None else None
+            has_ark_cfg = bool(m_settings.volcengine_ark_api_key) if m_settings is not None else None
             has_speech_cfg = (
                 bool(
                     m_settings.volcengine_speech_api_key
-                    or (
-                        m_settings.volcengine_speech_app_id
-                        and m_settings.volcengine_speech_access_token
-                    )
+                    or (m_settings.volcengine_speech_app_id and m_settings.volcengine_speech_access_token)
                 )
                 if m_settings is not None
                 else None
@@ -1340,9 +1225,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 else None
             )
             if nd_it.node_type == "audio":
-                eff_aud_prompt_for_route = _compute_effective_prompt(
-                    raw_it, nd_it, eff_params=merged_p_it
-                )
+                eff_aud_prompt_for_route = _compute_effective_prompt(raw_it, nd_it, eff_params=merged_p_it)
                 chosen_m = resolve_audio_smart_default_with_cards(
                     media_tier=eff_tier,
                     user_text=eff_user_txt,
@@ -1373,17 +1256,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 )
             else:
                 eff_route_img_cnt = (
-                    max(eff_ref_img_cnt, frame_img_cnt)
-                    if nd_it.node_type == "video"
-                    else eff_ref_img_cnt
+                    max(eff_ref_img_cnt, frame_img_cnt) if nd_it.node_type == "video" else eff_ref_img_cnt
                 )
                 route_p_it = (
                     {**merged_p_it, "last_frame_url": "__connected_last_frame__"}
-                    if (
-                        nd_it.node_type == "video"
-                        and has_lf_edge_it
-                        and not merged_p_it.get("last_frame_url")
-                    )
+                    if (nd_it.node_type == "video" and has_lf_edge_it and not merged_p_it.get("last_frame_url"))
                     else merged_p_it
                 )
                 chosen_m = resolve_smart_default_node_model(
@@ -1400,9 +1277,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     upstream_video_ref_count=ref_vid_cnt,
                     upstream_audio_ref_count=ref_aud_cnt,
                     has_multimodal_video_ref=has_mm_vid_ref,
-                    has_explicit_characters=bool(
-                        item_has_explicit_chars or matched_char_ref_cnt > 0
-                    ),
+                    has_explicit_characters=bool(item_has_explicit_chars or matched_char_ref_cnt > 0),
                     is_refining_existing_output=is_refining,
                     remaining_budget_cny=remaining_budget_cny,
                     dashscope_enabled=has_dashscope_cfg,
@@ -1427,20 +1302,12 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     before_snap = _node_snapshot(nd)
                     cfg = dict(nd.config or {})
                     clean_cfg_p = dict(cfg.get("params") or {})
-                    pending_cfg_mask_url_m = (
-                        str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
-                    )
+                    pending_cfg_mask_url_m = str(clean_cfg_p.pop("mask_url", None) or "").strip() or None
                     raw_cfg_bbox_m = clean_cfg_p.pop("mask_bbox_pct", None)
-                    pending_cfg_mask_bbox_m = (
-                        dict(raw_cfg_bbox_m) if isinstance(raw_cfg_bbox_m, dict) else None
-                    )
+                    pending_cfg_mask_bbox_m = dict(raw_cfg_bbox_m) if isinstance(raw_cfg_bbox_m, dict) else None
                     raw_cfg_ep_m = clean_cfg_p.pop("_ephemeral_inpaint", None)
-                    pending_cfg_ep_m = (
-                        dict(raw_cfg_ep_m) if isinstance(raw_cfg_ep_m, dict) else None
-                    )
-                    persisted_cfg_cids_m = _as_str_list(
-                        clean_cfg_p.pop("_explicit_character_ids", None)
-                    )
+                    pending_cfg_ep_m = dict(raw_cfg_ep_m) if isinstance(raw_cfg_ep_m, dict) else None
+                    persisted_cfg_cids_m = _as_str_list(clean_cfg_p.pop("_explicit_character_ids", None))
                     clean_cfg_p.pop("draft_task_id", None)
                     raw_p_manual = raw.get("params")
                     merged_manual_p = {
@@ -1461,9 +1328,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         uploaded_keys_out=manual_mask_keys,
                     )
                     if nd.node_type == "audio":
-                        pre_manual_prompt = _compute_effective_prompt(
-                            raw, nd, eff_params=merged_manual_p
-                        )
+                        pre_manual_prompt = _compute_effective_prompt(raw, nd, eff_params=merged_manual_p)
                         item_manual_cids = _resolve_item_character_ids(
                             raw_item=raw,
                             nd=nd,
@@ -1489,9 +1354,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             raw, nd, eff_model=manual_m, eff_params=merged_manual_p
                         )
                     else:
-                        eff_manual_prompt = _compute_effective_prompt(
-                            raw, nd, eff_params=merged_manual_p
-                        )
+                        eff_manual_prompt = _compute_effective_prompt(raw, nd, eff_params=merged_manual_p)
                         item_manual_cids = _resolve_item_character_ids(
                             raw_item=raw,
                             nd=nd,
@@ -1517,9 +1380,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             raw, nd, eff_model=manual_m, eff_params=merged_manual_p
                         )
                     manual_audio_task = (
-                        resolve_seed_audio_1_5_task(manual_m, merged_manual_p)
-                        if nd.node_type == "audio"
-                        else None
+                        resolve_seed_audio_1_5_task(manual_m, merged_manual_p) if nd.node_type == "audio" else None
                     )
                     if manual_audio_task == "dubbing":
                         cfg["prompt"] = ""
@@ -1555,6 +1416,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     )
                 await db.commit()
             except BaseException as exc:
+
                 async def _cleanup_manual_fail() -> None:
                     try:
                         await db.rollback()
@@ -1599,17 +1461,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             )
             manual_out = (
                 f"当前为「手动」模式：已为 {len(updated_nodes)} 个节点写入提示词与参数，"
-                "请提示用户点击节点上的「生成」按钮开始。"
-                + overflow_notice
+                "请提示用户点击节点上的「生成」按钮开始。" + overflow_notice
             )
             if tc_id:
                 deps.executed_tool_calls[tc_id] = manual_out
             if deps.run_id:
                 from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-                await _persist_run_state(
-                    deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
-                )
+                await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
             return manual_out
 
         # Pre-validate depends_on targets & merge node params BEFORE estimating cost!
@@ -1646,8 +1505,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 dep_nid = deps.aliases.resolve(dep_tok, preferred_ids=pref_ids)
                 if not dep_nid:
                     return (
-                        f"无法派发生成：节点「{nd.title}」的 depends_on 引用 `{dep_tok}` "
-                        "无法解析，请检查别名或 ref。"
+                        f"无法派发生成：节点「{nd.title}」的 depends_on 引用 `{dep_tok}` 无法解析，请检查别名或 ref。"
                     )
                 if (
                     dep_nid not in batch_node_ids
@@ -1656,10 +1514,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 ):
                     dep_nd = upstream_nodes_by_id.get(dep_nid) or await db.get(CanvasNode, dep_nid)
                     if dep_nd is None or dep_nd.status != "done":
-                        return (
-                            f"无法派发生成：节点「{nd.title}」依赖的前置节点 `{dep_tok}` "
-                            "尚未生成且不在本批任务中。"
-                        )
+                        return f"无法派发生成：节点「{nd.title}」依赖的前置节点 `{dep_tok}` 尚未生成且不在本批任务中。"
 
         batch_est = 0.0
         batch_has_unpriced = False
@@ -1680,9 +1535,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 pending_cfg_mask_bbox = dict(raw_cfg_bbox) if isinstance(raw_cfg_bbox, dict) else None
                 raw_cfg_ep = clean_cfg_p.pop("_ephemeral_inpaint", None)
                 pending_cfg_ep = dict(raw_cfg_ep) if isinstance(raw_cfg_ep, dict) else None
-                persisted_cfg_cids = _as_str_list(
-                    clean_cfg_p.pop("_explicit_character_ids", None)
-                )
+                persisted_cfg_cids = _as_str_list(clean_cfg_p.pop("_explicit_character_ids", None))
                 clean_cfg_p.pop("draft_task_id", None)
                 raw_p = raw.get("params")
                 merged_p = {
@@ -1706,11 +1559,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 if item_mask_keys:
                     inherited_mask_keys.extend(item_mask_keys)
                 per_item_mask_keys.append(item_mask_keys)
-                rem_bgt = (
-                    max(0.0, deps.cost.remaining_cny - batch_est)
-                    if deps.cost.remaining_cny is not None
-                    else None
-                )
+                rem_bgt = max(0.0, deps.cost.remaining_cny - batch_est) if deps.cost.remaining_cny is not None else None
                 if nd.node_type == "audio":
                     pre_prompt_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
                     item_cids_i = _resolve_item_character_ids(
@@ -1734,9 +1583,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     )
                     if nd.node_type == "video" and model_cand:
                         clamp_video_params_for_model(model_cand, merged_p)
-                    prompt_val_i = _compute_effective_prompt(
-                        raw, nd, eff_model=model_cand, eff_params=merged_p
-                    )
+                    prompt_val_i = _compute_effective_prompt(raw, nd, eff_model=model_cand, eff_params=merged_p)
                 else:
                     prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
                     item_cids_i = _resolve_item_character_ids(
@@ -1760,19 +1607,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     )
                     if nd.node_type == "video" and model_cand:
                         clamp_video_params_for_model(model_cand, merged_p)
-                    prompt_val_i = _compute_effective_prompt(
-                        raw, nd, eff_model=model_cand, eff_params=merged_p
-                    )
+                    prompt_val_i = _compute_effective_prompt(raw, nd, eff_model=model_cand, eff_params=merged_p)
                 item_prompts_list.append(prompt_val_i)
                 item_cids_list.append(item_cids_i)
                 merged_params_list.append(merged_p)
                 ephemeral_inpaint_list.append(ep_inpaint)
                 resolved_models_list.append((model_cand, model_is_auto))
-                pricing_p_i = (
-                    {**merged_p, "prompt": prompt_val_i}
-                    if nd.node_type == "audio"
-                    else merged_p
-                )
+                pricing_p_i = {**merged_p, "prompt": prompt_val_i} if nd.node_type == "audio" else merged_p
                 est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, pricing_p_i)
                 if unpriced:
                     batch_has_unpriced = True
@@ -1808,14 +1649,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 ):
                     voice_audio_task_indices.append(it_idx)
             is_single_audio_voice_dispatch = len(voice_audio_task_indices) == 1
-            counted_voice_item_idx = (
-                voice_audio_task_indices[0] if is_single_audio_voice_dispatch else -1
-            )
+            counted_voice_item_idx = voice_audio_task_indices[0] if is_single_audio_voice_dispatch else -1
 
             if (
                 is_single_audio_voice_dispatch
-                and int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
-                >= MAX_TURN_AUDIO_VOICE_DISPATCHES
+                and int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0) >= MAX_TURN_AUDIO_VOICE_DISPATCHES
             ):
                 if inherited_mask_keys:
                     await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
@@ -1829,9 +1667,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             # non-`auto` mode, OR when any single task exceeds `HIGH_COST_APPROVAL_THRESHOLD_CNY`
             # (`> ¥10`) — EVERY paid generation batch pauses in `waiting_approval`.
             high_cost_indices = {
-                idx_e
-                for idx_e, est_v in enumerate(per_item_est)
-                if requires_high_cost_approval(est_v)
+                idx_e for idx_e, est_v in enumerate(per_item_est) if requires_high_cost_approval(est_v)
             }
             has_high_cost_guard = bool(high_cost_indices)
             needs_approval = (eff_gen_mode != "auto") or has_high_cost_guard
@@ -1919,11 +1755,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         has_ff_edge_v = True
                     elif stype_v == "image":
                         has_other_img_edge_v = True
-                raw_vmode_v = str(
-                    p_vid_it.get("omni_reference_task_type")
-                    or p_vid_it.get("video_mode")
-                    or ""
-                ).strip().lower()
+                raw_vmode_v = (
+                    str(p_vid_it.get("omni_reference_task_type") or p_vid_it.get("video_mode") or "").strip().lower()
+                )
                 raw_lf_param_v = (
                     str(p_vid_it.get("last_frame_url") or p_vid_it.get("last_frame") or "").strip()
                     if raw_vmode_v not in ("edit", "extend")
@@ -1934,9 +1768,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 if not (has_lf_edge_v or raw_lf_param_v):
                     continue
                 raw_ff_param_v = (
-                    str(
-                        p_vid_it.get("first_frame_url") or p_vid_it.get("first_frame") or ""
-                    ).strip()
+                    str(p_vid_it.get("first_frame_url") or p_vid_it.get("first_frame") or "").strip()
                     if raw_vmode_v not in ("edit", "extend")
                     else ""
                 )
@@ -1946,16 +1778,10 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     and raw_ff_param_v not in lf_tokens_v
                 )
                 has_ref_img_param_v = any(
-                    tok_r not in lf_tokens_v
-                    and not tok_r.lower().startswith(("asset://", "asset-"))
+                    tok_r not in lf_tokens_v and not tok_r.lower().startswith(("asset://", "asset-"))
                     for tok_r in _as_str_list(p_vid_it.get("reference_images"))
                 )
-                has_ff_v = bool(
-                    has_ff_edge_v
-                    or has_other_img_edge_v
-                    or valid_ff_param_v
-                    or has_ref_img_param_v
-                )
+                has_ff_v = bool(has_ff_edge_v or has_other_img_edge_v or valid_ff_param_v or has_ref_img_param_v)
                 if not has_ff_v and eff_char_cards:
                     matched_vid_ccs = match_character_cards_in_prompt(
                         prm_vid_it or "",
@@ -2044,9 +1870,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     for miss_id in candidate_vcl_ids:
                         vcl_rows_by_id.setdefault(miss_id, None)
 
-            async def _check_vcl_token_compatible(
-                vcl_tok: str, *, target_model_spec: str
-            ) -> bool:
+            async def _check_vcl_token_compatible(vcl_tok: str, *, target_model_spec: str) -> bool:
                 clean_vcl_t = (vcl_tok or "").strip()
                 if not clean_vcl_t or not clean_vcl_t.lower().startswith("vcl_"):
                     return False
@@ -2122,10 +1946,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 raw_spk_a = str(p_aud_it.get("speaker_id") or "").strip()
                 raw_vid_a = str(p_aud_it.get("voice_id") or "").strip()
                 has_voice_bind_a = bool(
-                    eff_up_aud_cnt > 0
-                    or raw_vcl_a
-                    or raw_spk_a
-                    or (raw_vid_a and raw_vid_a.lower() != "auto")
+                    eff_up_aud_cnt > 0 or raw_vcl_a or raw_spk_a or (raw_vid_a and raw_vid_a.lower() != "auto")
                 )
                 is_inferred_bgm_sfx = (
                     purp_eff_a in ("", "generate")
@@ -2138,7 +1959,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 is_pure_bgm_or_sfx_a = is_explicit_bgm_sfx or is_inferred_bgm_sfx
 
                 if is_pure_bgm_or_sfx_a and not (
-                    raw_purp_a == "music" and has_quoted_a and not is_inferred_bgm_sfx
+                    raw_purp_a == "music"
+                    and has_quoted_a
+                    and not is_inferred_bgm_sfx
                     and not (
                         eff_m_aud_low == "deepseek:deepseek-tts"
                         or eff_m_aud_low.startswith("minimax:speech-")
@@ -2199,11 +2022,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         has_any_bgm_sfx_engine = (
                             True
                             if (deps.allow_sandbox or m_settings_aud is None)
-                            else bool(
-                                has_ark_aud
-                                or has_speech_aud
-                                or (has_mm_aud and not is_sfx_only_a)
-                            )
+                            else bool(has_ark_aud or has_speech_aud or (has_mm_aud and not is_sfx_only_a))
                         )
                         if not has_any_bgm_sfx_engine:
                             if is_sfx_only_a:
@@ -2230,9 +2049,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             avail_music_models.append("volcengine:doubao-seed-audio-1-5-261128")
                         if deps.allow_sandbox or m_settings_aud is None or has_speech_aud:
                             avail_music_models.append("volcengine:seed-audio-1.0")
-                        if not is_sfx_only_a and (
-                            deps.allow_sandbox or m_settings_aud is None or has_mm_aud
-                        ):
+                        if not is_sfx_only_a and (deps.allow_sandbox or m_settings_aud is None or has_mm_aud):
                             avail_music_models.append("minimax:music-3.0")
                         await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
                         return (
@@ -2246,58 +2063,39 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     has_default_icl_slot = bool(
                         is_volc_icl_m
                         and has_speech_aud
-                        and str(getattr(m_settings_aud, "volcengine_icl_speaker_id", "") or "")
-                        .strip()
-                        .startswith("S_")
+                        and str(getattr(m_settings_aud, "volcengine_icl_speaker_id", "") or "").strip().startswith("S_")
                     )
                     if is_volc_icl_m:
                         has_param_clone_id = bool(
                             has_default_icl_slot
-                            or any(
-                                tok.startswith("S_")
-                                for tok in (raw_spk_a, raw_vid_a, raw_vcl_a)
-                                if tok
-                            )
+                            or any(tok.startswith("S_") for tok in (raw_spk_a, raw_vid_a, raw_vcl_a) if tok)
                         )
                         if not has_param_clone_id:
                             for tok_p in (raw_vcl_a, raw_vid_a, raw_spk_a):
                                 if tok_p and tok_p.lower().startswith("vcl_"):
-                                    if await _check_vcl_token_compatible(
-                                        tok_p, target_model_spec=eff_m_aud_s
-                                    ):
+                                    if await _check_vcl_token_compatible(tok_p, target_model_spec=eff_m_aud_s):
                                         has_param_clone_id = True
                                         break
                     else:
                         is_qwen_aud_m = "qwen" in eff_m_aud_low
                         allowed_ds_vc_prefixes: tuple[str, ...] = (
-                            ("qwen-tts-vc-", "qwen3-tts-vc-")
-                            if is_qwen_aud_m
-                            else ("cosyvoice-",)
+                            ("qwen-tts-vc-", "qwen3-tts-vc-") if is_qwen_aud_m else ("cosyvoice-",)
                         )
                         forbidden_ds_sub_prefix = (
                             ""
                             if is_qwen_aud_m
-                            else (
-                                "cosyvoice-v3-flash-"
-                                if "plus" in eff_m_aud_low
-                                else "cosyvoice-v3-plus-"
-                            )
+                            else ("cosyvoice-v3-flash-" if "plus" in eff_m_aud_low else "cosyvoice-v3-plus-")
                         )
                         has_param_clone_id = any(
                             tok.lower().startswith(allowed_ds_vc_prefixes)
-                            and (
-                                not forbidden_ds_sub_prefix
-                                or not tok.lower().startswith(forbidden_ds_sub_prefix)
-                            )
+                            and (not forbidden_ds_sub_prefix or not tok.lower().startswith(forbidden_ds_sub_prefix))
                             for tok in (raw_vcl_a, raw_vid_a, raw_spk_a)
                             if tok
                         )
                         if not has_param_clone_id:
                             for tok_p in (raw_vcl_a, raw_vid_a, raw_spk_a):
                                 if tok_p and tok_p.lower().startswith("vcl_"):
-                                    if await _check_vcl_token_compatible(
-                                        tok_p, target_model_spec=eff_m_aud_s
-                                    ):
+                                    if await _check_vcl_token_compatible(tok_p, target_model_spec=eff_m_aud_s):
                                         has_param_clone_id = True
                                         break
                     has_card_clone_bind = False
@@ -2322,32 +2120,22 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     break
                                 if (
                                     cc_vcl.lower().startswith("vcl_")
-                                    and await _check_vcl_token_compatible(
-                                        cc_vcl, target_model_spec=eff_m_aud_s
-                                    )
+                                    and await _check_vcl_token_compatible(cc_vcl, target_model_spec=eff_m_aud_s)
                                 ) or (
                                     cc_vid.lower().startswith("vcl_")
-                                    and await _check_vcl_token_compatible(
-                                        cc_vid, target_model_spec=eff_m_aud_s
-                                    )
+                                    and await _check_vcl_token_compatible(cc_vid, target_model_spec=eff_m_aud_s)
                                 ):
                                     has_card_clone_bind = True
                                     break
                             else:
                                 is_qwen_aud_cc = "qwen" in eff_m_aud_low
                                 allowed_cc_prefixes: tuple[str, ...] = (
-                                    ("qwen-tts-vc-", "qwen3-tts-vc-")
-                                    if is_qwen_aud_cc
-                                    else ("cosyvoice-",)
+                                    ("qwen-tts-vc-", "qwen3-tts-vc-") if is_qwen_aud_cc else ("cosyvoice-",)
                                 )
                                 forbidden_cc_sub_prefix = (
                                     ""
                                     if is_qwen_aud_cc
-                                    else (
-                                        "cosyvoice-v3-flash-"
-                                        if "plus" in eff_m_aud_low
-                                        else "cosyvoice-v3-plus-"
-                                    )
+                                    else ("cosyvoice-v3-flash-" if "plus" in eff_m_aud_low else "cosyvoice-v3-plus-")
                                 )
                                 if any(
                                     tok.lower().startswith(allowed_cc_prefixes)
@@ -2362,14 +2150,10 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     break
                                 if (
                                     cc_vcl.lower().startswith("vcl_")
-                                    and await _check_vcl_token_compatible(
-                                        cc_vcl, target_model_spec=eff_m_aud_s
-                                    )
+                                    and await _check_vcl_token_compatible(cc_vcl, target_model_spec=eff_m_aud_s)
                                 ) or (
                                     cc_vid.lower().startswith("vcl_")
-                                    and await _check_vcl_token_compatible(
-                                        cc_vid, target_model_spec=eff_m_aud_s
-                                    )
+                                    and await _check_vcl_token_compatible(cc_vid, target_model_spec=eff_m_aud_s)
                                 ):
                                     has_card_clone_bind = True
                                     break
@@ -2431,14 +2215,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     m_settings_check is not None
                     and resolved_items
                     and all(
-                        _modality_lacks_any_provider_key(nd.node_type, m_settings_check)
-                        for _, nd in resolved_items
+                        _modality_lacks_any_provider_key(nd.node_type, m_settings_check) for _, nd in resolved_items
                     )
                 ):
                     smart_missing_msgs: list[str] = []
-                    for (_, nd), (eff_m, _) in zip(
-                        resolved_items, resolved_models_list, strict=False
-                    ):
+                    for (_, nd), (eff_m, _) in zip(resolved_items, resolved_models_list, strict=False):
                         try:
                             assert_registry_can_generate(
                                 deps.models,
@@ -2454,11 +2235,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             "未配置对应模态的模型服务 API Key，请先在「个人设置 → 模型服务配置」中配置你自己的 Key"
                         )
                     return await _abort_missing_keys(smart_missing_msgs)
-                if (
-                    m_settings_check is not None
-                    and resolved_items
-                    and _has_any_media_provider_key(m_settings_check)
-                ):
+                if m_settings_check is not None and resolved_items and _has_any_media_provider_key(m_settings_check):
                     explicit_missing_msgs: list[str] = []
                     for (raw_chk, nd), (eff_m, model_is_auto) in zip(
                         resolved_items, resolved_models_list, strict=False
@@ -2467,10 +2244,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             getattr(deps, "approval_user_locked_models", None) or {}
                         ) and (
                             bool(str(raw_chk.get("model") or "").strip())
-                            or (
-                                (nd.config or {}).get("model_source") == "agent"
-                                and not model_is_auto
-                            )
+                            or ((nd.config or {}).get("model_source") == "agent" and not model_is_auto)
                         )
                         if not is_agent_explicit_model:
                             continue
@@ -2492,9 +2266,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if not needs_approval:
                 if not deps.allow_sandbox:
                     missing_msgs: list[str] = []
-                    for (_, nd), (eff_m, _) in zip(
-                        resolved_items, resolved_models_list, strict=False
-                    ):
+                    for (_, nd), (eff_m, _) in zip(resolved_items, resolved_models_list, strict=False):
                         try:
                             assert_registry_can_generate(
                                 deps.models,
@@ -2516,6 +2288,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         f"单次上限 ¥{deps.cost.budget_cny:.2f}）。请告知用户可调高预算上限或缩减生成数量。"
                     )
         except BaseException:
+
             async def _cleanup_pre_gen_fail() -> None:
                 try:
                     await db.rollback()
@@ -2537,12 +2310,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
         try:
             existing_edges_all = [e for e in cvs_edges_all if not _is_derived_provenance_edge(e)]
-            all_raw_edge_pairs: set[tuple[str, str]] = {
-                (e.source_node_id, e.target_node_id) for e in cvs_edges_all
-            }
-            edge_pairs: set[tuple[str, str]] = {
-                (e.source_node_id, e.target_node_id) for e in existing_edges_all
-            }
+            all_raw_edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in cvs_edges_all}
+            edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in existing_edges_all}
 
             task_changeset_by_id: dict[str, dict[str, Any]] = {}
             for item_idx, (
@@ -2576,9 +2345,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 )
                 orig_nd_status = str(nd.status or "").strip().lower()
                 before_status_snap = (
-                    orig_nd_status
-                    if orig_nd_status in ("idle", "done", "failed")
-                    else ("done" if has_vers else "idle")
+                    orig_nd_status if orig_nd_status in ("idle", "done", "failed") else ("done" if has_vers else "idle")
                 )
                 cfg = dict(nd.config or {})
                 cfg["prompt"] = prompt_val
@@ -2683,8 +2450,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 # 1) Explicit `depends_on` -> optionally auto-connect safe visual `CanvasEdge`
                 nd_vmode = str(params_val.get("video_mode") or "").strip().lower()
                 nd_has_frame_edges = any(
-                    sl in ("first_frame", "last_frame")
-                    for _, sl in edge_slots_by_target.get(nd.id, [])
+                    sl in ("first_frame", "last_frame") for _, sl in edge_slots_by_target.get(nd.id, [])
                 )
                 nd_has_frame_params = bool(
                     str(params_val.get("first_frame_url") or "").strip()
@@ -2706,9 +2472,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         dep_nid,
                         nd.id,
                     ) not in all_raw_edge_pairs:
-                        dep_node_obj = upstream_nodes_by_id.get(dep_nid) or await db.get(
-                            CanvasNode, dep_nid
-                        )
+                        dep_node_obj = upstream_nodes_by_id.get(dep_nid) or await db.get(CanvasNode, dep_nid)
                         if (
                             dep_node_obj is not None
                             and dep_node_obj.canvas_id == deps.canvas_id
@@ -2726,9 +2490,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     canvas_nodes_for_val = list(
                                         (
                                             await db.scalars(
-                                                select(CanvasNode).where(
-                                                    CanvasNode.canvas_id == deps.canvas_id
-                                                )
+                                                select(CanvasNode).where(CanvasNode.canvas_id == deps.canvas_id)
                                             )
                                         ).all()
                                     )
@@ -2790,12 +2552,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     if nd.node_type == "image"
                     else (False, False)
                 )
-                if (
-                    nd.node_type == "image"
-                    and eff_char_cards
-                    and not _edge_skip_cc
-                    and not is_self_inpaint
-                ):
+                if nd.node_type == "image" and eff_char_cards and not _edge_skip_cc and not is_self_inpaint:
                     matched_char_cards = match_character_cards_in_prompt(
                         prompt_val,
                         eff_char_cards,
@@ -2807,11 +2564,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         if canvas_nodes_for_val is None:
                             canvas_nodes_for_val = list(
                                 (
-                                    await db.scalars(
-                                        select(CanvasNode).where(
-                                            CanvasNode.canvas_id == deps.canvas_id
-                                        )
-                                    )
+                                    await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == deps.canvas_id))
                                 ).all()
                             )
                         by_canvas_nid = {cn.id: cn for cn in canvas_nodes_for_val}
@@ -2845,8 +2598,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                         and cn.node_type == "image"
                                         and cn.id != nd.id
                                         and cn.id not in cc_seen_ids
-                                        and str((cn.output or {}).get("url") or "").strip()
-                                        == ru_s
+                                        and str((cn.output or {}).get("url") or "").strip() == ru_s
                                     ):
                                         cc_seen_ids.add(cn.id)
                                         cc_all_canvas_nodes.append(cn)
@@ -2854,8 +2606,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                 continue
                             cc_all_nids = {c.id for c in cc_all_canvas_nodes}
                             if any(
-                                e_ex.target_node_id == nd.id
-                                and e_ex.source_node_id in cc_all_nids
+                                e_ex.target_node_id == nd.id and e_ex.source_node_id in cc_all_nids
                                 for e_ex in existing_edges_all
                             ):
                                 continue
@@ -2972,6 +2723,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
             await db.commit()
         except asyncio.CancelledError:
+
             async def _cleanup_gen_cancel() -> None:
                 try:
                     await db.rollback()
@@ -2993,12 +2745,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         prev_reroll_counts = dict(deps.node_aesthetic_reroll_counts)
         prev_turn_voice_dispatches = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
         prev_changeset_len = len(deps.changeset)
-        est_by_task_id = {
-            t.id: est for t, est in zip(created_tasks, per_item_est, strict=False)
-        }
-        mask_keys_by_task_id = {
-            t.id: mkeys for t, mkeys in zip(created_tasks, per_item_mask_keys, strict=False)
-        }
+        est_by_task_id = {t.id: est for t, est in zip(created_tasks, per_item_est, strict=False)}
+        mask_keys_by_task_id = {t.id: mkeys for t, mkeys in zip(created_tasks, per_item_mask_keys, strict=False)}
 
         if batch_has_unpriced:
             deps.cost.has_unpriced = True
@@ -3019,16 +2767,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         deps.changeset.extend(new_gen_changesets)
 
         task_summary = "、".join(
-            f"{deps.aliases.alias_of(t.target_node_id or '')}「{t.title}」(task_id={t.id})"
-            for t in created_tasks
+            f"{deps.aliases.alias_of(t.target_node_id or '')}「{t.title}」(task_id={t.id})" for t in created_tasks
         )
         err_note = f"；跳过：{'; '.join(errors)}" if errors else ""
         smart_out = (
             f"当前为「生成前确认」模式，已挂起等待用户审批这 {len(created_tasks)} 项生成"
             f"（预估约 ¥{batch_est:.2f}）{err_note}。"
             "用户可在审批卡中自由勾选全部、部分或单个节点生成，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；"
-            "请简明说明已准备好的节点并等待用户确认。"
-            + overflow_notice
+            "请简明说明已准备好的节点并等待用户确认。" + overflow_notice
         )
         if eff_gen_mode == "auto" and has_high_cost_guard:
             hc_items_desc = "、".join(
@@ -3043,37 +2789,27 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 f"已暂停在 `waiting_approval` 等待用户确认{err_note}。"
                 "严禁调用 `await_generations()`，也严禁告知用户后台生成已启动！"
                 "请明确提示用户因单任务预估费用超过 ¥10.0 已挂起等待确认，"
-                "用户可在审批卡中核对费用、调整参数或切换模型后再确认开始。"
-                + overflow_notice
+                "用户可在审批卡中核对费用、调整参数或切换模型后再确认开始。" + overflow_notice
             )
         else:
             approval_out = smart_out
         base_dispatched_out = (
             f"已异步派发 {len(created_tasks)} 项生成（预估约 ¥{batch_est:.2f}）：{task_summary}{err_note}。"
             "如无需等待审片或下游推进，可直接回复用户结束；"
-            "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。"
-            + overflow_notice
+            "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。" + overflow_notice
         )
         if needs_approval:
             deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
-            new_note = _build_sanitized_approval_plan_note(
-                deps, plan_note, created_tasks
-            )
+            new_note = _build_sanitized_approval_plan_note(deps, plan_note, created_tasks)
             if eff_gen_mode == "auto" and has_high_cost_guard:
-                hc_notice = (
-                    f"⚠️ 单任务预估费用 > ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:g}，已触发高额保护等待确认"
-                )
+                hc_notice = f"⚠️ 单任务预估费用 > ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:g}，已触发高额保护等待确认"
                 if new_note and hc_notice not in new_note:
                     new_note = f"{hc_notice}：{new_note}"
                 elif not new_note:
                     new_note = f"{hc_notice}。"
             prev_note = str(deps.approval_plan_note or "").strip()
             if prev_note and new_note and new_note not in prev_note:
-                if (
-                    eff_gen_mode == "auto"
-                    and has_high_cost_guard
-                    and not prev_note.startswith("⚠️")
-                ):
+                if eff_gen_mode == "auto" and has_high_cost_guard and not prev_note.startswith("⚠️"):
                     deps.approval_plan_note = f"{new_note}；{prev_note}"[:240]
                 else:
                     deps.approval_plan_note = f"{prev_note}；{new_note}"[:240]
@@ -3089,9 +2825,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if deps.run_id:
             from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-            await _persist_run_state(
-                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
-            )
+            await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
 
         await _safe_publish(
             deps.canvas_id,
@@ -3111,9 +2845,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         all_run_tasks = list(
             (
                 await db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.run_id == deps.run_id)
-                    .order_by(TaskItem.created_at.asc())
+                    select(TaskItem).where(TaskItem.run_id == deps.run_id).order_by(TaskItem.created_at.asc())
                 )
             ).all()
         )
@@ -3135,9 +2867,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             "agent_role": (t.result_payload or {}).get("agent_role", ""),
                             "target_node_id": t.target_node_id,
                             "depends_on": list(t.depends_on or []),
-                            "estimated_cny": _safe_float(
-                                (t.result_payload or {}).get("estimated_cny"), 0.0
-                            ),
+                            "estimated_cny": _safe_float((t.result_payload or {}).get("estimated_cny"), 0.0),
                             "modality": (t.result_payload or {}).get("modality")
                             or (t.assigned_agent or "").removesuffix("_agent")
                             or None,
@@ -3145,9 +2875,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             "params": (t.result_payload or {}).get("params")
                             if isinstance((t.result_payload or {}).get("params"), dict)
                             else None,
-                            "awaiting_approval": bool(
-                                (t.result_payload or {}).get("awaiting_approval")
-                            ),
+                            "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
                             "status": t.status,
                             "progress": t.progress,
                         }
@@ -3199,9 +2927,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 pass
             else:
                 err_msg = (
-                    "任务队列入队已取消"
-                    if isinstance(exc, asyncio.CancelledError)
-                    else f"任务队列入队失败: {exc}"
+                    "任务队列入队已取消" if isinstance(exc, asyncio.CancelledError) else f"任务队列入队失败: {exc}"
                 )
 
                 async def _rollback_enqueue_failure() -> None:
@@ -3211,9 +2937,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         except Exception:
                             pass
 
-                    created_task_meta: list[tuple[str, str | None]] = [
-                        (t.id, t.target_node_id) for t in created_tasks
-                    ]
+                    created_task_meta: list[tuple[str, str | None]] = [(t.id, t.target_node_id) for t in created_tasks]
                     created_ids = [tid for tid, _ in created_task_meta]
                     actually_failed_ids: set[str] = set()
                     failed_nodes_sse: list[CanvasNode] = []
@@ -3233,15 +2957,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             )
                             actually_failed_ids = {str(row[0]) for row in upd_res.all()}
                         failed_task_sse_targets = [
-                            (tid, nid)
-                            for tid, nid in created_task_meta
-                            if tid in actually_failed_ids
+                            (tid, nid) for tid, nid in created_task_meta if tid in actually_failed_ids
                         ]
-                        failed_node_ids = list(
-                            dict.fromkeys(
-                                nid for _, nid in failed_task_sse_targets if nid
-                            )
-                        )
+                        failed_node_ids = list(dict.fromkeys(nid for _, nid in failed_task_sse_targets if nid))
                         if failed_node_ids:
                             nd_upd = await db.execute(
                                 update(CanvasNode)
@@ -3279,9 +2997,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     and cs.get("task_id") in actually_failed_ids
                                     and cs.get("edge_id")
                                 }
-                                cand_rb_eids = [
-                                    e.id for e in auto_created_edges if e.id in failed_auto_eids
-                                ]
+                                cand_rb_eids = [e.id for e in auto_created_edges if e.id in failed_auto_eids]
                             if cand_rb_eids:
                                 rb_edges = list(
                                     (
@@ -3312,26 +3028,18 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                 pass
 
                     all_failed = len(actually_failed_ids) == len(created_ids)
-                    failed_refund = round(
-                        sum(est_by_task_id.get(tid, 0.0) for tid in actually_failed_ids), 6
-                    )
+                    failed_refund = round(sum(est_by_task_id.get(tid, 0.0) for tid in actually_failed_ids), 6)
                     if failed_refund > 0:
-                        deps.cost.reserved_cny = round(
-                            max(0.0, deps.cost.reserved_cny - failed_refund), 6
-                        )
+                        deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - failed_refund), 6)
                     if all_failed:
                         deps.cost.has_unpriced = prev_has_unpriced
-                        deps.dispatched_generation_batches = max(
-                            0, deps.dispatched_generation_batches - 1
-                        )
+                        deps.dispatched_generation_batches = max(0, deps.dispatched_generation_batches - 1)
                         deps.node_aesthetic_reroll_counts = dict(prev_reroll_counts)
                         deps.turn_audio_voice_dispatches = prev_turn_voice_dispatches
                         del deps.changeset[prev_changeset_len:]
                     else:
                         surviving_nids = {
-                            nid
-                            for tid, nid in created_task_meta
-                            if tid not in actually_failed_ids and nid
+                            nid for tid, nid in created_task_meta if tid not in actually_failed_ids and nid
                         }
                         if (
                             0 <= counted_voice_item_idx < len(created_tasks)
@@ -3341,28 +3049,18 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         for r_nid in pending_reroll_increments:
                             if r_nid not in surviving_nids:
                                 if r_nid in prev_reroll_counts:
-                                    deps.node_aesthetic_reroll_counts[r_nid] = prev_reroll_counts[
-                                        r_nid
-                                    ]
+                                    deps.node_aesthetic_reroll_counts[r_nid] = prev_reroll_counts[r_nid]
                                 else:
                                     deps.node_aesthetic_reroll_counts.pop(r_nid, None)
                         failed_cs_eids = {
-                            cs.get("entry_id")
-                            for cs in new_gen_changesets
-                            if cs.get("task_id") in actually_failed_ids
+                            cs.get("entry_id") for cs in new_gen_changesets if cs.get("task_id") in actually_failed_ids
                         }
                         if failed_cs_eids:
-                            deps.changeset = [
-                                cs
-                                for cs in deps.changeset
-                                if cs.get("entry_id") not in failed_cs_eids
-                            ]
+                            deps.changeset = [cs for cs in deps.changeset if cs.get("entry_id") not in failed_cs_eids]
 
                     if actually_failed_ids:
                         deps.active_generation_task_ids = [
-                            tid
-                            for tid in deps.active_generation_task_ids
-                            if tid not in actually_failed_ids
+                            tid for tid in deps.active_generation_task_ids if tid not in actually_failed_ids
                         ]
                         rem_cs_ids = getattr(deps, "removed_changeset_task_ids", None)
                         if isinstance(rem_cs_ids, set):
@@ -3375,11 +3073,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     keys_to_clean = (
                         inherited_mask_keys
                         if all_failed
-                        else [
-                            k
-                            for tid in actually_failed_ids
-                            for k in mask_keys_by_task_id.get(tid, ())
-                        ]
+                        else [k for tid in actually_failed_ids for k in mask_keys_by_task_id.get(tid, ())]
                     )
                     await cleanup_orphan_storage_keys(deps.storage, keys_to_clean)
 
@@ -3390,9 +3084,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         )
 
                         try:
-                            await _persist_run_state(
-                                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
-                            )
+                            await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
                         except Exception:
                             pass
 
@@ -3407,9 +3099,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                 data={
                                     "actor": "agent",
                                     "run_id": deps.run_id,
-                                    "nodes": [
-                                        serialize_node_for_sse(n) for n in failed_nodes_sse
-                                    ],
+                                    "nodes": [serialize_node_for_sse(n) for n in failed_nodes_sse],
                                     "edges": [],
                                 },
                             ),
@@ -3450,9 +3140,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
                 if is_cancelled:
                     try:
-                        await asyncio.shield(
-                            asyncio.wait_for(_rollback_enqueue_failure(), timeout=5.0)
-                        )
+                        await asyncio.shield(asyncio.wait_for(_rollback_enqueue_failure(), timeout=5.0))
                     except BaseException:
                         pass
                     raise
@@ -3512,9 +3200,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
             for r in rows:
                 al = deps.aliases.alias_of(r.target_node_id or "")
                 if r.status == "failed" and r.target_node_id:
-                    deps.node_retry_counts[r.target_node_id] = (
-                        deps.node_retry_counts.get(r.target_node_id, 0) + 1
-                    )
+                    deps.node_retry_counts[r.target_node_id] = deps.node_retry_counts.get(r.target_node_id, 0) + 1
                 nd = (
                     await deps.db.scalar(
                         select(CanvasNode)
@@ -3556,9 +3242,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                                 extra_bits.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
                         if nd_out.get("spawned_audio_derived_node_ids"):
                             derived_labels: list[str] = []
-                            for raw_dnid in list(
-                                nd_out.get("spawned_audio_derived_node_ids") or []
-                            ):
+                            for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
                                 dnid_s = str(raw_dnid or "").strip()
                                 if not dnid_s:
                                     continue
@@ -3569,20 +3253,12 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
                                     if all(d.id != d_nd.id for d in done_nodes):
                                         done_nodes.append(d_nd)
                             if derived_labels:
-                                extra_bits.append(
-                                    f"已派生分轨/视频节点: {'、'.join(derived_labels)}"
-                                )
+                                extra_bits.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
                         if nd_out.get("dubbed_video_error"):
-                            extra_bits.append(
-                                f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}"
-                            )
+                            extra_bits.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
                         if nd_out.get("partial_stem_errors"):
-                            extra_bits.append(
-                                f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项"
-                            )
-                    lines.append(
-                        f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(extra_bits)})"
-                    )
+                            extra_bits.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
+                    lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(extra_bits)})")
                 else:
                     err_suffix = f": {r.error_message}" if r.error_message else ""
                     lines.append(f"- [{r.status}] {al}「{r.title}」{err_suffix}")
@@ -3610,9 +3286,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
             if deps.run_id:
                 from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-                await _persist_run_state(
-                    deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
-                )
+                await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
             steer = await _drain_steers_suffix(deps)
             txt = "所有生成任务已结束，结果如下：\n" + "\n".join(lines)
             if perception.context_block:
@@ -3638,9 +3312,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
     """取消排队中的生成任务（用户中途改主意时使用）；若 task_ids 为空则取消本 Run 全部排队中的任务。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
-    reminder = _check_loop_breaker(
-        deps, "cancel_generations", {"task_ids": task_ids}, is_mutating=False
-    )
+    reminder = _check_loop_breaker(deps, "cancel_generations", {"task_ids": task_ids}, is_mutating=False)
     if deps.loop_breaker_triggered and reminder:
         return reminder
 
@@ -3673,10 +3345,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         removed_auto_edge_ids: list[str] = []
         all_run_rows: list[TaskItem] = []
         try:
-            is_pg = bool(
-                db.bind is not None
-                and getattr(db.bind.dialect, "name", "") == "postgresql"
-            )
+            is_pg = bool(db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql")
             run_tasks_stmt = (
                 select(TaskItem)
                 .where(
@@ -3694,9 +3363,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             while changed:
                 changed = False
                 for r in all_run_rows:
-                    if r.id not in cancel_set and any(
-                        d in cancel_set for d in list(r.depends_on or [])
-                    ):
+                    if r.id not in cancel_set and any(d in cancel_set for d in list(r.depends_on or [])):
                         cancel_set.add(r.id)
                         changed = True
 
@@ -3704,9 +3371,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 {
                     r.target_node_id
                     for r in all_run_rows
-                    if r.id in cancel_set
-                    and r.status in ("pending", "ready")
-                    and r.target_node_id
+                    if r.id in cancel_set and r.status in ("pending", "ready") and r.target_node_id
                 }
             )
             cancel_nodes_by_id: dict[str, CanvasNode] = {}
@@ -3734,9 +3399,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     was_awaiting = bool(pl.get("awaiting_approval"))
                     if was_awaiting:
                         pl["awaiting_approval"] = False
-                    had_counted_voice_dispatch = (
-                        pl.get("counted_turn_audio_voice_dispatch") is True
-                    )
+                    had_counted_voice_dispatch = pl.get("counted_turn_audio_voice_dispatch") is True
                     if had_counted_voice_dispatch:
                         pl["counted_turn_audio_voice_dispatch"] = False
                     item_refund = 0.0
@@ -3762,9 +3425,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                         .execution_options(synchronize_session=False)
                     )
                     if (upd_res.rowcount or 0) != 1:
-                        fresh_st = await db.scalar(
-                            select(TaskItem.status).where(TaskItem.id == r.id)
-                        )
+                        fresh_st = await db.scalar(select(TaskItem.status).where(TaskItem.id == r.id))
                         if fresh_st == "running":
                             running_n += 1
                         continue
@@ -3782,11 +3443,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                             auto_edge_ids_to_rollback.add(str(ceid).strip())
                     if r.target_node_id:
                         nd = cancel_nodes_by_id.get(r.target_node_id)
-                        if (
-                            nd
-                            and nd.canvas_id == deps.canvas_id
-                            and nd.status in ("queued", "needs_review")
-                        ):
+                        if nd and nd.canvas_id == deps.canvas_id and nd.status in ("queued", "needs_review"):
                             cs_before = before_gen_by_task.get(r.id) or {}
                             if isinstance(cs_before.get("before_config"), dict):
                                 nd.config = copy.deepcopy(cs_before["before_config"])
@@ -3829,9 +3486,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 from app.orchestration.approvals import _rollback_rejected_auto_edges
 
                 cs_state: dict[str, object] = {"changeset": list(deps.changeset or [])}
-                cancelled_nids = {
-                    ct.target_node_id for ct in cancelled_task_objs if ct.target_node_id
-                }
+                cancelled_nids = {ct.target_node_id for ct in cancelled_task_objs if ct.target_node_id}
                 helper_removed_eids = await _rollback_rejected_auto_edges(
                     db,
                     canvas_id=deps.canvas_id,
@@ -3850,17 +3505,12 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                             for ceid in list(cs.get("created_edge_ids") or []):
                                 if str(ceid or "").strip():
                                     auto_edge_ids_to_rollback.add(str(ceid).strip())
-                        elif (
-                            cs.get("kind") == "create_edge"
-                            and cs.get("task_id") in cancelled_tids
-                        ):
+                        elif cs.get("kind") == "create_edge" and cs.get("task_id") in cancelled_tids:
                             ceid = str(cs.get("edge_id") or "").strip()
                             if ceid:
                                 auto_edge_ids_to_rollback.add(ceid)
 
-            remaining_auto_eids = [
-                eid for eid in auto_edge_ids_to_rollback if eid not in set(removed_auto_edge_ids)
-            ]
+            remaining_auto_eids = [eid for eid in auto_edge_ids_to_rollback if eid not in set(removed_auto_edge_ids)]
             if remaining_auto_eids:
                 rollback_edges = list(
                     (
@@ -3925,17 +3575,12 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     (cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids)
                     or (
                         cs.get("kind") == "create_edge"
-                        and (
-                            cs.get("task_id") in cancelled_tids
-                            or cs.get("edge_id") in auto_edge_ids_to_rollback
-                        )
+                        and (cs.get("task_id") in cancelled_tids or cs.get("edge_id") in auto_edge_ids_to_rollback)
                     )
                 )
             ]
         if unapproved_refund > 0 and hasattr(deps, "unapproved_spent_cny"):
-            deps.unapproved_spent_cny = round(
-                max(0.0, float(deps.unapproved_spent_cny or 0.0) - unapproved_refund), 6
-            )
+            deps.unapproved_spent_cny = round(max(0.0, float(deps.unapproved_spent_cny or 0.0) - unapproved_refund), 6)
         if refund > 0:
             deps.cost.reserved_cny = round(max(0.0, deps.cost.reserved_cny - refund), 6)
         if voice_dispatch_refund_cnt > 0:
@@ -3981,18 +3626,12 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         if deps.run_id:
             from app.orchestration.lease import _coerce_lease_epoch, _persist_run_state
 
-            await _persist_run_state(
-                deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps)
-            )
+            await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
         await emit_step(
             deps,
             tool="cancel_generations",
             summary=f"取消 {cancelled_n} 项排队生成",
             tool_call_id=tc_id,
         )
-        note = (
-            f"（另有 {running_n} 项已在模型推理中，将自然落盘不再触发后续步骤）"
-            if running_n
-            else ""
-        )
+        note = f"（另有 {running_n} 项已在模型推理中，将自然落盘不再触发后续步骤）" if running_n else ""
         return _with_reminder(f"已取消 {cancelled_n} 项排队中的生成任务{note}。")

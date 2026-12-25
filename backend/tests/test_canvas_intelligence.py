@@ -140,9 +140,7 @@ async def test_optimistic_ids_lock_preferences_budget_and_assets(tmp_path: Path,
             )
             assert n2.status_code == 201
             assert (
-                await client.delete(
-                    f"/api/v1/canvases/{canvas_id}/nodes/nod_custom_poster_02", headers=headers
-                )
+                await client.delete(f"/api/v1/canvases/{canvas_id}/nodes/nod_custom_poster_02", headers=headers)
             ).status_code == 409
 
             # 4. Runtime snapshot includes latest_stream_id & thread_context_usage
@@ -347,9 +345,7 @@ async def test_unified_agent_batch_ops_group_layout_confirm_delete_and_conflict_
                 ]
             )
         # Simulate model accidentally mentioning an alias in its reply -> must be sanitized to [title]!
-        return ModelResponse(
-            parts=[TextPart(content="已在画布为你建好 [咖啡广告脚本] 与两张视觉卡片并打组排版。")]
-        )
+        return ModelResponse(parts=[TextPart(content="已在画布为你建好 [咖啡广告脚本] 与两张视觉卡片并打组排版。")])
 
     storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
     models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="ark-test")
@@ -433,9 +429,7 @@ async def test_unified_agent_batch_ops_group_layout_confirm_delete_and_conflict_
         await db.commit()
 
         cfm_req_id = deps_del.pending_confirmations[0]["request_id"]
-        cfm_out = await execute_confirmed_delete(
-            db=db, run=saved_run, request_id=cfm_req_id, approve=True
-        )
+        cfm_out = await execute_confirmed_delete(db=db, run=saved_run, request_id=cfm_req_id, approve=True)
         assert cfm_out["approved"] is True
         assert script_node.id in cfm_out["deleted_node_ids"]
         assert await db.get(CanvasNode, script_node.id) is None
@@ -457,9 +451,7 @@ async def test_unified_agent_batch_ops_group_layout_confirm_delete_and_conflict_
 
 
 @pytest.mark.asyncio
-async def test_async_generation_suspend_wake_budget_and_smart_approval(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_async_generation_suspend_wake_budget_and_smart_approval(tmp_path: Path, monkeypatch) -> None:
     """Verify: budget guard rejects over-budget generate, locked/active soft-lock guard,
     `generate` + `await_generations` suspend -> execute_generation_task -> wake-up review,
     and `smart` mode batch 2 approval honoring user-edited prompt."""
@@ -485,9 +477,7 @@ async def test_async_generation_suspend_wake_budget_and_smart_approval(
         thd = Thread(canvas_id=cvs.id, role="reception_desk", title="总台")
         db.add(thd)
         await db.flush()
-        locked_nd = CanvasNode(
-            canvas_id=cvs.id, node_type="image", title="锁定图", config={"locked": True}
-        )
+        locked_nd = CanvasNode(canvas_id=cvs.id, node_type="image", title="锁定图", config={"locked": True})
         editing_nd = CanvasNode(canvas_id=cvs.id, node_type="image", title="拖动中的图")
         free_nd = CanvasNode(canvas_id=cvs.id, node_type="image", title="自由海报")
         db.add_all([locked_nd, editing_nd, free_nd])
@@ -715,9 +705,7 @@ async def test_context_compaction_history_search_large_blackboard_memory_replace
         assert comp_res["compacted"] is True
         assert comp_res["after_tokens"] < comp_res["before_tokens"]
 
-        hist_msgs, usage_meta = await build_thread_history_messages(
-            db=db, canvas=cvs, thread_id=thd.id, models=None
-        )
+        hist_msgs, usage_meta = await build_thread_history_messages(db=db, canvas=cvs, thread_id=thd.id, models=None)
         assert usage_meta["compacted_count"] == 1
         assert len(hist_msgs) >= 2
 
@@ -1023,9 +1011,7 @@ async def test_review_regressions_cross_tenant_steer_dag_cycle_and_create_gen_re
 
 
 @pytest.mark.asyncio
-async def test_agent_v9_dag_edge_sync_ordered_frames_local_b64_and_step_limit(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_agent_v9_dag_edge_sync_ordered_frames_local_b64_and_step_limit(tmp_path: Path, monkeypatch) -> None:
     """Verify v9 Agent Architecture & Multimodal Fidelity upgrades:
     1. Bidirectional `depends_on <-> CanvasEdge` alignment (connected nodes auto-populate `depends_on`;
        `depends_on` without edge auto-creates `CanvasEdge`).
@@ -1234,9 +1220,7 @@ async def test_agent_v9_dag_edge_sync_ordered_frames_local_b64_and_step_limit(
 
         up_nodes = await fetch_upstream_nodes(db, cvs.id, by_title["主镜头"].id)
         assert [u.title for u in up_nodes] == ["首帧图", "尾帧图"]
-        _, up_imgs, _, _ = await collect_upstream_context(
-            db, cvs.id, by_title["主镜头"].id, storage=storage
-        )
+        _, up_imgs, _, _ = await collect_upstream_context(db, cvs.id, by_title["主镜头"].id, storage=storage)
         assert len(up_imgs) == 1 and up_imgs[0].startswith("data:image/png;base64,")
 
         # Verify `reject_run_pending_generations` cleanly cancels `waiting_approval` batch & resets nodes to `idle`

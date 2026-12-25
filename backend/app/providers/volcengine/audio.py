@@ -99,9 +99,7 @@ SEED_AUDIO_1_5_DUBBING_LANGUAGES = frozenset(
 )
 
 
-_SEED_AUDIO_1_5_DUBBING_LANG_MAP: dict[str, str] = {
-    lang.lower(): lang for lang in SEED_AUDIO_1_5_DUBBING_LANGUAGES
-}
+_SEED_AUDIO_1_5_DUBBING_LANG_MAP: dict[str, str] = {lang.lower(): lang for lang in SEED_AUDIO_1_5_DUBBING_LANGUAGES}
 _SEED_AUDIO_1_5_EXACT_ALIASES = frozenset(
     {
         "1.5",
@@ -240,8 +238,7 @@ def _translate_volc_icl_error(
         else (f"（{msg_clean or f'code={code_str}'}）" if (msg_clean or code_str) else "")
     )
     if code_str == "55000000" or (
-        "speaker" in msg_low
-        and ("not found" in msg_low or "invalid" in msg_low or "unauth" in msg_low)
+        "speaker" in msg_low and ("not found" in msg_low or "invalid" in msg_low or "unauth" in msg_low)
     ):
         return RuntimeError(
             "火山语音 ICL 2.0 音色槽位（Speaker ID）未开通、尚未完成训练或与当前应用凭据不匹配，"
@@ -299,11 +296,7 @@ def _patch_streaming_wav_header(
     if data_info is not None:
         data_pos, cur_data = data_info
         expected_data = len(audio_bytes) - (data_pos + 8)
-        if (
-            cur_data in (0, 0xFFFFFFFF)
-            or data_pos + 8 + cur_data > len(audio_bytes)
-            or stripped_duplicate_headers
-        ):
+        if cur_data in (0, 0xFFFFFFFF) or data_pos + 8 + cur_data > len(audio_bytes) or stripped_duplicate_headers:
             patch_data = cur_data != expected_data
 
     if patch_riff or patch_data:
@@ -335,9 +328,7 @@ def _assemble_icl_wav_audio(chunks: list[bytes], sample_rate: int) -> bytes:
                     chunk = chunk[44:]
             if chunk:
                 cleaned.append(chunk)
-        return _patch_streaming_wav_header(
-            b"".join(cleaned), stripped_duplicate_headers=stripped_duplicate_headers
-        )
+        return _patch_streaming_wav_header(b"".join(cleaned), stripped_duplicate_headers=stripped_duplicate_headers)
 
     pcm_bytes = b"".join(non_empty)
     num_channels = 1
@@ -414,6 +405,7 @@ def _assert_seed_audio_1_5_video_url(url: str, *, scene_label: str) -> str:
             "（不支持本地 Base64 或内网地址视频），请确保视频已存储在公网对象存储中"
         )
     return clean
+
 
 AUDIO_MIME_MAP = {
     "wav": "audio/wav",
@@ -770,9 +762,7 @@ class VolcengineAudioProvider(AudioProvider):
         dubbing_payload: dict[str, Any] | None = None
 
         if task_type == "dubbing":
-            vid_url = _assert_seed_audio_1_5_video_url(
-                req.reference_video_url or "", scene_label="视频翻配"
-            )
+            vid_url = _assert_seed_audio_1_5_video_url(req.reference_video_url or "", scene_label="视频翻配")
             content.append(
                 {
                     "type": "video_url",
@@ -841,15 +831,11 @@ class VolcengineAudioProvider(AudioProvider):
                 include.extend(["subtitles.srt", "subtitles_source.srt"])
 
         elif task_type == "separate":
-            clean_audios = [
-                str(u or "").strip() for u in (req.reference_audio_urls or []) if str(u or "").strip()
-            ]
+            clean_audios = [str(u or "").strip() for u in (req.reference_audio_urls or []) if str(u or "").strip()]
             if not clean_audios:
                 raise ValueError("Seed Audio 1.5 音频分轨需要连接 1 段待分轨的音频节点")
             if len(clean_audios) > 1:
-                raise ValueError(
-                    f"Seed Audio 1.5 音频分轨仅支持传入 1 段待分轨音频，当前传入了 {len(clean_audios)} 段"
-                )
+                raise ValueError(f"Seed Audio 1.5 音频分轨仅支持传入 1 段待分轨音频，当前传入了 {len(clean_audios)} 段")
             sep_audio_url = clean_audios[0]
             if sep_audio_url.startswith(("speaker://", "file://")):
                 raise ValueError(
@@ -861,12 +847,9 @@ class VolcengineAudioProvider(AudioProvider):
                     "（仅视频与翻配自定义字幕支持 tos://），请改用公网 HTTP(S) URL 或 Base64 Data URI"
                 )
             if not (sep_audio_url.startswith("data:") or _is_public_http_url(sep_audio_url)):
-                raise ValueError(
-                    "Seed Audio 1.5 音频分轨音频地址必须为公网 HTTP(S) URL 或 Base64 Data URI"
-                )
+                raise ValueError("Seed Audio 1.5 音频分轨音频地址必须为公网 HTTP(S) URL 或 Base64 Data URI")
             sep_prompt = (
-                clean_prompt
-                or "请将这段音频分成三轨：所有人声和说话声一轨；所有背景音乐一轨；所有非音乐类音效一轨。"
+                clean_prompt or "请将这段音频分成三轨：所有人声和说话声一轨；所有背景音乐一轨；所有非音乐类音效一轨。"
             )
             content.append({"type": "text", "text": sep_prompt})
             content.append(
@@ -895,13 +878,8 @@ class VolcengineAudioProvider(AudioProvider):
                         "（仅视频与翻配自定义字幕支持 tos://），"
                         "请改用公网 HTTP(S) URL、Base64 Data URI、speaker:// 或 file://<FILE_ID>"
                     )
-                if not (
-                    a_url.startswith(("speaker://", "file://", "data:"))
-                    or _is_public_http_url(a_url)
-                ):
-                    raise ValueError(
-                        f"Seed Audio 1.5 参考音频地址格式无效或非公网可访问：{a_url[:120]}"
-                    )
+                if not (a_url.startswith(("speaker://", "file://", "data:")) or _is_public_http_url(a_url)):
+                    raise ValueError(f"Seed Audio 1.5 参考音频地址格式无效或非公网可访问：{a_url[:120]}")
                 if a_url not in audio_uris:
                     audio_uris.append(a_url)
             if req.voice_id:
@@ -913,23 +891,16 @@ class VolcengineAudioProvider(AudioProvider):
                             "（仅视频与翻配自定义字幕支持 tos://），"
                             "请改用公网 HTTP(S) URL、Base64 Data URI、speaker:// 或 file://<FILE_ID>"
                         )
-                    if not (
-                        v_uri.startswith(("speaker://", "file://", "data:"))
-                        or _is_public_http_url(v_uri)
-                    ):
+                    if not (v_uri.startswith(("speaker://", "file://", "data:")) or _is_public_http_url(v_uri)):
                         raise ValueError(f"Seed Audio 1.5 音色/参考音频地址无效：{v_uri[:120]}")
                     if v_uri not in audio_uris:
                         audio_uris.append(v_uri)
             if len(audio_uris) > 6:
-                raise ValueError(
-                    "Seed Audio 1.5 参考音频与节点音色合计最多 6 段，请减少参考音频或取消单独音色。"
-                )
+                raise ValueError("Seed Audio 1.5 参考音频与节点音色合计最多 6 段，请减少参考音频或取消单独音色。")
 
             has_vid = bool(clean_ref_video)
             if clean_ref_image and (audio_uris or has_vid):
-                raise ValueError(
-                    "Seed Audio 1.5 不支持同时混用参考图片与参考音频/视频，请单独使用图片参考或音视频参考"
-                )
+                raise ValueError("Seed Audio 1.5 不支持同时混用参考图片与参考音频/视频，请单独使用图片参考或音视频参考")
 
             if clean_ref_image:
                 if clean_ref_image.startswith("tos://"):
@@ -938,9 +909,7 @@ class VolcengineAudioProvider(AudioProvider):
                         "（仅视频与翻配自定义字幕支持 tos://），请改用公网 HTTP(S) URL 或 Base64 Data URI"
                     )
                 if not (clean_ref_image.startswith("data:") or _is_public_http_url(clean_ref_image)):
-                    raise ValueError(
-                        "Seed Audio 1.5 参考图片地址必须为公网 HTTP(S) URL 或 Base64 Data URI"
-                    )
+                    raise ValueError("Seed Audio 1.5 参考图片地址必须为公网 HTTP(S) URL 或 Base64 Data URI")
                 content.append(
                     {
                         "type": "image_url",
@@ -950,9 +919,7 @@ class VolcengineAudioProvider(AudioProvider):
                 )
             else:
                 if has_vid:
-                    vid_url = _assert_seed_audio_1_5_video_url(
-                        clean_ref_video, scene_label="参考视频配音"
-                    )
+                    vid_url = _assert_seed_audio_1_5_video_url(clean_ref_video, scene_label="参考视频配音")
                     content.append(
                         {
                             "type": "video_url",
@@ -1021,9 +988,7 @@ class VolcengineAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(20, f"正在调用火山方舟 Seed Audio 1.5 ({status_label})...")
 
-        read_timeout_sec = (
-            95.0 if task_type == "generate" else (900.0 if task_type == "dubbing" else 360.0)
-        )
+        read_timeout_sec = 95.0 if task_type == "generate" else (900.0 if task_type == "dubbing" else 360.0)
         req_timeout = httpx.Timeout(read_timeout_sec, connect=20.0)
         max_attempts = 2 if task_type == "generate" else 1
         is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
@@ -1048,9 +1013,7 @@ class VolcengineAudioProvider(AudioProvider):
                 for attempt_idx in range(max_attempts):
                     try:
                         if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
-                            resp = await client.post(
-                                create_url, headers=headers, json=payload, timeout=req_timeout
-                            )
+                            resp = await client.post(create_url, headers=headers, json=payload, timeout=req_timeout)
                         else:
                             resp = await client.post(create_url, headers=headers, json=payload)
                         break
@@ -1064,14 +1027,10 @@ class VolcengineAudioProvider(AudioProvider):
                                     )
                             continue
                         err_str = f"{type(timeout_exc).__name__}: {timeout_exc}".rstrip(": ")
-                        raise RuntimeError(
-                            f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}"
-                        ) from timeout_exc
+                        raise RuntimeError(f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}") from timeout_exc
                     except httpx.HTTPError as exc:
                         err_str = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                        raise RuntimeError(
-                            f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}"
-                        ) from exc
+                        raise RuntimeError(f"连接火山方舟 Seed Audio 1.5 接口失败：{err_str}") from exc
                 assert resp is not None
             finally:
                 if progress_ticker_task is not None:
@@ -1106,9 +1065,7 @@ class VolcengineAudioProvider(AudioProvider):
                         code=err_code,
                     )
                 raise _attach_audio_err_meta(
-                    RuntimeError(
-                        f"火山方舟 Seed Audio 1.5 调用失败（HTTP {resp.status_code}）：{raw_err_msg}"
-                    ),
+                    RuntimeError(f"火山方舟 Seed Audio 1.5 调用失败（HTTP {resp.status_code}）：{raw_err_msg}"),
                     request_id=req_id,
                     status_code=resp.status_code,
                     code=err_code,
@@ -1123,9 +1080,7 @@ class VolcengineAudioProvider(AudioProvider):
 
             content_out = body.get("content") if isinstance(body.get("content"), dict) else {}
             audios_raw = content_out.get("audios") if isinstance(content_out.get("audios"), list) else []
-            audios = [
-                a for a in audios_raw if isinstance(a, dict) and str(a.get("url") or "").strip()
-            ]
+            audios = [a for a in audios_raw if isinstance(a, dict) and str(a.get("url") or "").strip()]
             if not audios:
                 raise _attach_audio_err_meta(
                     RuntimeError("火山方舟 Seed Audio 1.5 生成成功但未返回音频地址"),
@@ -1151,16 +1106,10 @@ class VolcengineAudioProvider(AudioProvider):
                 current_url = srt_url
                 try:
                     async with self._borrow_srt_http_client() as srt_client:
-                        srt_is_mocked = is_mocked_client or not isinstance(
-                            srt_client, _ORIG_HTTPX_ASYNC_CLIENT
-                        )
+                        srt_is_mocked = is_mocked_client or not isinstance(srt_client, _ORIG_HTTPX_ASYNC_CLIENT)
                         for _hop in range(5):
-                            if not await is_safe_remote_http_url(
-                                current_url, allow_unresolvable_mock=srt_is_mocked
-                            ):
-                                logger.warning(
-                                    "Blocked unsafe Seed Audio 1.5 SRT URL: %s", current_url
-                                )
+                            if not await is_safe_remote_http_url(current_url, allow_unresolvable_mock=srt_is_mocked):
+                                logger.warning("Blocked unsafe Seed Audio 1.5 SRT URL: %s", current_url)
                                 return None, srt_url
                             if isinstance(srt_client, _ORIG_HTTPX_ASYNC_CLIENT):
                                 async with srt_client.stream(
@@ -1350,9 +1299,7 @@ class VolcengineAudioProvider(AudioProvider):
             )
         access_token = (self.settings.volcengine_speech_access_token or "").strip()
         if not access_token:
-            raise ValueError(
-                "火山语音 ICL 2.0 音色训练需要配置 Access Token（volcengine_speech_access_token）"
-            )
+            raise ValueError("火山语音 ICL 2.0 音色训练需要配置 Access Token（volcengine_speech_access_token）")
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Resource-Id": ICL_2_0_RESOURCE_ID,
@@ -1389,17 +1336,11 @@ class VolcengineAudioProvider(AudioProvider):
                         timeout=10.0,
                     )
                 else:
-                    pre_resp = await client.post(
-                        MEGA_TTS_STATUS_URL, headers=headers, json=status_payload
-                    )
+                    pre_resp = await client.post(MEGA_TTS_STATUS_URL, headers=headers, json=status_payload)
                 if pre_resp.status_code < 400:
                     pre_body: Any = pre_resp.json()
                     if isinstance(pre_body, dict):
-                        pre_base = (
-                            pre_body.get("BaseResp")
-                            if isinstance(pre_body.get("BaseResp"), dict)
-                            else {}
-                        )
+                        pre_base = pre_body.get("BaseResp") if isinstance(pre_body.get("BaseResp"), dict) else {}
                         if pre_base.get("StatusCode") in (None, 0):
                             raw_prev_st = pre_body.get("status")
                             try:
@@ -1422,9 +1363,7 @@ class VolcengineAudioProvider(AudioProvider):
                         timeout=60.0,
                     )
                 else:
-                    up_resp = await client.post(
-                        MEGA_TTS_UPLOAD_URL, headers=headers, json=upload_payload
-                    )
+                    up_resp = await client.post(MEGA_TTS_UPLOAD_URL, headers=headers, json=upload_payload)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"连接火山 MegaTTS 上传接口失败：{exc}") from exc
 
@@ -1474,9 +1413,7 @@ class VolcengineAudioProvider(AudioProvider):
                             timeout=min(20.0, max(5.0, deadline - time.monotonic())),
                         )
                     else:
-                        st_resp = await client.post(
-                            MEGA_TTS_STATUS_URL, headers=headers, json=status_payload
-                        )
+                        st_resp = await client.post(MEGA_TTS_STATUS_URL, headers=headers, json=status_payload)
                 except httpx.HTTPError as exc:
                     raise RuntimeError(f"轮询火山 MegaTTS 训练状态失败：{exc}") from exc
 
@@ -1518,23 +1455,11 @@ class VolcengineAudioProvider(AudioProvider):
                 if train_status == 1:
                     saw_training = True
                 elif train_status in (2, 4):
-                    cur_version = (
-                        str(st_body.get("version") or "").strip()
-                        if isinstance(st_body, dict)
-                        else ""
-                    )
-                    cur_demo = (
-                        str(st_body.get("demo_audio") or "").strip()
-                        if isinstance(st_body, dict)
-                        else ""
-                    )
+                    cur_version = str(st_body.get("version") or "").strip() if isinstance(st_body, dict) else ""
+                    cur_demo = str(st_body.get("demo_audio") or "").strip() if isinstance(st_body, dict) else ""
                     if prev_status in (2, 4) and not saw_training:
-                        version_changed = bool(
-                            prev_version and cur_version and cur_version != prev_version
-                        )
-                        demo_changed = bool(
-                            prev_demo_audio and cur_demo and cur_demo != prev_demo_audio
-                        )
+                        version_changed = bool(prev_version and cur_version and cur_version != prev_version)
+                        demo_changed = bool(prev_demo_audio and cur_demo and cur_demo != prev_demo_audio)
                         if not version_changed and not demo_changed:
                             stale_ready_polls += 1
                             if stale_ready_polls <= 3:
@@ -1552,9 +1477,7 @@ class VolcengineAudioProvider(AudioProvider):
                     if prev_status == 3 and not saw_training:
                         stale_failed_polls += 1
                         if stale_failed_polls <= 3:
-                            await asyncio.sleep(
-                                min(poll_interval_seconds, max(0.0, deadline - time.monotonic()))
-                            )
+                            await asyncio.sleep(min(poll_interval_seconds, max(0.0, deadline - time.monotonic())))
                             continue
                     fail_msg = str(st_base.get("StatusMessage") or "").strip()
                     raise _attach_audio_err_meta(
@@ -1568,9 +1491,7 @@ class VolcengineAudioProvider(AudioProvider):
                 await asyncio.sleep(min(poll_interval_seconds, max(0.0, deadline - time.monotonic())))
 
             raise _attach_audio_err_meta(
-                TimeoutError(
-                    f"火山 ICL 2.0 音色训练轮询超时（last_status={last_status}），请稍后重试"
-                ),
+                TimeoutError(f"火山 ICL 2.0 音色训练轮询超时（last_status={last_status}），请稍后重试"),
                 request_id=req_id,
             )
 
@@ -1655,9 +1576,7 @@ class VolcengineAudioProvider(AudioProvider):
                 return True
             if code not in (None, 0):
                 raise _attach_audio_err_meta(
-                    _translate_volc_icl_error(
-                        code, str(obj.get("message") or ""), status_code=status_code
-                    ),
+                    _translate_volc_icl_error(code, str(obj.get("message") or ""), status_code=status_code),
                     request_id=req_id,
                     status_code=status_code,
                     code=code,
@@ -1696,9 +1615,7 @@ class VolcengineAudioProvider(AudioProvider):
                             timeout=req_timeout,
                         )
                         if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
-                        else client.stream(
-                            "POST", TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload
-                        )
+                        else client.stream("POST", TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload)
                     )
                     async with stream_ctx as resp:
                         req_id = _extract_http_request_id(resp)
@@ -1714,9 +1631,7 @@ class VolcengineAudioProvider(AudioProvider):
                             except ValueError:
                                 pass
                             raise _attach_audio_err_meta(
-                                _translate_volc_icl_error(
-                                    err_code, err_msg, status_code=resp.status_code
-                                ),
+                                _translate_volc_icl_error(err_code, err_msg, status_code=resp.status_code),
                                 request_id=req_id,
                                 status_code=resp.status_code,
                                 code=err_code,
@@ -1729,9 +1644,7 @@ class VolcengineAudioProvider(AudioProvider):
                     raise RuntimeError(f"连接火山语音 ICL 2.0 接口失败：{exc}") from exc
             else:
                 try:
-                    resp = await client.post(
-                        TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload
-                    )
+                    resp = await client.post(TTS_UNIDIRECTIONAL_URL, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
                     raise RuntimeError(f"连接火山语音 ICL 2.0 接口失败：{exc}") from exc
                 req_id = _extract_http_request_id(resp)
@@ -1747,9 +1660,7 @@ class VolcengineAudioProvider(AudioProvider):
                     except Exception:
                         pass
                     raise _attach_audio_err_meta(
-                        _translate_volc_icl_error(
-                            err_code, err_msg, status_code=resp.status_code
-                        ),
+                        _translate_volc_icl_error(err_code, err_msg, status_code=resp.status_code),
                         request_id=req_id,
                         status_code=resp.status_code,
                         code=err_code,
@@ -1766,9 +1677,7 @@ class VolcengineAudioProvider(AudioProvider):
             )
 
         audio_bytes = (
-            _assemble_icl_wav_audio(audio_chunks, sample_rate)
-            if audio_format == "wav"
-            else b"".join(audio_chunks)
+            _assemble_icl_wav_audio(audio_chunks, sample_rate) if audio_format == "wav" else b"".join(audio_chunks)
         )
         if not audio_bytes:
             raise _attach_audio_err_meta(
@@ -1817,13 +1726,9 @@ class VolcengineAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(20, f"正在调用豆包音频生成 ({payload['model']})...")
 
-        async with self._borrow_http_client(
-            timeout=300.0, follow_redirects=False
-        ) as client:
+        async with self._borrow_http_client(timeout=300.0, follow_redirects=False) as client:
             if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
-                resp = await client.post(
-                    AUDIO_CREATE_URL, headers=headers, json=payload, timeout=300.0
-                )
+                resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload, timeout=300.0)
             else:
                 resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload)
             tts_req_id = _extract_http_request_id(resp)
@@ -1835,35 +1740,26 @@ class VolcengineAudioProvider(AudioProvider):
                         if not tts_req_id:
                             tts_req_id = _extract_http_request_id(resp, err_json)
                         err_detail = str(
-                            err_json.get("message")
-                            or err_json.get("error")
-                            or err_json.get("detail")
-                            or ""
+                            err_json.get("message") or err_json.get("error") or err_json.get("detail") or ""
                         ).strip()
                 except ValueError:
                     err_detail = resp.text[:300].strip()
                 if err_detail:
                     raise _attach_audio_err_meta(
-                        RuntimeError(
-                            f"Volcengine audio generation HTTP {resp.status_code}: {err_detail}"
-                        ),
+                        RuntimeError(f"Volcengine audio generation HTTP {resp.status_code}: {err_detail}"),
                         request_id=tts_req_id,
                         status_code=resp.status_code,
                     )
                 try:
                     resp.raise_for_status()
                 except Exception as status_exc:
-                    _attach_audio_err_meta(
-                        status_exc, request_id=tts_req_id, status_code=resp.status_code
-                    )
+                    _attach_audio_err_meta(status_exc, request_id=tts_req_id, status_code=resp.status_code)
                     raise
             try:
                 body = resp.json()
             except ValueError as exc:
                 raise _attach_audio_err_meta(
-                    RuntimeError(
-                        f"Volcengine audio generation returned invalid JSON (HTTP {resp.status_code})."
-                    ),
+                    RuntimeError(f"Volcengine audio generation returned invalid JSON (HTTP {resp.status_code})."),
                     request_id=tts_req_id,
                     status_code=resp.status_code,
                 ) from exc
@@ -1880,9 +1776,7 @@ class VolcengineAudioProvider(AudioProvider):
         code = body.get("code")
         if code not in (None, 0):
             raise _attach_audio_err_meta(
-                RuntimeError(
-                    f"Volcengine audio generation failed (code={code}): {body.get('message')}"
-                ),
+                RuntimeError(f"Volcengine audio generation failed (code={code}): {body.get('message')}"),
                 request_id=tts_req_id,
                 status_code=resp.status_code,
                 code=code,
@@ -2091,17 +1985,13 @@ class VolcengineAudioProvider(AudioProvider):
                     msg_body = parsed.get("payload_msg") or {}
                     raw_res = msg_body.get("result") if isinstance(msg_body, dict) else None
                     if isinstance(raw_res, list):
-                        res: dict[str, Any] = next(
-                            (it for it in raw_res if isinstance(it, dict)), {}
-                        )
+                        res: dict[str, Any] = next((it for it in raw_res if isinstance(it, dict)), {})
                     elif isinstance(raw_res, dict):
                         res = raw_res
                     else:
                         res = {}
                     text = str(res.get("text") or "")
-                    utterances = (
-                        res.get("utterances") if isinstance(res.get("utterances"), list) else []
-                    )
+                    utterances = res.get("utterances") if isinstance(res.get("utterances"), list) else []
                     additions = res.get("additions")
                     raw_add_log_id = additions.get("log_id") if isinstance(additions, dict) else None
                     clean_add_log_id = (

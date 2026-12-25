@@ -98,9 +98,7 @@ def _is_postgresql_session(db: AsyncSession) -> bool:
             bind = db.get_bind()
         except Exception:
             bind = None
-    return bool(
-        bind is not None and getattr(getattr(bind, "dialect", None), "name", "") == "postgresql"
-    )
+    return bool(bind is not None and getattr(getattr(bind, "dialect", None), "name", "") == "postgresql")
 
 
 def _extract_origin_tuple(url: str) -> tuple[str, str, int]:
@@ -127,11 +125,7 @@ def _serialize_connector(c: UserMcpConnector) -> dict[str, Any]:
     auth_token, custom_headers, corrupted = decrypt_connector_credentials(c)
     tools = [dict(t) for t in list(c.tools_snapshot or []) if isinstance(t, dict)]
     valid_names = {str(t.get("name") or "") for t in tools if t.get("name")}
-    enabled_names = [
-        str(nm)
-        for nm in list(c.enabled_tool_names or [])
-        if str(nm) in valid_names
-    ]
+    enabled_names = [str(nm) for nm in list(c.enabled_tool_names or []) if str(nm) in valid_names]
     return {
         "id": c.id,
         "slug": c.slug,
@@ -165,11 +159,7 @@ def _compute_effective_enabled_tools(
 ) -> list[str]:
     tool_map = {str(t["name"]): t for t in tools if isinstance(t, dict) and t.get("name")}
     if requested_names is not None:
-        picked = list(
-            dict.fromkeys(
-                str(n).strip() for n in requested_names if str(n).strip() in tool_map
-            )
-        )
+        picked = list(dict.fromkeys(str(n).strip() for n in requested_names if str(n).strip() in tool_map))
     else:
         picked = list(tool_map.keys())
 
@@ -187,9 +177,7 @@ def _resolve_custom_headers_update(
 ) -> dict[str, str]:
     if incoming is None:
         if origin_changed and (existing_plain or has_existing_encrypted):
-            raise MCPConfigError(
-                "修改连接器目标域名或端口时，必须重新填写或清空已保存的自定义请求头密钥"
-            )
+            raise MCPConfigError("修改连接器目标域名或端口时，必须重新填写或清空已保存的自定义请求头密钥")
         return existing_plain
     existing_by_lower = {k.lower(): v for k, v in existing_plain.items()}
     resolved: dict[str, str] = {}
@@ -203,18 +191,14 @@ def _resolve_custom_headers_update(
                 raise MCPConfigError("修改连接器目标域名或端口时，必须重新填写自定义请求头密钥")
             k_low = clean_k.lower()
             if k_low not in existing_by_lower:
-                raise MCPConfigError(
-                    f"自定义请求头 {clean_k} 不能直接保存掩码占位符，请填写真实值"
-                )
+                raise MCPConfigError(f"自定义请求头 {clean_k} 不能直接保存掩码占位符，请填写真实值")
             resolved[clean_k] = existing_by_lower[k_low]
         else:
             resolved[clean_k] = clean_mcp_header_value(str_v)
     return resolved
 
 
-async def _get_owned_connector(
-    db: AsyncSession, connector_id: str, user_id: str
-) -> UserMcpConnector:
+async def _get_owned_connector(db: AsyncSession, connector_id: str, user_id: str) -> UserMcpConnector:
     row = await db.scalar(
         select(UserMcpConnector).where(
             UserMcpConnector.id == connector_id,
@@ -226,9 +210,7 @@ async def _get_owned_connector(
     return row
 
 
-async def _reload_owned_connector_fresh(
-    db: AsyncSession, connector_id: str, user_id: str
-) -> UserMcpConnector | None:
+async def _reload_owned_connector_fresh(db: AsyncSession, connector_id: str, user_id: str) -> UserMcpConnector | None:
     stmt = (
         select(UserMcpConnector)
         .where(
@@ -295,23 +277,15 @@ async def probe_mcp_connector_endpoint(
             except MCPSecurityError:
                 origin_changed = True
 
-        explicit_clear_token = (
-            payload.auth_token is not None and not payload.auth_token.strip()
-        )
+        explicit_clear_token = payload.auth_token is not None and not payload.auth_token.strip()
         raw_in_tok = (payload.auth_token or "").strip()
         if existing is not None and existing_corrupted:
             has_fresh_tok = bool(raw_in_tok) and not is_masked_secret(raw_in_tok)
-            if (
-                payload.auth_type != "none"
-                and not has_fresh_tok
-                and not explicit_clear_token
-            ):
+            if payload.auth_type != "none" and not has_fresh_tok and not explicit_clear_token:
                 raise MCPConfigError("该连接器已保存的认证密钥无法解密，请重新填写真实密钥")
             if existing.custom_headers_encrypted and (
                 payload.custom_headers is None
-                or any(
-                    is_masked_secret(str(v or "")) for v in payload.custom_headers.values()
-                )
+                or any(is_masked_secret(str(v or "")) for v in payload.custom_headers.values())
             ):
                 raise MCPConfigError("该连接器已保存的认证密钥无法解密，请重新填写真实密钥")
 
@@ -321,15 +295,11 @@ async def probe_mcp_connector_endpoint(
             if existing is None or existing_token is None:
                 raise MCPConfigError("请填写真实的认证密钥，不能提交掩码占位符")
             if origin_changed:
-                raise MCPConfigError(
-                    "修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥"
-                )
+                raise MCPConfigError("修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥")
             eff_token = existing_token
         elif not raw_in_tok and existing is not None:
             if origin_changed and (existing_token or existing.auth_token_encrypted):
-                raise MCPConfigError(
-                    "修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥"
-                )
+                raise MCPConfigError("修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥")
             eff_token = existing_token
         else:
             eff_token = (clean_mcp_header_value(raw_in_tok) or None) if raw_in_tok else None
@@ -392,11 +362,7 @@ async def create_mcp_connector(
 
         if payload.auth_token and is_masked_secret(payload.auth_token):
             raise MCPConfigError("新建连接器请填写真实密钥，不能使用掩码占位符")
-        raw_tok = (
-            clean_mcp_header_value(payload.auth_token) or None
-            if payload.auth_token is not None
-            else None
-        )
+        raw_tok = clean_mcp_header_value(payload.auth_token) or None if payload.auth_token is not None else None
 
         if payload.custom_headers:
             for k, v in payload.custom_headers.items():
@@ -416,12 +382,7 @@ async def create_mcp_connector(
         await db.scalar(select(User.id).where(User.id == current_user.id).with_for_update())
 
     total_count = int(
-        await db.scalar(
-            select(func.count(UserMcpConnector.id)).where(
-                UserMcpConnector.user_id == current_user.id
-            )
-        )
-        or 0
+        await db.scalar(select(func.count(UserMcpConnector.id)).where(UserMcpConnector.user_id == current_user.id)) or 0
     )
     if total_count >= MAX_CONNECTORS_PER_USER:
         raise HTTPException(
@@ -442,10 +403,7 @@ async def create_mcp_connector(
         if enabled_count >= MAX_ENABLED_CONNECTORS_PER_USER:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"最多可同时启用 {MAX_ENABLED_CONNECTORS_PER_USER} 个 MCP 连接器，"
-                    "请先关闭不常用的连接器"
-                ),
+                detail=(f"最多可同时启用 {MAX_ENABLED_CONNECTORS_PER_USER} 个 MCP 连接器，请先关闭不常用的连接器"),
             )
 
     dup = await db.scalar(
@@ -474,16 +432,8 @@ async def create_mcp_connector(
         payload.permission_mode,
     )
 
-    tok_enc = (
-        encrypt_secret(raw_tok)
-        if raw_tok and payload.auth_type != "none"
-        else None
-    )
-    hdrs_enc = (
-        encrypt_secret(json.dumps(clean_custom, ensure_ascii=False))
-        if clean_custom
-        else None
-    )
+    tok_enc = encrypt_secret(raw_tok) if raw_tok and payload.auth_type != "none" else None
+    hdrs_enc = encrypt_secret(json.dumps(clean_custom, ensure_ascii=False)) if clean_custom else None
 
     connector = UserMcpConnector(
         user_id=current_user.id,
@@ -538,9 +488,7 @@ async def update_mcp_connector(
         next_url = connector.endpoint_url
         origin_changed = False
         if "endpoint_url" in fields_set and payload.endpoint_url is not None:
-            next_url, n_scheme, n_host, n_port = validate_and_normalize_mcp_url(
-                payload.endpoint_url
-            )
+            next_url, n_scheme, n_host, n_port = validate_and_normalize_mcp_url(payload.endpoint_url)
             origin_changed = old_origin is None or old_origin != (n_scheme, n_host, n_port)
 
         if "name" in fields_set and payload.name is not None:
@@ -573,22 +521,14 @@ async def update_mcp_connector(
             connector.transport = payload.transport
 
         next_auth_type = (
-            payload.auth_type
-            if ("auth_type" in fields_set and payload.auth_type is not None)
-            else connector.auth_type
+            payload.auth_type if ("auth_type" in fields_set and payload.auth_type is not None) else connector.auth_type
         )
-        next_auth_hdr = (
-            payload.auth_header_name
-            if "auth_header_name" in fields_set
-            else connector.auth_header_name
-        )
+        next_auth_hdr = payload.auth_header_name if "auth_header_name" in fields_set else connector.auth_header_name
 
         # Resolve auth_token: `payload.auth_token is None` keeps existing token; only explicit `""`
         # or `next_auth_type == "none"` clears `auth_token_encrypted`.
         explicit_clear_token = (
-            "auth_token" in fields_set
-            and payload.auth_token is not None
-            and not payload.auth_token.strip()
+            "auth_token" in fields_set and payload.auth_token is not None and not payload.auth_token.strip()
         )
         fresh_unmasked_token = False
         if next_auth_type == "none" or explicit_clear_token:
@@ -597,9 +537,7 @@ async def update_mcp_connector(
             raw_in_tok = payload.auth_token.strip()
             if is_masked_secret(raw_in_tok):
                 if origin_changed and connector.auth_token_encrypted:
-                    raise MCPConfigError(
-                        "修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥"
-                    )
+                    raise MCPConfigError("修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥")
                 if existing_token is None and connector.auth_token_encrypted:
                     raise MCPConfigError("原保存密钥已失效，请重新填写真实密钥")
                 next_token = existing_token
@@ -612,9 +550,7 @@ async def update_mcp_connector(
                     fresh_unmasked_token = True
         else:
             if origin_changed and connector.auth_token_encrypted:
-                raise MCPConfigError(
-                    "修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥"
-                )
+                raise MCPConfigError("修改连接器目标域名或端口时，出于安全保护必须重新填写认证密钥")
             next_token = existing_token
 
         next_custom = (
@@ -637,9 +573,7 @@ async def update_mcp_connector(
 
         connector.endpoint_url = next_url
         connector.auth_type = next_auth_type
-        connector.auth_header_name = (
-            clean_auth_hdr if next_auth_type == "api_key_header" else None
-        )
+        connector.auth_header_name = clean_auth_hdr if next_auth_type == "api_key_header" else None
         if next_auth_type == "none" or explicit_clear_token:
             connector.auth_token_encrypted = None
         elif fresh_unmasked_token and next_token is not None:
@@ -647,18 +581,12 @@ async def update_mcp_connector(
 
         if "custom_headers" in fields_set and payload.custom_headers is not None:
             connector.custom_headers_encrypted = (
-                encrypt_secret(json.dumps(clean_custom, ensure_ascii=False))
-                if clean_custom
-                else None
+                encrypt_secret(json.dumps(clean_custom, ensure_ascii=False)) if clean_custom else None
             )
     except MCPSecurityError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if (
-        "is_enabled" in fields_set
-        and payload.is_enabled is True
-        and not connector.is_enabled
-    ):
+    if "is_enabled" in fields_set and payload.is_enabled is True and not connector.is_enabled:
         if _is_postgresql_session(db):
             await db.scalar(select(User.id).where(User.id == current_user.id).with_for_update())
         enabled_count = int(
@@ -674,10 +602,7 @@ async def update_mcp_connector(
         if enabled_count >= MAX_ENABLED_CONNECTORS_PER_USER:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"最多可同时启用 {MAX_ENABLED_CONNECTORS_PER_USER} 个 MCP 连接器，"
-                    "请先关闭不常用的连接器"
-                ),
+                detail=(f"最多可同时启用 {MAX_ENABLED_CONNECTORS_PER_USER} 个 MCP 连接器，请先关闭不常用的连接器"),
             )
 
     if "is_enabled" in fields_set and payload.is_enabled is not None:
@@ -736,9 +661,7 @@ async def sync_mcp_connector_tools(
         )
 
     endpoint_url = connector.endpoint_url
-    transport: MCPTransportProbeKind = (
-        "sse" if (connector.transport or "").lower() == "sse" else "streamable_http"
-    )
+    transport: MCPTransportProbeKind = "sse" if (connector.transport or "").lower() == "sse" else "streamable_http"
     auth_type = connector.auth_type
     auth_header_name = connector.auth_header_name
     existing_snap = list(connector.tools_snapshot or [])
@@ -790,9 +713,7 @@ async def sync_mcp_connector_tools(
     synced_tools = [dict(t) for t in probe_res.tools]
     _apply_tool_access_overrides(synced_tools, latest_overrides)
 
-    fresh_prev_names = {
-        str(t.get("name") or "") for t in latest_snap if t.get("name")
-    }
+    fresh_prev_names = {str(t.get("name") or "") for t in latest_snap if t.get("name")}
     merged_candidates = [str(n) for n in list(fresh.enabled_tool_names or [])]
     for t in synced_tools:
         tn = str(t["name"])

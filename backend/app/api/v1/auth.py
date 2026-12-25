@@ -86,9 +86,7 @@ async def register_user(
     payload: RegisterRequest,
     db: AsyncSession = Depends(get_db),
 ) -> AuthTokenResponse:
-    existing = await db.scalar(
-        select(User).where(func.lower(User.username) == payload.username.lower())
-    )
+    existing = await db.scalar(select(User).where(func.lower(User.username) == payload.username.lower()))
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -201,11 +199,7 @@ async def change_password(
 
 
 async def _load_user_for_preferences_update(db: AsyncSession, fallback_user: User) -> User:
-    stmt = (
-        select(User)
-        .where(User.id == fallback_user.id)
-        .execution_options(populate_existing=True)
-    )
+    stmt = select(User).where(User.id == fallback_user.id).execution_options(populate_existing=True)
     if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
     return (await db.scalar(stmt)) or fallback_user

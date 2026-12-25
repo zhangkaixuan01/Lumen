@@ -150,11 +150,7 @@ class UserProfileUpdate(BaseModel):
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
         ):
             raise ValueError("头像地址包含非法字符")
-        if not (
-            cleaned.startswith("/static/")
-            or cleaned.startswith("http://")
-            or cleaned.startswith("https://")
-        ):
+        if not (cleaned.startswith("/static/") or cleaned.startswith("http://") or cleaned.startswith("https://")):
             raise ValueError("头像地址格式无效")
         return cleaned
 

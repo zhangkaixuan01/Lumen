@@ -28,9 +28,7 @@ from app.storage.local import LocalStorageProvider
 
 
 @pytest.mark.asyncio
-async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(
-    tmp_path, monkeypatch
-) -> None:
+async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "pub_ip_local.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     async with engine.begin() as conn:
@@ -116,9 +114,7 @@ async def test_public_ip_local_storage_reads_disk_for_deepseek_and_volcengine(
 
 
 @pytest.mark.asyncio
-async def test_preconfigured_video_node_blackboard_selection_and_generate_inheritance(
-    tmp_path, monkeypatch
-) -> None:
+async def test_preconfigured_video_node_blackboard_selection_and_generate_inheritance(tmp_path, monkeypatch) -> None:
     import app.agents.canvas_agent as _ca
     import app.agents.tools.generation_tools as _gt
 
@@ -267,9 +263,7 @@ async def test_preconfigured_video_node_blackboard_selection_and_generate_inheri
 
 
 @pytest.mark.asyncio
-async def test_seedance_pure_t2v_guardrail_direct_execution_and_model_not_open_message(
-    tmp_path, monkeypatch
-) -> None:
+async def test_seedance_pure_t2v_guardrail_direct_execution_and_model_not_open_message(tmp_path, monkeypatch) -> None:
     import app.orchestration.direct_runner as _dr
 
     provider = VolcengineVideoProvider(Settings(volcengine_ark_api_key="ark-key"))
@@ -309,9 +303,7 @@ async def test_seedance_pure_t2v_guardrail_direct_execution_and_model_not_open_m
                 "Please activate the model service in the Ark Console.', 'type': 'Not Found'}}"
             )
 
-    provider._ark = SimpleNamespace(
-        content_generation=SimpleNamespace(tasks=FakeTasksClient())
-    )  # type: ignore[assignment]
+    provider._ark = SimpleNamespace(content_generation=SimpleNamespace(tasks=FakeTasksClient()))  # type: ignore[assignment]
     with pytest.raises(RuntimeError) as exc_info:
         await provider.generate_video(
             VideoGenerationRequest(
@@ -419,12 +411,8 @@ async def test_seedance_pure_t2v_guardrail_direct_execution_and_model_not_open_m
             assert res_out["url"].startswith("http://203.0.113.10/static/storage/canvas/")
             assert len(captured_reqs) == 1
             creq = captured_reqs[0]
-            assert creq.first_frame_url is not None and creq.first_frame_url.startswith(
-                "data:image/png;base64,"
-            )
-            assert creq.last_frame_url is not None and creq.last_frame_url.startswith(
-                "data:image/png;base64,"
-            )
+            assert creq.first_frame_url is not None and creq.first_frame_url.startswith("data:image/png;base64,")
+            assert creq.last_frame_url is not None and creq.last_frame_url.startswith("data:image/png;base64,")
             assert creq.omni_reference_task_type is None
             assert creq.generate_audio is False
             assert creq.duration_seconds == 4

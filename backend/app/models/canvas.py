@@ -17,20 +17,14 @@ if TYPE_CHECKING:
 
 class Canvas(TimestampMixin, Base):
     __tablename__ = "canvases"
-    __table_args__ = (
-        Index("ix_canvases_user_space_updated", "user_id", "space_type", desc("updated_at")),
-    )
+    __table_args__ = (Index("ix_canvases_user_space_updated", "user_id", "space_type", desc("updated_at")),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("cvs")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("cvs"))
     user_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True
     )
     # personal | team
-    space_type: Mapped[str] = mapped_column(
-        String(16), default="personal", index=True, nullable=False
-    )
+    space_type: Mapped[str] = mapped_column(String(16), default="personal", index=True, nullable=False)
     team_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("teams.id", ondelete="CASCADE"), index=True, nullable=True
     )
@@ -81,9 +75,7 @@ class Canvas(TimestampMixin, Base):
 class CanvasNode(TimestampMixin, Base):
     __tablename__ = "canvas_nodes"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("nod")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("nod"))
     canvas_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
     )
@@ -112,13 +104,9 @@ class CanvasNode(TimestampMixin, Base):
 
 class CanvasEdge(TimestampMixin, Base):
     __tablename__ = "canvas_edges"
-    __table_args__ = (
-        Index("ix_canvas_edges_canvas_created_id", "canvas_id", "created_at", "id"),
-    )
+    __table_args__ = (Index("ix_canvas_edges_canvas_created_id", "canvas_id", "created_at", "id"),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("edg")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("edg"))
     canvas_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
     )

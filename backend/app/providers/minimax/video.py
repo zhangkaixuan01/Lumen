@@ -77,29 +77,17 @@ def is_minimax_v2_video_model(model_id: str | None) -> bool:
 
 
 def _get_ref_images(request: VideoGenerationRequest) -> list[str]:
-    vals = (
-        getattr(request, "reference_image_urls", None)
-        or getattr(request, "reference_images", None)
-        or []
-    )
+    vals = getattr(request, "reference_image_urls", None) or getattr(request, "reference_images", None) or []
     return [str(u).strip() for u in vals if str(u or "").strip()]
 
 
 def _get_ref_videos(request: VideoGenerationRequest) -> list[str]:
-    vals = (
-        getattr(request, "reference_video_urls", None)
-        or getattr(request, "reference_videos", None)
-        or []
-    )
+    vals = getattr(request, "reference_video_urls", None) or getattr(request, "reference_videos", None) or []
     return [str(u).strip() for u in vals if str(u or "").strip()]
 
 
 def _get_ref_audios(request: VideoGenerationRequest) -> list[str]:
-    vals = (
-        getattr(request, "reference_audio_urls", None)
-        or getattr(request, "reference_audios", None)
-        or []
-    )
+    vals = getattr(request, "reference_audio_urls", None) or getattr(request, "reference_audios", None) or []
     return [str(u).strip() for u in vals if str(u or "").strip()]
 
 
@@ -118,20 +106,14 @@ class MiniMaxVideoProvider(VideoGenProvider):
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
         if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
-            ) as temp_client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False) as temp_client:
                 yield temp_client
             return
         loop_id = _current_loop_id()
         if (
             self._http_client is None
             or self._http_client.is_closed
-            or (
-                self._http_client_loop_id is not None
-                and loop_id is not None
-                and self._http_client_loop_id != loop_id
-            )
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
         ):
             old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
@@ -159,12 +141,9 @@ class MiniMaxVideoProvider(VideoGenProvider):
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:].strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key"
-            )
+            raise RuntimeError("未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key")
         raw_base = str(
-            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL)
-            or DEFAULT_MINIMAX_BASE_URL
+            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL) or DEFAULT_MINIMAX_BASE_URL
         ).strip()
         root_url = resolve_minimax_root_url(raw_base)
         return api_key, root_url
@@ -253,9 +232,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
         raw_dur = int(request.duration_seconds) if int(request.duration_seconds) > 0 else 5
         duration = max(4, min(15, raw_dur))
 
-        has_visual_refs = bool(
-            request.first_frame_url or request.last_frame_url or capped_ref_imgs or capped_ref_vids
-        )
+        has_visual_refs = bool(request.first_frame_url or request.last_frame_url or capped_ref_imgs or capped_ref_vids)
         raw_ratio = str(request.ratio or "16:9").strip()
         if not has_visual_refs and raw_ratio.lower() in ("adaptive", "auto", ""):
             eff_ratio = "16:9"
@@ -342,9 +319,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
         trace_id = _extract_minimax_trace_id(body, resp)
         file_obj = body.get("file") if isinstance(body, dict) and isinstance(body.get("file"), dict) else {}
         dl_url = str(
-            file_obj.get("download_url")
-            or (body.get("download_url") if isinstance(body, dict) else "")
-            or ""
+            file_obj.get("download_url") or (body.get("download_url") if isinstance(body, dict) else "") or ""
         ).strip()
         if not dl_url:
             err = RuntimeError(f"MiniMax 视频任务 {vendor_task_id} 文件检索未返回 download_url")
@@ -387,18 +362,10 @@ class MiniMaxVideoProvider(VideoGenProvider):
         if clean_resume and not raw_task_id:
             raise ValueError(f"无效的 MiniMax 视频恢复任务 ID: {resume_task_id!r}")
 
-        payload = (
-            self.build_v2_create_payload(request)
-            if is_v2
-            else self.build_v1_create_payload(request)
-        )
+        payload = self.build_v2_create_payload(request) if is_v2 else self.build_v1_create_payload(request)
         served_model: str | None = None
         fallback_from: str | None = None
-        if (
-            not is_v2
-            and wire_model == "MiniMax-Hailuo-2.3-Fast"
-            and not payload.get("first_frame_image")
-        ):
+        if not is_v2 and wire_model == "MiniMax-Hailuo-2.3-Fast" and not payload.get("first_frame_image"):
             fallback_from = "MiniMax-Hailuo-2.3-Fast"
             wire_model = "MiniMax-Hailuo-2.3"
             served_model = "MiniMax-Hailuo-2.3"
@@ -416,20 +383,12 @@ class MiniMaxVideoProvider(VideoGenProvider):
         async with self._borrow_http_client() as client:
             submit_trace_id: str | None = None
             if clean_resume:
-                await _safe_progress(
-                    on_progress, 12, f"正在恢复轮询已有 MiniMax 海螺视频任务 ({vendor_task_id})..."
-                )
+                await _safe_progress(on_progress, 12, f"正在恢复轮询已有 MiniMax 海螺视频任务 ({vendor_task_id})...")
                 with contextlib.suppress(Exception):
                     await notify_current_audit_vendor_ids(vendor_task_id=vendor_task_id)
             else:
-                create_url = (
-                    f"{root_url}/v2/video_generation"
-                    if is_v2
-                    else f"{root_url}/v1/video_generation"
-                )
-                await _safe_progress(
-                    on_progress, 8, f"正在提交 MiniMax {wire_model} 视频异步任务..."
-                )
+                create_url = f"{root_url}/v2/video_generation" if is_v2 else f"{root_url}/v1/video_generation"
+                await _safe_progress(on_progress, 8, f"正在提交 MiniMax {wire_model} 视频异步任务...")
                 try:
                     create_resp = await client.post(create_url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
@@ -440,16 +399,8 @@ class MiniMaxVideoProvider(VideoGenProvider):
                 except ValueError:
                     create_body = create_resp.text
 
-                if (
-                    not is_v2
-                    and wire_model == "MiniMax-Hailuo-2.3-Fast"
-                    and isinstance(create_body, dict)
-                ):
-                    br_sub = (
-                        create_body.get("base_resp")
-                        if isinstance(create_body.get("base_resp"), dict)
-                        else {}
-                    )
+                if not is_v2 and wire_model == "MiniMax-Hailuo-2.3-Fast" and isinstance(create_body, dict):
+                    br_sub = create_body.get("base_resp") if isinstance(create_body.get("base_resp"), dict) else {}
                     if br_sub.get("status_code") == 2013:
                         fallback_from = "MiniMax-Hailuo-2.3-Fast"
                         wire_model = "MiniMax-Hailuo-2.3"
@@ -458,17 +409,13 @@ class MiniMaxVideoProvider(VideoGenProvider):
                         try:
                             create_resp = await client.post(create_url, headers=headers, json=payload)
                         except httpx.HTTPError as exc:
-                            raise RuntimeError(
-                                f"连接 MiniMax 视频服务失败（{root_url}）：{exc}"
-                            ) from exc
+                            raise RuntimeError(f"连接 MiniMax 视频服务失败（{root_url}）：{exc}") from exc
                         try:
                             create_body = create_resp.json()
                         except ValueError:
                             create_body = create_resp.text
 
-                _check_minimax_base_resp(
-                    create_body, http_status=create_resp.status_code, resp=create_resp
-                )
+                _check_minimax_base_resp(create_body, http_status=create_resp.status_code, resp=create_resp)
                 submit_trace_id = _extract_minimax_trace_id(create_body, create_resp)
 
                 if isinstance(create_body, dict):
@@ -531,10 +478,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
                         poll_resp = await client.get(poll_url, headers=poll_headers)
                     except httpx.HTTPError as poll_exc:
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                             _attach_minimax_err_meta(
                                 poll_exc,
                                 task_id=vendor_task_id,
@@ -567,13 +511,8 @@ class MiniMaxVideoProvider(VideoGenProvider):
                         1024,
                     ):
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
-                            _check_minimax_base_resp(
-                                poll_body, http_status=poll_resp.status_code, resp=poll_resp
-                            )
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
+                            _check_minimax_base_resp(poll_body, http_status=poll_resp.status_code, resp=poll_resp)
                         backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
                         await _sleep_with_cancel(backoff, cancel_check)
                         continue
@@ -583,9 +522,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
                 assert poll_resp is not None
 
                 try:
-                    _check_minimax_base_resp(
-                        poll_body, http_status=poll_resp.status_code, resp=poll_resp
-                    )
+                    _check_minimax_base_resp(poll_body, http_status=poll_resp.status_code, resp=poll_resp)
                 except Exception as check_exc:
                     _attach_minimax_err_meta(
                         check_exc,
@@ -600,17 +537,12 @@ class MiniMaxVideoProvider(VideoGenProvider):
                     else (poll_body if isinstance(poll_body, dict) else {})
                 )
                 status_str = coerce_enum_str(
-                    task_obj.get("status")
-                    or (poll_body.get("status") if isinstance(poll_body, dict) else "")
+                    task_obj.get("status") or (poll_body.get("status") if isinstance(poll_body, dict) else "")
                 )
                 st_low = status_str.lower()
 
                 if st_low in ("succeeded", "success", "completed"):
-                    content_obj = (
-                        task_obj.get("content")
-                        if isinstance(task_obj.get("content"), dict)
-                        else {}
-                    )
+                    content_obj = task_obj.get("content") if isinstance(task_obj.get("content"), dict) else {}
                     video_url = str(
                         content_obj.get("url")
                         or content_obj.get("video_url")
@@ -647,11 +579,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
 
                     await _safe_progress(on_progress, 90, "海螺视频生成完成，正在转存至对象存储...")
 
-                    rep_dur_raw = (
-                        task_obj.get("duration")
-                        or content_obj.get("duration")
-                        or eff_duration
-                    )
+                    rep_dur_raw = task_obj.get("duration") or content_obj.get("duration") or eff_duration
                     try:
                         rep_dur = float(rep_dur_raw)
                     except (TypeError, ValueError):
@@ -705,24 +633,19 @@ class MiniMaxVideoProvider(VideoGenProvider):
                 if st_low in ("failed", "fail", "cancelled", "canceled", "expired"):
                     err_obj = task_obj.get("error")
                     if isinstance(err_obj, dict):
-                        err_msg = str(
-                            err_obj.get("message") or err_obj.get("code") or status_str
-                        ).strip()
+                        err_msg = str(err_obj.get("message") or err_obj.get("code") or status_str).strip()
                     else:
                         err_msg = str(
                             err_obj
                             or task_obj.get("error_message")
                             or (
                                 (poll_body.get("base_resp") or {}).get("status_msg")
-                                if isinstance(poll_body, dict)
-                                and isinstance(poll_body.get("base_resp"), dict)
+                                if isinstance(poll_body, dict) and isinstance(poll_body.get("base_resp"), dict)
                                 else ""
                             )
                             or status_str
                         ).strip()
-                    err_term = RuntimeError(
-                        f"MiniMax {wire_model} 视频任务 {vendor_task_id} 失败：{err_msg}"
-                    )
+                    err_term = RuntimeError(f"MiniMax {wire_model} 视频任务 {vendor_task_id} 失败：{err_msg}")
                     err_term._vendor_task_terminal = True  # type: ignore[attr-defined]
                     raise _attach_minimax_err_meta(
                         err_term,
@@ -733,9 +656,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
                 if on_progress:
                     if st_low in ("queued", "queueing", "preparing", "pending", "submitted", ""):
                         est = min(25, 10 + attempt * 2)
-                        await _safe_progress(
-                            on_progress, est, f"海螺排队中 ({status_str or 'Queueing'})..."
-                        )
+                        await _safe_progress(on_progress, est, f"海螺排队中 ({status_str or 'Queueing'})...")
                     else:
                         running_attempts += 1
                         est = min(85, 25 + running_attempts * 3)

@@ -202,9 +202,7 @@ async def test_agent_canvas_ops_upsert_character_card_and_export_rough_cut(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             owner_id, _, h_owner = await _register_user(client, "w2owner", "主创导演")
             viewer_id, _, h_viewer = await _register_user(client, "w2viewer", "只读协作者")
             assert h_viewer
@@ -412,8 +410,7 @@ async def test_agent_canvas_ops_upsert_character_card_and_export_rough_cut(
             char_ev_cids = {
                 cid
                 for cid, ev in published_events
-                if ev["type"] == "canvas.character_cards.updated"
-                and ev["data"].get("scope") == "folder"
+                if ev["type"] == "canvas.character_cards.updated" and ev["data"].get("scope") == "folder"
             }
             assert {canvas_id, sibling_canvas_id}.issubset(char_ev_cids)
 
@@ -423,13 +420,7 @@ async def test_agent_canvas_ops_upsert_character_card_and_export_rough_cut(
             cut_nd = await db.get(CanvasNode, cut_nid)
             assert cut_nd is not None
             assert cut_nd.title == "EP01 粗剪带字幕版"
-            cut_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(CanvasEdge.target_node_id == cut_nid)
-                    )
-                ).all()
-            )
+            cut_edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.target_node_id == cut_nid))).all())
             assert {e.source_node_id for e in cut_edges} == {
                 v1_nd.id,
                 v2_nd.id,
@@ -867,9 +858,7 @@ async def test_ui_action_compare_candidates_group_expansion_and_dedup(
                 label="三套海报美术比稿",
             )
             assert "共 3 项候选方案" in out_msg
-            cmp_actions = [
-                a for a in deps.client_actions if a.get("action") == "compare_candidates"
-            ]
+            cmp_actions = [a for a in deps.client_actions if a.get("action") == "compare_candidates"]
             assert len(cmp_actions) == 1
             assert cmp_actions[0] == {
                 "run_id": "run_cmp_1",
@@ -923,9 +912,7 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             # Notice: ZERO cloud API keys configured on either user!
             _, _, h_owner = await _register_user(client, "clipowner", "剪辑师")
             _, _, h_viewer = await _register_user(client, "clipviewer", "审片员")
@@ -1050,9 +1037,7 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
                 split_nodes = [await s.get(CanvasNode, it["node_id"]) for it in split_items]
                 assert all(sn is not None and sn.position_x > vid_nd.position_x for sn in split_nodes)
                 placed_coords = [
-                    (round(n.position_x, 1), round(n.position_y, 1))
-                    for n in [trim_nd, *split_nodes]
-                    if n is not None
+                    (round(n.position_x, 1), round(n.position_y, 1)) for n in [trim_nd, *split_nodes] if n is not None
                 ]
                 assert len(set(placed_coords)) == 4  # collision-free right_of placement against trim_nd & siblings
 
@@ -1078,13 +1063,7 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             assert sub_item["size_bytes"] > 1000
             async with session_factory() as s:
                 sub_edges = list(
-                    (
-                        await s.scalars(
-                            select(CanvasEdge).where(
-                                CanvasEdge.target_node_id == sub_item["node_id"]
-                            )
-                        )
-                    ).all()
+                    (await s.scalars(select(CanvasEdge).where(CanvasEdge.target_node_id == sub_item["node_id"]))).all()
                 )
                 assert {e.source_node_id for e in sub_edges} == {vid_nd.id, sub_nd.id}
     finally:
@@ -1119,9 +1098,7 @@ async def test_workflow_templates_multi_team_rbac_and_agent_apply(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             uid_a, _, h_a = await _register_user(client, "tplaowner", "A团队长")
             uid_m, _, h_m = await _register_user(client, "tplamember", "A团成员")
             uid_b, _, h_b = await _register_user(client, "tplbstranger", "B团外部人")
@@ -1230,18 +1207,10 @@ async def test_workflow_templates_multi_team_rbac_and_agent_apply(
                 assert "已套用模板「B个人双镜分镜流」" in ok_apply["results_text"]
 
                 spawned_nodes = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode).where(CanvasNode.canvas_id == cvs_b["id"])
-                        )
-                    ).all()
+                    (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs_b["id"]))).all()
                 )
                 spawned_edges = list(
-                    (
-                        await db.scalars(
-                            select(CanvasEdge).where(CanvasEdge.canvas_id == cvs_b["id"])
-                        )
-                    ).all()
+                    (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs_b["id"]))).all()
                 )
                 assert len(spawned_nodes) == 3  # 2 workflow nodes + 1 wrapper group
                 assert len(spawned_edges) == 1

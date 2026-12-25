@@ -368,9 +368,7 @@ def _run_extract_audio_from_video_sync(
     probed_in_dur = 0.0
     m_dur = _DURATION_RE.search(probe_stderr)
     if m_dur:
-        probed_in_dur = (
-            int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
-        )
+        probed_in_dur = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
 
     st = max(0.0, float(start_sec or 0.0))
     ed: float | None = None
@@ -383,9 +381,7 @@ def _run_extract_audio_from_video_sync(
     elif probed_in_dur > 0 and probed_in_dur - st < 0.2:
         raise ValueError("提取音轨的有效时长不能少于 0.2 秒，请检查起止时间范围")
 
-    out_fmt: Literal["wav", "mp3"] = (
-        "mp3" if str(output_format or "wav").strip().lower() == "mp3" else "wav"
-    )
+    out_fmt: Literal["wav", "mp3"] = "mp3" if str(output_format or "wav").strip().lower() == "mp3" else "wav"
     out_ext = ".mp3" if out_fmt == "mp3" else ".wav"
     out_path = work_dir / f"extracted_audio{out_ext}"
 
@@ -423,11 +419,7 @@ def _run_extract_audio_from_video_sync(
         raise RuntimeError(f"FFmpeg 视频音轨提取失败：{err_tail}")
 
     probed_out = probe_audio_duration_sync(ffmpeg_exe, out_path)
-    fallback_dur = (
-        max(0.2, ed - st)
-        if ed is not None
-        else (max(0.2, probed_in_dur - st) if probed_in_dur > 0 else 0.2)
-    )
+    fallback_dur = max(0.2, ed - st) if ed is not None else (max(0.2, probed_in_dur - st) if probed_in_dur > 0 else 0.2)
     actual_dur = probed_out if probed_out > 0 else fallback_dur
     return out_path.read_bytes(), actual_dur
 
@@ -457,15 +449,11 @@ def _run_audio_concat_sync(
     concat_labels: list[str] = []
     for i in range(len(in_paths)):
         fc_parts.append(
-            f"[{i}:a]aresample=44100,"
-            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"asetpts=PTS-STARTPTS[a{i}]"
+            f"[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
         )
         concat_labels.append(f"[a{i}]")
         if eff_gap > 0.01 and i < len(in_paths) - 1:
-            fc_parts.append(
-                f"anullsrc=r=44100:cl=stereo:d={eff_gap:.3f}[g{i}]"
-            )
+            fc_parts.append(f"anullsrc=r=44100:cl=stereo:d={eff_gap:.3f}[g{i}]")
             concat_labels.append(f"[g{i}]")
 
     post_chain: list[str] = []
@@ -476,14 +464,10 @@ def _run_audio_concat_sync(
 
     n_segs = len(concat_labels)
     if post_chain:
-        fc_parts.append(
-            f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[cat_raw]"
-        )
+        fc_parts.append(f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[cat_raw]")
         fc_parts.append(f"[cat_raw]{','.join(post_chain)}[aout]")
     else:
-        fc_parts.append(
-            f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[aout]"
-        )
+        fc_parts.append(f"{''.join(concat_labels)}concat=n={n_segs}:v=0:a=1[aout]")
 
     cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", "[aout]", "-vn"])
     if output_format == "mp3":
@@ -747,9 +731,7 @@ async def _prepare_ark_audio_inputs(
         or _extract_storage_object_key(aout, audio_url, storage)
     )
     is_external_public = (
-        _is_public_http_url(audio_url)
-        and not is_protected_internal
-        and await _is_safe_download_url(audio_url)
+        _is_public_http_url(audio_url) and not is_protected_internal and await _is_safe_download_url(audio_url)
     )
 
     known_size = 0
@@ -767,14 +749,8 @@ async def _prepare_ark_audio_inputs(
 
     ext_low_hint = Path(hint_path.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
     is_wav_fmt = norm_mime in ("audio/wav", "audio/x-wav", "audio/wave") or ext_low_hint == ".wav"
-    ds_inline_cap = (
-        DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES if is_wav_fmt else DASHSCOPE_INLINE_RAW_MAX_BYTES
-    )
-    needs_ds_compact = (
-        is_dashscope_prov
-        and not is_external_public
-        and (known_size <= 0 or known_size > ds_inline_cap)
-    )
+    ds_inline_cap = DASHSCOPE_INLINE_WAV_RAW_MAX_BYTES if is_wav_fmt else DASHSCOPE_INLINE_RAW_MAX_BYTES
+    needs_ds_compact = is_dashscope_prov and not is_external_public and (known_size <= 0 or known_size > ds_inline_cap)
 
     if not is_supported_fmt or needs_ds_compact:
         # Convert unsupported formats or >7MB (>2MB WAV) Bailian local audio to mono 16k MP3
@@ -795,9 +771,7 @@ async def _prepare_ark_audio_inputs(
                 _transcode_audio_to_ark_mp3_sync, ffmpeg_exe, src_path_candidate, eff_dir
             )
             mp3_size = mp3_path.stat().st_size
-            eff_b64_cap = (
-                DASHSCOPE_INLINE_RAW_MAX_BYTES if is_dashscope_prov else ARK_AUDIO_BASE64_MAX_BYTES
-            )
+            eff_b64_cap = DASHSCOPE_INLINE_RAW_MAX_BYTES if is_dashscope_prov else ARK_AUDIO_BASE64_MAX_BYTES
             if is_dashscope_prov and mp3_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
                 mp3_path = await asyncio.to_thread(
                     _transcode_audio_to_ark_mp3_sync,
@@ -821,11 +795,7 @@ async def _prepare_ark_audio_inputs(
         return [audio_url], []
 
     eff_raw_b64_cap = ds_inline_cap if is_dashscope_prov else ARK_AUDIO_BASE64_MAX_BYTES
-    if (
-        norm_mime.startswith("audio/")
-        and known_size > 0
-        and known_size <= eff_raw_b64_cap
-    ):
+    if norm_mime.startswith("audio/") and known_size > 0 and known_size <= eff_raw_b64_cap:
         raw_b = (
             media.data
             if (media is not None and getattr(media, "data", None))
@@ -843,11 +813,7 @@ async def _prepare_ark_audio_inputs(
     if upload_path is None and media is not None and getattr(media, "data", None):
         with tempfile.TemporaryDirectory(prefix="lumen_ark_aud_") as owned_tmp:
             eff_dir = work_dir or Path(owned_tmp)
-            ext = (
-                _MIME_TO_AUDIO_EXT.get(norm_mime)
-                or mimetypes.guess_extension(norm_mime)
-                or ".wav"
-            )
+            ext = _MIME_TO_AUDIO_EXT.get(norm_mime) or mimetypes.guess_extension(norm_mime) or ".wav"
             upload_path = eff_dir / f"ark_upload{ext}"
             await asyncio.to_thread(upload_path.write_bytes, media.data)
             if hasattr(aud_llm, "upload_media_file"):
@@ -1172,9 +1138,7 @@ async def extract_subtitles_via_ark_waterfall(
     if eff_probed_dur <= 0.0 and local_fallback_path is not None and local_fallback_path.is_file():
         try:
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-            eff_probed_dur = await asyncio.to_thread(
-                probe_audio_duration_sync, ffmpeg_exe, local_fallback_path
-            )
+            eff_probed_dur = await asyncio.to_thread(probe_audio_duration_sync, ffmpeg_exe, local_fallback_path)
         except Exception:
             eff_probed_dur = 0.0
     if eff_probed_dur <= 0.0:
@@ -1194,12 +1158,8 @@ async def extract_subtitles_via_ark_waterfall(
     ):
         purpose_norm = "voice"
     is_music_or_sfx = purpose_norm in ("music", "sfx", "bgm")
-    is_sa15_node = is_seed_audio_1_5_model(
-        str(aout.get("model_id") or node_cfg.get("model") or "")
-    )
-    has_timed_transcript = bool(
-        out_txt and (_TIMED_LINE_RE.search(out_txt) or _TIMED_COLON_SEC_RE.search(out_txt))
-    )
+    is_sa15_node = is_seed_audio_1_5_model(str(aout.get("model_id") or node_cfg.get("model") or ""))
+    has_timed_transcript = bool(out_txt and (_TIMED_LINE_RE.search(out_txt) or _TIMED_COLON_SEC_RE.search(out_txt)))
 
     known_dialogue = ""
     if hint_txt:
@@ -1210,8 +1170,7 @@ async def extract_subtitles_via_ark_waterfall(
         known_dialogue = cfg_prompt
 
     has_timed_known = bool(
-        known_dialogue
-        and (_TIMED_LINE_RE.search(known_dialogue) or _TIMED_COLON_SEC_RE.search(known_dialogue))
+        known_dialogue and (_TIMED_LINE_RE.search(known_dialogue) or _TIMED_COLON_SEC_RE.search(known_dialogue))
     )
     clean_known_summary = (
         _extract_dialogue_for_subtitle_fallback(known_dialogue, force_strip=True)
@@ -1227,25 +1186,11 @@ async def extract_subtitles_via_ark_waterfall(
         srt_tgt = str(aout.get("subtitle_srt") or "").strip()
         srt_src = str(aout.get("subtitle_source_srt") or "").strip()
         if srt_tgt and srt_src:
-            srt_md = (
-                "# 翻配双语字幕 (SRT)\n\n"
-                "## 目标语言字幕\n\n"
-                f"{srt_tgt}\n\n"
-                "## 源语言字幕\n\n"
-                f"{srt_src}\n"
-            )
+            srt_md = f"# 翻配双语字幕 (SRT)\n\n## 目标语言字幕\n\n{srt_tgt}\n\n## 源语言字幕\n\n{srt_src}\n"
         elif srt_tgt:
-            srt_md = (
-                srt_tgt + "\n"
-                if srt_tgt.startswith("#")
-                else f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
-            )
+            srt_md = srt_tgt + "\n" if srt_tgt.startswith("#") else f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
         elif srt_src:
-            srt_md = (
-                srt_src + "\n"
-                if srt_src.startswith("#")
-                else f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
-            )
+            srt_md = srt_src + "\n" if srt_src.startswith("#") else f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
         else:
             raw_sub = aout.get("subtitle")
             if _has_timed_raw_subtitle(raw_sub):
@@ -1266,9 +1211,10 @@ async def extract_subtitles_via_ark_waterfall(
 
     # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` or Bailian `qwen3.8-omni-flash` alignment / diarized ASR
     wf_settings = getattr(models, "settings", None) if models is not None else None
-    if not srt_md and models is not None and (
-        getattr(wf_settings, "volcengine_ark_api_key", None)
-        or getattr(wf_settings, "dashscope_api_key", None)
+    if (
+        not srt_md
+        and models is not None
+        and (getattr(wf_settings, "volcengine_ark_api_key", None) or getattr(wf_settings, "dashscope_api_key", None))
     ):
         eff_media = media
         if eff_media is None and local_fallback_path is not None and local_fallback_path.is_file():
@@ -1283,12 +1229,8 @@ async def extract_subtitles_via_ark_waterfall(
                 size=f_size,
                 local_path=local_fallback_path,
             )
-        wf_node_id = (
-            node.get("id") if isinstance(node, dict) else getattr(node, "id", None)
-        )
-        wf_canvas_id = (
-            node.get("canvas_id") if isinstance(node, dict) else getattr(node, "canvas_id", None)
-        )
+        wf_node_id = node.get("id") if isinstance(node, dict) else getattr(node, "id", None)
+        wf_canvas_id = node.get("canvas_id") if isinstance(node, dict) else getattr(node, "canvas_id", None)
         with audit_scope(canvas_id=wf_canvas_id, node_id=wf_node_id):
             ark_srt, ark_plain = await _run_ark_tier2_subtitle_extraction(
                 models=models,
@@ -1343,11 +1285,7 @@ async def execute_node_audio_clip(
     base_title = node_title.strip()[:140]
     aout = dict(node.output or {})
     node_cfg = dict(node.config or {})
-    aparams = (
-        dict(node_cfg.get("params") or {})
-        if isinstance(node_cfg.get("params"), dict)
-        else {}
-    )
+    aparams = dict(node_cfg.get("params") or {}) if isinstance(node_cfg.get("params"), dict) else {}
     aout_source_low = str(aout.get("source") or "").strip().lower()
     src_is_uploaded = bool(
         aout_source_low != "generated"
@@ -1446,19 +1384,13 @@ async def execute_node_audio_clip(
                     await asyncio.to_thread(src_path.write_bytes, media.data)
 
                 try:
-                    probed_dur = await asyncio.to_thread(
-                        probe_audio_duration_sync, ffmpeg_exe, src_path
-                    )
+                    probed_dur = await asyncio.to_thread(probe_audio_duration_sync, ffmpeg_exe, src_path)
                     fallback_dur = max(0.5, float(aout.get("duration") or 2.4))
                     eff_probed_dur = probed_dur if probed_dur > 0 else fallback_dur
 
                     if payload.mode == "process":
                         start_sec = max(0.0, float(payload.start_sec or 0.0))
-                        eff_end = (
-                            float(payload.end_sec)
-                            if payload.end_sec is not None
-                            else eff_probed_dur
-                        )
+                        eff_end = float(payload.end_sec) if payload.end_sec is not None else eff_probed_dur
                         if probed_dur > 0:
                             eff_end = min(eff_end, probed_dur)
                         if eff_end - start_sec < 0.2:
@@ -1509,9 +1441,7 @@ async def execute_node_audio_clip(
                                 detail="未检测到可切轴的配音台词，请在输入框补充台词文本后再提取 SRT 字幕",
                             )
                 except subprocess.TimeoutExpired as exc:
-                    raise HTTPException(
-                        status_code=504, detail="音频处理超时，请缩短片段后重试"
-                    ) from exc
+                    raise HTTPException(status_code=504, detail="音频处理超时，请缩短片段后重试") from exc
                 except RuntimeError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:
@@ -1578,21 +1508,21 @@ async def execute_node_audio_clip(
 
             if payload.save_to_canvas and new_nid is not None:
                 all_cvs_nodes = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
-                        )
-                    ).all()
+                    (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
                 )
                 dur_round = round(actual_dur, 2)
                 carried_text = str(aout.get("text") or "").strip()
-                src_purpose = str(
-                    ((node.config or {}).get("params") or {}).get("purpose")
-                    or (node.output or {}).get("purpose")
-                    or aparams.get("purpose")
-                    or aout.get("purpose")
-                    or ""
-                ).strip().lower()
+                src_purpose = (
+                    str(
+                        ((node.config or {}).get("params") or {}).get("purpose")
+                        or (node.output or {}).get("purpose")
+                        or aparams.get("purpose")
+                        or aout.get("purpose")
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
                 if src_purpose == "music" and (
                     re.match(
                         r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
@@ -1717,11 +1647,7 @@ async def execute_node_audio_clip(
                         data={
                             "actor": "user",
                             "nodes": patch_nodes,
-                            "edges": (
-                                [serialize_edge_for_sse(new_edge)]
-                                if new_edge is not None
-                                else []
-                            ),
+                            "edges": ([serialize_edge_for_sse(new_edge)] if new_edge is not None else []),
                         },
                     ),
                 )
@@ -1795,13 +1721,7 @@ async def execute_node_audio_clip(
             flag_modified(existing_sub, "output")
             sub_node = existing_sub
         else:
-            all_cvs_nodes = list(
-                (
-                    await db.scalars(
-                        select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
-                    )
-                ).all()
-            )
+            all_cvs_nodes = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all())
             sub_x, sub_y = _compute_semantic_position(
                 placement="right_of",
                 anchor_node=live_node,
@@ -1886,11 +1806,7 @@ async def execute_node_audio_clip(
                         data={
                             "actor": "user",
                             "nodes": patch_nodes,
-                            "edges": (
-                                [serialize_edge_for_sse(sub_edge)]
-                                if sub_edge is not None
-                                else []
-                            ),
+                            "edges": ([serialize_edge_for_sse(sub_edge)] if sub_edge is not None else []),
                         },
                     ),
                 )
@@ -2009,16 +1925,8 @@ def _split_range_at_middle_comma(
     half_target = vis_len * 0.5
     for m in _ALIGN_COMMA_RE.finditer(text, seg_s, seg_e):
         split_at = m.end()
-        left_vis = sum(
-            1
-            for idx in range(seg_s, split_at)
-            if idx not in delim_idxs and not text[idx].isspace()
-        )
-        right_vis = sum(
-            1
-            for idx in range(split_at, seg_e)
-            if idx not in delim_idxs and not text[idx].isspace()
-        )
+        left_vis = sum(1 for idx in range(seg_s, split_at) if idx not in delim_idxs and not text[idx].isspace())
+        right_vis = sum(1 for idx in range(split_at, seg_e) if idx not in delim_idxs and not text[idx].isspace())
         if left_vis < 2 or right_vis < 2:
             continue
         candidates.append((abs(left_vis - half_target), split_at))
@@ -2026,12 +1934,8 @@ def _split_range_at_middle_comma(
         return [(seg_s, seg_e)]
     _, best_split = min(candidates, key=lambda it: it[0])
     return [
-        *_split_range_at_middle_comma(
-            text, seg_s, best_split, delim_idxs, max_clause_chars, _depth=_depth + 1
-        ),
-        *_split_range_at_middle_comma(
-            text, best_split, seg_e, delim_idxs, max_clause_chars, _depth=_depth + 1
-        ),
+        *_split_range_at_middle_comma(text, seg_s, best_split, delim_idxs, max_clause_chars, _depth=_depth + 1),
+        *_split_range_at_middle_comma(text, best_split, seg_e, delim_idxs, max_clause_chars, _depth=_depth + 1),
     ]
 
 
@@ -2045,19 +1949,13 @@ def _split_long_clause_at_middle_comma(
     if not cleaned:
         return []
     delim_idxs, hi_char_idxs = _index_highlight_spans(cleaned)
-    ranges = _split_range_at_middle_comma(
-        cleaned, 0, len(cleaned), delim_idxs, max_clause_chars, _depth=_depth
-    )
+    ranges = _split_range_at_middle_comma(cleaned, 0, len(cleaned), delim_idxs, max_clause_chars, _depth=_depth)
     if len(ranges) <= 1:
-        reconstructed = _reconstruct_range_with_highlights(
-            cleaned, 0, len(cleaned), delim_idxs, hi_char_idxs
-        )
+        reconstructed = _reconstruct_range_with_highlights(cleaned, 0, len(cleaned), delim_idxs, hi_char_idxs)
         return [reconstructed] if reconstructed else []
     out: list[str] = []
     for r_idx, (rs, re_idx) in enumerate(ranges):
-        sub = _reconstruct_range_with_highlights(
-            cleaned, rs, re_idx, delim_idxs, hi_char_idxs
-        )
+        sub = _reconstruct_range_with_highlights(cleaned, rs, re_idx, delim_idxs, hi_char_idxs)
         if r_idx < len(ranges) - 1:
             sub = _strip_trailing_clause_punct(sub, _TRAILING_COMMA_STRIP_CHARS)
         if sub:
@@ -2076,27 +1974,17 @@ def _split_script_into_punchy_clauses(script_text: str, max_clause_chars: int) -
         if not cleaned_ln:
             continue
         delim_idxs, hi_char_idxs = _index_highlight_spans(cleaned_ln)
-        beat_ranges = [
-            (m.start(), m.end())
-            for m in _SENTENCE_BEAT_RE.finditer(cleaned_ln)
-            if m.group(0).strip()
-        ]
+        beat_ranges = [(m.start(), m.end()) for m in _SENTENCE_BEAT_RE.finditer(cleaned_ln) if m.group(0).strip()]
         if not beat_ranges:
             beat_ranges = [(0, len(cleaned_ln))]
         for bs, be in beat_ranges:
-            sub_ranges = _split_range_at_middle_comma(
-                cleaned_ln, bs, be, delim_idxs, eff_max
-            )
+            sub_ranges = _split_range_at_middle_comma(cleaned_ln, bs, be, delim_idxs, eff_max)
             for s_idx, (rs, re_idx) in enumerate(sub_ranges):
-                piece = _reconstruct_range_with_highlights(
-                    cleaned_ln, rs, re_idx, delim_idxs, hi_char_idxs
-                )
+                piece = _reconstruct_range_with_highlights(cleaned_ln, rs, re_idx, delim_idxs, hi_char_idxs)
                 if not piece:
                     continue
                 if s_idx < len(sub_ranges) - 1:
-                    piece = _strip_trailing_clause_punct(
-                        piece, _TRAILING_COMMA_STRIP_CHARS
-                    )
+                    piece = _strip_trailing_clause_punct(piece, _TRAILING_COMMA_STRIP_CHARS)
                 if piece:
                     clauses.append(piece)
     return [c for c in clauses if c]
@@ -2110,9 +1998,7 @@ def _probe_silences_and_duration_sync(
     tmp_file: Path | None = None
     try:
         if isinstance(media_source, bytes | bytearray | memoryview):
-            with tempfile.NamedTemporaryFile(
-                prefix="lumen_align_", suffix=".wav", delete=False
-            ) as tf:
+            with tempfile.NamedTemporaryFile(prefix="lumen_align_", suffix=".wav", delete=False) as tf:
                 tf.write(bytes(media_source))
                 tmp_file = Path(tf.name)
             src_path = tmp_file
@@ -2144,11 +2030,7 @@ def _probe_silences_and_duration_sync(
         dur = 0.0
         m_dur = _DURATION_RE.search(stderr)
         if m_dur:
-            dur = (
-                int(m_dur.group(1)) * 3600
-                + int(m_dur.group(2)) * 60
-                + float(m_dur.group(3))
-            )
+            dur = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
         if dur <= 0 and src_path.suffix.lower() == ".wav":
             try:
                 with wave.open(str(src_path), "rb") as wf:
@@ -2194,10 +2076,7 @@ def align_script_to_audio_pauses_sync(
     """Deterministically (<200ms, zero-LLM) split `script_text` into punchy clauses and snap cues
     to real acoustic pauses detected via FFmpeg `silencedetect=noise=-32dB:d=0.10`."""
     raw_clauses = _split_script_into_punchy_clauses(script_text, max_clause_chars)
-    clause_pairs = [
-        (rc, _strip_trailing_clause_punct(rc))
-        for rc in raw_clauses
-    ]
+    clause_pairs = [(rc, _strip_trailing_clause_punct(rc)) for rc in raw_clauses]
     clause_pairs = [(rc, dc) for rc, dc in clause_pairs if dc]
     if not clause_pairs:
         return []
@@ -2241,9 +2120,7 @@ def align_script_to_audio_pauses_sync(
     weights: list[float] = []
     for clause in clauses:
         plain = _visible_script_text(clause).replace("*", "")
-        spoken_chars = sum(
-            1 for ch in plain if (not ch.isspace()) and (ch not in _ALIGN_PUNCT_CHARS)
-        )
+        spoken_chars = sum(1 for ch in plain if (not ch.isspace()) and (ch not in _ALIGN_PUNCT_CHARS))
         w = float(max(1, spoken_chars))
         if any(ch in "。！？!?" for ch in plain):
             w += 1.5
@@ -2253,9 +2130,7 @@ def align_script_to_audio_pauses_sync(
     n_cues = len(clauses)
     span = speech_end - speech_start
     min_seg = (
-        0.35
-        if span >= (0.35 * n_cues + 0.04 * (n_cues - 1))
-        else max(0.06, (span - 0.04 * (n_cues - 1)) / n_cues)
+        0.35 if span >= (0.35 * n_cues + 0.04 * (n_cues - 1)) else max(0.06, (span - 0.04 * (n_cues - 1)) / n_cues)
     )
 
     cues: list[dict[str, Any]] = []

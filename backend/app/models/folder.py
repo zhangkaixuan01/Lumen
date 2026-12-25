@@ -17,16 +17,12 @@ if TYPE_CHECKING:
 class CanvasFolder(TimestampMixin, Base):
     __tablename__ = "canvas_folders"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("fld")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("fld"))
     user_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
     # personal | team
-    space_type: Mapped[str] = mapped_column(
-        String(16), default="personal", index=True, nullable=False
-    )
+    space_type: Mapped[str] = mapped_column(String(16), default="personal", index=True, nullable=False)
     team_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("teams.id", ondelete="CASCADE"), index=True, nullable=True
     )

@@ -151,9 +151,7 @@ async def test_canvas_pin_comments_crud_rbac_sse_and_blackboard(
     app.dependency_overrides[get_db] = _override_get_db
 
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             alice_id, _, h_alice = await _register_user(client, "alicew3", "导演Alice")
             bob_id, _, h_bob = await _register_user(client, "bobw3", "审片人Bob")
             _, _, h_mallory = await _register_user(client, "malloryw3", "路人Mallory")
@@ -197,9 +195,7 @@ async def test_canvas_pin_comments_crud_rbac_sse_and_blackboard(
             nid = nd["id"]
 
             # Outsider Mallory is strictly denied (404)
-            assert (
-                await client.get(f"/api/v1/canvases/{cid}/comments", headers=h_mallory)
-            ).status_code == 404
+            assert (await client.get(f"/api/v1/canvases/{cid}/comments", headers=h_mallory)).status_code == 404
             assert (
                 await client.post(
                     f"/api/v1/canvases/{cid}/comments",
@@ -291,9 +287,7 @@ async def test_canvas_pin_comments_crud_rbac_sse_and_blackboard(
             )
 
             # Runtime snapshot includes `comments`
-            snap = (
-                await client.get(f"/api/v1/canvases/{cid}/runtime-snapshot", headers=h_bob)
-            ).json()
+            snap = (await client.get(f"/api/v1/canvases/{cid}/runtime-snapshot", headers=h_bob)).json()
             assert len(snap["comments"]) == 2
 
             # Zone 4 Blackboard renders unresolved comments with node alias, author, reply & escaped tags!
@@ -341,9 +335,7 @@ async def test_canvas_pin_comments_crud_rbac_sse_and_blackboard(
                     ],
                 )
                 assert op_res["ok"] is True
-                cmt_events = [
-                    ev for _, ev in published_events if ev.type == "canvas.comments.updated"
-                ]
+                cmt_events = [ev for _, ev in published_events if ev.type == "canvas.comments.updated"]
                 assert len(cmt_events) == 1
                 assert len(cmt_events[0].data["items"]) == 3
 
@@ -353,14 +345,10 @@ async def test_canvas_pin_comments_crud_rbac_sse_and_blackboard(
                 published_events.clear()
                 rev_res = await revert_run_changeset(db=db, run=run)
                 assert rev_res["reverted"] == 2
-                rev_cmt_events = [
-                    ev for _, ev in published_events if ev.type == "canvas.comments.updated"
-                ]
+                rev_cmt_events = [ev for _, ev in published_events if ev.type == "canvas.comments.updated"]
                 assert len(rev_cmt_events) == 1
                 assert len(rev_cmt_events[0].data["items"]) == 2
-                restored_alice = next(
-                    x for x in rev_cmt_events[0].data["items"] if x["id"] == c_alice["id"]
-                )
+                restored_alice = next(x for x in rev_cmt_events[0].data["items"] if x["id"] == c_alice["id"])
                 assert restored_alice["resolved"] is False
 
             # Owner Alice CAN resolve & delete Viewer Bob's comment!
@@ -415,9 +403,7 @@ async def test_search_workspace_project_scope_and_sibling_asset_reuse(
     local_storage = _make_local_storage(tmp_path)
 
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             alice_id, _, h_alice = await _register_user(client, "aliceproj", "制片Alice")
             bob_id, _, _h_bob = await _register_user(client, "bobproj", "分镜师Bob")
             mallory_id, _, h_mallory = await _register_user(client, "malloryproj", "外部Mallory")
@@ -497,9 +483,7 @@ async def test_search_workspace_project_scope_and_sibling_asset_reuse(
             async with session_factory() as db:
                 stored_ep1 = await local_storage.put_bytes(
                     TINY_PNG,
-                    object_key=local_storage.build_object_key(
-                        category=f"canvas/{ep1['id']}", content_type="image/png"
-                    ),
+                    object_key=local_storage.build_object_key(category=f"canvas/{ep1['id']}", content_type="image/png"),
                     content_type="image/png",
                 )
                 ep1_asset = Asset(
@@ -667,9 +651,7 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
     app.dependency_overrides[get_db] = _override_get_db
 
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_alice = await _register_user(client, "aliceaud", "音频师Alice")
             _, _, h_bob = await _register_user(client, "bobaud", "听审员Bob")
 
@@ -986,11 +968,7 @@ async def test_execute_node_directly_layer_decomposition_spawns_connected_layer_
         assert l1.config["params"] == {"ratio": "16:9", "transparent_bg": True}
 
         cloud_edges = list(
-            (
-                await db.scalars(
-                    select(CanvasEdge).where(CanvasEdge.source_node_id == cloud_img_node.id)
-                )
-            ).all()
+            (await db.scalars(select(CanvasEdge).where(CanvasEdge.source_node_id == cloud_img_node.id))).all()
         )
         assert {e.target_node_id for e in cloud_edges} == set(layer_ids_cloud)
         patch_evs = [ev for _, ev in published_events if ev.type == "canvas.patch"]

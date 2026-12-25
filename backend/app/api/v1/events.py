@@ -84,9 +84,7 @@ async def _has_live_canvas_access(
             return False
         if bool(getattr(user, "must_change_password", False)):
             return False
-        if token_payload is not None and not verify_token_password_fingerprint(
-            token_payload, user
-        ):
+        if token_payload is not None and not verify_token_password_fingerprint(token_payload, user):
             return False
         canvas = await db.get(Canvas, canvas_id)
         return await has_canvas_access(db, canvas, user_id)
@@ -147,9 +145,7 @@ async def subscribe_canvas_events(
                 detail="首次登录请先修改默认密码后再继续使用",
                 headers={"X-Lumen-Error-Code": "PASSWORD_CHANGE_REQUIRED"},
             )
-        await get_accessible_canvas(
-            db, canvas_id, user.id, not_found_detail="Canvas not found"
-        )
+        await get_accessible_canvas(db, canvas_id, user.id, not_found_detail="Canvas not found")
     finally:
         await gen.aclose()
 
@@ -168,9 +164,7 @@ async def subscribe_canvas_events(
             check_started_at = time.time()
             seen_rev_ts = await _get_user_revocation_ts(user_id)
             try:
-                still_ok = await _has_live_canvas_access(
-                    db_dep, canvas_id, user_id, token_payload=token_payload
-                )
+                still_ok = await _has_live_canvas_access(db_dep, canvas_id, user_id, token_payload=token_payload)
             except Exception:
                 last_recheck_error = time.monotonic()
                 return None
@@ -207,8 +201,7 @@ async def subscribe_canvas_events(
                 last_rev_poll = now_mono
                 token_expired = is_token_payload_expired(token_payload)
                 can_recheck_db = (
-                    last_recheck_error is None
-                    or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
+                    last_recheck_error is None or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
                 )
                 if token_expired or (
                     can_recheck_db
@@ -246,8 +239,7 @@ async def subscribe_canvas_events(
             now_mono = time.monotonic()
             token_expired = is_token_payload_expired(token_payload)
             can_recheck_db = (
-                last_recheck_error is None
-                or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
+                last_recheck_error is None or (now_mono - last_recheck_error) >= _REVOCATION_POLL_INTERVAL_SEC
             )
             should_recheck = token_expired or (
                 can_recheck_db and (now_mono - last_recheck) >= _ACCESS_RECHECK_INTERVAL_SEC
@@ -255,10 +247,7 @@ async def subscribe_canvas_events(
             if (
                 not should_recheck
                 and can_recheck_db
-                and (
-                    last_rev_poll is None
-                    or (now_mono - last_rev_poll) >= _REVOCATION_POLL_INTERVAL_SEC
-                )
+                and (last_rev_poll is None or (now_mono - last_rev_poll) >= _REVOCATION_POLL_INTERVAL_SEC)
             ):
                 last_rev_poll = now_mono
                 should_recheck = await _is_user_revocation_flagged(user_id, last_rev_check_ts)
@@ -291,9 +280,7 @@ async def subscribe_canvas_events(
             ):
                 ev_data = payload.get("data") or {}
                 if isinstance(ev_data, dict):
-                    explicit_req_uid = (
-                        str(ev_data.get("requester_user_id") or "").strip() or None
-                    )
+                    explicit_req_uid = str(ev_data.get("requester_user_id") or "").strip() or None
                     ev_kind = str(ev_data.get("kind") or "delete_nodes").strip().lower()
                     if explicit_req_uid is not None and explicit_req_uid != user_id:
                         continue
@@ -306,14 +293,8 @@ async def subscribe_canvas_events(
                 ev_data = payload.get("data") or {}
                 if isinstance(ev_data, dict):
                     ev_space = str(ev_data.get("space_type") or "").strip().lower()
-                    ev_req_uid = (
-                        str(ev_data.get("requester_user_id") or "").strip() or None
-                    )
-                    if (
-                        ev_space == "personal"
-                        and ev_req_uid is not None
-                        and ev_req_uid != user_id
-                    ):
+                    ev_req_uid = str(ev_data.get("requester_user_id") or "").strip() or None
+                    if ev_space == "personal" and ev_req_uid is not None and ev_req_uid != user_id:
                         continue
             data_str = json.dumps(payload, ensure_ascii=False)
             clean_eid = str(event_id or "").replace("\r", "").replace("\n", "").strip()

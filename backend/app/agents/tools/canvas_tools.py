@@ -75,9 +75,7 @@ _CLOSING_EXT_TAG_RE = re.compile(
     r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
     re.IGNORECASE,
 )
-_SRT_CUE_RE = re.compile(
-    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
-)
+_SRT_CUE_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 _IN_FLIGHT_CARD_STATUSES = frozenset({"queued", "generating", "planning", "needs_review"})
 _UI_ACTION_STEP_PREFIX = "正在准备界面快捷操作"
 _VIDEO_ASR_TIMEOUT_SEC = 15.0
@@ -151,9 +149,7 @@ def _extract_node_timeline_spec_dict(
         raw_act = _coerce_version_int(out_d.get("active_version"))
         nd_ver = _coerce_version_int(nd.version)
         active_ver = (
-            raw_act
-            if (raw_act is not None and raw_act > 0)
-            else (nd_ver if (nd_ver is not None and nd_ver > 0) else 1)
+            raw_act if (raw_act is not None and raw_act > 0) else (nd_ver if (nd_ver is not None and nd_ver > 0) else 1)
         )
         if active_ver == target_ver and isinstance(cfg_tl, dict):
             return cfg_tl
@@ -224,28 +220,17 @@ async def _extract_node_media_anchors(
             active_key = str((node.output or {}).get("object_key") or "").strip()
             active_url = str((node.output or {}).get("url") or "").strip()
             if cand_v_key and (cand_v_key != active_key or target_url == active_url):
-                obj_key = (
-                    _extract_storage_object_key(
-                        {"object_key": cand_v_key}, target_url, storage
-                    )
-                    or cand_v_key
-                )
+                obj_key = _extract_storage_object_key({"object_key": cand_v_key}, target_url, storage) or cand_v_key
     else:
-        eff_meta = (
-            dict(version_meta)
-            if isinstance(version_meta, dict)
-            else dict(node.output or {})
+        eff_meta = dict(version_meta) if isinstance(version_meta, dict) else dict(node.output or {})
+        obj_key = (
+            _extract_storage_object_key(eff_meta, target_url, storage) or str(eff_meta.get("object_key") or "").strip()
         )
-        obj_key = _extract_storage_object_key(eff_meta, target_url, storage) or str(
-            eff_meta.get("object_key") or ""
-        ).strip()
     norm_obj_key = normalize_storage_object_key(obj_key) if obj_key else None
     cache_src = str(norm_obj_key or target_url)
     try:
         if media.local_path is not None and media.local_path.is_file():
-            return await get_media_anchors_for_path(
-                media.local_path, kind=kind, cache_key_src=cache_src
-            )
+            return await get_media_anchors_for_path(media.local_path, kind=kind, cache_key_src=cache_src)
         if media.data:
             ext = ".mp4" if kind == "video" else ".mp3"
             with tempfile.TemporaryDirectory(prefix="lumen_anchors_") as td:
@@ -271,9 +256,7 @@ def _format_timeline_mapped_anchors_for_agent(
     layout = compute_timeline_layout(spec)
     cut_items: list[str] = []
     for cl in layout.clips[1:]:
-        cut_t = cl.start_sec + (
-            cl.transition_sec / 2.0 if cl.transition_type in XFADE_TRANSITIONS else 0.0
-        )
+        cut_t = cl.start_sec + (cl.transition_sec / 2.0 if cl.transition_type in XFADE_TRANSITIONS else 0.0)
         cut_items.append(f"{cut_t:.2f}s@{cl.clip_id}")
 
     bgm_bpm: float | None = None
@@ -339,15 +322,11 @@ def _format_timeline_mapped_anchors_for_agent(
             bpm_lbl = f"(BPM≈{bgm_bpm:.0f}估计)" if bgm_bpm else ""
             src_bgm = bgm_beats if bgm_beats else bgm_onsets
             picked = _pick_top(src_bgm, max(2, n + 2))
-            lines.append(
-                f"  - 配乐节拍{bpm_lbl}: "
-                + ", ".join(f"{float(x['t']):.2f}s@bgm" for x in picked)
-            )
+            lines.append(f"  - 配乐节拍{bpm_lbl}: " + ", ".join(f"{float(x['t']):.2f}s@bgm" for x in picked))
         if sfx_anchors and n > 0:
             picked = _pick_top(sfx_anchors, max(1, n // 2))
             lines.append(
-                "  - 音效峰值: "
-                + ", ".join(f"{float(x['t']):.2f}s@{x.get('clip_id') or 'sfx'}" for x in picked)
+                "  - 音效峰值: " + ", ".join(f"{float(x['t']):.2f}s@{x.get('clip_id') or 'sfx'}" for x in picked)
             )
         if len(lines) == 1 or (len(lines) == 2 and cut_items and not mapped):
             lines.append("  - 源素材锚点: 无明显瞬态/切镜峰值")
@@ -370,8 +349,10 @@ def _format_node_color_meta(cfg: dict[str, Any], node_type: str = "") -> str:
     bits: list[str] = []
     if node_type in ("image", "video", "audio") or raw_m:
         norm_m, _ = normalize_node_model_spec(node_type, raw_m) if raw_m else (None, None)
-        eff_m = norm_m or raw_m or (
-            get_default_node_model_spec(node_type) if node_type in ("image", "video", "audio") else ""
+        eff_m = (
+            norm_m
+            or raw_m
+            or (get_default_node_model_spec(node_type) if node_type in ("image", "video", "audio") else "")
         )
         if eff_m:
             bits.append(f"model={eff_m}")
@@ -387,18 +368,8 @@ def _parse_srt_cues(text: str) -> list[tuple[float, float]]:
     for m in _SRT_CUE_RE.finditer(text or ""):
         ms1 = m.group(4).ljust(3, "0")[:3]
         ms2 = m.group(8).ljust(3, "0")[:3]
-        t_start = (
-            int(m.group(1)) * 3600
-            + int(m.group(2)) * 60
-            + int(m.group(3))
-            + int(ms1) / 1000.0
-        )
-        t_end = (
-            int(m.group(5)) * 3600
-            + int(m.group(6)) * 60
-            + int(m.group(7))
-            + int(ms2) / 1000.0
-        )
+        t_start = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(ms1) / 1000.0
+        t_end = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(ms2) / 1000.0
         cues.append((round(t_start, 3), round(t_end, 3)))
     return cues
 
@@ -556,10 +527,7 @@ image_studio_prompt|rename_canvas(详参load_skill)"""
                     tool_call_id=tc_id,
                 )
                 steer = await _drain_steers_suffix(deps)
-                err_body = (
-                    str(res.get("results_text") or "").strip()
-                    or f"画布操作失败：{res.get('error', '未知错误')}"
-                )
+                err_body = str(res.get("results_text") or "").strip() or f"画布操作失败：{res.get('error', '未知错误')}"
                 return err_body + steer + breaker_suffix
             step_status = "warning" if int(res.get("failed_count") or 0) > 0 else "done"
             await emit_step(
@@ -629,9 +597,7 @@ def _extract_pcm_16k_from_video_sync(
         "pcm_s16le",
         str(pcm_path.resolve()),
     ]
-    proc = run_ffmpeg_killable(
-        cmd, cwd=str(pcm_path.parent), timeout=12, cancel_token=cancel_token
-    )
+    proc = run_ffmpeg_killable(cmd, cwd=str(pcm_path.parent), timeout=12, cancel_token=cancel_token)
     return proc.returncode == 0 and pcm_path.is_file() and pcm_path.stat().st_size > 0
 
 
@@ -670,9 +636,7 @@ def _extract_mp3_16k_from_video_sync(
         bitrate,
         str(mp3_path.resolve()),
     ]
-    proc = run_ffmpeg_killable(
-        cmd, cwd=str(mp3_path.parent), timeout=12, cancel_token=cancel_token
-    )
+    proc = run_ffmpeg_killable(cmd, cwd=str(mp3_path.parent), timeout=12, cancel_token=cancel_token)
     return proc.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0
 
 
@@ -710,9 +674,7 @@ async def _run_video_audio_asr_extract(
     def _extract_audio_bytes_sync(kind: Literal["pcm", "mp3", "mp3_compact"]) -> bytes | None:
         ctx_tok = activate_subprocess_cancel_token(cancel_token)
         try:
-            with tempfile.TemporaryDirectory(
-                prefix="lumen_va_asr_", ignore_cleanup_errors=True
-            ) as td_str:
+            with tempfile.TemporaryDirectory(prefix="lumen_va_asr_", ignore_cleanup_errors=True) as td_str:
                 td = Path(td_str)
                 src_video_path: Path | None = None
                 if video_media.local_path is not None and video_media.local_path.is_file():
@@ -724,9 +686,7 @@ async def _run_video_audio_asr_extract(
                     return None
                 if kind == "pcm":
                     out_p = td / "track_16k.pcm"
-                    ok = _extract_pcm_16k_from_video_sync(
-                        src_video_path, out_p, cancel_token=cancel_token
-                    )
+                    ok = _extract_pcm_16k_from_video_sync(src_video_path, out_p, cancel_token=cancel_token)
                 else:
                     out_p = td / "track_16k.mp3"
                     ok = _extract_mp3_16k_from_video_sync(
@@ -816,21 +776,16 @@ async def _run_video_audio_asr_extract(
 
                     ds_mp3_bytes = mp3_bytes
                     if len(ds_mp3_bytes) > DASHSCOPE_INLINE_RAW_MAX_BYTES:
-                        compact_b = await asyncio.to_thread(
-                            _extract_audio_bytes_sync, "mp3_compact"
-                        )
+                        compact_b = await asyncio.to_thread(_extract_audio_bytes_sync, "mp3_compact")
                         if compact_b:
                             ds_mp3_bytes = compact_b
                     if len(ds_mp3_bytes) <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
                         ds_data_uri = (
                             data_uri
                             if ds_mp3_bytes is mp3_bytes
-                            else "data:audio/mpeg;base64,"
-                            + base64.b64encode(ds_mp3_bytes).decode("ascii")
+                            else "data:audio/mpeg;base64," + base64.b64encode(ds_mp3_bytes).decode("ascii")
                         )
-                        omni_prov, omni_id = deps.models.resolve_llm(
-                            "dashscope:qwen3.8-omni-flash"
-                        )
+                        omni_prov, omni_id = deps.models.resolve_llm("dashscope:qwen3.8-omni-flash")
                         res = await _audited_vlm_generate_text(
                             omni_prov,
                             TextGenerationRequest(
@@ -857,9 +812,7 @@ async def _run_video_audio_asr_extract(
     async def _reap_ffmpeg() -> None:
         if cancel_token.has_active_procs():
             try:
-                await asyncio.shield(
-                    asyncio.to_thread(cancel_token.cancel_and_kill_all, 2.0)
-                )
+                await asyncio.shield(asyncio.to_thread(cancel_token.cancel_and_kill_all, 2.0))
             except BaseException:
                 cancel_token.cancel_and_kill_all(0.2)
         else:
@@ -904,19 +857,13 @@ async def _run_native_video_audio_review(
     if not has_native_av and not (include_asr and has_speech):
         return ""
 
-    eff_meta = (
-        dict(v_meta)
-        if isinstance(v_meta, dict)
-        else (dict(nd.output or {}) if not is_historical else {})
-    )
+    eff_meta = dict(v_meta) if isinstance(v_meta, dict) else (dict(nd.output or {}) if not is_historical else {})
     is_local_backed = _is_local_storage_backed(eff_meta, v_url, deps.storage)
     is_storage_backed = is_local_backed or bool(
         _extract_storage_object_key(eff_meta if not is_historical else {}, v_url, deps.storage)
     )
     is_ext_pub = (
-        bool(v_url.startswith(("http://", "https://")))
-        and not is_storage_backed
-        and await _is_safe_download_url(v_url)
+        bool(v_url.startswith(("http://", "https://"))) and not is_storage_backed and await _is_safe_download_url(v_url)
     )
     eff_dur: float | None = dur_sec
     if eff_dur is None:
@@ -933,9 +880,7 @@ async def _run_native_video_audio_review(
     # (never share SQLAlchemy `db` AsyncSession across `asyncio.gather`!).
     owned_media: LoadedMedia | None = None
     eff_media = shared_media
-    want_asr = bool(
-        include_asr and has_audio_track is not False and (has_speech or has_ark or has_dashscope)
-    )
+    want_asr = bool(include_asr and has_audio_track is not False and (has_speech or has_ark or has_dashscope))
     need_preload = eff_media is None and (want_asr or (has_native_av and not is_ext_pub))
     if need_preload:
         try:
@@ -955,11 +900,7 @@ async def _run_native_video_audio_review(
             eff_media = None
 
     clean_q = (question or "").strip()
-    va_prompt = (
-        f"导演审片重点核查问题：{clean_q}\n{VIDEO_PERCEPTION_PROMPT}"
-        if clean_q
-        else VIDEO_PERCEPTION_PROMPT
-    )
+    va_prompt = f"导演审片重点核查问题：{clean_q}\n{VIDEO_PERCEPTION_PROMPT}" if clean_q else VIDEO_PERCEPTION_PROMPT
 
     async def _vlm_task() -> str:
         if not has_native_av:
@@ -1095,9 +1036,7 @@ async def inspect(
 
         if detail == "comments":
             canvas = await db.scalar(
-                select(Canvas)
-                .where(Canvas.id == deps.canvas_id)
-                .execution_options(populate_existing=True)
+                select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
             )
             cmts = list((canvas.settings or {}).get("comments") or []) if canvas else []
             filter_ids = {n.id for n in resolved_nodes}
@@ -1129,10 +1068,7 @@ async def inspect(
                     c_al = deps.aliases.alias_of(c_nid)
                     c_title = deps.aliases.id_to_title.get(c_nid, "")
                     node_ref = f" 节点:{c_al}{f'「{c_title}」' if c_title else ''}"
-                lines.append(
-                    f"- [{cid}] {status_lbl} 作者:{author} 坐标:({cx},{cy}){node_ref}: "
-                    f"{c.get('text', '')}"
-                )
+                lines.append(f"- [{cid}] {status_lbl} 作者:{author} 坐标:({cx},{cy}){node_ref}: {c.get('text', '')}")
                 for rep in list(c.get("replies") or []):
                     if not isinstance(rep, dict):
                         continue
@@ -1155,12 +1091,8 @@ async def inspect(
                 t_low = c_title.lower()
                 a_low = c_al.lower()
                 sc = max(
-                    difflib.SequenceMatcher(None, tok_hint_q, t_low).ratio()
-                    if (tok_hint_q and t_low)
-                    else 0.0,
-                    difflib.SequenceMatcher(None, tok_hint_q, a_low).ratio()
-                    if tok_hint_q
-                    else 0.0,
+                    difflib.SequenceMatcher(None, tok_hint_q, t_low).ratio() if (tok_hint_q and t_low) else 0.0,
+                    difflib.SequenceMatcher(None, tok_hint_q, a_low).ratio() if tok_hint_q else 0.0,
                 )
                 if tok_hint_q and t_low and (tok_hint_q in t_low or t_low in tok_hint_q):
                     sc += 0.35
@@ -1168,9 +1100,7 @@ async def inspect(
             scored_cands.sort(key=lambda item: (-item[0], item[1]))
             cand_sfx = ""
             if scored_cands:
-                top_c = [
-                    f"[{al}]「{ti}」" if ti else f"[{al}]" for _, al, ti in scored_cands[:3]
-                ]
+                top_c = [f"[{al}]「{ti}」" if ti else f"[{al}]" for _, al, ti in scored_cands[:3]]
                 cand_sfx = f"（相近候选：{'、'.join(top_c)}）"
             return _with_reminder(f"未找到对应的画布节点或分组。{cand_sfx}")
 
@@ -1185,9 +1115,7 @@ async def inspect(
         if detail in ("image", "keyframes", "video_audio") and (question or eff_explicit_cids):
             cvs_for_cards = (
                 await db.scalar(
-                    select(Canvas)
-                    .where(Canvas.id == deps.canvas_id)
-                    .execution_options(populate_existing=True)
+                    select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
                 )
                 if db is not None and deps.canvas_id
                 else None
@@ -1203,15 +1131,11 @@ async def inspect(
                         .execution_options(populate_existing=True)
                     )
                     if fld_for_cards is not None:
-                        folder_cards = list(
-                            (fld_for_cards.settings or {}).get("character_cards") or []
-                        )
+                        folder_cards = list((fld_for_cards.settings or {}).get("character_cards") or [])
             if cvs_for_cards is not None:
                 eff_cards = merge_character_cards(folder_cards, canvas_cards)
             if eff_cards:
-                eff_cards = await _hydrate_character_cards_live_urls(
-                    db, canvas_id=deps.canvas_id, cards=eff_cards
-                )
+                eff_cards = await _hydrate_character_cards_live_urls(db, canvas_id=deps.canvas_id, cards=eff_cards)
                 cards_prehydrated = True
 
         if detail == "image":
@@ -1229,9 +1153,7 @@ async def inspect(
                 tool_call_id=tc_id,
             )
 
-            async def _on_img_inspect_item_done(
-                nd_done: CanvasNode, done_cnt: int, total_cnt: int
-            ) -> None:
+            async def _on_img_inspect_item_done(nd_done: CanvasNode, done_cnt: int, total_cnt: int) -> None:
                 t_lbl = (nd_done.title or "未命名").strip() or "未命名"
                 await emit_step(
                     deps,
@@ -1279,12 +1201,9 @@ async def inspect(
             )
             steer = await _drain_steers_suffix(deps)
             color_hdr = ("节点标记属性:\n" + "\n".join(color_notes) + "\n") if color_notes else ""
-            raw_ctx = _escape_external_content(
-                color_hdr + (bundle.context_block or "所选节点暂无可查看的媒体图片。")
-            )
+            raw_ctx = _escape_external_content(color_hdr + (bundle.context_block or "所选节点暂无可查看的媒体图片。"))
             text_out = _with_reminder(
-                f"<external_content type='canvas_media' untrusted='true'>\n"
-                f"{raw_ctx}\n</external_content>{steer}"
+                f"<external_content type='canvas_media' untrusted='true'>\n{raw_ctx}\n</external_content>{steer}"
             )
             if bundle.binary_images:
                 return ToolReturn(
@@ -1305,9 +1224,7 @@ async def inspect(
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
                 if nd.node_type == "video":
                     v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
-                    allow_inline = bool(
-                        supports_vis and v_url and vis_slot_count < MAX_FLASH_INLINE_IMAGES
-                    )
+                    allow_inline = bool(supports_vis and v_url and vis_slot_count < MAX_FLASH_INLINE_IMAGES)
                     if allow_inline:
                         vis_slot_count += 1
                     kf_specs.append((nd, al, c_meta, v_url, v_meta, is_hist, allow_inline))
@@ -1373,9 +1290,7 @@ async def inspect(
                         f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片（视频尚未就绪或格式不支持）。",
                         None,
                     )
-                nb, nm, tw, th = await asyncio.to_thread(
-                    _normalize_image_for_deepseek_vision, sheet_png, "image/png"
-                )
+                nb, nm, tw, th = await asyncio.to_thread(_normalize_image_for_deepseek_vision, sheet_png, "image/png")
                 va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
                 if (
                     allow_inline
@@ -1389,9 +1304,7 @@ async def inspect(
                         f"已提取 5 帧带时间戳分格胶片 ({tw}x{th}){q_sfx}{va_sfx}",
                         BinaryContent(data=nb, media_type=nm),
                     )
-                sheet_uri = await LoadedMedia(
-                    mime_type=nm, url=v_url, size=len(nb), data=nb
-                ).to_data_uri_async()
+                sheet_uri = await LoadedMedia(mime_type=nm, url=v_url, size=len(nb), data=nb).to_data_uri_async()
                 vlm_q = (question or "").strip() or VIDEO_KEYFRAMES_PROMPT
                 async with kf_sem:
                     ans = await answer_visual_question_with_vlm(
@@ -1441,9 +1354,7 @@ async def inspect(
                 )
                 return res_kf
 
-            kf_results = await asyncio.gather(
-                *[_inspect_single_keyframes_tracked(sp) for sp in kf_specs]
-            )
+            kf_results = await asyncio.gather(*[_inspect_single_keyframes_tracked(sp) for sp in kf_specs])
             kf_lines: list[str] = []
             kf_binaries: list[BinaryContent] = []
             for line_txt, bin_img in kf_results:
@@ -1486,10 +1397,7 @@ async def inspect(
                 if nd.node_type in ("video", "audio"):
                     v_url, v_meta, is_hist = resolve_node_version_url(nd, version)
                     want_vis_sheet = bool(
-                        nd.node_type == "video"
-                        and v_url
-                        and supports_vis
-                        and vis_slot_count < MAX_FLASH_INLINE_IMAGES
+                        nd.node_type == "video" and v_url and supports_vis and vis_slot_count < MAX_FLASH_INLINE_IMAGES
                     )
                     if want_vis_sheet:
                         vis_slot_count += 1
@@ -1539,14 +1447,10 @@ async def inspect(
                     dur_a = probed_a.get("duration_sec")
                     eff_dur_a = (
                         float(dur_a)
-                        if isinstance(dur_a, (int, float))
-                        and not isinstance(dur_a, bool)
-                        and dur_a > 0
+                        if isinstance(dur_a, (int, float)) and not isinstance(dur_a, bool) and dur_a > 0
                         else None
                     )
-                    aud_track_meta = (
-                        f"时长 {eff_dur_a:.2f}s" if eff_dur_a is not None else "音频轨"
-                    )
+                    aud_track_meta = f"时长 {eff_dur_a:.2f}s" if eff_dur_a is not None else "音频轨"
                     shared_aud_media: LoadedMedia | None = None
                     try:
                         try:
@@ -1633,9 +1537,7 @@ async def inspect(
                         preauthorized_keys=node_preauth,
                     )
                 dur_s = probed.get("duration_sec")
-                has_aud_track: bool | None = (
-                    bool(probed.get("has_audio")) if dur_s is not None else None
-                )
+                has_aud_track: bool | None = bool(probed.get("has_audio")) if dur_s is not None else None
                 eff_dur_s = (
                     float(dur_s)
                     if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool) and dur_s > 0
@@ -1643,9 +1545,7 @@ async def inspect(
                 )
                 if eff_dur_s is not None:
                     aud_lbl = (
-                        "含内嵌音轨"
-                        if has_aud_track
-                        else ("静音/无音轨" if has_aud_track is False else "音轨状态未知")
+                        "含内嵌音轨" if has_aud_track else ("静音/无音轨" if has_aud_track is False else "音轨状态未知")
                     )
                     track_meta = f"时长 {eff_dur_s:.2f}s · {aud_lbl}"
                 else:
@@ -1844,9 +1744,7 @@ async def inspect(
                 )
                 return res_va
 
-            va_results = await asyncio.gather(
-                *[_inspect_single_video_audio_tracked(sp) for sp in va_specs]
-            )
+            va_results = await asyncio.gather(*[_inspect_single_video_audio_tracked(sp) for sp in va_specs])
             va_lines: list[str] = []
             va_binaries: list[BinaryContent] = []
             for line_txt, bin_img in va_results:
@@ -1872,8 +1770,7 @@ async def inspect(
             steer = await _drain_steers_suffix(deps)
             va_body = _escape_external_content("\n".join(va_lines))
             va_out = _with_reminder(
-                f"<external_content type='canvas_video_audio' untrusted='true'>\n"
-                f"{va_body}\n</external_content>{steer}"
+                f"<external_content type='canvas_video_audio' untrusted='true'>\n{va_body}\n</external_content>{steer}"
             )
             if va_binaries:
                 return ToolReturn(return_value=va_out, content=va_binaries)
@@ -1992,9 +1889,7 @@ async def inspect(
                     except Exception:
                         pass
 
-            all_nb_ids = list(
-                {nb_id for s in neighbor_id_sets.values() for nb_id in s} | tl_referenced_ids
-            )
+            all_nb_ids = list({nb_id for s in neighbor_id_sets.values() for nb_id in s} | tl_referenced_ids)
             nb_by_id: dict[str, CanvasNode] = dict(resolved_by_id)
             if all_nb_ids:
                 all_nb_rows = list(
@@ -2068,9 +1963,7 @@ async def inspect(
                         )
                     return key, res
 
-                probed_pairs = await asyncio.gather(
-                    *[_probe_one(k, v) for k, v in probe_jobs.items()]
-                )
+                probed_pairs = await asyncio.gather(*[_probe_one(k, v) for k, v in probe_jobs.items()])
                 timeline_probe_results = dict(probed_pairs)
 
         elif detail == "anchors":
@@ -2132,24 +2025,18 @@ async def inspect(
                                 ref_out = dict(ref_nd.output or {})
                                 ref_url = str(ref_out.get("url") or "").strip()
                                 if ref_url:
-                                    anchor_jobs.setdefault(
-                                        (ref_nd.id, ref_url), (ref_nd, ref_url, ref_out, False)
-                                    )
+                                    anchor_jobs.setdefault((ref_nd.id, ref_url), (ref_nd, ref_url, ref_out, False))
                                     key_lookup[mref.key] = (ref_nd.id, ref_url)
                     anchor_tl_key_map_by_nid[nd.id] = key_lookup
                 elif nd.node_type in ("video", "audio") and not is_group_node(nd):
                     v_url, _v_meta, is_hist = resolve_node_version_url(nd, version)
                     if v_url:
-                        ver_entry_meta: dict[str, Any] = (
-                            dict(nd.output or {}) if not is_hist else {}
-                        )
+                        ver_entry_meta: dict[str, Any] = dict(nd.output or {}) if not is_hist else {}
                         if version is not None:
                             for raw_vi in list((nd.output or {}).get("versions") or []):
-                                if (
-                                    isinstance(raw_vi, dict)
-                                    and _coerce_version_int(raw_vi.get("version"))
-                                    == _coerce_version_int(version)
-                                ):
+                                if isinstance(raw_vi, dict) and _coerce_version_int(
+                                    raw_vi.get("version")
+                                ) == _coerce_version_int(version):
                                     ver_entry_meta = dict(raw_vi)
                                     break
                         anchor_jobs[(nd.id, v_url)] = (nd, v_url, ver_entry_meta, is_hist)
@@ -2187,9 +2074,7 @@ async def inspect(
                         )
                     return key, res
 
-                anc_pairs = await asyncio.gather(
-                    *[_analyze_one_node(k, v) for k, v in anchor_jobs.items()]
-                )
+                anc_pairs = await asyncio.gather(*[_analyze_one_node(k, v) for k, v in anchor_jobs.items()])
                 anchor_probe_results = {k: v for k, v in anc_pairs if isinstance(v, dict)}
 
             for sfx_uri in sorted(builtin_sfx_to_analyze):
@@ -2214,11 +2099,7 @@ async def inspect(
                 body = str(out.get("text") or cfg.get("prompt") or "")
                 start = min(safe_off, len(body))
                 chunk = body[start : start + safe_lim]
-                more = (
-                    f"（总长 {len(body)} 字，已显示 {start}~{start + len(chunk)}）"
-                    if len(body) > len(chunk)
-                    else ""
-                )
+                more = f"（总长 {len(body)} 字，已显示 {start}~{start + len(chunk)}）" if len(body) > len(chunk) else ""
                 lines_out.append(f"### {al}「{nd.title}」{c_meta}{more}\n{chunk or '(空)'}")
             elif detail == "versions":
                 vers = list(out.get("versions") or [])
@@ -2313,10 +2194,7 @@ async def inspect(
                     s_out = dict(s.output or {})
                     s_cap_ok = _has_valid_media_caption(s_out, node_type=s.node_type)
                     s_desc = str(
-                        (s_out.get("media_caption") if s_cap_ok else "")
-                        or s_out.get("text")
-                        or s.summary
-                        or ""
+                        (s_out.get("media_caption") if s_cap_ok else "") or s_out.get("text") or s.summary or ""
                     )[:160]
                     s_al = deps.aliases.alias_of(s.id)
                     slot_b = format_edge_slot_badge((e.edge_meta or {}).get("slot"))
@@ -2325,9 +2203,7 @@ async def inspect(
                     s_lines.append(
                         f"  - {slot_prefix}{s_al} ({s.node_type}, {s.status}){s_color}「{s.title}」: {s_desc}"
                     )
-                lines_out.append(
-                    f"### {al}「{nd.title}」{c_meta} 上游节点：\n" + ("\n".join(s_lines) or "  (无上游)")
-                )
+                lines_out.append(f"### {al}「{nd.title}」{c_meta} 上游节点：\n" + ("\n".join(s_lines) or "  (无上游)"))
             elif detail == "timeline":
                 tl_bullets: list[str] = []
                 cfg_params = dict(cfg.get("params") or {})
@@ -2350,11 +2226,11 @@ async def inspect(
 
                 if nd.node_type in ("video", "audio"):
                     v_url, _, _ = resolve_node_version_url(nd, version)
-                    probed = (
-                        timeline_probe_results.get((nd.id, v_url))
-                        if v_url
-                        else None
-                    ) or {"duration_sec": None, "has_audio": False, "has_video": False}
+                    probed = (timeline_probe_results.get((nd.id, v_url)) if v_url else None) or {
+                        "duration_sec": None,
+                        "has_audio": False,
+                        "has_video": False,
+                    }
                     p_dur = probed.get("duration_sec")
                     if isinstance(p_dur, (int, float)) and p_dur > 0:
                         eff_dur = float(p_dur)
@@ -2375,9 +2251,7 @@ async def inspect(
                         if probed.get("video_resolution"):
                             fps_s = f" @ {probed['fps']}fps" if probed.get("fps") else ""
                             v_codec = probed.get("video_codec") or "video"
-                            tl_bullets.append(
-                                f"  - 视频轨: {probed['video_resolution']}{fps_s} ({v_codec})"
-                            )
+                            tl_bullets.append(f"  - 视频轨: {probed['video_resolution']}{fps_s} ({v_codec})")
                         if probed.get("duration_sec") is not None:
                             aud_present = bool(probed.get("has_audio"))
                             a_codec = str(probed.get("audio_codec") or "audio")
@@ -2391,9 +2265,7 @@ async def inspect(
                 if own_cues:
                     srt_end = max(c[1] for c in own_cues)
                     overlaps = sum(
-                        1
-                        for idx_c in range(1, len(own_cues))
-                        if own_cues[idx_c][0] < own_cues[idx_c - 1][1] - 0.02
+                        1 for idx_c in range(1, len(own_cues)) if own_cues[idx_c][0] < own_cues[idx_c - 1][1] - 0.02
                     )
                     tl_bullets.append(
                         f"  - SRT 字幕轴: 共 {len(own_cues)} 条字幕，时间范围 {own_cues[0][0]:.2f}s ~ {srt_end:.2f}s"
@@ -2457,13 +2329,8 @@ async def inspect(
                     for sfx_k, sfx_anc in anchor_sfx_results.items():
                         anchors_by_key.setdefault(sfx_k, sfx_anc)
                     mapped_anc = map_source_anchors_to_timeline(tl_s, anchors_by_key)
-                    formatted_tl_anc = _format_timeline_mapped_anchors_for_agent(
-                        tl_s, mapped_anc, anchors_by_key
-                    )
-                    lines_out.append(
-                        f"### {al}「{nd.title}」{c_meta} 时间锚点（时间轴坐标）：\n"
-                        f"  {formatted_tl_anc}"
-                    )
+                    formatted_tl_anc = _format_timeline_mapped_anchors_for_agent(tl_s, mapped_anc, anchors_by_key)
+                    lines_out.append(f"### {al}「{nd.title}」{c_meta} 时间锚点（时间轴坐标）：\n  {formatted_tl_anc}")
                 elif nd.node_type in ("video", "audio") and not is_group_node(nd):
                     from app.services.media_anchors import compact_anchors_for_agent
 
@@ -2473,10 +2340,7 @@ async def inspect(
                         compact_anc = compact_anchors_for_agent(anc_plain, max_chars=400)
                     else:
                         compact_anc = "暂无可用媒体流或无法提取时间锚点"
-                    lines_out.append(
-                        f"### {al}「{nd.title}」{c_meta} 媒体时间锚点（源素材坐标）：\n"
-                        f"  {compact_anc}"
-                    )
+                    lines_out.append(f"### {al}「{nd.title}」{c_meta} 媒体时间锚点（源素材坐标）：\n  {compact_anc}")
                 else:
                     lines_out.append(
                         f"- {al}「{nd.title}」{c_meta} 不支持时间锚点提取（仅支持视频、音频与成片时间轴节点）"
@@ -2609,12 +2473,8 @@ async def _expand_and_gate_card_targets(
             continue
         final_ids.append(cid)
         c_out = dict(c_nd.output or {})
-        has_deliverable = bool(
-            str(c_out.get("url") or "").strip() or str(c_out.get("text") or "").strip()
-        )
-        if c_nd.status in _IN_FLIGHT_CARD_STATUSES or (
-            c_nd.status != "done" and not has_deliverable
-        ):
+        has_deliverable = bool(str(c_out.get("url") or "").strip() or str(c_out.get("text") or "").strip())
+        if c_nd.status in _IN_FLIGHT_CARD_STATUSES or (c_nd.status != "done" and not has_deliverable):
             c_al = deps.aliases.alias_of(c_nd.id)
             unready_labels.append(f"{c_al}「{c_nd.title}」({c_nd.status})")
 
@@ -2631,27 +2491,19 @@ async def _dedupe_ui_action_step_locked(deps: AgentDeps, tc_id: str | None) -> N
     if isinstance(active_map, dict) and tc_id and tc_id in active_map:
         popped_sid = active_map.pop(tc_id)
     remaining_sids: set[int] = (
-        {int(v) for v in active_map.values() if v is not None}
-        if isinstance(active_map, dict)
-        else set()
+        {int(v) for v in active_map.values() if v is not None} if isinstance(active_map, dict) else set()
     )
 
     def _is_ui_prep_step(st: dict[str, Any]) -> bool:
-        return (
-            str(st.get("tool") or "") == "ui_action"
-            and str(st.get("summary") or "").startswith(_UI_ACTION_STEP_PREFIX)
+        return str(st.get("tool") or "") == "ui_action" and str(st.get("summary") or "").startswith(
+            _UI_ACTION_STEP_PREFIX
         )
 
     deduped: list[dict[str, Any]] = []
     dropped_running_steps: list[dict[str, Any]] = []
     for st in steps:
         st_sid = int(st.get("step") or -1)
-        if (
-            deduped
-            and _is_ui_prep_step(st)
-            and _is_ui_prep_step(deduped[-1])
-            and st_sid not in remaining_sids
-        ):
+        if deduped and _is_ui_prep_step(st) and _is_ui_prep_step(deduped[-1]) and st_sid not in remaining_sids:
             if str(st.get("status") or "") == "running" and st_sid > 0:
                 dropped_running_steps.append(dict(st))
             prev_sid = int(deduped[-1].get("step") or -1)
@@ -2790,9 +2642,7 @@ async def _execute_ui_action_locked(
         if probe_block:
             return probe_block
         questions_sig = (
-            [q.model_dump() if isinstance(q, BaseModel) else q for q in questions]
-            if questions is not None
-            else None
+            [q.model_dump() if isinstance(q, BaseModel) else q for q in questions] if questions is not None else None
         )
         breaker = _check_loop_breaker(
             deps,
@@ -2834,10 +2684,7 @@ async def _execute_ui_action_locked(
             return f"已向发起人发送视口聚焦建议（{len(resolved_ids)} 个目标）。"
 
         if kind == "suggest_replies":
-            if any(
-                a.get("action") in ("ask_specs", "compare_candidates")
-                for a in deps.client_actions
-            ):
+            if any(a.get("action") in ("ask_specs", "compare_candidates") for a in deps.client_actions):
                 return "当前回合已包含结构化交互选择卡片，无需重复附加快捷回复胶囊。"
             clean_opts = [str(o).strip()[:40] for o in _as_str_list(options) if str(o).strip()][:4]
             if not clean_opts:
@@ -2872,9 +2719,7 @@ async def _execute_ui_action_locked(
                 "label": label or "确认创作规格",
                 "questions": normalized_questions,
             }
-            deps.client_actions = [
-                a for a in deps.client_actions if a.get("action") != "ask_specs"
-            ]
+            deps.client_actions = [a for a in deps.client_actions if a.get("action") != "ask_specs"]
             deps.client_actions.append(spec_payload)
             had_suggestions = bool(deps.suggestions)
             deps.suggestions = []
@@ -2906,9 +2751,7 @@ async def _execute_ui_action_locked(
             return f"已展示结构化规格确认卡片（共 {len(normalized_questions)} 项待确认规格）。"
 
         if kind == "compare_candidates":
-            cand_ids, unready = await _expand_and_gate_card_targets(
-                deps, resolved_ids, max_items=6
-            )
+            cand_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
             if len(cand_ids) < 1:
                 return "未指定有效的候选方案节点，已忽略。"
             if unready:
@@ -2918,9 +2761,7 @@ async def _execute_ui_action_locked(
                 )
 
             eff_label = label or "多方案比稿选片"
-            clean_notes = [
-                str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()
-            ][:6]
+            clean_notes = [str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()][:6]
             cmp_payload: dict[str, Any] = {
                 "run_id": deps.run_id,
                 "action": "compare_candidates",
@@ -2968,9 +2809,7 @@ async def _execute_ui_action_locked(
             return f"已展示多方案比稿选片卡片（共 {len(cand_ids)} 项候选方案）。"
 
         if kind == "present_deliverables":
-            deliv_ids, unready = await _expand_and_gate_card_targets(
-                deps, resolved_ids, max_items=6
-            )
+            deliv_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
             if not deliv_ids:
                 return "未指定有效的最终成片交付节点，已忽略。"
             if unready:
@@ -3020,8 +2859,7 @@ async def _execute_ui_action_locked(
             }.get(kind, kind),
         }
         if not any(
-            a.get("action") == kind and list(a.get("node_ids") or []) == resolved_ids
-            for a in deps.client_actions
+            a.get("action") == kind and list(a.get("node_ids") or []) == resolved_ids for a in deps.client_actions
         ):
             deps.client_actions.append(act_payload)
             await _safe_publish(

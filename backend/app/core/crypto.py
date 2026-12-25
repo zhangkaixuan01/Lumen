@@ -13,9 +13,7 @@ from app.core.config import get_settings
 
 @lru_cache(maxsize=1)
 def _fernet() -> Fernet:
-    digest = hashlib.sha256(
-        f"lumen-user-secrets::{get_settings().jwt_secret_key}".encode()
-    ).digest()
+    digest = hashlib.sha256(f"lumen-user-secrets::{get_settings().jwt_secret_key}".encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
 

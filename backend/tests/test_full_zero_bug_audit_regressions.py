@@ -79,9 +79,7 @@ async def test_p0_1_set_run_status_clean_does_not_clobber_external_stop(tmp_path
 
             # Concurrently, /stop endpoint updates status to 'stopped' on another connection
             async with maker() as api_db:
-                await api_db.execute(
-                    update(AgentRun).where(AgentRun.id == "r_p01").values(status="stopped")
-                )
+                await api_db.execute(update(AgentRun).where(AgentRun.id == "r_p01").values(status="stopped"))
                 await api_db.commit()
 
             # Runner writes an interim assistant message on main `runner_db` and commits
@@ -253,9 +251,7 @@ async def test_p0_3_and_p1_13_recovery_respects_fresh_heartbeat_and_rolls_back(
 # P0-4: Step-1 retryable LLM error MUST NOT duplicate consecutive UserPromptPart
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_p0_4_step1_retry_does_not_duplicate_user_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_p0_4_step1_retry_does_not_duplicate_user_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, maker = await _make_db(tmp_path, "p0_4.db")
     seen_user_prompts_per_call: list[list[str]] = []
     call_count = 0
@@ -287,7 +283,9 @@ async def test_p0_4_step1_retry_does_not_duplicate_user_prompt(
     monkeypatch.setattr(_ar, "get_session_factory", lambda: maker)
 
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage")
+        Settings(
+            storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage"
+        )
     )
     models = get_registry_for_credentials(deepseek_api_key="sk-test")
 
@@ -524,7 +522,9 @@ async def test_p1_16_savepoint_protects_primary_node_from_stale_neighbor(
     engine, maker = await _make_db(tmp_path, "p1_16.db")
     set_audit_session_factory(maker)
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage")
+        Settings(
+            storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage"
+        )
     )
     models = ModelRegistry(Settings(volcengine_ark_api_key="sk-test"))
     monkeypatch.setattr(models, "resolve_image", lambda *_a, **_k: (_FakeImgProvider(), "doubao-seedream-5-0-lite"))
@@ -587,7 +587,9 @@ async def test_p1_17_and_p1_18_batch_executor_cancelled_cleans_up_md_and_aliases
 ) -> None:
     engine, maker = await _make_db(tmp_path, "p1_17.db")
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage")
+        Settings(
+            storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage"
+        )
     )
 
     try:
@@ -619,9 +621,7 @@ async def test_p1_17_and_p1_18_batch_executor_cancelled_cleans_up_md_and_aliases
             md_seen_before_cancel: list[Path] = []
 
             async def _cancel_on_commit():
-                md_seen_before_cancel.extend(
-                    p for p in (tmp_path / "store").rglob("*.md") if p.is_file()
-                )
+                md_seen_before_cancel.extend(p for p in (tmp_path / "store").rglob("*.md") if p.is_file())
                 raise asyncio.CancelledError("worker shutdown during commit")
 
             monkeypatch.setattr(db, "commit", _cancel_on_commit)
@@ -683,7 +683,9 @@ async def test_p1_20_and_p1_21_partial_enqueue_and_cancel_generations_rollback(
     monkeypatch.setattr("app.agents.tools.generation_tools.get_arq_pool", _fake_pool)
 
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage")
+        Settings(
+            storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage"
+        )
     )
 
     try:
@@ -841,12 +843,8 @@ async def test_p0_r1_and_p2_r3_task_executor_lock_order_and_stop_guard(
             )
             assert committed is False, "P2-R3: must not clobber concurrently /stop-cancelled task"
             # Verify no UPDATE task_items executed before SELECT agent_runs on `db`
-            first_agent_run_idx = next(
-                (i for i, s in enumerate(sql_log) if "FROM agent_runs" in s), -1
-            )
-            first_task_update_idx = next(
-                (i for i, s in enumerate(sql_log) if s.startswith("UPDATE task_items")), -1
-            )
+            first_agent_run_idx = next((i for i, s in enumerate(sql_log) if "FROM agent_runs" in s), -1)
+            first_task_update_idx = next((i for i, s in enumerate(sql_log) if s.startswith("UPDATE task_items")), -1)
             assert first_agent_run_idx != -1
             assert first_task_update_idx == -1 or first_agent_run_idx < first_task_update_idx
 
@@ -873,7 +871,9 @@ async def test_p0_r3_direct_runner_public_vs_private_tos_and_auth(
         name = "tos"
         bucket = "lumen-media-prod"
 
-        async def put_bytes(self, data: bytes, *, object_key: str, content_type: str = "application/octet-stream") -> StoredObject:
+        async def put_bytes(
+            self, data: bytes, *, object_key: str, content_type: str = "application/octet-stream"
+        ) -> StoredObject:
             return StoredObject(
                 storage_provider="tos",
                 object_key=object_key,
@@ -1041,7 +1041,9 @@ async def test_round2_p1_1_tool_drain_steers_suffix_fences_epoch_and_terminal(
 
     monkeypatch.setattr(tool_common, "_safe_publish", _rec_pub)
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage")
+        Settings(
+            storage_local_root=str(tmp_path / "store"), storage_public_base_url="http://localhost:8000/static/storage"
+        )
     )
     engine, maker = await _make_db(tmp_path, "r2_p1_1.db")
     try:
@@ -1075,7 +1077,9 @@ async def test_round2_p1_1_tool_drain_steers_suffix_fences_epoch_and_terminal(
             )
             assert await tool_common._drain_steers_suffix(stale_deps) == ""
             assert published == []
-            r_check = await db.scalar(select(AgentRun).where(AgentRun.id == r.id).execution_options(populate_existing=True))
+            r_check = await db.scalar(
+                select(AgentRun).where(AgentRun.id == r.id).execution_options(populate_existing=True)
+            )
             assert r_check is not None and len((r_check.state or {}).get("queued_steers") or []) == 1
 
             # 2. Terminal (cancelled) run MUST NOT drain even with matching lease_epoch

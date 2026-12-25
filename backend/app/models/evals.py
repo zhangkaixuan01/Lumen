@@ -30,9 +30,7 @@ class AgentSpecVersion(TimestampMixin, Base):
 
     __tablename__ = "agent_spec_versions"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("spc")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("spc"))
     seq: Mapped[int] = mapped_column(Integer, unique=True, index=True, nullable=False)
     version_tag: Mapped[str] = mapped_column(String(64), nullable=False)
     git_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -44,18 +42,12 @@ class AgentSpecVersion(TimestampMixin, Base):
     )
 
     prompt_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
-    skills_hashes_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    tools_hashes_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    skills_hashes_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    tools_hashes_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     routing_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
 
     snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
-    diff_summary_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    diff_summary_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     changelog_md: Mapped[str] = mapped_column(Text, default="", nullable=False)
     # auto | git_yaml | cli | manual_ui
@@ -63,9 +55,7 @@ class AgentSpecVersion(TimestampMixin, Base):
     changelog_updated_by: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    changelog_updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    changelog_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     is_baseline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
@@ -83,9 +73,7 @@ class EvalSettings(TimestampMixin, Base):
     __tablename__ = "eval_settings"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
-    encrypted_secrets_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    encrypted_secrets_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     endpoints_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     default_candidate_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -113,9 +101,7 @@ class EvalCase(TimestampMixin, Base):
 
     __tablename__ = "eval_cases"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("evc")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("evc"))
     case_key: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     suite: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -128,24 +114,12 @@ class EvalCase(TimestampMixin, Base):
     execution_mode: Mapped[str] = mapped_column(String(32), default="mock_media", nullable=False)
     default_trials: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
-    run_config_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    initial_canvas_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    turns_json: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONType, default=list, nullable=False
-    )
-    lifecycle_hooks_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    code_checks_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    judge_rubric_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    run_config_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    initial_canvas_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    turns_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list, nullable=False)
+    lifecycle_hooks_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    code_checks_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    judge_rubric_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     # git_yaml | prod_audit | manual
     source: Mapped[str] = mapped_column(String(32), default="git_yaml", index=True, nullable=False)
@@ -175,9 +149,7 @@ class EvalRun(TimestampMixin, Base):
 
     __tablename__ = "eval_runs"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("evr")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("evr"))
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     spec_version_id: Mapped[str | None] = mapped_column(
         String(64),
@@ -197,18 +169,14 @@ class EvalRun(TimestampMixin, Base):
     execution_mode: Mapped[str] = mapped_column(String(32), default="mock_media", nullable=False)
     trials_per_case: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     concurrency: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
-    max_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 4), default=Decimal("20.0000"), nullable=False
-    )
+    max_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 4), default=Decimal("20.0000"), nullable=False)
     max_total_tokens: Mapped[int] = mapped_column(Integer, default=2_000_000, nullable=False)
 
     # queued | running | cancelling | completed | budget_stopped | failed | cancelled
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    cancel_requested_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     total_trials: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_trials: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -217,18 +185,10 @@ class EvalRun(TimestampMixin, Base):
     judge_error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     has_unpriced_cost: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
-    summary_metrics_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
-    candidate_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
-    judge_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
-    total_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
+    summary_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    candidate_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
+    judge_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
+    total_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
 
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -254,13 +214,9 @@ class EvalTrialResult(TimestampMixin, Base):
     """Per-trial trajectory, L1 code assertions, L2 judge verdict, and telemetry."""
 
     __tablename__ = "eval_trial_results"
-    __table_args__ = (
-        Index("ix_eval_trial_run_case_idx", "eval_run_id", "case_key_snapshot", "trial_index"),
-    )
+    __table_args__ = (Index("ix_eval_trial_run_case_idx", "eval_run_id", "case_key_snapshot", "trial_index"),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("evt")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("evt"))
     eval_run_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("eval_runs.id", ondelete="CASCADE"), index=True, nullable=False
     )
@@ -273,34 +229,24 @@ class EvalTrialResult(TimestampMixin, Base):
 
     # completed | failed | timeout | cancelled
     status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
-    turn_intent_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    turn_intent_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     final_run_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     code_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    code_assertions_json: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONType, default=list, nullable=False
-    )
+    code_assertions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list, nullable=False)
 
     # passed | failed | skipped | unknown | error
     judge_status: Mapped[str] = mapped_column(String(32), default="skipped", nullable=False)
     judge_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     judge_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    judge_detail_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    judge_detail_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     overall_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
-    trajectory_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    trajectory_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
     raw_reply: Mapped[str] = mapped_column(Text, default="", nullable=False)
     final_reply: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    outcome_canvas_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType, default=dict, nullable=False
-    )
+    outcome_canvas_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
     steps_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tool_call_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -312,15 +258,11 @@ class EvalTrialResult(TimestampMixin, Base):
     cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     reasoning_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    candidate_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
+    candidate_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
 
     judge_input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     judge_output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    judge_cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
+    judge_cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
     has_unpriced_cost: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -343,9 +285,7 @@ class EvalHumanReview(TimestampMixin, Base):
 
     __tablename__ = "eval_human_reviews"
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("evh")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("evh"))
     case_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     baseline_run_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("eval_runs.id", ondelete="SET NULL"), nullable=True

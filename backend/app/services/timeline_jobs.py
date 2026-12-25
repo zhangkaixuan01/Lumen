@@ -191,9 +191,7 @@ async def acquire_user_job_slot(user_id: str, slot: str, job_id: str) -> bool:
     holder_state = await get_timeline_job_state(holder)
     holder_cancelled = await is_job_cancel_requested(holder)
     holder_is_stale = (
-        holder_state is None
-        or str(holder_state.get("status") or "") in TERMINAL_JOB_STATUSES
-        or holder_cancelled
+        holder_state is None or str(holder_state.get("status") or "") in TERMINAL_JOB_STATUSES or holder_cancelled
     )
     if not holder_is_stale:
         return False
@@ -345,9 +343,7 @@ async def cleanup_expired_timeline_previews(
     failed = 0
     for _ in range(max(1, int(max_batches))):
         try:
-            raw_keys = await redis.zrangebyscore(
-                PREVIEW_ZSET_KEY, "-inf", cutoff, start=0, num=eff_limit
-            )
+            raw_keys = await redis.zrangebyscore(PREVIEW_ZSET_KEY, "-inf", cutoff, start=0, num=eff_limit)
         except TypeError:
             raw_keys = await redis.zrangebyscore(PREVIEW_ZSET_KEY, "-inf", cutoff)
 
@@ -585,13 +581,9 @@ async def render_timeline_job(
 
     user_id = str(state.get("user_id") or "")
     canvas_id = str(state.get("canvas_id") or "")
-    quality: Literal["final", "proxy"] = (
-        "proxy" if state.get("quality") == "proxy" else "final"
-    )
+    quality: Literal["final", "proxy"] = "proxy" if state.get("quality") == "proxy" else "final"
     save_mode: Literal["update_node", "new_node", "export_only"] = (
-        state.get("save_mode")
-        if state.get("save_mode") in ("update_node", "new_node", "export_only")
-        else "new_node"
+        state.get("save_mode") if state.get("save_mode") in ("update_node", "new_node", "export_only") else "new_node"
     )
     slot = slot_for_job("render", quality)
     store = storage or get_storage_provider()
@@ -626,9 +618,7 @@ async def render_timeline_job(
         thumbnail_url_hint = str(payload.get("thumbnail_url_hint") or "")
         raw_fb = payload.get("fallback_pos")
         fallback_pos = (
-            (float(raw_fb[0]), float(raw_fb[1]))
-            if isinstance(raw_fb, list | tuple) and len(raw_fb) == 2
-            else None
+            (float(raw_fb[0]), float(raw_fb[1])) if isinstance(raw_fb, list | tuple) and len(raw_fb) == 2 else None
         )
 
         state = {
@@ -978,23 +968,13 @@ async def export_timeline_bundle_job(
                         has_authorized_meta = isinstance(raw_meta, dict)
                         meta_entry = raw_meta if has_authorized_meta else {}
 
-                        sfx_entry = (
-                            resolve_sfx(mref.sfx_id)
-                            if (mref.sfx_id and mref.node_id is None)
-                            else None
-                        )
-                        sfx_disk_p = (
-                            resolve_sfx_path(mref.sfx_id)
-                            if (mref.sfx_id and mref.node_id is None)
-                            else None
-                        )
+                        sfx_entry = resolve_sfx(mref.sfx_id) if (mref.sfx_id and mref.node_id is None) else None
+                        sfx_disk_p = resolve_sfx_path(mref.sfx_id) if (mref.sfx_id and mref.node_id is None) else None
                         has_online_sfx = sfx_disk_p is not None and sfx_disk_p.is_file()
 
                         # Distinguish truly offline/missing refs (omit from `fcpxml_media` -> `<gap>` / skip audio)
                         # from online refs omitted due to `exceeded_budget=True` (keep metadata in `fcpxml_media`).
-                        if not src_exists and not (
-                            exceeded_budget and (has_authorized_meta or has_online_sfx)
-                        ):
+                        if not src_exists and not (exceeded_budget and (has_authorized_meta or has_online_sfx)):
                             continue
 
                         entry_node_type = str(meta_entry.get("node_type") or "").strip().lower()
@@ -1002,10 +982,7 @@ async def export_timeline_bundle_job(
                             mref.node_type == "image"
                             or entry_node_type == "image"
                             or str(meta_entry.get("mime_type") or "").strip().lower().startswith("image/")
-                            or any(
-                                c.node_id == mref.key and c.media_type == "image"
-                                for c in spec.video_clips
-                            )
+                            or any(c.node_id == mref.key and c.media_type == "image" for c in spec.video_clips)
                         )
                         ext = (
                             (src_p.suffix.lower() if src_exists and src_p is not None else "")
@@ -1045,9 +1022,7 @@ async def export_timeline_bundle_job(
                             "has_audio": False if is_image_ref else has_audio,
                             "media_type": "image" if is_image_ref else mref.role,
                             "name": str(
-                                meta_entry.get("title")
-                                or (sfx_entry.title if sfx_entry is not None else "")
-                                or slug
+                                meta_entry.get("title") or (sfx_entry.title if sfx_entry is not None else "") or slug
                             ),
                         }
 

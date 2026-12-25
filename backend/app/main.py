@@ -30,9 +30,7 @@ _STATIC_STORAGE_CSP = (
     "sandbox; default-src 'none'; img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; style-src 'none'; script-src 'none'"
 )
-_STATIC_STORAGE_ATTACHMENT_TYPES = frozenset(
-    {"image/svg+xml", "text/html", "application/xhtml+xml"}
-)
+_STATIC_STORAGE_ATTACHMENT_TYPES = frozenset({"image/svg+xml", "text/html", "application/xhtml+xml"})
 
 
 class _StaticStorageSecurityHeadersMiddleware:

@@ -210,12 +210,7 @@ def test_byok_dynamic_model_filtering() -> None:
     )
     assert is_model_spec_configured_for_settings("dashscope:qwen-image-3.0-pro", ds_only) is True
     assert is_model_spec_configured_for_settings("dashscope:happywan", ds_only) is False
-    assert (
-        is_model_spec_configured_for_settings(
-            "volcengine:doubao-seedance-2-6-261215", ds_only
-        )
-        is False
-    )
+    assert is_model_spec_configured_for_settings("volcengine:doubao-seedance-2-6-261215", ds_only) is False
     assert is_model_spec_configured_for_settings("kling:kling-v3", ds_only) is False
     assert is_model_spec_configured_for_settings("minimax:MiniMax-H3", ds_only) is False
 
@@ -318,9 +313,7 @@ async def test_upsert_production_bible_preset_rotation_and_changeset_revert(
     )
     try:
         async with maker() as db:
-            user = User(
-                id="usr_pb1", username="pb_director", nickname="导演", password_hash="x"
-            )
+            user = User(id="usr_pb1", username="pb_director", nickname="导演", password_hash="x")
             canvas = Canvas(id="cvs_pb1", user_id=user.id, title="短剧画布", settings={})
             db.add_all([user, canvas])
             await db.commit()
@@ -375,9 +368,7 @@ async def test_upsert_production_bible_preset_rotation_and_changeset_revert(
 # ---------------------------------------------------------------------------
 
 
-def test_alembic_0012_upgrade_downgrade_and_check_constraints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_alembic_0012_upgrade_downgrade_and_check_constraints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "alembic_0012.sqlite"
     async_url = f"sqlite+aiosqlite:///{db_path}"
     sync_url = f"sqlite:///{db_path}"
@@ -472,15 +463,9 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
                 password_hash="x",
                 provider_credentials={"volcengine_ark_api_key": encrypt_secret("ark-user-key")},
             )
-            member_b = User(
-                id="usr_member_b", username="member_b", nickname="成员B", password_hash="x"
-            )
-            member_c = User(
-                id="usr_member_c", username="member_c", nickname="成员C", password_hash="x"
-            )
-            outsider_d = User(
-                id="usr_outsider_d", username="outsider_d", nickname="外部D", password_hash="x"
-            )
+            member_b = User(id="usr_member_b", username="member_b", nickname="成员B", password_hash="x")
+            member_c = User(id="usr_member_c", username="member_c", nickname="成员C", password_hash="x")
+            outsider_d = User(id="usr_outsider_d", username="outsider_d", nickname="外部D", password_hash="x")
             team = Team(id="tm_studio", owner_id=owner_a.id, name="Lumen Studio")
             db.add_all([owner_a, member_b, member_c, outsider_d, team])
             await db.flush()
@@ -495,12 +480,8 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
             png_bytes = _make_rgba_png_bytes()
             key_a = f"users/{owner_a.id}/lookbook_a.png"
             key_d = f"users/{outsider_d.id}/secret_d.png"
-            stored_a = await storage.put_bytes(
-                png_bytes, object_key=key_a, content_type="image/png"
-            )
-            stored_d = await storage.put_bytes(
-                png_bytes, object_key=key_d, content_type="image/png"
-            )
+            stored_a = await storage.put_bytes(png_bytes, object_key=key_a, content_type="image/png")
+            stored_d = await storage.put_bytes(png_bytes, object_key=key_d, content_type="image/png")
 
             asset_a = Asset(
                 id="ast_lookbook_a",
@@ -574,9 +555,7 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
             patch(
                 "app.providers.volcengine.llm.VolcengineLLMProvider.generate_text",
                 new=AsyncMock(
-                    return_value=TextGenerationResult(
-                        provider="volcengine", model_id="mock-vlm", text=fake_vlm_json
-                    )
+                    return_value=TextGenerationResult(provider="volcengine", model_id="mock-vlm", text=fake_vlm_json)
                 ),
             ),
         ):
@@ -612,10 +591,7 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
                 assert "</external_content>" not in saved_personal["optical_and_color"]
                 assert "@图片1" not in saved_personal["optical_and_color"]
                 assert len(saved_personal["preview_image_urls"]) == 1
-                assert (
-                    f"styles/{personal_stl_id}/preview_0.webp"
-                    in saved_personal["preview_image_urls"][0]
-                )
+                assert f"styles/{personal_stl_id}/preview_0.webp" in saved_personal["preview_image_urls"][0]
 
                 # 3) Personal card is invisible & non-editable to team member_b
                 list_b = await client.get(
@@ -688,24 +664,12 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
         # 5) Verify storage auth, usage_audit log, `search_workspace(scope="styles")` sandbox,
         #    and `build_zone4_blackboard` zero-roundtrip `explicit_style_card_ids` injection!
         async with maker() as db:
-            audit_row = await db.scalar(
-                select(UsageAuditLog).where(UsageAuditLog.action == "extract_style_card")
-            )
+            audit_row = await db.scalar(select(UsageAuditLog).where(UsageAuditLog.action == "extract_style_card"))
             assert audit_row is not None and audit_row.status == "success"
 
             preview_key = f"styles/{personal_stl_id}/preview_0.webp"
-            assert (
-                await is_storage_object_key_authorized(
-                    preview_key, requester_user_id=owner_a.id, db=db
-                )
-                is True
-            )
-            assert (
-                await is_storage_object_key_authorized(
-                    preview_key, requester_user_id=member_b.id, db=db
-                )
-                is False
-            )
+            assert await is_storage_object_key_authorized(preview_key, requester_user_id=owner_a.id, db=db) is True
+            assert await is_storage_object_key_authorized(preview_key, requester_user_id=member_b.id, db=db) is False
 
             # Member C searches `雾隐长安` via Agent `search_workspace(scope="styles")`:
             # hits team card at Top-1 wrapped inside `<external_content type='custom_style_card' untrusted='true'>`!
@@ -717,9 +681,7 @@ async def test_phase2_styles_api_rbac_sandbox_extractor_and_zone4_fast_path(
                 requester_user_id="usr_member_c",
                 explicit_style_card_ids=[team_stl_id, personal_stl_id, "wong_kar_wai"],
             )
-            sw_out = await search_workspace(
-                _DummyCtx(deps_c), scope="styles", query="雾隐长安"
-            )
+            sw_out = await search_workspace(_DummyCtx(deps_c), scope="styles", query="雾隐长安")
             assert team_stl_id in sw_out
             assert "<external_content type='custom_style_card' untrusted='true'>" in sw_out
             # Owner A's private card is NOT leaked to Member C!
@@ -784,18 +746,12 @@ async def test_round1_search_bible_merge_and_byok_regressions(tmp_path: Path) ->
     assert poster_res.is_listing_mode is False
     assert len(poster_res.full_cards) >= 1
     comic_res = search_style_cards(query="漫剧")
-    assert any(
-        c.style_id == "ai_motion_comic_series_format"
-        for c in (*comic_res.full_cards, *comic_res.summary_cards)
-    )
+    assert any(c.style_id == "ai_motion_comic_series_format" for c in (*comic_res.full_cards, *comic_res.summary_cards))
     # Aspect ratio query ("2:3") & tag-in-query ("复古胶片汽车广告") & non-listing offset
     ratio_res = search_style_cards(query="2:3")
     assert ratio_res.total_matches >= 1
     car_res = search_style_cards(query="复古胶片汽车广告")
-    assert any(
-        c.style_id == "automotive_dynamic_russian_arm"
-        for c in (*car_res.full_cards, *car_res.summary_cards)
-    )
+    assert any(c.style_id == "automotive_dynamic_russian_arm" for c in (*car_res.full_cards, *car_res.summary_cards))
     retro_res = search_style_cards(query="复古")
     p0 = format_style_search_response(retro_res, query="复古", offset=0)
     p6 = format_style_search_response(retro_res, query="复古", offset=6)
@@ -830,9 +786,7 @@ async def test_round1_search_bible_merge_and_byok_regressions(tmp_path: Path) ->
     canvas_pb = _sanitize_production_bible_merge(
         None,
         {"op": "upsert_production_bible"},
-        preset_fields=build_production_bible_preset(
-            style_card=get_builtin_style_card("wes_anderson")
-        ),
+        preset_fields=build_production_bible_preset(style_card=get_builtin_style_card("wes_anderson")),
         new_preset_style_id="wes_anderson",
     )
     merged_cross = merge_production_bible(folder_pb, canvas_pb)
@@ -1058,9 +1012,7 @@ async def test_round1_security_rbac_preview_isolation_and_fork_regressions(
                 requester_user_id="u_own",
                 explicit_style_card_ids=[alpha_id],
             )
-            sw_beta = await search_workspace(
-                _DummyCtx(deps_beta), scope="styles", query="Alpha机密VI"
-            )
+            sw_beta = await search_workspace(_DummyCtx(deps_beta), scope="styles", query="Alpha机密VI")
             assert alpha_id not in sw_beta
             cvs_b_row = await db.get(Canvas, "cvs_beta")
             z4_beta, _, _ = await build_canvas_blackboard_and_diff(
@@ -1172,15 +1124,9 @@ async def test_round2_cjk_boundary_folder_ratio_unresolvable_stl_and_intent_regr
                 preview_image_urls=[],
             )
             png_b = _make_rgba_png_bytes()
-            img_obj = await storage.put_bytes(
-                png_b, object_key="canvas/cvs_r2/img1.png", content_type="image/png"
-            )
-            await storage.put_bytes(
-                b"FAKE_MP3_BYTES", object_key="canvas/cvs_r2/aud1.mp3", content_type="audio/mpeg"
-            )
-            await storage.put_bytes(
-                b"FAKE_MP4_BYTES", object_key="canvas/cvs_r2/vid1.mp4", content_type="video/mp4"
-            )
+            img_obj = await storage.put_bytes(png_b, object_key="canvas/cvs_r2/img1.png", content_type="image/png")
+            await storage.put_bytes(b"FAKE_MP3_BYTES", object_key="canvas/cvs_r2/aud1.mp3", content_type="audio/mpeg")
+            await storage.put_bytes(b"FAKE_MP4_BYTES", object_key="canvas/cvs_r2/vid1.mp4", content_type="video/mp4")
             nd_img = CanvasNode(
                 id="nd_r2_img",
                 canvas_id=canvas.id,
@@ -1370,8 +1316,7 @@ async def test_forensic_agent_review_14_fixes_regression(
 
     # --- P1-3: Structured vendor prompt budgeting preserves mandatory tags & closes brackets ---
     inpaint_tail = (
-        "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，"
-        "黑色区域严禁改动，保持原构图与光影一致"
+        "参考图1为原画面，参考图2白色区域为唯一允许重绘修改的蒙版区域，黑色区域严禁改动，保持原构图与光影一致"
     )
     budgeted_ds_img = _assemble_budgeted_media_prompt(
         body="主画面精细描述" + ("甲" * 1650),
@@ -1421,21 +1366,15 @@ async def test_forensic_agent_review_14_fixes_regression(
 
     # --- P3-4c: Server-side timestamp bump on semantic edits vs idempotent preservation ---
     c_prev = sanitize_character_cards([{"id": "chr_1", "name": "阿星", "description": "初版设定"}])
-    c_same = refresh_character_cards_timestamps_on_change(
-        c_prev, sanitize_character_cards(c_prev)
-    )
+    c_same = refresh_character_cards_timestamps_on_change(c_prev, sanitize_character_cards(c_prev))
     assert c_same[0]["updated_at"] == c_prev[0]["updated_at"]
     c_edited_payload = [{**c_prev[0], "description": "二版改发色但客户端未改时间戳"}]
-    c_bumped = refresh_character_cards_timestamps_on_change(
-        c_prev, sanitize_character_cards(c_edited_payload)
-    )
+    c_bumped = refresh_character_cards_timestamps_on_change(c_prev, sanitize_character_cards(c_edited_payload))
     assert c_bumped[0]["updated_at"] != c_prev[0]["updated_at"]
 
     pb_prev = sanitize_production_bible({"default_ratio": "16:9", "visual_style": "胶片风"})
     assert pb_prev is not None
-    pb_same = refresh_production_bible_timestamp_on_change(
-        pb_prev, sanitize_production_bible(pb_prev)
-    )
+    pb_same = refresh_production_bible_timestamp_on_change(pb_prev, sanitize_production_bible(pb_prev))
     assert pb_same is not None and pb_same["updated_at"] == pb_prev["updated_at"]
     pb_bumped = refresh_production_bible_timestamp_on_change(
         pb_prev,
@@ -1462,9 +1401,7 @@ async def test_forensic_agent_review_14_fixes_regression(
         )
     )
     try:
-        monkeypatch.setattr(
-            "app.orchestration.direct_runner._safe_publish", lambda *_a, **_k: _async_bool(True)
-        )
+        monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", lambda *_a, **_k: _async_bool(True))
         monkeypatch.setattr(
             "app.orchestration.direct_runner.acquire_node_lock",
             lambda *_a, **_k: _async_str("tok_test"),
@@ -1473,9 +1410,7 @@ async def test_forensic_agent_review_14_fixes_regression(
             "app.orchestration.direct_runner.release_node_lock",
             lambda *_a, **_k: _async_bool(True),
         )
-        monkeypatch.setattr(
-            "app.agents.ops.changeset._safe_publish", lambda *_a, **_k: _async_bool(True)
-        )
+        monkeypatch.setattr("app.agents.ops.changeset._safe_publish", lambda *_a, **_k: _async_bool(True))
         async with factory() as db:
             user = User(
                 id="usr_f14",
@@ -1546,9 +1481,7 @@ async def test_forensic_agent_review_14_fixes_regression(
             await db.commit()
 
             # 1) P1-1: `_build_image_studio_prompt_spec` stamps `studio_mode` + `studio_action` & infers 9:16
-            st_title, st_prompt, st_params = _build_image_studio_prompt_spec(
-                "relight", src_portrait, {"warmth": 30}
-            )
+            st_title, st_prompt, st_params = _build_image_studio_prompt_spec("relight", src_portrait, {"warmth": 30})
             assert st_params["studio_mode"] == "relight"
             assert st_params["studio_action"] == "relight"
             assert st_params["ratio"] == "9:16"
@@ -1559,9 +1492,7 @@ async def test_forensic_agent_review_14_fixes_regression(
             class _CapImageProv:
                 provider_name = "volcengine"
 
-                async def generate_image(
-                    self, req: ImageGenerationRequest, **_kw: Any
-                ) -> MediaGenerationResult:
+                async def generate_image(self, req: ImageGenerationRequest, **_kw: Any) -> MediaGenerationResult:
                     captured_img_reqs.append(req)
                     return MediaGenerationResult(
                         provider="volcengine",
@@ -1579,9 +1510,7 @@ async def test_forensic_agent_review_14_fixes_regression(
                 def __init__(self, pname: str) -> None:
                     self.provider_name = pname
 
-                async def generate_video(
-                    self, req: VideoGenerationRequest, **_kw: Any
-                ) -> MediaGenerationResult:
+                async def generate_video(self, req: VideoGenerationRequest, **_kw: Any) -> MediaGenerationResult:
                     captured_vid_reqs.append(req)
                     return MediaGenerationResult(
                         provider=self.provider_name,
@@ -1744,7 +1673,7 @@ async def test_forensic_agent_review_14_fixes_regression(
             await execute_node_directly(
                 db=db,
                 node=nd_char_story,
-                prompt='@小岚 指着地图说：“你看图2上的线索就在前面！”',
+                prompt="@小岚 指着地图说：“你看图2上的线索就在前面！”",
                 models=reg,
                 storage=storage,
                 model_spec="kling:kling-v3-omni",
@@ -2014,9 +1943,7 @@ async def test_forensic_agent_review_14_fixes_regression(
         h_dual = {"Authorization": f"Bearer {create_access_token('u_dual_byok')}"}
         h_kling = {"Authorization": f"Bearer {create_access_token('u_kling_only')}"}
 
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             r_put_dual = await client.put(
                 "/api/v1/settings/providers",
                 headers=h_dual,
@@ -2271,9 +2198,7 @@ async def test_deep_code_review_23_fixes_regression(
             storage_public_base_url="http://localhost:8000/static/storage",
         )
     )
-    monkeypatch.setattr(
-        "app.orchestration.direct_runner._safe_publish", lambda *_a, **_k: _async_bool(True)
-    )
+    monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", lambda *_a, **_k: _async_bool(True))
     monkeypatch.setattr(
         "app.orchestration.direct_runner.acquire_node_lock",
         lambda *_a, **_k: _async_str("tok_r23"),
@@ -2282,9 +2207,7 @@ async def test_deep_code_review_23_fixes_regression(
         "app.orchestration.direct_runner.release_node_lock",
         lambda *_a, **_k: _async_bool(True),
     )
-    monkeypatch.setattr(
-        "app.agents.ops.changeset._safe_publish", lambda *_a, **_k: _async_bool(True)
-    )
+    monkeypatch.setattr("app.agents.ops.changeset._safe_publish", lambda *_a, **_k: _async_bool(True))
     try:
         async with factory() as db:
             u = User(
@@ -2405,9 +2328,7 @@ async def test_deep_code_review_23_fixes_regression(
             await db.commit()
 
             # P1-1: `_build_image_studio_prompt_spec` beats stale `params.ratio = "16:9"` with `1080x1920` -> `"9:16"`
-            _, _, sp_params = _build_image_studio_prompt_spec(
-                "relight", nd_up_stale_param, {"warmth": 20}
-            )
+            _, _, sp_params = _build_image_studio_prompt_spec("relight", nd_up_stale_param, {"warmth": 20})
             assert sp_params["ratio"] == "9:16"
 
             # P2-8a: `search_thread_history` matches `Message.attachments` AND folded assistant action logs!
@@ -2424,9 +2345,7 @@ async def test_deep_code_review_23_fixes_regression(
             class _ImgP:
                 provider_name = "volcengine"
 
-                async def generate_image(
-                    self, req: ImageGenerationRequest, **_kw: Any
-                ) -> MediaGenerationResult:
+                async def generate_image(self, req: ImageGenerationRequest, **_kw: Any) -> MediaGenerationResult:
                     cap_imgs.append(req)
                     return MediaGenerationResult(
                         provider="volcengine",
@@ -2444,9 +2363,7 @@ async def test_deep_code_review_23_fixes_regression(
                 def __init__(self, pn: str) -> None:
                     self.provider_name = pn
 
-                async def generate_video(
-                    self, req: VideoGenerationRequest, **_kw: Any
-                ) -> MediaGenerationResult:
+                async def generate_video(self, req: VideoGenerationRequest, **_kw: Any) -> MediaGenerationResult:
                     cap_vids.append(req)
                     return MediaGenerationResult(
                         provider=self.provider_name,
@@ -2692,9 +2609,7 @@ async def test_deep_code_review_23_fixes_regression(
 
             # P1-2 + Undo E2E: IDless save on `"陆沉"` preserves `chr_a` & `updated_at`, so Undo still deletes `"陆沉"`!
             cur_cc_list = list((cvs.settings or {}).get("character_cards") or [])
-            idless_payload = [
-                {k: v for k, v in c_item.items() if k != "id"} for c_item in cur_cc_list
-            ]
+            idless_payload = [{k: v for k, v in c_item.items() if k != "id"} for c_item in cur_cc_list]
             saved_after_idless = refresh_character_cards_timestamps_on_change(
                 cur_cc_list,
                 sanitize_character_cards(idless_payload, existing_cards=cur_cc_list),
@@ -2724,9 +2639,7 @@ async def test_deep_code_review_23_fixes_regression(
             undo_c_res = await revert_run_changeset(db=db, run=run_card_undo, actor_user_id=u.id)
             await db.refresh(cvs)
             assert undo_c_res["reverted"] == 1
-            remaining_cids = [
-                c["id"] for c in list((cvs.settings or {}).get("character_cards") or [])
-            ]
+            remaining_cids = [c["id"] for c in list((cvs.settings or {}).get("character_cards") or [])]
             assert "chr_a" not in remaining_cids
             assert "chr_b" in remaining_cids
     finally:
@@ -2966,9 +2879,7 @@ async def test_deep_code_review_23_fixes_regression(
             )
             await db.commit()
 
-        orig_res_reg = __import__(
-            "app.api.v1.nodes", fromlist=["resolve_user_registry"]
-        ).resolve_user_registry
+        orig_res_reg = __import__("app.api.v1.nodes", fromlist=["resolve_user_registry"]).resolve_user_registry
 
         async def _patched_reg_n(db_s: Any, uid_s: str) -> ModelRegistry:
             real_r = await orig_res_reg(db_s, uid_s)
@@ -2985,9 +2896,7 @@ async def test_deep_code_review_23_fixes_regression(
         h_kl2 = {"Authorization": f"Bearer {create_access_token('u_kl_cards')}"}
         h_mma = {"Authorization": f"Bearer {create_access_token('u_mm_aud')}"}
 
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             # 1) P1-6: Bailian-only BYOK auto-routes 1 img + 1 aud -> `wan2.2-s2v` and returns HTTP 400!
             await client.put(
                 "/api/v1/settings/providers",
@@ -3117,16 +3026,17 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
         )
         == []
     )
-    assert len(
-        match_character_cards_in_prompt(
-            "把重绘选区替换为 @胖虎主厨 的厨师帽",
-            cards_panghu,
-            require_at_prefix=True,
+    assert (
+        len(
+            match_character_cards_in_prompt(
+                "把重绘选区替换为 @胖虎主厨 的厨师帽",
+                cards_panghu,
+                require_at_prefix=True,
+            )
         )
-    ) == 1
-    assert classify_image_studio_char_card_policy(
-        "胖虎当前帧抠图", {"studio_mode": "outpaint"}
-    ) == (True, False)
+        == 1
+    )
+    assert classify_image_studio_char_card_policy("胖虎当前帧抠图", {"studio_mode": "outpaint"}) == (True, False)
     assert classify_image_studio_char_card_policy(
         "把碗换成青花瓷碗", {"mask_url": "http://localhost:8000/static/storage/m.png"}
     ) == (False, True)
@@ -3145,8 +3055,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
             "output": {
                 "duration": 5.0,
                 "transcript": (
-                    "[spk1][0.15-2.30]一碗正宗老上海葱油拌面！\n"
-                    "[spk1][2.61-4.80]灵魂全在这勺熬透的热葱油里！"
+                    "[spk1][0.15-2.30]一碗正宗老上海葱油拌面！\n[spk1][2.61-4.80]灵魂全在这勺熬透的热葱油里！"
                 ),
             },
         },
@@ -3203,23 +3112,11 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
     )
     assert cleaned_tp == {"tsk_1": {"size": "2K", "ratio": "16:9", "duration": 6}}
     assert (
-        should_clamp_image_4k_to_2k_for_override(
-            "volcengine:doubao-seedream-5-0-pro", has_reference_images=False
-        )
+        should_clamp_image_4k_to_2k_for_override("volcengine:doubao-seedream-5-0-pro", has_reference_images=False)
         is True
     )
-    assert (
-        should_clamp_image_4k_to_2k_for_override(
-            "dashscope:wan2.7-image-pro", has_reference_images=True
-        )
-        is True
-    )
-    assert (
-        should_clamp_image_4k_to_2k_for_override(
-            "dashscope:wan2.7-image-pro", has_reference_images=False
-        )
-        is False
-    )
+    assert should_clamp_image_4k_to_2k_for_override("dashscope:wan2.7-image-pro", has_reference_images=True) is True
+    assert should_clamp_image_4k_to_2k_for_override("dashscope:wan2.7-image-pro", has_reference_images=False) is False
     p_4k = {"size": "4K", "resolution": "3840*2160", "ratio": "16:9"}
     assert clamp_image_4k_params_in_place(p_4k) is True
     assert p_4k["size"] == "2K" and p_4k["resolution"] == "2K"
@@ -3231,9 +3128,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
     # 6) P3-1 & P3-3: Anti-riddle <=15s rule in style cards + bokeh text suppression in SKILL_CARDS
     micro_drama_card = get_builtin_style_card("episodic_vertical_micro_drama")
     assert micro_drama_card is not None
-    assert "谜语" in (
-        (micro_drama_card.positive_guardrails or "") + (micro_drama_card.pacing_and_sound or "")
-    )
+    assert "谜语" in ((micro_drama_card.positive_guardrails or "") + (micro_drama_card.pacing_and_sound or ""))
     assert "柔焦散景" in " ".join(SKILL_CARDS.values())
     assert "A3 配乐轨" in " ".join(SKILL_CARDS.values())
 
@@ -3261,9 +3156,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
             cvs = Canvas(id="cvs_r3", user_id=u_main.id, title="R3压测画布", settings={})
             thr = Thread(id="thr_r3", canvas_id=cvs.id, title="主对话")
             png_b = _make_rgba_png_bytes()
-            st_img = await storage.put_bytes(
-                png_b, object_key="canvas/cvs_r3/shot1.png", content_type="image/png"
-            )
+            st_img = await storage.put_bytes(png_b, object_key="canvas/cvs_r3/shot1.png", content_type="image/png")
             nd_locked = CanvasNode(
                 id="nd_r3_locked",
                 canvas_id=cvs.id,
@@ -3333,9 +3226,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
         h_main = {"Authorization": f"Bearer {tok_main}"}
 
         with patch("app.api.v1.assets.get_storage_provider", return_value=storage):
-            async with AsyncClient(
-                transport=ASGITransport(app=app), base_url="http://testserver"
-            ) as client:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
                 # P1-2: Ephemeral mask upload creates NO visible Asset in library/history,
                 # while storing under `canvas/cvs_r3/ephemeral_masks/` authorized for canvas owner & worker!
                 r_eph = await client.post(
@@ -3368,10 +3259,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
 
         async with maker() as db:
             # Verify RBAC on ephemeral mask object key
-            assert (
-                await is_storage_object_key_authorized(eph_key, requester_user_id="u_r3", db=db)
-                is True
-            )
+            assert await is_storage_object_key_authorized(eph_key, requester_user_id="u_r3", db=db) is True
             assert (
                 await is_storage_object_key_authorized(
                     eph_key,
@@ -3382,16 +3270,8 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
                 )
                 is True
             )
-            assert (
-                await is_storage_object_key_authorized(eph_key, requester_user_id=None, db=db)
-                is False
-            )
-            assert (
-                await is_storage_object_key_authorized(
-                    eph_key, requester_user_id="u_r3_other", db=db
-                )
-                is False
-            )
+            assert await is_storage_object_key_authorized(eph_key, requester_user_id=None, db=db) is False
+            assert await is_storage_object_key_authorized(eph_key, requester_user_id="u_r3_other", db=db) is False
 
             deps = AgentDeps(
                 canvas_id="cvs_r3",
@@ -3437,14 +3317,10 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
                 ],
             )
             vo_nd = await db.scalar(
-                select(CanvasNode).where(
-                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "镜1独白配音"
-                )
+                select(CanvasNode).where(CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "镜1独白配音")
             )
             sfx_nd = await db.scalar(
-                select(CanvasNode).where(
-                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "热油滋啦环境音效"
-                )
+                select(CanvasNode).where(CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "热油滋啦环境音效")
             )
             assert vo_nd is not None and (vo_nd.config or {}).get("params", {}).get("purpose") == "voice"
             assert sfx_nd is not None and (sfx_nd.config or {}).get("params", {}).get("purpose") == "sfx"
@@ -3463,9 +3339,7 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
             )
             assert "R3成片" in str(rc_out)
             rc_nd = await db.scalar(
-                select(CanvasNode).where(
-                    CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "R3成片"
-                )
+                select(CanvasNode).where(CanvasNode.canvas_id == "cvs_r3", CanvasNode.title == "R3成片")
             )
             assert rc_nd is not None
             tl_spec = (rc_nd.config or {}).get("timeline_spec") or {}
@@ -3517,4 +3391,3 @@ async def test_round3_dogfooding_31_fixes_regression(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.pop(get_db, None)
         await eng.dispose()
-

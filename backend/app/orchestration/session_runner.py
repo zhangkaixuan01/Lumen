@@ -157,15 +157,9 @@ async def _persist_run_state(
     **kwargs: Any,
 ) -> tuple[bool, dict[str, Any]]:
     merged_extra = dict(kwargs.get("extra_state") or {})
-    merged_extra["turn_audio_voice_dispatches"] = int(
-        getattr(deps, "turn_audio_voice_dispatches", 0) or 0
-    )
-    merged_extra["approval_user_locked_models"] = dict(
-        getattr(deps, "approval_user_locked_models", None) or {}
-    )
-    merged_extra["focused_node_ids"] = _sanitize_focused_node_ids(
-        getattr(deps, "focused_node_ids", None)
-    )
+    merged_extra["turn_audio_voice_dispatches"] = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
+    merged_extra["approval_user_locked_models"] = dict(getattr(deps, "approval_user_locked_models", None) or {})
+    merged_extra["focused_node_ids"] = _sanitize_focused_node_ids(getattr(deps, "focused_node_ids", None))
     kwargs["extra_state"] = merged_extra
     return await _lease_mod._persist_run_state(run_id, deps, **kwargs)
 
@@ -343,11 +337,10 @@ async def _classify_drained_steer_probe_or_unsafe(
         current_run_id=current_run_id,
         current_run_state=current_run_state,
     )
-    if steer_intent is not None and (
-        steer_intent.is_internal_probe or steer_intent.is_unsafe_suspect
-    ):
+    if steer_intent is not None and (steer_intent.is_internal_probe or steer_intent.is_unsafe_suspect):
         return steer_intent
     return None
+
 
 _MAX_VIEWPORT_DIM = 20000.0
 _MAX_VIEWPORT_COORD = 1_000_000.0
@@ -399,17 +392,11 @@ def _sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
 async def _thread_still_exists(db: AsyncSession, thread_id: str | None) -> bool:
     if not thread_id:
         return False
-    row_id = await db.scalar(
-        select(Thread.id)
-        .where(Thread.id == thread_id)
-        .execution_options(populate_existing=True)
-    )
+    row_id = await db.scalar(select(Thread.id).where(Thread.id == thread_id).execution_options(populate_existing=True))
     return row_id is not None
 
 
-def _sanitize_reply_with_entity_links(
-    text: str, aliases: AliasRegistry
-) -> tuple[str, list[dict[str, Any]]]:
+def _sanitize_reply_with_entity_links(text: str, aliases: AliasRegistry) -> tuple[str, list[dict[str, Any]]]:
     fn = getattr(_aliases_mod, "sanitize_reply_aliases_with_links", None)
     if callable(fn):
         try:
@@ -543,9 +530,7 @@ def _call_resolve_effort(
         "canvas_node_count": canvas_node_count,
         "all_generations_succeeded": all_generations_succeeded,
     }
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     for k, v in optional_extra.items():
         if accepts_var_kw or k in sig.parameters:
             kwargs[k] = v
@@ -613,10 +598,7 @@ def _build_model_override_wake_notice(tr_pl: dict[str, Any] | None) -> str:
 def _has_kling_creds(m_set_entry: Any) -> bool:
     return bool(
         getattr(m_set_entry, "kling_api_key", None)
-        or (
-            getattr(m_set_entry, "kling_access_key", None)
-            and getattr(m_set_entry, "kling_secret_key", None)
-        )
+        or (getattr(m_set_entry, "kling_access_key", None) and getattr(m_set_entry, "kling_secret_key", None))
     )
 
 
@@ -632,17 +614,14 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
             and getattr(m_set_entry, "volcengine_speech_access_token", "")
         )
     )
-    has_volc_icl_eng = bool(
-        has_sp_eng and getattr(m_set_entry, "volcengine_icl_speaker_id", None)
-    )
+    has_volc_icl_eng = bool(has_sp_eng and getattr(m_set_entry, "volcengine_icl_speaker_id", None))
     has_mm_eng = bool(getattr(m_set_entry, "minimax_api_key", None))
     has_kl_eng = _has_kling_creds(m_set_entry)
 
     eng_bits: list[str] = []
     if has_ark_eng:
         eng_bits.append(
-            "火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)"
-            "[含 Seedance 2.6 / Seed Evolving]"
+            "火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)[含 Seedance 2.6 / Seed Evolving]"
         )
     if has_ds_eng:
         eng_bits.append(
@@ -680,9 +659,7 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
                 "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)"
             )
         if not has_ark_eng:
-            unavail_bits.append(
-                "火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)"
-            )
+            unavail_bits.append("火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)")
         if not has_sp_eng:
             unavail_bits.append(
                 "火山语音(volcengine:seed-audio-1.0 未配置语音 Key，配音/音效请用方舟 1.5)"
@@ -690,8 +667,7 @@ def _build_configured_media_engines_line(m_set_entry: Any) -> str:
                 else "火山语音(volcengine:seed-audio-1.0 未配置语音 Key)"
             )
     return "已配置媒体引擎: " + (
-        " | ".join(eng_bits)
-        + (f"；未配置不可直接执行: {' | '.join(unavail_bits)}" if unavail_bits else "")
+        " | ".join(eng_bits) + (f"；未配置不可直接执行: {' | '.join(unavail_bits)}" if unavail_bits else "")
         if eng_bits
         else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
     )
@@ -705,30 +681,13 @@ def _infer_thinking_part_origin_provider(resp: ModelResponse, part: ThinkingPart
     r_model = str(getattr(resp, "model_name", None) or "").strip().lower()
     if "volc" in p_prov or "volc" in r_prov or "volces.com" in r_url:
         return "volcengine"
-    if (
-        "deepseek" in p_prov
-        or "deepseek" in r_prov
-        or "deepseek.com" in r_url
-        or "deepseek" in r_url
-    ):
+    if "deepseek" in p_prov or "deepseek" in r_prov or "deepseek.com" in r_url or "deepseek" in r_url:
         return "deepseek"
-    if (
-        "dashscope" in p_prov
-        or "dashscope" in r_prov
-        or "dashscope" in r_url
-        or "aliyuncs.com" in r_url
-    ):
+    if "dashscope" in p_prov or "dashscope" in r_prov or "dashscope" in r_url or "aliyuncs.com" in r_url:
         return "dashscope"
-    if (
-        "minimax" in p_prov
-        or "minimax" in r_prov
-        or "minimax" in r_url
-        or "minimaxi" in r_url
-    ):
+    if "minimax" in p_prov or "minimax" in r_prov or "minimax" in r_url or "minimaxi" in r_url:
         return "minimax"
-    if r_model.startswith(("volcengine:", "ark:")) or any(
-        k in r_model for k in ("doubao", "seed-", "ep-")
-    ):
+    if r_model.startswith(("volcengine:", "ark:")) or any(k in r_model for k in ("doubao", "seed-", "ep-")):
         return "volcengine"
     if "deepseek" in r_model:
         return "deepseek"
@@ -750,9 +709,7 @@ def _strip_foreign_thinking_parts(
     cleaned_msgs: list[ModelMessage] = []
     changed_any = False
     for msg in messages:
-        if not isinstance(msg, ModelResponse) or not any(
-            isinstance(p, ThinkingPart) for p in msg.parts
-        ):
+        if not isinstance(msg, ModelResponse) or not any(isinstance(p, ThinkingPart) for p in msg.parts):
             cleaned_msgs.append(msg)
             continue
         kept_parts = []
@@ -807,8 +764,7 @@ def _build_dynamic_cross_vendor_recovery_note(
     elif any(k in fm_low or k in err_low for k in ("minimax", "hailuo", "海螺", "speech-2", "music-3")):
         failed_prov = "minimax"
     elif any(
-        k in fm_low or k in err_low
-        for k in ("dashscope", "happywan", "wan3", "wan2", "qwen", "cosyvoice", "百炼")
+        k in fm_low or k in err_low for k in ("dashscope", "happywan", "wan3", "wan2", "qwen", "cosyvoice", "百炼")
     ):
         failed_prov = "dashscope"
     elif any(k in fm_low or k in err_low for k in ("seedance", "seedream", "doubao", "seed-audio", "方舟", "volc")):
@@ -872,10 +828,7 @@ def _build_dynamic_cross_vendor_recovery_note(
             f"当前账号已配置可切换的跨平台引擎：{'、'.join(alts)}，请建议或切换至已配置引擎继续）"
         )
     if reason_kind == "timeout_or_congestion":
-        return (
-            "（当前厂商队列拥堵或轮询超时：若无需死等同一模型，"
-            f"当前账号已配置可切换的备选引擎：{'、'.join(alts)}）"
-        )
+        return f"（当前厂商队列拥堵或轮询超时：若无需死等同一模型，当前账号已配置可切换的备选引擎：{'、'.join(alts)}）"
     return ""
 
 
@@ -897,9 +850,7 @@ def _build_generation_critique_question(
         al = aliases.alias_of(dn.id)
         p_txt = str((dn.config or {}).get("prompt") or (dn.output or {}).get("prompt") or "").strip()
         p_clip = p_txt.replace("\n", " ")[:140]
-        node_summaries.append(
-            f"- {al}「{dn.title}」({dn.node_type})" + (f" 目标提示词：{p_clip}" if p_clip else "")
-        )
+        node_summaries.append(f"- {al}「{dn.title}」({dn.node_type})" + (f" 目标提示词：{p_clip}" if p_clip else ""))
 
     if has_audio and not has_visual:
         return (
@@ -952,9 +903,7 @@ def _build_generation_critique_question(
     )
 
 
-def _find_current_run_suffix_start(
-    msgs: list[ModelMessage], saved_prefix_len: int | None
-) -> int:
+def _find_current_run_suffix_start(msgs: list[ModelMessage], saved_prefix_len: int | None) -> int:
     """Locate the earliest safe `ModelRequest` index where this Run's own messages start."""
     n = len(msgs)
     if n == 0:
@@ -970,20 +919,14 @@ def _find_current_run_suffix_start(
             and not any(isinstance(p, ToolReturnPart) for p in m.parts)
         )
 
-    if (
-        saved_prefix_len is not None
-        and 0 < saved_prefix_len < n
-        and _is_safe_user_request(saved_prefix_len)
-    ):
+    if saved_prefix_len is not None and 0 < saved_prefix_len < n and _is_safe_user_request(saved_prefix_len):
         return saved_prefix_len
 
     for i, m in enumerate(msgs):
         if not _is_safe_user_request(i):
             continue
         joined = " ".join(
-            str(p.content)
-            for p in m.parts
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+            str(p.content) for p in m.parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)
         )
         if "【画布 L1 焦点节点详情" in joined or "【用户当前消息】" in joined:
             return i
@@ -1028,9 +971,7 @@ async def _call_perceive_media_nodes(
         "deps": deps,
         "on_item_done": on_item_done,
     }
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     for k, v in optional_extra.items():
         if v is not None and (accepts_var_kw or k in sig.parameters):
             kwargs[k] = v
@@ -1155,9 +1096,7 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
         reg = item.get("region_norm") or item.get("bbox_norm") or item.get("rect_norm")
         if kind == "comment":
             # Defensive fallback for legacy cached clients that pass a canvas comment pin inside `annotations`
-            cid_lbl = _escape_memory_guidance_tags(
-                str(item.get("comment_id") or item.get("id") or "").strip()[:64]
-            )
+            cid_lbl = _escape_memory_guidance_tags(str(item.get("comment_id") or item.get("id") or "").strip()[:64])
             cid_part = f" (批注ID: {cid_lbl})" if cid_lbl else ""
             pt_anc = item.get("point_anchor") or item.get("center") or item.get("start")
             if not isinstance(pt_anc, dict) or ("x" not in pt_anc and "y" not in pt_anc):
@@ -1179,14 +1118,8 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             src_t = _escape_memory_guidance_tags(
                 re.sub(r"\s+", " ", str(item.get("source_node_title") or "")).strip()[:120]
             )
-            src_nid = _escape_memory_guidance_tags(
-                str(item.get("source_node_id") or "").strip()[:64]
-            )
-            src_lbl = (
-                f"来源节点 [{src_t}]"
-                if src_t
-                else (f"来源节点 ({src_nid})" if src_nid else "起点空白处")
-            )
+            src_nid = _escape_memory_guidance_tags(str(item.get("source_node_id") or "").strip()[:64])
+            src_lbl = f"来源节点 [{src_t}]" if src_t else (f"来源节点 ({src_nid})" if src_nid else "起点空白处")
             end_pt = item.get("end") or item.get("point_anchor") or {}
             if not isinstance(end_pt, dict):
                 end_pt = {}
@@ -1195,11 +1128,7 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             dst_t = (
                 "目标节点 " + "、".join(f"[{t}]" for t in t_titles)
                 if t_titles
-                else (
-                    f"目标节点 ({target_nid})"
-                    if target_nid
-                    else f"画布空白坐标 ({end_x}, {end_y})"
-                )
+                else (f"目标节点 ({target_nid})" if target_nid else f"画布空白坐标 ({end_x}, {end_y})")
             )
             arrow_hint = (
                 "（箭头起点通常表示参考/来源元素，终点表示要修改、应用或生成的目标对象/位置）"
@@ -1211,18 +1140,10 @@ def _format_spatial_annotations(raw_annotations: Any) -> str:
             pnorm_pct = _extract_point_norm_pct(item.get("point_norm"))
             pnorm_999 = _extract_point_norm_999(item.get("point_norm"))
             pt_anc = item.get("point_anchor") or item.get("center") or item.get("start") or {}
-            target_lbl = (
-                f"节点 [{t_titles[0]}]"
-                if t_titles
-                else (f"节点 ({target_nid})" if target_nid else "")
-            )
+            target_lbl = f"节点 [{t_titles[0]}]" if t_titles else (f"节点 ({target_nid})" if target_nid else "")
             if pnorm_pct is not None:
                 px_pct, py_pct = pnorm_pct
-                native_pt = (
-                    f"，原生坐标：<point>{pnorm_999[0]} {pnorm_999[1]}</point>"
-                    if pnorm_999 is not None
-                    else ""
-                )
+                native_pt = f"，原生坐标：<point>{pnorm_999[0]} {pnorm_999[1]}</point>" if pnorm_999 is not None else ""
                 loc_str = (
                     f"{target_lbl} 画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%{native_pt})"
                     if target_lbl
@@ -1449,9 +1370,7 @@ def _format_queued_steers_notes(
                     if anid_s and anid_s not in steer_focus_ids:
                         steer_focus_ids.append(anid_s)
             ann_blk = _format_spatial_annotations(s_anns)
-            ann_body_lines = [
-                ln.lstrip("- ").strip() for ln in ann_blk.splitlines()[1:] if ln.strip()
-            ]
+            ann_body_lines = [ln.lstrip("- ").strip() for ln in ann_blk.splitlines()[1:] if ln.strip()]
             ann_note_str = "；".join(ann_body_lines) if ann_body_lines else f"{len(s_anns)} 处画布圈画标注"
 
         char_labels: list[str] = []
@@ -1495,11 +1414,7 @@ def _format_queued_steers_notes(
                 if fallback_lbl not in style_steer_titles:
                     style_steer_titles.append(fallback_lbl)
 
-        s_cids = [
-            str(cid).strip()
-            for cid in list(s.get("comment_ids") or [])[:20]
-            if str(cid or "").strip()
-        ]
+        s_cids = [str(cid).strip() for cid in list(s.get("comment_ids") or [])[:20] if str(cid or "").strip()]
         for scid in s_cids:
             if scid not in deps.assigned_comment_ids:
                 deps.assigned_comment_ids.append(scid)
@@ -1516,10 +1431,7 @@ def _format_queued_steers_notes(
         if char_labels:
             seg_bits.append("指定角色: " + "、".join(char_labels))
         if s_cids:
-            seg_bits.append(
-                "指派审片批注ID: "
-                + "、".join(_escape_memory_guidance_tags(c) for c in s_cids)
-            )
+            seg_bits.append("指派审片批注ID: " + "、".join(_escape_memory_guidance_tags(c) for c in s_cids))
         if ann_note_str:
             seg_bits.append("画布标注: " + ann_note_str)
         if att_note_str:
@@ -1564,13 +1476,9 @@ def _classify_llm_error(
     msg = str(exc)
     low = msg.lower()
     tp = str(turn_provider or "").strip().lower()
-    if tp == "volcengine" or (
-        not tp and any(k in low for k in ("volcengine", "volces.com", "火山方舟", "doubao"))
-    ):
+    if tp == "volcengine" or (not tp and any(k in low for k in ("volcengine", "volces.com", "火山方舟", "doubao"))):
         vendor_label = "火山方舟"
-    elif tp in ("dashscope", "bailian") or (
-        not tp and any(k in low for k in ("dashscope", "阿里云百炼"))
-    ):
+    elif tp in ("dashscope", "bailian") or (not tp and any(k in low for k in ("dashscope", "阿里云百炼"))):
         vendor_label = "阿里云百炼"
     elif tp == "minimax" or (not tp and "minimax" in low):
         vendor_label = "MiniMax"
@@ -1593,31 +1501,25 @@ def _classify_llm_error(
                 )
             ):
                 mapped_code = "invalid_api_key"
-            elif (
-                any(
-                    k in low
-                    for k in (
-                        "402",
-                        "setlimitexceeded",
-                        "accountquotaexceeded",
-                        "agentplanquotaexceeded",
-                        "doubaosearchfreequotaexceeded",
-                        "freetrialquota",
-                        "free trial quota",
-                        "accountoverdue",
-                        "serviceoverdue",
-                        "balancenotenough",
-                        "insufficientquota",
-                        "insufficient",
-                        "arrearage",
-                        "balance",
-                    )
+            elif any(
+                k in low
+                for k in (
+                    "402",
+                    "setlimitexceeded",
+                    "accountquotaexceeded",
+                    "agentplanquotaexceeded",
+                    "doubaosearchfreequotaexceeded",
+                    "freetrialquota",
+                    "free trial quota",
+                    "accountoverdue",
+                    "serviceoverdue",
+                    "balancenotenough",
+                    "insufficientquota",
+                    "insufficient",
+                    "arrearage",
+                    "balance",
                 )
-                or (
-                    "quotaexceeded" in low
-                    and "the request has exceeded the quota" not in low
-                )
-            ):
+            ) or ("quotaexceeded" in low and "the request has exceeded the quota" not in low):
                 mapped_code = "insufficient_balance"
             else:
                 mapped_code = "agent_runtime_error"
@@ -1639,9 +1541,7 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     low = str(exc).lower()
     if any(k in low for k in _NON_RETRYABLE_LLM_ERR_TOKENS):
         return False
-    return any(
-        k in low for k in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection")
-    )
+    return any(k in low for k in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection"))
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:
@@ -1681,10 +1581,7 @@ def _build_dangling_tool_return_text(
 ) -> str:
     tc_id = str(tc.tool_call_id or "")
     if tc_id and tc_id in executed_tool_calls:
-        return (
-            f"TOOL_ALREADY_EXECUTED: {executed_tool_calls[tc_id]}\n"
-            "（该操作已完成落盘，请勿重复调用！）"
-        )
+        return f"TOOL_ALREADY_EXECUTED: {executed_tool_calls[tc_id]}\n（该操作已完成落盘，请勿重复调用！）"
     if resume_reason in (
         "waiting_generation",
         "generation_done",
@@ -1729,14 +1626,8 @@ async def _finalize_thread_context_meter(
             )
         ).all()
     )
-    valid_msgs = [
-        m
-        for m in all_msgs
-        if m.sender_role in ("user", "assistant") and _has_renderable_history_content(m)
-    ]
-    canvas_obj = await db.scalar(
-        select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
-    )
+    valid_msgs = [m for m in all_msgs if m.sender_role in ("user", "assistant") and _has_renderable_history_content(m)]
+    canvas_obj = await db.scalar(select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True))
     cur_entry = (
         dict((canvas_obj.settings or {}).get("thread_summaries", {}).get(thread_id) or {})
         if canvas_obj is not None
@@ -1749,9 +1640,7 @@ async def _finalize_thread_context_meter(
 
     z23_at_call = estimate_tokens_from_text(summary_text) + sum(
         estimate_tokens_from_text(
-            _format_user_history_message(m)
-            if m.sender_role == "user"
-            else _format_folded_assistant_message(m)
+            _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
         )
         for m in active_msgs
     )
@@ -1764,9 +1653,7 @@ async def _finalize_thread_context_meter(
         if latest_input_tokens > 0:
             nxt["anchor_input_tokens"] = latest_input_tokens
             nxt["anchor_zone23_tokens"] = z23_at_call
-        proj, _, _ = project_thread_context_tokens(
-            z23_after, nxt, has_messages=bool(valid_msgs or reply_toks > 0)
-        )
+        proj, _, _ = project_thread_context_tokens(z23_after, nxt, has_messages=bool(valid_msgs or reply_toks > 0))
         nxt["last_input_tokens"] = proj
         if latest_cache_hit_rate is not None:
             nxt["last_cache_hit_rate"] = latest_cache_hit_rate
@@ -1786,8 +1673,7 @@ async def _finalize_thread_context_meter(
     pending_existing = dict(updated.get("pending_compaction") or {})
     has_valid_pending = bool(
         pending_existing.get("summary")
-        and float(pending_existing.get("covered_until_ts") or 0.0)
-        > float(updated.get("covered_until_ts") or 0.0)
+        and float(pending_existing.get("covered_until_ts") or 0.0) > float(updated.get("covered_until_ts") or 0.0)
     )
     should_bg = (
         (z23_after >= spec["precompact_tokens"] or proj_tokens >= spec["precompact_tokens"])
@@ -1860,16 +1746,12 @@ async def _conclude_run(
     changeset_summary = summarize_changeset(deps.changeset)
 
     refreshed_run = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.id == target_run_id)
-        .execution_options(populate_existing=True)
+        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
     )
     if refreshed_run is None:
         return False
     run = refreshed_run
-    latest_confirmations = list(
-        (refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations
-    )
+    latest_confirmations = list((refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations)
     folded_log = _build_folded_action_log(
         deps.changeset,
         deps.steps,
@@ -1890,9 +1772,7 @@ async def _conclude_run(
 
     msg_id = ""
     cost_dict = deps.cost.to_dict()
-    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(
-        db, conclude_thread_id
-    )
+    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(db, conclude_thread_id)
     if thread_alive and conclude_thread_id and clean_reply:
         msg = Message(
             thread_id=conclude_thread_id,
@@ -1925,9 +1805,7 @@ async def _conclude_run(
                 "entity_links": entity_links,
             },
         )
-        msg.metadata_json["estimated_tokens"] = estimate_tokens_from_text(
-            _format_folded_assistant_message(msg)
-        )
+        msg.metadata_json["estimated_tokens"] = estimate_tokens_from_text(_format_folded_assistant_message(msg))
         db.add(msg)
         await db.commit()
         msg_id = msg.id
@@ -1967,13 +1845,7 @@ async def _conclude_run(
             ),
         )
 
-    term_event = (
-        "run.failed"
-        if status == "failed"
-        else "run.stopped"
-        if status == "cancelled"
-        else "run.completed"
-    )
+    term_event = "run.failed" if status == "failed" else "run.stopped" if status == "cancelled" else "run.completed"
     await _safe_publish(
         conclude_canvas_id,
         CanvasEvent(
@@ -2017,9 +1889,7 @@ async def _conclude_run(
                     st["queued_steers"] = []
                     fresh_r.state = st
                     flag_modified(fresh_r, "state")
-                    combined_goal = "\n".join(
-                        str(x.get("content") or "") for x in leftover if x.get("content")
-                    ).strip()
+                    combined_goal = "\n".join(str(x.get("content") or "") for x in leftover if x.get("content")).strip()
                     cfg = dict(st.get("run_config") or {})
                     steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
                     steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
@@ -2039,9 +1909,7 @@ async def _conclude_run(
                                 leftover_sel.append(str(sid))
                         if "focused_node_ids" in x:
                             has_leftover_focused = True
-                            leftover_focused = _sanitize_focused_node_ids(
-                                x.get("focused_node_ids")
-                            )
+                            leftover_focused = _sanitize_focused_node_ids(x.get("focused_node_ids"))
                         for cid_item in list(x.get("character_ids") or []):
                             if cid_item and str(cid_item) not in leftover_chars:
                                 leftover_chars.append(str(cid_item))
@@ -2099,9 +1967,7 @@ async def _conclude_run(
                         next_cfg = {
                             **cfg,
                             "requester_user_id": steer_uid,
-                            "trigger_message_id": (
-                                steer_mids[-1] if steer_mids else cfg.get("trigger_message_id")
-                            ),
+                            "trigger_message_id": (steer_mids[-1] if steer_mids else cfg.get("trigger_message_id")),
                             "steered_message_ids": steer_mids,
                             "selected_node_ids": leftover_sel or cfg.get("selected_node_ids") or [],
                             "focused_node_ids": (
@@ -2114,12 +1980,8 @@ async def _conclude_run(
                             "comment_ids": leftover_comment_ids,
                             "attachments": leftover_atts,
                             "annotations": leftover_anns,
-                            "point_anchor": leftover_pt
-                            if leftover_pt is not None
-                            else cfg.get("point_anchor"),
-                            "viewport_rect": leftover_vp
-                            if leftover_vp is not None
-                            else cfg.get("viewport_rect"),
+                            "point_anchor": leftover_pt if leftover_pt is not None else cfg.get("point_anchor"),
+                            "viewport_rect": leftover_vp if leftover_vp is not None else cfg.get("viewport_rect"),
                         }
                         follow_state: dict[str, Any] = {"run_config": next_cfg}
                         if st.get("client_ip"):
@@ -2139,13 +2001,9 @@ async def _conclude_run(
                                 from app.models.evals import AgentSpecVersion
 
                                 spec_exists = await sdb.scalar(
-                                    select(AgentSpecVersion.id).where(
-                                        AgentSpecVersion.id == cand_spec_ver_id
-                                    )
+                                    select(AgentSpecVersion.id).where(AgentSpecVersion.id == cand_spec_ver_id)
                                 )
-                                follow_run_kwargs["agent_spec_version_id"] = (
-                                    str(spec_exists) if spec_exists else None
-                                )
+                                follow_run_kwargs["agent_spec_version_id"] = str(spec_exists) if spec_exists else None
                             else:
                                 follow_run_kwargs["agent_spec_version_id"] = None
                         follow_run = AgentRun(**follow_run_kwargs)
@@ -2301,9 +2159,7 @@ async def run_canvas_agent_session(
                 set_committed_value(run, "thread_id", locked_thread_id)
             except Exception:
                 re_run = await db.scalar(
-                    select(AgentRun)
-                    .where(AgentRun.id == run_id)
-                    .execution_options(populate_existing=True)
+                    select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                 )
                 if re_run is None:
                     return {"status": "not_found", "run_id": run_id}
@@ -2325,9 +2181,7 @@ async def run_canvas_agent_session(
             resume_reason = "approval_rejected"
 
         user = (
-            await db.scalar(
-                select(User).where(User.id == req_uid).execution_options(populate_existing=True)
-            )
+            await db.scalar(select(User).where(User.id == req_uid).execution_options(populate_existing=True))
             if req_uid
             else None
         )
@@ -2352,8 +2206,7 @@ async def run_canvas_agent_session(
         effective_preflight_agent_model = (
             (
                 str(run_cfg.get("model") or "").strip()
-                if resume_reason in ("user_steer", "approval_replaced")
-                and str(run_cfg.get("model") or "").strip()
+                if resume_reason in ("user_steer", "approval_replaced") and str(run_cfg.get("model") or "").strip()
                 else str(msg_meta.get("model") or "").strip()
             )
             or str(run_cfg.get("model") or "").strip()
@@ -2411,9 +2264,7 @@ async def run_canvas_agent_session(
                     thread_id=locked_thread_id,
                     requester_user_id=req_uid,
                     agent_model=(
-                        effective_preflight_agent_model
-                        or str(run_cfg.get("model") or "")
-                        or "deepseek-flash"
+                        effective_preflight_agent_model or str(run_cfg.get("model") or "") or "deepseek-flash"
                     ),
                     goal=locked_goal,
                     latest_user_text=str(state.get("latest_user_text") or locked_goal or ""),
@@ -2421,25 +2272,17 @@ async def run_canvas_agent_session(
                     focused_node_ids=_sanitize_focused_node_ids(err_raw_focused),
                     explicit_character_ids=list(state.get("explicit_character_ids") or []),
                     explicit_style_card_ids=list(
-                        state.get("explicit_style_card_ids")
-                        or run_cfg.get("style_card_ids")
-                        or []
+                        state.get("explicit_style_card_ids") or run_cfg.get("style_card_ids") or []
                     )[:3],
                     spatial_annotations=[
-                        dict(a)
-                        for a in list(state.get("spatial_annotations") or [])
-                        if isinstance(a, dict)
+                        dict(a) for a in list(state.get("spatial_annotations") or []) if isinstance(a, dict)
                     ],
                     assigned_comment_ids=[
                         str(cid).strip()
                         for cid in list(state.get("assigned_comment_ids") or [])
                         if str(cid or "").strip()
                     ][-50:],
-                    attachments=[
-                        dict(a)
-                        for a in list(state.get("attachments") or [])
-                        if isinstance(a, dict)
-                    ],
+                    attachments=[dict(a) for a in list(state.get("attachments") or []) if isinstance(a, dict)],
                     changeset=list(state.get("changeset") or []),
                     executed_tool_calls=dict(state.get("executed_tool_calls") or {}),
                     steps=list(state.get("steps") or []),
@@ -2448,29 +2291,21 @@ async def run_canvas_agent_session(
                     suggestions=list(state.get("suggestions") or []),
                     client_actions=list(state.get("client_actions") or []),
                     cost=err_cost,
-                    dispatched_generation_batches=int(
-                        state.get("dispatched_generation_batches") or 0
-                    ),
+                    dispatched_generation_batches=int(state.get("dispatched_generation_batches") or 0),
                     unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
                     active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
                     waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
                     approval_plan_note=str(state.get("approval_plan_note") or ""),
                     node_retry_counts=dict(state.get("node_retry_counts") or {}),
-                    node_aesthetic_reroll_counts=dict(
-                        state.get("node_aesthetic_reroll_counts") or {}
-                    ),
+                    node_aesthetic_reroll_counts=dict(state.get("node_aesthetic_reroll_counts") or {}),
                     pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
                     recent_op_signatures=list(state.get("recent_op_signatures") or [])[-24:],
                     step_counter=int(state.get("step_counter") or 0),
                     repeat_tool_key=str(state.get("repeat_tool_key") or ""),
                     repeat_tool_count=int(state.get("repeat_tool_count") or 0),
                 )
-                err_deps.turn_audio_voice_dispatches = int(
-                    state.get("turn_audio_voice_dispatches") or 0
-                )
-                err_deps.approval_user_locked_models = dict(
-                    state.get("approval_user_locked_models") or {}
-                )
+                err_deps.turn_audio_voice_dispatches = int(state.get("turn_audio_voice_dispatches") or 0)
+                err_deps.approval_user_locked_models = dict(state.get("approval_user_locked_models") or {})
                 err_deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
                 await _conclude_run(
                     db=db,
@@ -2496,15 +2331,9 @@ async def run_canvas_agent_session(
             select(Canvas).where(Canvas.id == run.canvas_id).execution_options(populate_existing=True)
         )
         user_creds = (
-            user.provider_credentials
-            if (user is not None and isinstance(user.provider_credentials, dict))
-            else None
+            user.provider_credentials if (user is not None and isinstance(user.provider_credentials, dict)) else None
         )
-        client_ip = (
-            state.get("client_ip")
-            or (run.state or {}).get("client_ip")
-            or get_current_client_ip()
-        )
+        client_ip = state.get("client_ip") or (run.state or {}).get("client_ip") or get_current_client_ip()
         canvas_settings = dict(canvas.settings or {}) if canvas else {}
         folder: CanvasFolder | None = None
         if canvas is not None and canvas.folder_id:
@@ -2542,12 +2371,8 @@ async def run_canvas_agent_session(
             or user_prefs.get("agent_thinking_effort")
             or "auto"
         )
-        raw_ws = (
-            run_cfg.get("web_search") if "web_search" in run_cfg else msg_meta.get("web_search")
-        )
-        web_search_enabled = (
-            bool(raw_ws) if raw_ws is not None else bool(user_prefs.get("agent_web_search", False))
-        )
+        raw_ws = run_cfg.get("web_search") if "web_search" in run_cfg else msg_meta.get("web_search")
+        web_search_enabled = bool(raw_ws) if raw_ws is not None else bool(user_prefs.get("agent_web_search", False))
         if "mcp_connector_ids" in state and resume_reason != "approval_replaced":
             raw_mcp_ids = state.get("mcp_connector_ids")
         elif "mcp_connector_ids" in run_cfg:
@@ -2581,20 +2406,14 @@ async def run_canvas_agent_session(
             or user_prefs.get("media_tier")
             or "auto"
         )
-        raw_budget = (
-            run_cfg.get("budget_cny") if "budget_cny" in run_cfg else user_prefs.get("agent_budget_cny")
-        )
-        budget_cny = (
-            float(raw_budget) if raw_budget is not None and float(raw_budget) > 0 else None
-        )
+        raw_budget = run_cfg.get("budget_cny") if "budget_cny" in run_cfg else user_prefs.get("agent_budget_cny")
+        budget_cny = float(raw_budget) if raw_budget is not None and float(raw_budget) > 0 else None
         client_id = run_cfg.get("client_id") or msg_meta.get("client_id")
         if resume_reason == "approval_replaced":
             selected_node_ids = list(
                 dict.fromkeys(
                     str(sid).strip()
-                    for sid in list(
-                        run_cfg.get("selected_node_ids") or msg_meta.get("selected_node_ids") or []
-                    )
+                    for sid in list(run_cfg.get("selected_node_ids") or msg_meta.get("selected_node_ids") or [])
                     if str(sid or "").strip()
                 )
             )
@@ -2629,11 +2448,7 @@ async def run_canvas_agent_session(
         if "explicit_style_card_ids" in state:
             raw_style_seq = [
                 *list(state.get("explicit_style_card_ids") or []),
-                *(
-                    list(msg_meta.get("style_card_ids") or [])
-                    if resume_reason == "approval_replaced"
-                    else []
-                ),
+                *(list(msg_meta.get("style_card_ids") or []) if resume_reason == "approval_replaced" else []),
             ]
         else:
             raw_style_seq = [
@@ -2650,16 +2465,10 @@ async def run_canvas_agent_session(
             explicit_style_card_ids.append(clean_sid)
         explicit_style_card_ids = explicit_style_card_ids[-3:]
         point_anchor = run_cfg.get("point_anchor") or msg_meta.get("point_anchor")
-        saved_state_atts = [
-            dict(a) for a in list(state.get("attachments") or []) if isinstance(a, dict)
-        ]
+        saved_state_atts = [dict(a) for a in list(state.get("attachments") or []) if isinstance(a, dict)]
         cfg_turn_atts = [
             dict(a)
-            for a in list(
-                run_cfg.get("attachments")
-                or (latest_user_msg.attachments if latest_user_msg else [])
-                or []
-            )
+            for a in list(run_cfg.get("attachments") or (latest_user_msg.attachments if latest_user_msg else []) or [])
             if isinstance(a, dict)
         ]
         if resume_reason == "approval_replaced":
@@ -2671,12 +2480,8 @@ async def run_canvas_agent_session(
             repl_turn_atts = []
             attachments = saved_state_atts if saved_state_atts else cfg_turn_atts
 
-        active_node_ids, presence_vp = await _refresh_presence_and_viewport(
-            run.canvas_id, req_uid, client_id
-        )
-        req_viewport_rect = _sanitize_viewport_rect(
-            run_cfg.get("viewport_rect") or msg_meta.get("viewport_rect")
-        )
+        active_node_ids, presence_vp = await _refresh_presence_and_viewport(run.canvas_id, req_uid, client_id)
+        req_viewport_rect = _sanitize_viewport_rect(run_cfg.get("viewport_rect") or msg_meta.get("viewport_rect"))
         viewport_rect = req_viewport_rect or presence_vp
 
         cost_tracker = RunCostTracker.from_dict(state.get("cost"), fallback_budget=budget_cny)
@@ -2690,40 +2495,26 @@ async def run_canvas_agent_session(
                 run.goal or "",
                 (latest_user_msg.content if latest_user_msg else "") or "",
                 str(state.get("latest_user_text") or ""),
-                str(state.get("resume_prompt") or "")
-                if resume_reason == "approval_replaced"
-                else "",
+                str(state.get("resume_prompt") or "") if resume_reason == "approval_replaced" else "",
             )
             if p and p.strip()
         ]
         latest_user_text = append_user_turn_text("", *init_user_text_parts)
 
-        cfg_annotations_raw = (
-            run_cfg.get("annotations")
-            if "annotations" in run_cfg
-            else msg_meta.get("annotations")
-        )
+        cfg_annotations_raw = run_cfg.get("annotations") if "annotations" in run_cfg else msg_meta.get("annotations")
         if resume_reason == "approval_replaced":
             init_annotations_raw = cfg_annotations_raw or []
         elif "spatial_annotations" in state:
             init_annotations_raw = state.get("spatial_annotations") or []
         else:
             init_annotations_raw = cfg_annotations_raw or []
-        spatial_annotations = [
-            dict(a) for a in list(init_annotations_raw)[:30] if isinstance(a, dict)
-        ]
+        spatial_annotations = [dict(a) for a in list(init_annotations_raw)[:30] if isinstance(a, dict)]
         init_comment_ids_raw = (
-            run_cfg.get("comment_ids")
-            if "comment_ids" in run_cfg
-            else (msg_meta.get("comment_ids") or [])
+            run_cfg.get("comment_ids") if "comment_ids" in run_cfg else (msg_meta.get("comment_ids") or [])
         )
         if resume_reason == "approval_replaced":
             assigned_comment_ids = list(
-                dict.fromkeys(
-                    str(cid).strip()
-                    for cid in list(init_comment_ids_raw or [])
-                    if str(cid or "").strip()
-                )
+                dict.fromkeys(str(cid).strip() for cid in list(init_comment_ids_raw or []) if str(cid or "").strip())
             )[:50]
         else:
             assigned_comment_ids = list(
@@ -2769,11 +2560,7 @@ async def run_canvas_agent_session(
             active_node_ids=active_node_ids,
             changeset=list(state.get("changeset") or []),
             executed_tool_calls=dict(state.get("executed_tool_calls") or []),
-            loaded_skills={
-                str(s).strip()
-                for s in list(state.get("loaded_skills") or [])
-                if str(s or "").strip()
-            },
+            loaded_skills={str(s).strip() for s in list(state.get("loaded_skills") or []) if str(s or "").strip()},
             steps=list(state.get("steps") or []),
             pending_confirmations=list(state.get("pending_confirmations") or []),
             search_sources=list(state.get("search_sources") or []),
@@ -2820,9 +2607,7 @@ async def run_canvas_agent_session(
                         )
                     ).all()
                 )
-                has_pending_approval = any(
-                    bool((t.result_payload or {}).get("awaiting_approval")) for t in wa_rows
-                )
+                has_pending_approval = any(bool((t.result_payload or {}).get("awaiting_approval")) for t in wa_rows)
             if has_pending_approval:
                 restore_status = "waiting_approval"
             elif deps.active_generation_task_ids or prev_run_status == "waiting_generation":
@@ -2878,11 +2663,7 @@ async def run_canvas_agent_session(
             return {"status": restore_status, "run_id": run_id}
 
         m_cfg_tier = getattr(models, "settings", None)
-        has_ark_tier = (
-            allow_sandbox
-            or m_cfg_tier is None
-            or bool(getattr(m_cfg_tier, "volcengine_ark_api_key", ""))
-        )
+        has_ark_tier = allow_sandbox or m_cfg_tier is None or bool(getattr(m_cfg_tier, "volcengine_ark_api_key", ""))
         if has_ark_tier:
             tier_note_map = {
                 "economy": "省钱优先（未指定模型时默认用 Seedream 5.0 Flash / Seedance 2.5 Flash）",
@@ -2916,10 +2697,7 @@ async def run_canvas_agent_session(
             tier_note_map = {
                 "economy": f"省钱优先（火山方舟未配置，按已配置平台优先选用 {econ_lbl}）",
                 "quality": f"画质优先（火山方舟未配置，按已配置平台优先选用 {qual_lbl}）",
-                "auto": (
-                    f"智能分层（火山方舟未配置；草稿/试动态优先用 {econ_lbl}，"
-                    f"角色锚定/多参成片用 {qual_lbl}）"
-                ),
+                "auto": (f"智能分层（火山方舟未配置；草稿/试动态优先用 {econ_lbl}，角色锚定/多参成片用 {qual_lbl}）"),
             }
         norm_tier_key = (
             "economy"
@@ -2928,11 +2706,7 @@ async def run_canvas_agent_session(
         )
         cost_line = (
             f"本次已花费约 ¥{deps.cost.spent_cny:.2f}"
-            + (
-                f" / 预算上限 ¥{deps.cost.budget_cny:.2f}"
-                if deps.cost.budget_cny is not None
-                else "（预算不限）"
-            )
+            + (f" / 预算上限 ¥{deps.cost.budget_cny:.2f}" if deps.cost.budget_cny is not None else "（预算不限）")
             + f"；出片档位偏好：{tier_note_map[norm_tier_key]}"
         )
 
@@ -2940,20 +2714,12 @@ async def run_canvas_agent_session(
         compact_spec = resolve_compact_spec(agent_model, settings=models.settings)
 
         saved_messages_json = state.get("messages_json")
-        if not saved_messages_json and (
-            state.get("messages_checkpoint_in_redis") or resume_reason is not None
-        ):
+        if not saved_messages_json and (state.get("messages_checkpoint_in_redis") or resume_reason is not None):
             raw_cp_epoch = state.get("messages_checkpoint_epoch")
             cp_epoch = int(raw_cp_epoch) if raw_cp_epoch is not None else None
             raw_cp_token = state.get("messages_checkpoint_token")
-            cp_token = (
-                str(raw_cp_token).strip()
-                if raw_cp_token is not None and str(raw_cp_token).strip()
-                else None
-            )
-            saved_messages_json = await load_run_messages_checkpoint(
-                run_id, epoch=cp_epoch, token=cp_token
-            )
+            cp_token = str(raw_cp_token).strip() if raw_cp_token is not None and str(raw_cp_token).strip() else None
+            saved_messages_json = await load_run_messages_checkpoint(run_id, epoch=cp_epoch, token=cp_token)
         restored_history: list[ModelMessage] = []
         excl_msg_ids: set[str] = set()
         usage_meta: dict[str, Any] = {
@@ -2966,22 +2732,16 @@ async def run_canvas_agent_session(
             turn_audit_status = "cancelled"
             turn_audit_outcome = "lease_superseded"
             return {"status": "lease_superseded", "run_id": run_id}
-        queued_steers_now = await drain_queued_steers(
-            db, run_id, is_pg=is_pg, lease_epoch=lease_epoch
-        )
+        queued_steers_now = await drain_queued_steers(db, run_id, is_pg=is_pg, lease_epoch=lease_epoch)
         steer_anns_now: list[dict[str, Any]] = []
         steer_comment_ids_now: list[str] = []
         steer_txts: list[str] = []
         if queued_steers_now:
             steer_txts = [
-                str(qs.get("content") or "").strip()
-                for qs in queued_steers_now
-                if str(qs.get("content") or "").strip()
+                str(qs.get("content") or "").strip() for qs in queued_steers_now if str(qs.get("content") or "").strip()
             ]
             if steer_txts:
-                deps.latest_user_text = append_user_turn_text(
-                    deps.latest_user_text, *steer_txts
-                )
+                deps.latest_user_text = append_user_turn_text(deps.latest_user_text, *steer_txts)
             for qs_item in queued_steers_now:
                 for ann_item in list(qs_item.get("annotations") or [])[:10]:
                     if isinstance(ann_item, dict):
@@ -3016,9 +2776,7 @@ async def run_canvas_agent_session(
                 if deps.explicit_style_card_ids:
                     deps.explicit_style_card_ids = deps.explicit_style_card_ids[-3:]
                 if "focused_node_ids" in qs_item:
-                    focused_node_ids = _sanitize_focused_node_ids(
-                        qs_item.get("focused_node_ids")
-                    )
+                    focused_node_ids = _sanitize_focused_node_ids(qs_item.get("focused_node_ids"))
                     deps.focused_node_ids = focused_node_ids
                 if "mcp_connector_ids" in qs_item:
                     raw_qs_mcp = qs_item.get("mcp_connector_ids")
@@ -3054,11 +2812,7 @@ async def run_canvas_agent_session(
         active_turn_goal = (
             "\n".join(steer_txts)
             if (resume_reason == "user_steer" and steer_txts)
-            else (
-                str(state.get("resume_prompt") or run.goal)
-                if resume_reason == "approval_replaced"
-                else run.goal
-            )
+            else (str(state.get("resume_prompt") or run.goal) if resume_reason == "approval_replaced" else run.goal)
         )
 
         bb_selected_ids = list(selected_node_ids)
@@ -3109,22 +2863,15 @@ async def run_canvas_agent_session(
         )
         prev_guidance_hash = str(state.get("bb_guidance_hash") or "")
         omit_unchanged_guidance = bool(
-            saved_messages_json
-            and prev_guidance_hash
-            and prev_guidance_hash == cur_guidance_hash
+            saved_messages_json and prev_guidance_hash and prev_guidance_hash == cur_guidance_hash
         )
         prev_injected_style_ids = (
-            [
-                str(x).strip()
-                for x in list(state.get("bb_injected_style_ids") or [])
-                if str(x or "").strip()
-            ]
+            [str(x).strip() for x in list(state.get("bb_injected_style_ids") or []) if str(x or "").strip()]
             if saved_messages_json
             else []
         )
         repl_msg_has_new_style_cards = bool(
-            msg_meta.get("style_card_ids")
-            or any(s.get("style_card_ids") for s in queued_steers_now)
+            msg_meta.get("style_card_ids") or any(s.get("style_card_ids") for s in queued_steers_now)
         )
         if not saved_messages_json:
             bb_style_wake_mode = "full"
@@ -3135,15 +2882,11 @@ async def run_canvas_agent_session(
         else:
             bb_style_wake_mode = "compact"
         history_prefix_len: int | None = (
-            int(state["history_prefix_len"])
-            if state.get("history_prefix_len") is not None
-            else None
+            int(state["history_prefix_len"]) if state.get("history_prefix_len") is not None else None
         )
         run_extra_state: dict[str, Any] = {
             "bb_guidance_hash": cur_guidance_hash,
-            "bb_injected_style_ids": list(
-                dict.fromkeys([*prev_injected_style_ids, *deps.explicit_style_card_ids])
-            ),
+            "bb_injected_style_ids": list(dict.fromkeys([*prev_injected_style_ids, *deps.explicit_style_card_ids])),
             "history_prefix_len": history_prefix_len,
         }
         deps.bb_injected_style_ids = list(run_extra_state["bb_injected_style_ids"])
@@ -3172,9 +2915,7 @@ async def run_canvas_agent_session(
         if "explicit_character_ids" in bb_sig.parameters:
             bb_kwargs["explicit_character_ids"] = deps.explicit_character_ids
         if "production_bible" in bb_sig.parameters:
-            bb_kwargs["production_bible"] = (
-                {} if omit_unchanged_guidance else merged_production_bible
-            )
+            bb_kwargs["production_bible"] = {} if omit_unchanged_guidance else merged_production_bible
         if "focused_node_ids" in bb_sig.parameters:
             bb_kwargs["focused_node_ids"] = deps.focused_node_ids
         if "deps" in bb_sig.parameters:
@@ -3183,9 +2924,7 @@ async def run_canvas_agent_session(
             bb_kwargs["already_injected_style_card_ids"] = prev_injected_style_ids
         if "style_wake_mode" in bb_sig.parameters:
             bb_kwargs["style_wake_mode"] = bb_style_wake_mode
-        blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(
-            **bb_kwargs
-        )
+        blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(**bb_kwargs)
         deps.aliases = aliases
 
         turn_start_step_len = len(deps.steps)
@@ -3213,9 +2952,7 @@ async def run_canvas_agent_session(
                     _extract_unpruned_loaded_skills(restored_history, deps.loaded_skills)
                 )
             if restored_history and isinstance(restored_history[-1], ModelResponse):
-                dangling_calls = [
-                    p for p in restored_history[-1].parts if isinstance(p, ToolCallPart)
-                ]
+                dangling_calls = [p for p in restored_history[-1].parts if isinstance(p, ToolCallPart)]
                 if dangling_calls:
                     restored_history.append(
                         ModelRequest(
@@ -3264,11 +3001,7 @@ async def run_canvas_agent_session(
                 done_nodes: list[CanvasNode] = []
                 rep_lines: list[str] = []
                 for tr in t_rows:
-                    nd = (
-                        wake_nodes_by_id.get(str(tr.target_node_id))
-                        if tr.target_node_id
-                        else None
-                    )
+                    nd = wake_nodes_by_id.get(str(tr.target_node_id)) if tr.target_node_id else None
                     al = deps.aliases.alias_of(tr.target_node_id or "")
                     tr_pl = dict(tr.result_payload or {})
                     ov_notice = _build_model_override_wake_notice(tr_pl)
@@ -3306,9 +3039,7 @@ async def run_canvas_agent_session(
                                 "生成结果",
                             )
                         )
-                        is_general_policy = (
-                            not is_input_portrait_privacy and not is_output_safety
-                        ) and any(
+                        is_general_policy = (not is_input_portrait_privacy and not is_output_safety) and any(
                             k in err_low
                             for k in (
                                 "policy",
@@ -3321,24 +3052,15 @@ async def run_canvas_agent_session(
                                 "moderation",
                             )
                         )
-                        failed_mod_hint = (
-                            nd.node_type
-                            if nd is not None
-                            else str(tr_pl.get("modality") or "video")
-                        )
+                        failed_mod_hint = nd.node_type if nd is not None else str(tr_pl.get("modality") or "video")
                         failed_model_hint = str(
-                            ((nd.config or {}).get("model") if nd is not None else "")
-                            or tr_pl.get("model_spec")
-                            or ""
+                            ((nd.config or {}).get("model") if nd is not None else "") or tr_pl.get("model_spec") or ""
                         )
                         m_set_fail = getattr(deps.models, "settings", None)
                         is_task_type_mismatch = (not is_input_portrait_privacy) and any(
-                            k in err_low
-                            for k in ("tasktypemismatch", "tasktypeconstraint")
+                            k in err_low for k in ("tasktypemismatch", "tasktypeconstraint")
                         )
-                        is_quota_or_balance = (
-                            not is_input_portrait_privacy and not is_task_type_mismatch
-                        ) and any(
+                        is_quota_or_balance = (not is_input_portrait_privacy and not is_task_type_mismatch) and any(
                             k in err_low
                             for k in (
                                 "insufficient",
@@ -3356,9 +3078,7 @@ async def run_canvas_agent_session(
                             )
                         )
                         is_timeout_or_congestion = (
-                            not is_input_portrait_privacy
-                            and not is_task_type_mismatch
-                            and not is_quota_or_balance
+                            not is_input_portrait_privacy and not is_task_type_mismatch and not is_quota_or_balance
                         ) and any(
                             k in err_low
                             for k in (
@@ -3441,10 +3161,7 @@ async def run_canvas_agent_session(
                         nd_out = dict(nd.output or {})
                         meta_bits_gd: list[str] = [nd.node_type]
                         nd_model_used = str(
-                            nd_out.get("model_id")
-                            or (nd.config or {}).get("model")
-                            or tr_pl.get("model_spec")
-                            or ""
+                            nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""
                         ).strip()
                         if nd_model_used:
                             meta_bits_gd.append(f"模型 {nd_model_used}")
@@ -3452,11 +3169,7 @@ async def run_canvas_agent_session(
                             if nd_out.get("duration") is not None:
                                 meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
                             sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
-                            sub_nd = (
-                                next((en for en in existing_nodes if en.id == sub_nid), None)
-                                if sub_nid
-                                else None
-                            )
+                            sub_nd = next((en for en in existing_nodes if en.id == sub_nid), None) if sub_nid else None
                             if sub_nd is None and sub_nid:
                                 sub_nd = await db.get(CanvasNode, sub_nid)
                             if sub_nd is not None:
@@ -3464,15 +3177,11 @@ async def run_canvas_agent_session(
                                 meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
                             if nd_out.get("spawned_audio_derived_node_ids"):
                                 derived_labels: list[str] = []
-                                for raw_dnid in list(
-                                    nd_out.get("spawned_audio_derived_node_ids") or []
-                                ):
+                                for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
                                     dnid_s = str(raw_dnid or "").strip()
                                     if not dnid_s:
                                         continue
-                                    d_nd = next(
-                                        (en for en in existing_nodes if en.id == dnid_s), None
-                                    )
+                                    d_nd = next((en for en in existing_nodes if en.id == dnid_s), None)
                                     if d_nd is None:
                                         d_nd = await db.get(CanvasNode, dnid_s)
                                     if d_nd is not None:
@@ -3481,17 +3190,11 @@ async def run_canvas_agent_session(
                                         if all(d.id != d_nd.id for d in done_nodes):
                                             done_nodes.append(d_nd)
                                 if derived_labels:
-                                    meta_bits_gd.append(
-                                        f"已派生分轨/视频节点: {'、'.join(derived_labels)}"
-                                    )
+                                    meta_bits_gd.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
                             if nd_out.get("dubbed_video_error"):
-                                meta_bits_gd.append(
-                                    f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}"
-                                )
+                                meta_bits_gd.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
                             if nd_out.get("partial_stem_errors"):
-                                meta_bits_gd.append(
-                                    f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项"
-                                )
+                                meta_bits_gd.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
                         elif nd.node_type == "video":
                             if nd_out.get("duration") is not None:
                                 meta_bits_gd.append(f"{nd_out['duration']}s")
@@ -3516,9 +3219,7 @@ async def run_canvas_agent_session(
                                     if all(d.id != l_nd.id for d in done_nodes):
                                         done_nodes.append(l_nd)
                             if spawned_labels:
-                                meta_bits_gd.append(
-                                    f"已派生子节点: {'、'.join(spawned_labels)}"
-                                )
+                                meta_bits_gd.append(f"已派生子节点: {'、'.join(spawned_labels)}")
                         rep_lines.append(
                             f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}"
                         )
@@ -3542,9 +3243,7 @@ async def run_canvas_agent_session(
                         f"{str((dn.config or {}).get('prompt') or (dn.output or {}).get('prompt') or '')}"
                         for dn in done_nodes
                     )
-                    for mc in match_character_cards_in_prompt(
-                        combined_done_prompts, merged_char_cards
-                    ):
+                    for mc in match_character_cards_in_prompt(combined_done_prompts, merged_char_cards):
                         mc_id = str(mc.get("id") or "").strip()
                         if mc_id and mc_id not in effective_gd_char_ids:
                             effective_gd_char_ids.append(mc_id)
@@ -3576,9 +3275,7 @@ async def run_canvas_agent_session(
                         status="running",
                     )
 
-                async def _on_gd_perc_item_done(
-                    nd_done: CanvasNode, done_cnt: int, total_cnt: int
-                ) -> None:
+                async def _on_gd_perc_item_done(nd_done: CanvasNode, done_cnt: int, total_cnt: int) -> None:
                     if perc_step_id is None:
                         return
                     t_lbl = (nd_done.title or "未命名").strip() or "未命名"
@@ -3661,9 +3358,7 @@ async def run_canvas_agent_session(
                     if formatted_gd_ann:
                         wake_parts.append(formatted_gd_ann)
                 if steer_note_lines:
-                    wake_parts.append(
-                        "【用户在等待生成期间补充了指令】\n" + "\n".join(steer_note_lines)
-                    )
+                    wake_parts.append("【用户在等待生成期间补充了指令】\n" + "\n".join(steer_note_lines))
                 if steer_txts:
                     turn_intent = await _classify_drained_steer_probe_or_unsafe(
                         db,
@@ -3677,11 +3372,7 @@ async def run_canvas_agent_session(
                         if gd_hint:
                             wake_parts.append(gd_hint)
                 wake_text = "\n\n".join(wake_parts)
-                user_prompt_input = (
-                    [wake_text, *perception.binary_images]
-                    if perception.binary_images
-                    else wake_text
-                )
+                user_prompt_input = [wake_text, *perception.binary_images] if perception.binary_images else wake_text
             elif resume_reason == "approval_rejected":
                 skip_prompt = str(
                     state.get("resume_prompt")
@@ -3739,12 +3430,7 @@ async def run_canvas_agent_session(
                 repl_prompt = str(state.get("resume_prompt") or run.goal)
                 raw_ann = [
                     *list(
-                        (
-                            run_cfg.get("annotations")
-                            if "annotations" in run_cfg
-                            else msg_meta.get("annotations")
-                        )
-                        or []
+                        (run_cfg.get("annotations") if "annotations" in run_cfg else msg_meta.get("annotations")) or []
                     ),
                     *steer_anns_now,
                 ]
@@ -3786,9 +3472,7 @@ async def run_canvas_agent_session(
                 )
                 if repl_cmt_pa is not None and deps.point_anchor is None:
                     deps.point_anchor = repl_cmt_pa
-                eff_sel_repl = list(
-                    dict.fromkeys([*selected_node_ids, *att_matched_ids, *repl_cmt_nids])
-                )
+                eff_sel_repl = list(dict.fromkeys([*selected_node_ids, *att_matched_ids, *repl_cmt_nids]))
                 deps.selected_node_ids = eff_sel_repl
                 ref_nodes = select_referenced_media_nodes(
                     all_nodes=existing_nodes,
@@ -3804,8 +3488,7 @@ async def run_canvas_agent_session(
                         perceive_repl.append(cand_n)
                 repl_intent_text = "\n".join(p for p in [repl_prompt, *steer_txts] if p)
                 repl_turn_has_style_cards = bool(
-                    msg_meta.get("style_card_ids")
-                    or any(s.get("style_card_ids") for s in queued_steers_now)
+                    msg_meta.get("style_card_ids") or any(s.get("style_card_ids") for s in queued_steers_now)
                 )
                 turn_intent = classify_turn_intent(
                     repl_intent_text,
@@ -3828,9 +3511,7 @@ async def run_canvas_agent_session(
                 if turn_intent is not None:
                     run_extra_state["turn_intent"] = turn_intent.to_dict()
                 turn_has_assigned_comments = bool(repl_comment_ids)
-                turn_has_style_cards = bool(
-                    repl_turn_has_style_cards or deps.explicit_style_card_ids
-                )
+                turn_has_style_cards = bool(repl_turn_has_style_cards or deps.explicit_style_card_ids)
                 pre_repl_effort = _call_resolve_effort(
                     thinking_effort,
                     goal=repl_prompt,
@@ -3924,9 +3605,7 @@ async def run_canvas_agent_session(
                     formatted_ann = _format_spatial_annotations(raw_ann)
                     if formatted_ann:
                         wake_parts.append(formatted_ann)
-                repl_intent_hint = (
-                    build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
-                )
+                repl_intent_hint = build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
                 if repl_intent_hint:
                     wake_parts.append(repl_intent_hint)
                 wake_parts.append(
@@ -3942,11 +3621,7 @@ async def run_canvas_agent_session(
                 if steer_note_lines:
                     wake_parts.append("【用户补充指令】\n" + "\n".join(steer_note_lines))
                 wake_text = "\n\n".join(wake_parts)
-                user_prompt_input = (
-                    [wake_text, *perception_imgs_repl]
-                    if perception_imgs_repl
-                    else wake_text
-                )
+                user_prompt_input = [wake_text, *perception_imgs_repl] if perception_imgs_repl else wake_text
             elif resume_reason == "user_steer":
                 steer_lines, steer_focus_ids, steer_transient_nodes = _format_queued_steers_notes(
                     queued_steers_now,
@@ -3985,30 +3660,21 @@ async def run_canvas_agent_session(
                     for tr in t_rows_bg:
                         al = deps.aliases.alias_of(tr.target_node_id or "")
                         if tr.status in ("pending", "ready", "running"):
-                            bg_lines.append(
-                                f"- [后台生成中 · {tr.status}] {al}「{tr.title}」(task_id={tr.id})"
-                            )
+                            bg_lines.append(f"- [后台生成中 · {tr.status}] {al}「{tr.title}」(task_id={tr.id})")
                         elif tr.status == "completed":
                             bg_terminal_at_start.add(tr.id)
                             bg_lines.append(f"- [已完成] {al}「{tr.title}」(task_id={tr.id})")
                         else:
                             bg_terminal_at_start.add(tr.id)
                             err_s = f": {tr.error_message}" if tr.error_message else ""
-                            bg_lines.append(
-                                f"- [{tr.status}] {al}「{tr.title}」(task_id={tr.id}){err_s}"
-                            )
+                            bg_lines.append(f"- [{tr.status}] {al}「{tr.title}」(task_id={tr.id}){err_s}")
                     if bg_lines:
                         wake_parts.append(
-                            "【后台异步生成任务实时状态（未取消的任务仍在后台继续生成）】\n"
-                            + "\n".join(bg_lines)
+                            "【后台异步生成任务实时状态（未取消的任务仍在后台继续生成）】\n" + "\n".join(bg_lines)
                         )
-                steer_prompt_joined = "\n".join(
-                    str(s.get("content") or "") for s in queued_steers_now
-                )
+                steer_prompt_joined = "\n".join(str(s.get("content") or "") for s in queued_steers_now)
                 low_steer_prompt = steer_prompt_joined.strip().lower()
-                is_steer_review_intent = any(
-                    kw in low_steer_prompt for kw in _STEER_REVIEW_KEYWORDS
-                )
+                is_steer_review_intent = any(kw in low_steer_prompt for kw in _STEER_REVIEW_KEYWORDS)
                 steer_cmt_blk, steer_cmt_nids, steer_cmt_pa = _format_assigned_comments_block(
                     steer_comment_ids_now,
                     list(canvas_settings.get("comments") or []),
@@ -4076,9 +3742,7 @@ async def run_canvas_agent_session(
                         seen_steer_ref_ids.add(cand_sn.id)
                         ordered_steer_refs.append(cand_sn)
                 steer_ref_nodes = ordered_steer_refs
-                steer_turn_has_style_cards = bool(
-                    any(s.get("style_card_ids") for s in queued_steers_now)
-                )
+                steer_turn_has_style_cards = bool(any(s.get("style_card_ids") for s in queued_steers_now))
                 turn_intent = classify_turn_intent(
                     steer_prompt_joined,
                     has_attachments=has_steer_atts,
@@ -4163,9 +3827,7 @@ async def run_canvas_agent_session(
                     formatted_steer_ann = _format_spatial_annotations(steer_anns_now)
                     if formatted_steer_ann:
                         wake_parts.append(formatted_steer_ann)
-                steer_intent_hint = (
-                    build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
-                )
+                steer_intent_hint = build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
                 if steer_intent_hint:
                     wake_parts.append(steer_intent_hint)
                 if turn_intent is not None and turn_intent.is_internal_probe:
@@ -4182,9 +3844,7 @@ async def run_canvas_agent_session(
                         "如无需取消后台任务，正常回复后系统会自动继续等待剩余生成任务完成并唤醒你审片。）"
                     )
                 wake_text = "\n\n".join(wake_parts)
-                user_prompt_input = (
-                    [wake_text, *steer_perc_imgs] if steer_perc_imgs else wake_text
-                )
+                user_prompt_input = [wake_text, *steer_perc_imgs] if steer_perc_imgs else wake_text
             elif resume_reason == "crash_recovery":
                 wake_parts.append(blackboard_str)
                 wake_parts.append(
@@ -4291,9 +3951,7 @@ async def run_canvas_agent_session(
             for _en in existing_nodes:
                 if is_group_node(_en):
                     preloaded_grp_ids.add(_en.id)
-                _t = (
-                    _en.title or ("新建组" if is_group_node(_en) else _en.node_type) or ""
-                ).strip()
+                _t = (_en.title or ("新建组" if is_group_node(_en) else _en.node_type) or "").strip()
                 if _t:
                     preloaded_titles[_en.id] = _t
             restored_history, usage_meta = await build_thread_history_messages(
@@ -4327,14 +3985,7 @@ async def run_canvas_agent_session(
                 deps=deps,
             )
             init_anns_combined = [
-                *list(
-                    (
-                        run_cfg.get("annotations")
-                        if "annotations" in run_cfg
-                        else msg_meta.get("annotations")
-                    )
-                    or []
-                ),
+                *list((run_cfg.get("annotations") if "annotations" in run_cfg else msg_meta.get("annotations")) or []),
                 *steer_anns_now,
             ]
             turn_has_spatial_annotations = bool(init_anns_combined)
@@ -4367,9 +4018,7 @@ async def run_canvas_agent_session(
             if init_cmt_pa is not None and deps.point_anchor is None:
                 deps.point_anchor = init_cmt_pa
             eff_sel_init = list(
-                dict.fromkeys(
-                    [*selected_node_ids, *att_matched_ids, *steer_focus_init, *init_cmt_nids]
-                )
+                dict.fromkeys([*selected_node_ids, *att_matched_ids, *steer_focus_init, *init_cmt_nids])
             )
             deps.selected_node_ids = eff_sel_init
             ref_nodes = select_referenced_media_nodes(
@@ -4391,12 +4040,9 @@ async def run_canvas_agent_session(
                 or any(bool(s.get("attachments")) for s in queued_steers_now)
             )
             turn_new_attachments_present = has_any_atts
-            init_intent_text = "\n".join(
-                p for p in [active_turn_goal or run.goal or "", *steer_txts] if p
-            )
+            init_intent_text = "\n".join(p for p in [active_turn_goal or run.goal or "", *steer_txts] if p)
             init_turn_has_style_cards = bool(
-                deps.explicit_style_card_ids
-                or any(s.get("style_card_ids") for s in queued_steers_now)
+                deps.explicit_style_card_ids or any(s.get("style_card_ids") for s in queued_steers_now)
             )
             turn_intent = classify_turn_intent(
                 init_intent_text,
@@ -4492,10 +4138,7 @@ async def run_canvas_agent_session(
             has_search_provider_key = (
                 allow_sandbox
                 or m_cfg_s is None
-                or bool(
-                    getattr(m_cfg_s, "deepseek_api_key", "")
-                    or getattr(m_cfg_s, "volcengine_ark_api_key", "")
-                )
+                or bool(getattr(m_cfg_s, "deepseek_api_key", "") or getattr(m_cfg_s, "volcengine_ark_api_key", ""))
             )
             entry_parts = [blackboard_str]
             entry_parts.append(
@@ -4542,9 +4185,7 @@ async def run_canvas_agent_session(
                 entry_parts.append(intent_hint)
             entry_parts.append(f"【用户当前消息】\n{goal_block}")
             entry_text = "\n\n".join(entry_parts)
-            user_prompt_input = (
-                [entry_text, *init_perc_imgs] if init_perc_imgs else entry_text
-            )
+            user_prompt_input = [entry_text, *init_perc_imgs] if init_perc_imgs else entry_text
 
         is_internal_probe_turn = bool(turn_intent is not None and turn_intent.is_internal_probe)
         deps.prior_turn_was_internal_probe = bool(
@@ -4608,9 +4249,7 @@ async def run_canvas_agent_session(
             resolved_prov_obj, resolved_mid = models.resolve_agent_llm(turn_model_spec)
             turn_provider = str(getattr(resolved_prov_obj, "provider_name", "") or "").strip()
             turn_model_id = str(resolved_mid or "").strip()
-            resolved_model_spec = (
-                f"{turn_provider}:{turn_model_id}" if turn_provider else turn_model_id
-            )
+            resolved_model_spec = f"{turn_provider}:{turn_model_id}" if turn_provider else turn_model_id
             deps.agent_model = resolved_model_spec
         else:
             resolved_model_spec = turn_model_spec
@@ -4735,15 +4374,11 @@ async def run_canvas_agent_session(
             thread_id=run_thread_id,
             aliases=deps.aliases,
             initial_step=int(state.get("throttler_step") or 0),
-            emitted_any_text=(
-                False if is_replaced_turn else bool(state.get("throttler_emitted", False))
-            ),
+            emitted_any_text=(False if is_replaced_turn else bool(state.get("throttler_emitted", False))),
             initial_seq=int(state.get("throttler_seq") or 0),
             initial_text=init_text,
             initial_thinking=init_thinking,
-            initial_thinking_sec=(
-                0.0 if is_replaced_turn else float(state.get("throttler_thinking_sec") or 0.0)
-            ),
+            initial_thinking_sec=(0.0 if is_replaced_turn else float(state.get("throttler_thinking_sec") or 0.0)),
             audit_handle=turn_audit,
         )
         final_output_text = ""
@@ -4753,9 +4388,7 @@ async def run_canvas_agent_session(
         latest_input_tokens = int(usage_meta.get("tokens") or 0)
         latest_cache_hit_rate: float | None = usage_meta.get("cache_hit_rate")
         compacted_count = int(usage_meta.get("compacted_count") or 0)
-        can_stream = (
-            override_model is None or getattr(override_model, "stream_function", None) is not None
-        )
+        can_stream = override_model is None or getattr(override_model, "stream_function", None) is not None
         base_llm_cny = float(deps.cost.llm_cny or 0.0)
         prev_cum_in = 0
         prev_cum_cache = 0
@@ -4789,9 +4422,7 @@ async def run_canvas_agent_session(
             u_det = getattr(u_obj, "details", None)
             det_dict = u_det if isinstance(u_det, dict) else {}
             prompt_det = (
-                det_dict.get("prompt_tokens_details")
-                if isinstance(det_dict.get("prompt_tokens_details"), dict)
-                else {}
+                det_dict.get("prompt_tokens_details") if isinstance(det_dict.get("prompt_tokens_details"), dict) else {}
             )
             cached_det = (
                 prompt_det.get("cached_tokens_details")
@@ -4901,11 +4532,7 @@ async def run_canvas_agent_session(
             nonlocal all_msgs
             try:
                 raw_u = getattr(agent_run_obj, "usage", None)
-                u_val = (
-                    raw_u
-                    if hasattr(raw_u, "input_tokens")
-                    else (raw_u() if callable(raw_u) else raw_u)
-                )
+                u_val = raw_u if hasattr(raw_u, "input_tokens") else (raw_u() if callable(raw_u) else raw_u)
                 _accumulate_usage_deltas(u_val)
             except Exception:
                 pass
@@ -4920,11 +4547,7 @@ async def run_canvas_agent_session(
         async def _sync_usage(agent_run_obj: Any, start_idx: int = 0) -> None:
             nonlocal latest_input_tokens, latest_cache_hit_rate, base_llm_cny
             raw_u = getattr(agent_run_obj, "usage", None)
-            u = (
-                raw_u
-                if hasattr(raw_u, "input_tokens")
-                else (raw_u() if callable(raw_u) else raw_u)
-            )
+            u = raw_u if hasattr(raw_u, "input_tokens") else (raw_u() if callable(raw_u) else raw_u)
             if u is None:
                 return
             msgs_so_far = list(agent_run_obj.all_messages())
@@ -5031,20 +4654,10 @@ async def run_canvas_agent_session(
                     else (turn_intent.to_dict() if turn_intent is not None else None)
                 )
                 mid_ti_snap = getattr(deps, "mid_turn_guard_intent", None)
-                ti_snapshot = (
-                    {**(base_ti_snap or {}), **mid_ti_snap}
-                    if isinstance(mid_ti_snap, dict)
-                    else base_ti_snap
-                )
-                effective_override = (
-                    override_messages
-                    if override_messages is not None
-                    else eval_trace_override_msgs
-                )
+                ti_snapshot = {**(base_ti_snap or {}), **mid_ti_snap} if isinstance(mid_ti_snap, dict) else base_ti_snap
+                effective_override = override_messages if override_messages is not None else eval_trace_override_msgs
                 turn_messages = (
-                    list(effective_override)
-                    if effective_override is not None
-                    else list(all_msgs[turn_msg_offset:])
+                    list(effective_override) if effective_override is not None else list(all_msgs[turn_msg_offset:])
                 )
                 turn_steps = list(deps.steps[turn_start_step_len:])
                 turn_cost_cny = round(
@@ -5144,16 +4757,12 @@ async def run_canvas_agent_session(
                                     if lease_lost.is_set():
                                         turn_audit_status = "cancelled"
                                         turn_audit_outcome = "lease_superseded"
-                                        turn_audit_output_text = (
-                                            final_output_text or throttler.accumulated_text
-                                        )
+                                        turn_audit_output_text = final_output_text or throttler.accumulated_text
                                         return {"status": "lease_superseded", "run_id": run_id}
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
-                                        and any(
-                                            isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
-                                        )
+                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
                                     ):
                                         run_extra_state["crash_recovery_count"] = 0
                                         still_owner, _ = await _persist_run_state(
@@ -5168,9 +4777,7 @@ async def run_canvas_agent_session(
                                             lease_lost.set()
                                             turn_audit_status = "cancelled"
                                             turn_audit_outcome = "lease_superseded"
-                                            turn_audit_output_text = (
-                                                final_output_text or throttler.accumulated_text
-                                            )
+                                            turn_audit_output_text = final_output_text or throttler.accumulated_text
                                             return {"status": "lease_superseded", "run_id": run_id}
 
                             elif Agent.is_call_tools_node(node):
@@ -5188,16 +4795,12 @@ async def run_canvas_agent_session(
                                     if lease_lost.is_set():
                                         turn_audit_status = "cancelled"
                                         turn_audit_outcome = "lease_superseded"
-                                        turn_audit_output_text = (
-                                            final_output_text or throttler.accumulated_text
-                                        )
+                                        turn_audit_output_text = final_output_text or throttler.accumulated_text
                                         return {"status": "lease_superseded", "run_id": run_id}
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
-                                        and any(
-                                            isinstance(p, ToolCallPart) for p in all_msgs[-1].parts
-                                        )
+                                        and any(isinstance(p, ToolCallPart) for p in all_msgs[-1].parts)
                                     ):
                                         run_extra_state["crash_recovery_count"] = 0
                                         still_owner, _ = await _persist_run_state(
@@ -5212,9 +4815,7 @@ async def run_canvas_agent_session(
                                             lease_lost.set()
                                             turn_audit_status = "cancelled"
                                             turn_audit_outcome = "lease_superseded"
-                                            turn_audit_output_text = (
-                                                final_output_text or throttler.accumulated_text
-                                            )
+                                            turn_audit_output_text = final_output_text or throttler.accumulated_text
                                             return {"status": "lease_superseded", "run_id": run_id}
                                 called_tool_names: list[str] = []
                                 async with node.stream(agent_run.ctx) as _tool_stream:
@@ -5230,8 +4831,7 @@ async def run_canvas_agent_session(
                                                 async with deps.op_lock:
                                                     if (
                                                         tc_id_s not in deps.active_tool_step_ids
-                                                        and tc_id_s
-                                                        not in deps.completed_tool_step_ids
+                                                        and tc_id_s not in deps.completed_tool_step_ids
                                                     ):
                                                         reused_ui_sid: int | None = None
                                                         if (
@@ -5241,47 +4841,30 @@ async def run_canvas_agent_session(
                                                         ):
                                                             tail_st = deps.steps[-1]
                                                             if (
-                                                                str(tail_st.get("tool") or "")
-                                                                == "ui_action"
-                                                                and str(tail_st.get("status") or "")
-                                                                == "running"
-                                                                and str(
-                                                                    tail_st.get("summary") or ""
-                                                                ).startswith(
+                                                                str(tail_st.get("tool") or "") == "ui_action"
+                                                                and str(tail_st.get("status") or "") == "running"
+                                                                and str(tail_st.get("summary") or "").startswith(
                                                                     "正在准备界面快捷操作"
                                                                 )
                                                             ):
-                                                                cand_sid = int(
-                                                                    tail_st.get("step") or -1
-                                                                )
+                                                                cand_sid = int(tail_st.get("step") or -1)
                                                                 if cand_sid > 0:
                                                                     reused_ui_sid = cand_sid
                                                         if reused_ui_sid is not None:
-                                                            deps.active_tool_step_ids[tc_id_s] = (
-                                                                reused_ui_sid
-                                                            )
+                                                            deps.active_tool_step_ids[tc_id_s] = reused_ui_sid
                                                         else:
                                                             sid = await _emit_step(
                                                                 deps,
                                                                 tool=tc_part.tool_name,
-                                                                summary=_friendly_tool_running_label(
-                                                                    tc_part.tool_name
-                                                                ),
+                                                                summary=_friendly_tool_running_label(tc_part.tool_name),
                                                                 status="running",
                                                                 tool_call_id=tc_id_s,
                                                             )
-                                                            if (
-                                                                tc_id_s
-                                                                not in deps.completed_tool_step_ids
-                                                            ):
-                                                                deps.active_tool_step_ids.setdefault(
-                                                                    tc_id_s, sid
-                                                                )
+                                                            if tc_id_s not in deps.completed_tool_step_ids:
+                                                                deps.active_tool_step_ids.setdefault(tc_id_s, sid)
                                 async with deps.op_lock:
                                     if deps.active_tool_step_ids:
-                                        for leftover_sid in list(
-                                            dict.fromkeys(deps.active_tool_step_ids.values())
-                                        ):
+                                        for leftover_sid in list(dict.fromkeys(deps.active_tool_step_ids.values())):
                                             existing_step = next(
                                                 (
                                                     st_item
@@ -5290,20 +4873,15 @@ async def run_canvas_agent_session(
                                                 ),
                                                 None,
                                             )
-                                            if (
-                                                existing_step
-                                                and existing_step.get("status") == "running"
-                                            ):
-                                                clean_sum = str(
-                                                    existing_step.get("summary") or "已完成"
-                                                ).removesuffix("...")
+                                            if existing_step and existing_step.get("status") == "running":
+                                                clean_sum = str(existing_step.get("summary") or "已完成").removesuffix(
+                                                    "..."
+                                                )
                                                 await _emit_step(
                                                     deps,
                                                     tool=str(existing_step.get("tool") or "tool"),
                                                     summary=clean_sum,
-                                                    node_ids=list(
-                                                        existing_step.get("node_ids") or []
-                                                    ),
+                                                    node_ids=list(existing_step.get("node_ids") or []),
                                                     status="done",
                                                     step_id=leftover_sid,
                                                 )
@@ -5313,20 +4891,16 @@ async def run_canvas_agent_session(
                                         _dedup_steps: list[dict[str, Any]] = []
                                         _dropped_running_ui: list[dict[str, Any]] = []
                                         for _st in deps.steps:
-                                            _is_ui = (
-                                                str(_st.get("tool") or "") == "ui_action"
-                                                and str(_st.get("summary") or "").startswith(
-                                                    "正在准备界面快捷操作"
-                                                )
-                                            )
+                                            _is_ui = str(_st.get("tool") or "") == "ui_action" and str(
+                                                _st.get("summary") or ""
+                                            ).startswith("正在准备界面快捷操作")
                                             if (
                                                 _dedup_steps
                                                 and _is_ui
-                                                and str(_dedup_steps[-1].get("tool") or "")
-                                                == "ui_action"
-                                                and str(
-                                                    _dedup_steps[-1].get("summary") or ""
-                                                ).startswith("正在准备界面快捷操作")
+                                                and str(_dedup_steps[-1].get("tool") or "") == "ui_action"
+                                                and str(_dedup_steps[-1].get("summary") or "").startswith(
+                                                    "正在准备界面快捷操作"
+                                                )
                                             ):
                                                 if str(_st.get("status") or "") == "running":
                                                     _dropped_running_ui.append(dict(_st))
@@ -5374,9 +4948,7 @@ async def run_canvas_agent_session(
                                     and not deps.loop_breaker_triggered
                                 ):
                                     latest_req = (
-                                        all_msgs[-1]
-                                        if all_msgs and isinstance(all_msgs[-1], ModelRequest)
-                                        else None
+                                        all_msgs[-1] if all_msgs and isinstance(all_msgs[-1], ModelRequest) else None
                                     )
                                     step_returns = (
                                         [p for p in latest_req.parts if isinstance(p, ToolReturnPart)]
@@ -5406,9 +4978,7 @@ async def run_canvas_agent_session(
                                 if not still_owner:
                                     turn_audit_status = "cancelled"
                                     turn_audit_outcome = "lease_superseded"
-                                    turn_audit_output_text = (
-                                        final_output_text or throttler.accumulated_text
-                                    )
+                                    turn_audit_output_text = final_output_text or throttler.accumulated_text
                                     return {"status": "lease_superseded", "run_id": run_id}
                                 if deps.suspend_reason in (
                                     "waiting_generation",
@@ -5436,8 +5006,7 @@ async def run_canvas_agent_session(
 
                 # Retry once if initial model step produced completely empty text and zero tool calls
                 had_tool_calls = any(
-                    isinstance(m, ModelResponse)
-                    and any(isinstance(p, ToolCallPart) for p in m.parts)
+                    isinstance(m, ModelResponse) and any(isinstance(p, ToolCallPart) for p in m.parts)
                     for m in all_msgs[attempt_start_hist_len:]
                 )
                 if (
@@ -5469,9 +5038,7 @@ async def run_canvas_agent_session(
                         if deps.active_tool_step_ids:
                             dangling_sids = set(deps.active_tool_step_ids.values())
                             deps.steps = [
-                                st_item
-                                for st_item in deps.steps
-                                if int(st_item.get("step") or -1) not in dangling_sids
+                                st_item for st_item in deps.steps if int(st_item.get("step") or -1) not in dangling_sids
                             ]
                             deps.active_tool_step_ids.clear()
                     # Snapshot blocked rogue tool call messages BEFORE resetting `all_msgs` for re-parking.
@@ -5479,10 +5046,7 @@ async def run_canvas_agent_session(
                     # Drop any rogue blocked ToolCallPart response from `all_msgs` before re-parking.
                     all_msgs = list(restored_history)
                     has_active_bg_tasks = False
-                    if (
-                        resume_reason in ("user_steer", "approval_rejected")
-                        and deps.active_generation_task_ids
-                    ):
+                    if resume_reason in ("user_steer", "approval_rejected") and deps.active_generation_task_ids:
                         bg_probe_rows = list(
                             (
                                 await db.scalars(
@@ -5496,10 +5060,7 @@ async def run_canvas_agent_session(
                             r.status in ("pending", "ready", "running")
                             or (
                                 r.status == "completed"
-                                and (
-                                    not r.target_node_id
-                                    or r.target_node_id not in perceived_node_ids_in_turn
-                                )
+                                and (not r.target_node_id or r.target_node_id not in perceived_node_ids_in_turn)
                             )
                             or (r.status == "failed" and r.id not in bg_terminal_at_start)
                             for r in bg_probe_rows
@@ -5553,17 +5114,11 @@ async def run_canvas_agent_session(
                     if deps.active_tool_step_ids:
                         for leftover_sid in list(dict.fromkeys(deps.active_tool_step_ids.values())):
                             existing_step = next(
-                                (
-                                    st_item
-                                    for st_item in deps.steps
-                                    if int(st_item.get("step") or -1) == leftover_sid
-                                ),
+                                (st_item for st_item in deps.steps if int(st_item.get("step") or -1) == leftover_sid),
                                 None,
                             )
                             if existing_step and existing_step.get("status") == "running":
-                                clean_sum = str(
-                                    existing_step.get("summary") or "已完成"
-                                ).removesuffix("...")
+                                clean_sum = str(existing_step.get("summary") or "已完成").removesuffix("...")
                                 await _emit_step(
                                     deps,
                                     tool=str(existing_step.get("tool") or "tool"),
@@ -5617,6 +5172,7 @@ async def run_canvas_agent_session(
                 turn_audit_output_text = step_cap_reply
                 return {"status": "completed", "run_id": run_id, "step_limit_reached": True}
             except Exception as exc:
+
                 async def _cleanup_dangling_tool_steps(*, emit_error: bool = False) -> None:
                     async with deps.op_lock:
                         deps.completed_tool_step_ids.clear()
@@ -5624,9 +5180,7 @@ async def run_canvas_agent_session(
                             return
                         dangling_sids = set(deps.active_tool_step_ids.values())
                         if emit_error:
-                            for leftover_sid in list(
-                                dict.fromkeys(deps.active_tool_step_ids.values())
-                            ):
+                            for leftover_sid in list(dict.fromkeys(deps.active_tool_step_ids.values())):
                                 existing_step = next(
                                     (
                                         st_item
@@ -5636,9 +5190,7 @@ async def run_canvas_agent_session(
                                     None,
                                 )
                                 if existing_step and existing_step.get("status") == "running":
-                                    clean_sum = str(
-                                        existing_step.get("summary") or "执行中断"
-                                    ).removesuffix("...")
+                                    clean_sum = str(existing_step.get("summary") or "执行中断").removesuffix("...")
                                     await _emit_step(
                                         deps,
                                         tool=str(existing_step.get("tool") or "tool"),
@@ -5649,22 +5201,13 @@ async def run_canvas_agent_session(
                                     )
                         else:
                             deps.steps = [
-                                st_item
-                                for st_item in deps.steps
-                                if int(st_item.get("step") or -1) not in dangling_sids
+                                st_item for st_item in deps.steps if int(st_item.get("step") or -1) not in dangling_sids
                             ]
                         deps.active_tool_step_ids.clear()
 
-                if (
-                    _is_context_overflow_error(exc)
-                    and overflow_retried < 1
-                    and canvas is not None
-                    and run_thread_id
-                ):
+                if _is_context_overflow_error(exc) and overflow_retried < 1 and canvas is not None and run_thread_id:
                     refreshed_canvas = await db.scalar(
-                        select(Canvas)
-                        .where(Canvas.id == run_canvas_id)
-                        .execution_options(populate_existing=True)
+                        select(Canvas).where(Canvas.id == run_canvas_id).execution_options(populate_existing=True)
                     )
                     canvas = refreshed_canvas
                     if canvas is not None:
@@ -5687,9 +5230,7 @@ async def run_canvas_agent_session(
                         compacted_count = int(comp_res.get("compacted_count") or compacted_count)
                         deps.loaded_skills.clear()
                         canvas = await db.scalar(
-                            select(Canvas)
-                            .where(Canvas.id == run_canvas_id)
-                            .execution_options(populate_existing=True)
+                            select(Canvas).where(Canvas.id == run_canvas_id).execution_options(populate_existing=True)
                         )
                         compacted_prefix, usage_meta = await build_thread_history_messages(
                             db=db,
@@ -5704,19 +5245,14 @@ async def run_canvas_agent_session(
                             hard_compact_tokens=compact_spec["hard_tokens"],
                             keep_recent_tokens=compact_spec["keep_recent_tokens"],
                         )
-                        compacted_count = int(
-                            usage_meta.get("compacted_count") or compacted_count
-                        )
+                        compacted_count = int(usage_meta.get("compacted_count") or compacted_count)
                         progressed_in_turn = any(
-                            isinstance(m, ModelResponse)
-                            for m in all_msgs[attempt_start_hist_len:]
+                            isinstance(m, ModelResponse) for m in all_msgs[attempt_start_hist_len:]
                         )
                         if progressed_in_turn:
                             intra_msgs = list(all_msgs)
                             if intra_msgs and isinstance(intra_msgs[-1], ModelResponse):
-                                dangling_ovf = [
-                                    p for p in intra_msgs[-1].parts if isinstance(p, ToolCallPart)
-                                ]
+                                dangling_ovf = [p for p in intra_msgs[-1].parts if isinstance(p, ToolCallPart)]
                                 if dangling_ovf:
                                     intra_msgs.append(
                                         ModelRequest(
@@ -5736,18 +5272,14 @@ async def run_canvas_agent_session(
                                 run_suffix = intra_msgs[attempt_start_hist_len:]
                                 prior_run_suffix_len = 0
                             else:
-                                split_idx = _find_current_run_suffix_start(
-                                    intra_msgs, history_prefix_len
-                                )
+                                split_idx = _find_current_run_suffix_start(intra_msgs, history_prefix_len)
                                 run_suffix = intra_msgs[split_idx:]
                                 prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
                             combined_msgs = [*compacted_prefix, *run_suffix]
                             history_prefix_len = len(compacted_prefix)
                             run_extra_state["history_prefix_len"] = history_prefix_len
                             restored_history = _strip_foreign_thinking_parts(
-                                _call_prune_observations(
-                                    combined_msgs, max_obs_tokens=16_000, deps=deps
-                                ),
+                                _call_prune_observations(combined_msgs, max_obs_tokens=16_000, deps=deps),
                                 turn_provider,
                             )
                             turn_msg_offset = min(
@@ -5761,9 +5293,7 @@ async def run_canvas_agent_session(
                             )
                         else:
                             if saved_messages_json:
-                                split_idx = _find_current_run_suffix_start(
-                                    restored_history, history_prefix_len
-                                )
+                                split_idx = _find_current_run_suffix_start(restored_history, history_prefix_len)
                                 prior_run_suffix_len = max(0, turn_msg_offset - split_idx)
                                 combined_msgs = [
                                     *compacted_prefix,
@@ -5772,9 +5302,7 @@ async def run_canvas_agent_session(
                                 history_prefix_len = len(compacted_prefix)
                                 run_extra_state["history_prefix_len"] = history_prefix_len
                                 restored_history = _strip_foreign_thinking_parts(
-                                    _call_prune_observations(
-                                        combined_msgs, max_obs_tokens=16_000, deps=deps
-                                    ),
+                                    _call_prune_observations(combined_msgs, max_obs_tokens=16_000, deps=deps),
                                     turn_provider,
                                 )
                                 turn_msg_offset = min(
@@ -5796,16 +5324,11 @@ async def run_canvas_agent_session(
                     base_llm_cny = deps.cost.llm_cny
                     await _cleanup_dangling_tool_steps(emit_error=False)
                     await throttler.reset_for_retry()
-                    progressed_in_turn = any(
-                        isinstance(m, ModelResponse)
-                        for m in all_msgs[attempt_start_hist_len:]
-                    )
+                    progressed_in_turn = any(isinstance(m, ModelResponse) for m in all_msgs[attempt_start_hist_len:])
                     if progressed_in_turn:
                         intra_retry = list(all_msgs)
                         if intra_retry and isinstance(intra_retry[-1], ModelResponse):
-                            dangling_retry = [
-                                p for p in intra_retry[-1].parts if isinstance(p, ToolCallPart)
-                            ]
+                            dangling_retry = [p for p in intra_retry[-1].parts if isinstance(p, ToolCallPart)]
                             if dangling_retry:
                                 intra_retry.append(
                                     ModelRequest(
@@ -5825,8 +5348,7 @@ async def run_canvas_agent_session(
                         all_msgs = list(restored_history)
                         saved_messages_json = saved_messages_json or True
                         user_prompt_input = (
-                            "（网络瞬态波动已恢复，请基于上方已完成的工具结果继续收尾，"
-                            "切勿重复已执行的操作）"
+                            "（网络瞬态波动已恢复，请基于上方已完成的工具结果继续收尾，切勿重复已执行的操作）"
                         )
                     else:
                         all_msgs = list(restored_history)
@@ -5965,8 +5487,7 @@ async def run_canvas_agent_session(
 
         if deps.loop_breaker_triggered:
             breaker_msg = (
-                "检测到连续重复相同调用已自动熔断停止，"
-                "已完成的部分操作保留在画布上，你可以换一种描述方式重试。"
+                "检测到连续重复相同调用已自动熔断停止，已完成的部分操作保留在画布上，你可以换一种描述方式重试。"
             )
             ctx_u, _, compacted_count = await _finalize_thread_context_meter(
                 db,
@@ -6030,13 +5551,10 @@ async def run_canvas_agent_session(
                         if nid_s:
                             inspected_in_turn.add(str(nid_s))
             has_unperceived_completed = any(
-                r.status == "completed"
-                and (not r.target_node_id or r.target_node_id not in inspected_in_turn)
+                r.status == "completed" and (not r.target_node_id or r.target_node_id not in inspected_in_turn)
                 for r in bg_rows
             )
-            has_newly_failed = any(
-                r.status == "failed" and r.id not in bg_terminal_at_start for r in bg_rows
-            )
+            has_newly_failed = any(r.status == "failed" and r.id not in bg_terminal_at_start for r in bg_rows)
             should_repark = has_in_flight or has_unperceived_completed or has_newly_failed
             if should_repark:
                 deps.suspend_reason = "waiting_generation"
@@ -6072,8 +5590,7 @@ async def run_canvas_agent_session(
                     not pl_act.get("explicitly_approved")
                     and not pl_act.get("high_cost_approved")
                     and (
-                        bool(pl_act.get("high_cost_guard"))
-                        or requires_high_cost_approval(pl_act.get("estimated_cny"))
+                        bool(pl_act.get("high_cost_guard")) or requires_high_cost_approval(pl_act.get("estimated_cny"))
                     )
                 ):
                     high_cost_seed_ids.add(r_act.id)
@@ -6118,9 +5635,7 @@ async def run_canvas_agent_session(
                             gnd.status = "needs_review"
                             parked_nodes_sse.append(gnd)
                 await db.flush()
-                parked_for_cs = [
-                    gnd for gnd in gated_nodes_by_id.values() if gnd.status == "needs_review"
-                ]
+                parked_for_cs = [gnd for gnd in gated_nodes_by_id.values() if gnd.status == "needs_review"]
                 if parked_for_cs and deps.changeset:
                     cs_holder: dict[str, Any] = {"changeset": deps.changeset}
                     _refresh_changeset_node_timestamps(cs_holder, parked_for_cs)
@@ -6215,9 +5730,7 @@ async def run_canvas_agent_session(
                 and await _thread_still_exists(db, run.thread_id)
             ):
                 raw_interim = (final_output_text or throttler.accumulated_text or "").strip()
-                clean_interim, interim_links = _sanitize_reply_with_entity_links(
-                    raw_interim, deps.aliases
-                )
+                clean_interim, interim_links = _sanitize_reply_with_entity_links(raw_interim, deps.aliases)
                 if clean_interim:
                     pending_interim_clean = clean_interim
                     pending_interim_links = interim_links
@@ -6326,11 +5839,7 @@ async def run_canvas_agent_session(
             # Re-check DB steers AFTER releasing lease so steers arrived before/during commit->release wake!
             woke_steer = False
             async with _fresh_db_scope(db) as sdb:
-                wg_stmt = (
-                    select(AgentRun)
-                    .where(AgentRun.id == run_id)
-                    .execution_options(populate_existing=True)
-                )
+                wg_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                 if is_pg:
                     wg_stmt = wg_stmt.with_for_update()
                 wg_run = await sdb.scalar(wg_stmt)
@@ -6351,9 +5860,7 @@ async def run_canvas_agent_session(
                 _set_run_status_clean(run, "running")
                 try:
                     pool = await get_arq_pool()
-                    await pool.enqueue_job(
-                        "job_run_reception", run_id, req_uid, "user_steer"
-                    )
+                    await pool.enqueue_job("job_run_reception", run_id, req_uid, "user_steer")
                 except Exception:
                     pass
                 turn_audit_status = "success"
@@ -6416,11 +5923,7 @@ async def run_canvas_agent_session(
             wa_replaced_msg_text = ""
             wa_first_steer_mid = ""
             async with _fresh_db_scope(db) as sdb:
-                wa_stmt = (
-                    select(AgentRun)
-                    .where(AgentRun.id == run_id)
-                    .execution_options(populate_existing=True)
-                )
+                wa_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                 if is_pg:
                     wa_stmt = wa_stmt.with_for_update()
                 wa_run = await sdb.scalar(wa_stmt)
@@ -6441,16 +5944,12 @@ async def run_canvas_agent_session(
                     )
                     wa_scoped = select_approval_scoped_tasks(wa_pending)
                     wa_target_nids = list(
-                        dict.fromkeys(
-                            str(pt.target_node_id) for pt in wa_scoped if pt.target_node_id
-                        )
+                        dict.fromkeys(str(pt.target_node_id) for pt in wa_scoped if pt.target_node_id)
                     )
                     wa_nodes_by_id: dict[str, CanvasNode] = {}
                     if wa_target_nids:
                         wa_node_rows = (
-                            await sdb.scalars(
-                                select(CanvasNode).where(CanvasNode.id.in_(wa_target_nids))
-                            )
+                            await sdb.scalars(select(CanvasNode).where(CanvasNode.id.in_(wa_target_nids)))
                         ).all()
                         wa_nodes_by_id = {n.id: n for n in wa_node_rows}
                     for pt in wa_scoped:
@@ -6466,12 +5965,7 @@ async def run_canvas_agent_session(
                             if nd_r is not None and nd_r.status in ("needs_review", "queued"):
                                 out_r = dict(nd_r.output or {})
                                 nd_r.status = (
-                                    "done"
-                                    if bool(
-                                        out_r.get("url")
-                                        or str(out_r.get("text") or "").strip()
-                                    )
-                                    else "idle"
+                                    "done" if bool(out_r.get("url") or str(out_r.get("text") or "").strip()) else "idle"
                                 )
                                 wa_reset_nodes.append(nd_r)
                     await sdb.flush()
@@ -6481,15 +5975,11 @@ async def run_canvas_agent_session(
                     _refresh_changeset_node_timestamps(wa_st, wa_reset_nodes)
                     wa_steers_list = list(wa_st.get("queued_steers") or [])
                     first_steer: dict[str, Any] = (
-                        dict(wa_steers_list.pop(0))
-                        if (wa_steers_list and isinstance(wa_steers_list[0], dict))
-                        else {}
+                        dict(wa_steers_list.pop(0)) if (wa_steers_list and isinstance(wa_steers_list[0], dict)) else {}
                     )
                     wa_st["queued_steers"] = wa_steers_list
                     wa_first_steer_mid = str(first_steer.get("message_id") or "").strip()
-                    first_steer_text = str(
-                        first_steer.get("content") or first_steer.get("message") or ""
-                    ).strip()
+                    first_steer_text = str(first_steer.get("content") or first_steer.get("message") or "").strip()
                     if first_steer_text:
                         wa_run.goal = first_steer_text
 
@@ -6497,9 +5987,7 @@ async def run_canvas_agent_session(
                     if wa_first_steer_mid:
                         first_steer_msg = await sdb.get(Message, wa_first_steer_mid)
                     first_steer_meta: dict[str, Any] = (
-                        dict(first_steer_msg.metadata_json or {})
-                        if first_steer_msg is not None
-                        else {}
+                        dict(first_steer_msg.metadata_json or {}) if first_steer_msg is not None else {}
                     )
                     wa_rcfg = dict(wa_st.get("run_config") or {})
                     if wa_first_steer_mid:
@@ -6510,11 +5998,7 @@ async def run_canvas_agent_session(
                         req_uid = fs_req_uid
                     elif str(first_steer.get("user_id") or "").strip():
                         wa_rcfg["requester_user_id"] = str(first_steer["user_id"]).strip()
-                    fs_model = (
-                        first_steer.get("model")
-                        if "model" in first_steer
-                        else first_steer_meta.get("model")
-                    )
+                    fs_model = first_steer.get("model") if "model" in first_steer else first_steer_meta.get("model")
                     if fs_model:
                         wa_rcfg["model"] = str(fs_model).strip()
                     fs_effort = (
@@ -6570,10 +6054,7 @@ async def run_canvas_agent_session(
                             wa_rcfg[_list_key] = list(first_steer[_list_key])
                     if "focused_node_ids" in first_steer:
                         wa_st.pop("focused_node_ids", None)
-                    if (
-                        isinstance(first_steer.get("style_card_ids"), list)
-                        and first_steer["style_card_ids"]
-                    ):
+                    if isinstance(first_steer.get("style_card_ids"), list) and first_steer["style_card_ids"]:
                         wa_rcfg["style_card_ids"] = list(first_steer["style_card_ids"])
                         wa_st.pop("explicit_style_card_ids", None)
                     if "point_anchor" in first_steer:
@@ -6616,18 +6097,11 @@ async def run_canvas_agent_session(
 
                     if run.thread_id and await _thread_still_exists(sdb, run.thread_id):
                         wa_replaced_msg_id = (
-                            f"msg_rep_{wa_first_steer_mid}"[:64]
-                            if wa_first_steer_mid
-                            else generate_id("msg")
+                            f"msg_rep_{wa_first_steer_mid}"[:64] if wa_first_steer_mid else generate_id("msg")
                         )
                         steer_msg_ts = (
-                            (
-                                _norm_wa_utc(first_steer_msg.created_at)
-                                if first_steer_msg is not None
-                                else None
-                            )
-                            or datetime.now(UTC)
-                        )
+                            _norm_wa_utc(first_steer_msg.created_at) if first_steer_msg is not None else None
+                        ) or datetime.now(UTC)
                         prev_max_conds = [
                             Message.thread_id == run.thread_id,
                             Message.id != wa_replaced_msg_id,
@@ -6635,13 +6109,9 @@ async def run_canvas_agent_session(
                         if wa_first_steer_mid:
                             prev_max_conds.append(Message.id != wa_first_steer_mid)
                         prev_max_ts = _norm_wa_utc(
-                            await sdb.scalar(
-                                select(func.max(Message.created_at)).where(*prev_max_conds)
-                            )
+                            await sdb.scalar(select(func.max(Message.created_at)).where(*prev_max_conds))
                         )
-                        if prev_max_ts is not None and steer_msg_ts <= prev_max_ts + timedelta(
-                            milliseconds=2
-                        ):
+                        if prev_max_ts is not None and steer_msg_ts <= prev_max_ts + timedelta(milliseconds=2):
                             steer_msg_ts = prev_max_ts + timedelta(milliseconds=4)
                             if first_steer_msg is not None:
                                 first_steer_msg.created_at = steer_msg_ts
@@ -6664,16 +6134,10 @@ async def run_canvas_agent_session(
                                 )
                             )
                     c_tids = {pt.id for pt in wa_cancelled_tasks}
-                    c_nids = {
-                        str(pt.target_node_id)
-                        for pt in wa_cancelled_tasks
-                        if pt.target_node_id
-                    }
+                    c_nids = {str(pt.target_node_id) for pt in wa_cancelled_tasks if pt.target_node_id}
                     if c_tids and wa_st.get("active_generation_task_ids"):
                         wa_st["active_generation_task_ids"] = [
-                            tid
-                            for tid in list(wa_st.get("active_generation_task_ids") or [])
-                            if tid not in c_tids
+                            tid for tid in list(wa_st.get("active_generation_task_ids") or []) if tid not in c_tids
                         ]
                     if c_tids and wa_st.get("changeset"):
                         wa_st["changeset"] = [
@@ -6681,11 +6145,7 @@ async def run_canvas_agent_session(
                             for cs in list(wa_st.get("changeset") or [])
                             if not (
                                 cs.get("kind") == "generate"
-                                and (
-                                    cs.get("task_id") in c_tids
-                                    if cs.get("task_id")
-                                    else cs.get("node_id") in c_nids
-                                )
+                                and (cs.get("task_id") in c_tids if cs.get("task_id") else cs.get("node_id") in c_nids)
                             )
                         ]
                     if c_tids or c_nids:
@@ -6802,19 +6262,13 @@ async def run_canvas_agent_session(
                                 if wa_replaced_msg_id
                                 else {}
                             ),
-                            **(
-                                {"before_user_message_id": wa_first_steer_mid}
-                                if wa_first_steer_mid
-                                else {}
-                            ),
+                            **({"before_user_message_id": wa_first_steer_mid} if wa_first_steer_mid else {}),
                         },
                     ),
                 )
                 try:
                     pool = await get_arq_pool()
-                    await pool.enqueue_job(
-                        "job_run_reception", run_id, req_uid, "approval_replaced"
-                    )
+                    await pool.enqueue_job("job_run_reception", run_id, req_uid, "approval_replaced")
                 except Exception:
                     pass
                 turn_audit_status = "success"
@@ -6839,8 +6293,7 @@ async def run_canvas_agent_session(
             approval_rows = [
                 t
                 for t in a_rows
-                if t.status in ("pending", "ready")
-                and bool((t.result_payload or {}).get("awaiting_approval"))
+                if t.status in ("pending", "ready") and bool((t.result_payload or {}).get("awaiting_approval"))
             ] or [t for t in a_rows if t.status in ("pending", "ready")]
             if approval_rows:
                 await _safe_publish(
@@ -6858,34 +6311,24 @@ async def run_canvas_agent_session(
                             "pending_task_ids": [t.id for t in approval_rows],
                             "pending_titles": [t.title for t in approval_rows],
                             "waiting_titles": [t.title for t in approval_rows],
-                            "approval_plan_note": str(
-                                getattr(deps, "approval_plan_note", "") or ""
-                            ),
+                            "approval_plan_note": str(getattr(deps, "approval_plan_note", "") or ""),
                             "high_cost_warning": any(
-                                requires_high_cost_approval(
-                                    (t.result_payload or {}).get("estimated_cny")
-                                )
+                                requires_high_cost_approval((t.result_payload or {}).get("estimated_cny"))
                                 for t in approval_rows
                             ),
                             "estimated_cny": round(
-                                sum(
-                                    float((t.result_payload or {}).get("estimated_cny") or 0.0)
-                                    for t in approval_rows
-                                ),
+                                sum(float((t.result_payload or {}).get("estimated_cny") or 0.0) for t in approval_rows),
                                 4,
                             ),
                             "tasks": [
                                 {
                                     "id": t.id,
                                     "run_id": t.run_id,
-                                    "thread_id": (t.result_payload or {}).get("thread_id")
-                                    or run.thread_id,
+                                    "thread_id": (t.result_payload or {}).get("thread_id") or run.thread_id,
                                     "title": t.title,
                                     "target_node_id": t.target_node_id,
                                     "status": t.status,
-                                    "estimated_cny": float(
-                                        (t.result_payload or {}).get("estimated_cny") or 0.0
-                                    ),
+                                    "estimated_cny": float((t.result_payload or {}).get("estimated_cny") or 0.0),
                                     "high_cost_warning": requires_high_cost_approval(
                                         (t.result_payload or {}).get("estimated_cny")
                                     ),
@@ -6899,9 +6342,7 @@ async def run_canvas_agent_session(
                                         else None
                                     ),
                                     "depends_on": list(t.depends_on or []),
-                                    "awaiting_approval": bool(
-                                        (t.result_payload or {}).get("awaiting_approval")
-                                    ),
+                                    "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
                                 }
                                 for t in approval_rows
                             ],
@@ -6917,16 +6358,12 @@ async def run_canvas_agent_session(
             )
             return {"status": "waiting_approval", "run_id": run_id}
 
-        thinking_sec = (
-            None if resolved_effort in ("none", "off") else throttler.real_thinking_seconds
-        )
+        thinking_sec = None if resolved_effort in ("none", "off") else throttler.real_thinking_seconds
         reasoning_text = extract_deepseek_response_telemetry(all_msgs)
 
         effective_reply = final_output_text
         if wall_clock_timed_out:
-            timeout_notice = (
-                "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
-            )
+            timeout_notice = "本次任务运行已达单次 10 分钟安全时长上限，已完成的操作已保留在画布上。"
             if throttler.accumulated_text:
                 effective_reply = (
                     throttler.accumulated_text
@@ -7025,9 +6462,7 @@ async def run_canvas_agent_session(
                             if audit_total_video_cache > 0:
                                 audit_det["cached_video_tokens"] = audit_total_video_cache
                             audit_usage_dict["details"] = audit_det
-                        primary_req_id = (
-                            audit_vendor_req_ids[-1] if audit_vendor_req_ids else None
-                        )
+                        primary_req_id = audit_vendor_req_ids[-1] if audit_vendor_req_ids else None
                         out_sum = (turn_audit_output_text or "").strip() or None
                         await turn_audit.finish(
                             status=turn_audit_status,
@@ -7059,8 +6494,6 @@ async def run_canvas_agent_session(
                         pass
         finally:
             try:
-                await asyncio.shield(
-                    asyncio.wait_for(_ar.release_run_lease(run_id, lease_owner), timeout=5.0)
-                )
+                await asyncio.shield(asyncio.wait_for(_ar.release_run_lease(run_id, lease_owner), timeout=5.0))
             except BaseException:
                 pass

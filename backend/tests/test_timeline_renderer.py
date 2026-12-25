@@ -388,9 +388,9 @@ def test_bgm_loop_model_first_pass_in_sec_then_full_zero_to_dur(
         quality="proxy",
     )
     # High-pass @ 900 Hz isolates the 1600 Hz second half vs the 260 Hz first half!
-    hi_seg1 = _probe_band_rms_db(res.path, 0.1, 0.5, highpass_hz=900)   # [0.6, 1.2) -> 1600 Hz loud
-    hi_seg2 = _probe_band_rms_db(res.path, 0.7, 1.1, highpass_hz=900)   # [0.0, 0.6) -> 260 Hz quiet above 900 Hz
-    hi_seg3 = _probe_band_rms_db(res.path, 1.3, 1.7, highpass_hz=900)   # [0.6, 1.2) -> 1600 Hz loud again
+    hi_seg1 = _probe_band_rms_db(res.path, 0.1, 0.5, highpass_hz=900)  # [0.6, 1.2) -> 1600 Hz loud
+    hi_seg2 = _probe_band_rms_db(res.path, 0.7, 1.1, highpass_hz=900)  # [0.0, 0.6) -> 260 Hz quiet above 900 Hz
+    hi_seg3 = _probe_band_rms_db(res.path, 1.3, 1.7, highpass_hz=900)  # [0.6, 1.2) -> 1600 Hz loud again
     assert hi_seg1 > hi_seg2 + 12.0, (hi_seg1, hi_seg2)
     assert hi_seg3 > hi_seg2 + 12.0, (hi_seg3, hi_seg2)
 
@@ -517,9 +517,7 @@ def test_cancel_token_and_watchdog_kill_mid_render(
     # Pre-cancelled token aborts immediately before spawning FFmpeg
     tok_pre = SubprocessCancelToken()
     tok_pre.cancel_and_kill_all()
-    spec = TimelineSpec(
-        video_clips=[TimelineVideoClip(clip_id="v_01", node_id="nod_v", in_sec=0.0, out_sec=1.5)]
-    )
+    spec = TimelineSpec(video_clips=[TimelineVideoClip(clip_id="v_01", node_id="nod_v", in_sec=0.0, out_sec=1.5)])
     with pytest.raises(TimelineRenderCancelled):
         render_timeline_media_sync(
             spec=spec,

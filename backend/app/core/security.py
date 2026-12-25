@@ -220,7 +220,8 @@ async def get_authenticated_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> User:
-    """Authenticate Bearer JWT without enforcing `must_change_password` (only for `/auth/me` and `/auth/change-password`)."""
+    """Authenticate Bearer JWT without enforcing `must_change_password` (only for `/auth/me` and
+    `/auth/change-password`)."""
     raw_token = credentials.credentials if credentials else None
     if not raw_token:
         raise HTTPException(

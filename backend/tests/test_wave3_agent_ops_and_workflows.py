@@ -137,12 +137,8 @@ async def test_extract_audio_same_batch_chaining_and_upload_provenance(tmp_path:
     try:
         mp4_bytes = _synth_mp4_with_audio_bytes(2.0)
         png_bytes = _synth_png_bytes(160, 160)
-        stored_vid = await storage.put_bytes(
-            mp4_bytes, object_key="canvas/cvs_ea/src.mp4", content_type="video/mp4"
-        )
-        stored_img = await storage.put_bytes(
-            png_bytes, object_key="canvas/cvs_ea/src.png", content_type="image/png"
-        )
+        stored_vid = await storage.put_bytes(mp4_bytes, object_key="canvas/cvs_ea/src.mp4", content_type="video/mp4")
+        stored_img = await storage.put_bytes(png_bytes, object_key="canvas/cvs_ea/src.png", content_type="image/png")
 
         async with maker() as db:
             user = User(
@@ -309,22 +305,13 @@ async def test_extract_audio_same_batch_chaining_and_upload_provenance(tmp_path:
             assert (trim_nd.config.get("params") or {}).get("is_uploaded") is True
             assert crop_nd and crop_nd.output.get("source") == "upload"
             assert (crop_nd.config.get("params") or {}).get("is_uploaded") is True
-            assert (
-                clone_nd
-                and clone_nd.config.get("model") == "dashscope:qwen3-tts-vc-realtime-2026-01-15"
-            )
+            assert clone_nd and clone_nd.config.get("model") == "dashscope:qwen3-tts-vc-realtime-2026-01-15"
 
             # Verify edge extracted_wav -> clone_voice exists and provenance edge is marked `derived`!
-            edges = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all()
-            )
-            assert any(
-                e.source_node_id == ea_nd.id and e.target_node_id == clone_nd.id for e in edges
-            )
+            edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
+            assert any(e.source_node_id == ea_nd.id and e.target_node_id == clone_nd.id for e in edges)
             derived_edges = [
-                e
-                for e in edges
-                if e.source_node_id == src_vid.id and e.target_node_id in (ea_nd.id, vc_ea_nd.id)
+                e for e in edges if e.source_node_id == src_vid.id and e.target_node_id in (ea_nd.id, vc_ea_nd.id)
             ]
             assert len(derived_edges) == 2
             assert all((e.edge_meta or {}).get("relation") == "derived" for e in derived_edges)
@@ -367,24 +354,14 @@ def test_connection_validator_voice_clone_and_unset_audio_purpose() -> None:
             output={},
         )
         # Reject video & image with actionable `extract_audio` hint
-        r_vid = validate_agent_connection(
-            source=vid, target=vc_target, all_nodes=[vid, vc_target], all_edges=[]
-        )
+        r_vid = validate_agent_connection(source=vid, target=vc_target, all_nodes=[vid, vc_target], all_edges=[])
         assert not r_vid.ok and "extract_audio" in (r_vid.reason or "")
 
-        r_img = validate_agent_connection(
-            source=img, target=vc_target, all_nodes=[img, vc_target], all_edges=[]
-        )
-        assert (
-            not r_img.ok
-            and "不支持接入参考图片" in (r_img.reason or "")
-            and "参考音频" in (r_img.reason or "")
-        )
+        r_img = validate_agent_connection(source=img, target=vc_target, all_nodes=[img, vc_target], all_edges=[])
+        assert not r_img.ok and "不支持接入参考图片" in (r_img.reason or "") and "参考音频" in (r_img.reason or "")
 
         # Allow 1st audio -> voice clone and force purpose='voice' + audio_task_type='generate'
-        r_a1 = validate_agent_connection(
-            source=aud1, target=vc_target, all_nodes=[aud1, vc_target], all_edges=[]
-        )
+        r_a1 = validate_agent_connection(source=aud1, target=vc_target, all_nodes=[aud1, vc_target], all_edges=[])
         assert r_a1.ok
         assert r_a1.target_params_patch.get("purpose") == "voice"
         assert r_a1.target_params_patch.get("audio_task_type") == "generate"
@@ -398,9 +375,7 @@ def test_connection_validator_voice_clone_and_unset_audio_purpose() -> None:
             config={"model": model_spec, "params": {"purpose": "voice", "audio_task_type": "dubbing"}},
             output={},
         )
-        r_stale = validate_agent_connection(
-            source=aud1, target=vc_stale, all_nodes=[aud1, vc_stale], all_edges=[]
-        )
+        r_stale = validate_agent_connection(source=aud1, target=vc_stale, all_nodes=[aud1, vc_stale], all_edges=[])
         assert r_stale.ok and r_stale.target_params_patch.get("audio_task_type") == "generate"
 
         # Incoming `derived` provenance edge (`video -> audio`) does NOT pollute generation input counts
@@ -435,9 +410,7 @@ def test_connection_validator_voice_clone_and_unset_audio_purpose() -> None:
         config={"model": "volcengine:seed-audio-1.0", "params": {}},
         output={},
     )
-    r_fresh = validate_agent_connection(
-        source=aud1, target=fresh_aud, all_nodes=[aud1, fresh_aud], all_edges=[]
-    )
+    r_fresh = validate_agent_connection(source=aud1, target=fresh_aud, all_nodes=[aud1, fresh_aud], all_edges=[])
     assert r_fresh.ok and r_fresh.target_params_patch.get("purpose") == "voice"
 
     # Explicit purpose='music' on Seed Audio 1.0 STILL rejects audio -> audio
@@ -449,9 +422,7 @@ def test_connection_validator_voice_clone_and_unset_audio_purpose() -> None:
         config={"model": "volcengine:seed-audio-1.0", "params": {"purpose": "music"}},
         output={},
     )
-    r_music = validate_agent_connection(
-        source=aud1, target=music_aud, all_nodes=[aud1, music_aud], all_edges=[]
-    )
+    r_music = validate_agent_connection(source=aud1, target=music_aud, all_nodes=[aud1, music_aud], all_edges=[])
     assert not r_music.ok
 
 
@@ -842,15 +813,10 @@ async def test_four_guard_same_run_scratch_delete_and_undo_revert(tmp_path: Path
             assert d_scratch["ok"] is True
             assert len(deps.pending_confirmations) == 0
             assert await db.get(CanvasNode, scratch_id) is None
-            assert any(
-                e.get("kind") == "delete_node" and e.get("node_id") == scratch_id
-                for e in deps.changeset
-            )
+            assert any(e.get("kind") == "delete_node" and e.get("node_id") == scratch_id for e in deps.changeset)
 
             # 2) Revert `create_node(X) -> delete_node(X)` leaves zero orphan nodes!
-            scratch_only_cs = [
-                e for e in deps.changeset if e.get("node_id") == scratch_id
-            ]
+            scratch_only_cs = [e for e in deps.changeset if e.get("node_id") == scratch_id]
             run.state = {"changeset": scratch_only_cs}
             await db.commit()
             rev = await revert_run_changeset(db=db, run=run)
@@ -859,22 +825,16 @@ async def test_four_guard_same_run_scratch_delete_and_undo_revert(tmp_path: Path
 
             # 3) All 4 guarded nodes MUST trigger HITL confirmation (never silently deleted)!
             for blocked_nd in (prior_nd, nd_paid_task, nd_manual_edit, nd_in_tl):
-                before_req_ids = {
-                    str(c.get("request_id") or "") for c in deps.pending_confirmations
-                }
+                before_req_ids = {str(c.get("request_id") or "") for c in deps.pending_confirmations}
                 b_res = await execute_canvas_ops_batch(
                     deps=deps,
                     ops=[{"op": "delete_nodes", "targets": [deps.aliases.alias_of(blocked_nd.id)]}],
                 )
                 assert b_res["ok"] is True
                 new_cfms = [
-                    c
-                    for c in deps.pending_confirmations
-                    if str(c.get("request_id") or "") not in before_req_ids
+                    c for c in deps.pending_confirmations if str(c.get("request_id") or "") not in before_req_ids
                 ]
-                assert (
-                    len(new_cfms) == 1
-                ), f"Expected 1 new HITL confirm for {blocked_nd.title}, got {len(new_cfms)}"
+                assert len(new_cfms) == 1, f"Expected 1 new HITL confirm for {blocked_nd.title}, got {len(new_cfms)}"
                 assert blocked_nd.id in list(new_cfms[0].get("node_ids") or [])
                 assert await db.get(CanvasNode, blocked_nd.id) is not None
 
@@ -895,9 +855,7 @@ async def test_four_guard_same_run_scratch_delete_and_undo_revert(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_video_audio_parallel_sauc_asr_and_ark_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_video_audio_parallel_sauc_asr_and_ark_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     storage = LocalStorageProvider(
         Settings(
             storage_local_root=str(tmp_path / "storage"),
@@ -940,9 +898,7 @@ async def test_video_audio_parallel_sauc_asr_and_ark_fallback(
                 utterances=[{"text": "明天取消上班", "start_time": 400, "end_time": 1400}],
             )
 
-    models_sauc = ModelRegistry(
-        Settings(volcengine_ark_api_key="ark-k", volcengine_speech_api_key="sp-k")
-    )
+    models_sauc = ModelRegistry(Settings(volcengine_ark_api_key="ark-k", volcengine_speech_api_key="sp-k"))
     models_sauc._audio["volcengine"] = _FakeSpeechProv()  # type: ignore[assignment]
     deps_sauc = AgentDeps(
         canvas_id="cvs_va",
@@ -976,9 +932,7 @@ async def test_video_audio_parallel_sauc_asr_and_ark_fallback(
                 text="[0.50s–1.40s] 咕咕嘎嘎不上班",
             )
 
-    models_ark_only = ModelRegistry(
-        Settings(volcengine_ark_api_key="ark-k", volcengine_speech_api_key="")
-    )
+    models_ark_only = ModelRegistry(Settings(volcengine_ark_api_key="ark-k", volcengine_speech_api_key=""))
     monkeypatch.setattr(
         models_ark_only,
         "resolve_llm",
@@ -1076,15 +1030,11 @@ def test_alias_fullwidth_normalization_and_prompt_skill_contracts() -> None:
     reg = AliasRegistry([nd])
     assert reg.resolve("参考帧·墙角坐姿（全身）") == "nod_fw1"
 
-    cleaned_b, links_b = sanitize_reply_aliases_with_links(
-        "已抽取 [参考帧·墙角坐姿（全身）] 作为锁脸参考。", reg
-    )
+    cleaned_b, links_b = sanitize_reply_aliases_with_links("已抽取 [参考帧·墙角坐姿（全身）] 作为锁脸参考。", reg)
     assert cleaned_b == "已抽取 [参考帧·墙角坐姿(全身)] 作为锁脸参考。"
     assert links_b == [{"title": "参考帧·墙角坐姿(全身)", "node_id": "nod_fw1", "occ": 0}]
 
-    cleaned_at, links_at = sanitize_reply_aliases_with_links(
-        "请看 @参考帧 · 墙角坐姿（全身） 效果。", reg
-    )
+    cleaned_at, links_at = sanitize_reply_aliases_with_links("请看 @参考帧 · 墙角坐姿（全身） 效果。", reg)
     assert cleaned_at == "请看 @参考帧·墙角坐姿(全身) 效果。"
     assert links_at == [{"title": "参考帧·墙角坐姿(全身)", "node_id": "nod_fw1", "occ": 0}]
 
@@ -1191,9 +1141,7 @@ async def test_p1_14_scratch_delete_guards_upload_card_edges_and_group_count(
             assert att_nd.output.get("source") == "upload"
             assert att_nd.config.get("is_uploaded") is True
 
-            del_att = await execute_canvas_ops_batch(
-                deps=deps, ops=[{"op": "delete_nodes", "targets": [att_nid]}]
-            )
+            del_att = await execute_canvas_ops_batch(deps=deps, ops=[{"op": "delete_nodes", "targets": [att_nid]}])
             assert del_att["ok"] is True
             assert len(deps.pending_confirmations) == 1
             assert await db.get(CanvasNode, att_nid) is not None
@@ -1213,16 +1161,10 @@ async def test_p1_14_scratch_delete_guards_upload_card_edges_and_group_count(
             )
             card_nid = deps.aliases.resolve("card_txt")
             assert res_cc_nd["ok"] is True and card_nid is not None
-            canvas.settings = {
-                "character_cards": [
-                    {"id": "chr_1", "name": "主角", "source_node_ids": [card_nid]}
-                ]
-            }
+            canvas.settings = {"character_cards": [{"id": "chr_1", "name": "主角", "source_node_ids": [card_nid]}]}
             await db.commit()
             before_cfm_cnt = len(deps.pending_confirmations)
-            await execute_canvas_ops_batch(
-                deps=deps, ops=[{"op": "delete_nodes", "targets": [card_nid]}]
-            )
+            await execute_canvas_ops_batch(deps=deps, ops=[{"op": "delete_nodes", "targets": [card_nid]}])
             assert len(deps.pending_confirmations) == before_cfm_cnt + 1
             assert await db.get(CanvasNode, card_nid) is not None
 
@@ -1245,17 +1187,13 @@ async def test_p1_14_scratch_delete_guards_upload_card_edges_and_group_count(
 
             # 3a) Connected to pre-existing user node -> requires HITL confirmation
             before_cfm_cnt = len(deps.pending_confirmations)
-            await execute_canvas_ops_batch(
-                deps=deps, ops=[{"op": "delete_nodes", "targets": [s_user_id]}]
-            )
+            await execute_canvas_ops_batch(deps=deps, ops=[{"op": "delete_nodes", "targets": [s_user_id]}])
             assert len(deps.pending_confirmations) == before_cfm_cnt + 1
             assert await db.get(CanvasNode, s_user_id) is not None
 
             # 3b) Deleting ONLY s1 while connected to undeleted sibling s2 -> requires HITL confirmation
             before_cfm_cnt = len(deps.pending_confirmations)
-            await execute_canvas_ops_batch(
-                deps=deps, ops=[{"op": "delete_nodes", "targets": [s1_id]}]
-            )
+            await execute_canvas_ops_batch(deps=deps, ops=[{"op": "delete_nodes", "targets": [s1_id]}])
             assert len(deps.pending_confirmations) == before_cfm_cnt + 1
             assert await db.get(CanvasNode, s1_id) is not None
 
@@ -1492,12 +1430,20 @@ async def test_p1_17_p1_18_p2_9_asr_creds_reuse_ui_step_sse_and_loaded_skills(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # P1-17: app_id + access_token recognized as valid speech creds
-    assert _has_volcengine_speech_creds(
-        Settings(volcengine_speech_api_key="", volcengine_speech_app_id="app1", volcengine_speech_access_token="tok1")
-    ) is True
-    assert _has_volcengine_speech_creds(
-        Settings(volcengine_speech_api_key="", volcengine_speech_app_id="app1", volcengine_speech_access_token="")
-    ) is False
+    assert (
+        _has_volcengine_speech_creds(
+            Settings(
+                volcengine_speech_api_key="", volcengine_speech_app_id="app1", volcengine_speech_access_token="tok1"
+            )
+        )
+        is True
+    )
+    assert (
+        _has_volcengine_speech_creds(
+            Settings(volcengine_speech_api_key="", volcengine_speech_app_id="app1", volcengine_speech_access_token="")
+        )
+        is False
+    )
 
     # P1-17 + P2-9: probe failure preserves has_audio_track=None & reuses shared_va_media.local_path
     storage = LocalStorageProvider(
@@ -1554,7 +1500,9 @@ async def test_p1_17_p1_18_p2_9_asr_creds_reuse_ui_step_sse_and_loaded_skills(
                 requester_user_id=user.id,
             )
             deps_p17.aliases.register_node(v_nd)
-            await inspect_tool(_fake_ctx(deps_p17, "tc_p17"), targets=[deps_p17.aliases.alias_of(v_nd.id)], detail="video_audio")
+            await inspect_tool(
+                _fake_ctx(deps_p17, "tc_p17"), targets=[deps_p17.aliases.alias_of(v_nd.id)], detail="video_audio"
+            )
             assert seen_has_audio == [None]
             assert seen_kfs_sources and isinstance(seen_kfs_sources[0], Path)
     finally:
@@ -1595,9 +1543,7 @@ async def test_p1_17_p1_18_p2_9_asr_creds_reuse_ui_step_sse_and_loaded_skills(
         storage=storage,
         run_id="run_ui2",
     )
-    deps_shared.steps = [
-        {"step": 7, "tool": "ui_action", "summary": "正在准备界面快捷操作...", "status": "running"}
-    ]
+    deps_shared.steps = [{"step": 7, "tool": "ui_action", "summary": "正在准备界面快捷操作...", "status": "running"}]
     deps_shared.active_tool_step_ids = {"tc_a": 7, "tc_b": 7}
     await ui_action(_fake_ctx(deps_shared, "tc_a"), kind="suggest_replies", options=["X"])
     assert deps_shared.steps[0]["status"] == "running"
@@ -1607,7 +1553,9 @@ async def test_p1_17_p1_18_p2_9_asr_creds_reuse_ui_step_sse_and_loaded_skills(
     # P1-18: `_extract_unpruned_loaded_skills` intersects checkpoint history accurately
     hist_msgs = [
         ModelResponse(parts=[ToolCallPart(tool_name="load_skill", args={"name": "video_motion"}, tool_call_id="c1")]),
-        ModelRequest(parts=[ToolReturnPart(tool_name="load_skill", content=SKILL_CARDS["video_motion"], tool_call_id="c1")]),
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name="load_skill", content=SKILL_CARDS["video_motion"], tool_call_id="c1")]
+        ),
         ModelResponse(parts=[ToolCallPart(tool_name="load_skill", args={"name": "audio_voice"}, tool_call_id="c2")]),
         ModelRequest(
             parts=[
@@ -1629,9 +1577,7 @@ async def test_p1_17_p1_18_p2_9_asr_creds_reuse_ui_step_sse_and_loaded_skills(
             ]
         ),
     ]
-    assert _extract_unpruned_loaded_skills(hist_msgs, {"video_motion", "audio_voice", "layout"}) == {
-        "video_motion"
-    }
+    assert _extract_unpruned_loaded_skills(hist_msgs, {"video_motion", "audio_voice", "layout"}) == {"video_motion"}
 
 
 # ---------------------------------------------------------------------------
@@ -1653,9 +1599,7 @@ async def test_p2_9_p2_10_p2_16_extract_audio_bounds_aliases_skills_and_header_c
         output={},
     )
     reg = AliasRegistry([nd_al])
-    cleaned_at, links_at = sanitize_reply_aliases_with_links(
-        "参考 @hero·场景【1】，（全身） 构图。", reg
-    )
+    cleaned_at, links_at = sanitize_reply_aliases_with_links("参考 @hero·场景【1】，（全身） 构图。", reg)
     assert cleaned_at == "参考 @Hero · 场景 [1], (全身) 构图。"
     assert links_at == [{"title": "Hero · 场景 [1], (全身)", "node_id": "nod_al_p29", "occ": 0}]
 
@@ -1877,21 +1821,16 @@ def test_voice_clone_catalog_aliases_smart_default_and_dashscope_key_check() -> 
     )
     # Explicit user mentions in latest turn
     assert (
-        resolve_smart_default_node_model("audio", user_text="用 cosyvoice plus 配音")
-        == "dashscope:cosyvoice-v3-plus"
+        resolve_smart_default_node_model("audio", user_text="用 cosyvoice plus 配音") == "dashscope:cosyvoice-v3-plus"
     )
     assert (
-        resolve_smart_default_node_model("audio", user_text="用 cosyvoice 克隆音色")
-        == "dashscope:cosyvoice-v3-flash"
+        resolve_smart_default_node_model("audio", user_text="用 cosyvoice 克隆音色") == "dashscope:cosyvoice-v3-flash"
     )
     assert (
         resolve_smart_default_node_model("audio", user_text="用 qwen3-tts 克隆")
         == "dashscope:qwen3-tts-vc-realtime-2026-01-15"
     )
-    assert (
-        resolve_smart_default_node_model("audio", user_text="用 icl 2.0 复刻")
-        == "volcengine:seed-icl-2.0"
-    )
+    assert resolve_smart_default_node_model("audio", user_text="用 icl 2.0 复刻") == "volcengine:seed-icl-2.0"
 
     # Provider key availability with ONLY dashscope_api_key (no dashscope_base_url / ark / speech / deepseek)
     only_ds_settings = Settings(
@@ -1946,9 +1885,7 @@ async def test_turn_audio_voice_stop_loss_and_approval_user_locked_models(
     )
     try:
         async with maker() as db:
-            user = User(
-                id="u_t2", username="ut2", nickname="U", email="u@t2.com", password_hash="x"
-            )
+            user = User(id="u_t2", username="ut2", nickname="U", email="u@t2.com", password_hash="x")
             canvas = Canvas(id="cvs_t2", user_id=user.id, title="Track 2 Guards")
             run = AgentRun(id="run_t2", canvas_id=canvas.id, status="running", goal="配音", state={})
             ref_wav = CanvasNode(
@@ -2011,9 +1948,7 @@ async def test_turn_audio_voice_stop_loss_and_approval_user_locked_models(
             # Simulate user manually overriding vo1's model in Approval Card during current turn:
             deps.approval_user_locked_models[vo1_id] = "dashscope:cosyvoice-v3-plus"
             # Mark prior task completed & node idle/done so agent tries to update/regenerate in same turn
-            tasks_after_g1 = list(
-                (await db.scalars(select(TaskItem).where(TaskItem.run_id == run.id))).all()
-            )
+            tasks_after_g1 = list((await db.scalars(select(TaskItem).where(TaskItem.run_id == run.id))).all())
             assert len(tasks_after_g1) == 1
             tasks_after_g1[0].status = "completed"
             vo1_nd.status = "done"
@@ -2063,16 +1998,12 @@ async def test_turn_audio_voice_stop_loss_and_approval_user_locked_models(
             tasks_after_g2 = list(
                 (
                     await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.run_id == run.id)
-                        .order_by(TaskItem.created_at.asc())
+                        select(TaskItem).where(TaskItem.run_id == run.id).order_by(TaskItem.created_at.asc())
                     )
                 ).all()
             )
             assert len(tasks_after_g2) == 2
-            assert (tasks_after_g2[-1].result_payload or {}).get(
-                "model_spec"
-            ) == "dashscope:cosyvoice-v3-plus"
+            assert (tasks_after_g2[-1].result_payload or {}).get("model_spec") == "dashscope:cosyvoice-v3-plus"
 
             # 3rd single-node voiceover generate on a BRAND-NEW audio node -> BLOCKED by stop-loss!
             await execute_canvas_ops_batch(
@@ -2092,9 +2023,7 @@ async def test_turn_audio_voice_stop_loss_and_approval_user_locked_models(
             g3 = await generate(_fake_ctx(deps, "tc_g3"), items=[{"target": "vo_new_3"}])
             assert "已触发单轮人声配音重抽止损上限" in g3
             assert deps.turn_audio_voice_dispatches == 2
-            tasks_after_g3 = list(
-                (await db.scalars(select(TaskItem).where(TaskItem.run_id == run.id))).all()
-            )
+            tasks_after_g3 = list((await db.scalars(select(TaskItem).where(TaskItem.run_id == run.id))).all())
             assert len(tasks_after_g3) == 2  # NO 3rd TaskItem / Approval Card created!
 
             # Single-node BGM (`purpose="music"`) is NOT blocked by voiceover stop-loss
@@ -2203,9 +2132,7 @@ async def test_derived_provenance_edge_ignored_and_connect_refreshes_auto_audio_
     app.dependency_overrides[get_db] = _override_get_db
     try:
         mp4_bytes = _synth_mp4_with_audio_bytes(2.0)
-        stored_vid = await storage.put_bytes(
-            mp4_bytes, object_key="canvas/cvs_gbd/src.mp4", content_type="video/mp4"
-        )
+        stored_vid = await storage.put_bytes(mp4_bytes, object_key="canvas/cvs_gbd/src.mp4", content_type="video/mp4")
         async with maker() as db:
             user = User(
                 id="u_gbd",
@@ -2303,7 +2230,8 @@ async def test_derived_provenance_edge_ignored_and_connect_refreshes_auto_audio_
             assert vo_rev_nd.config.get("model") == "dashscope:cosyvoice-v3-flash"
             assert vo_rev_nd.config.get("model_source") == "auto"
 
-            # 2) Two-step flow: create_node(vo_step) alone first (gets Seed Audio 1.5 under Ark+Bailian without Speech Key),
+            # 2) Two-step flow: create_node(vo_step) alone first (gets Seed Audio 1.5 under Ark+Bailian
+            # without Speech Key),
             #    then connect(ref_wav -> vo_step) in a subsequent batch -> upgrades immediately to CosyVoice v3 Flash!
             await execute_canvas_ops_batch(
                 deps=deps,
@@ -2515,9 +2443,7 @@ async def test_mixed_turn_cosyvoice_bgm_and_character_card_zero_ref_audio_routin
     )
     try:
         async with maker() as db:
-            user = User(
-                id="u_cv", username="ucv", nickname="UCV", email="ucv@test.com", password_hash="x"
-            )
+            user = User(id="u_cv", username="ucv", nickname="UCV", email="ucv@test.com", password_hash="x")
             card_ali = {
                 "id": "chr_ali",
                 "name": "阿狸",
@@ -2685,9 +2611,7 @@ async def test_multimodal_batch_voice_dispatch_counting_pricing_and_refund_on_sk
 
     try:
         async with maker() as db:
-            user = User(
-                id="u_vq", username="uvq", nickname="UVQ", email="uvq@test.com", password_hash="x"
-            )
+            user = User(id="u_vq", username="uvq", nickname="UVQ", email="uvq@test.com", password_hash="x")
             canvas = Canvas(id="cvs_vq", user_id=user.id, title="Voice Dispatch Refund")
             run = AgentRun(
                 id="run_vq",
@@ -2729,14 +2653,53 @@ async def test_multimodal_batch_voice_dispatch_counting_pricing_and_refund_on_sk
             await execute_canvas_ops_batch(
                 deps=deps,
                 ops=[
-                    {"op": "create_node", "node_type": "image", "ref": "img1", "title": "主海报1", "prompt": "赛博城市"},
-                    {"op": "create_node", "node_type": "audio", "ref": "vo1", "title": "配音1", "prompt": long_script, "params": {"purpose": "voice"}},
+                    {
+                        "op": "create_node",
+                        "node_type": "image",
+                        "ref": "img1",
+                        "title": "主海报1",
+                        "prompt": "赛博城市",
+                    },
+                    {
+                        "op": "create_node",
+                        "node_type": "audio",
+                        "ref": "vo1",
+                        "title": "配音1",
+                        "prompt": long_script,
+                        "params": {"purpose": "voice"},
+                    },
                     {"op": "connect", "source": ref_al, "target": "vo1", "slot": "reference"},
-                    {"op": "create_node", "node_type": "image", "ref": "img2", "title": "主海报2", "prompt": "霓虹街道"},
-                    {"op": "create_node", "node_type": "audio", "ref": "vo2", "title": "配音2", "prompt": "第二版配音", "params": {"purpose": "voice"}},
+                    {
+                        "op": "create_node",
+                        "node_type": "image",
+                        "ref": "img2",
+                        "title": "主海报2",
+                        "prompt": "霓虹街道",
+                    },
+                    {
+                        "op": "create_node",
+                        "node_type": "audio",
+                        "ref": "vo2",
+                        "title": "配音2",
+                        "prompt": "第二版配音",
+                        "params": {"purpose": "voice"},
+                    },
                     {"op": "connect", "source": ref_al, "target": "vo2", "slot": "reference"},
-                    {"op": "create_node", "node_type": "image", "ref": "img3", "title": "主海报3", "prompt": "天台日落"},
-                    {"op": "create_node", "node_type": "audio", "ref": "vo3", "title": "配音3", "prompt": "第三版配音", "params": {"purpose": "voice"}},
+                    {
+                        "op": "create_node",
+                        "node_type": "image",
+                        "ref": "img3",
+                        "title": "主海报3",
+                        "prompt": "天台日落",
+                    },
+                    {
+                        "op": "create_node",
+                        "node_type": "audio",
+                        "ref": "vo3",
+                        "title": "配音3",
+                        "prompt": "第三版配音",
+                        "params": {"purpose": "voice"},
+                    },
                     {"op": "connect", "source": ref_al, "target": "vo3", "slot": "reference"},
                 ],
             )
@@ -3004,9 +2967,7 @@ async def test_track_b2_character_card_voice_closure_and_tts_safety(tmp_path: Pa
                 source_audio_url=stored_raw_wav.public_url,
                 status="ready",
             )
-            db.add_all(
-                [user, canvas, img_nd, raw_aud_nd, tts_with_vcl, tts_no_vcl, ref_edge, vcl_row]
-            )
+            db.add_all([user, canvas, img_nd, raw_aud_nd, tts_with_vcl, tts_no_vcl, ref_edge, vcl_row])
             await db.commit()
 
             deps = AgentDeps(
@@ -3155,9 +3116,7 @@ async def test_track_b2_audio_concat_purpose_derived_edges_and_oneshot_rough_cut
         stored_vid = await storage.put_bytes(
             vid_bytes, object_key="canvas/cvs_b2_rc/src_9x16.mp4", content_type="video/mp4"
         )
-        stored_vo = await storage.put_bytes(
-            wav_bytes, object_key="canvas/cvs_b2_rc/vo.wav", content_type="audio/wav"
-        )
+        stored_vo = await storage.put_bytes(wav_bytes, object_key="canvas/cvs_b2_rc/vo.wav", content_type="audio/wav")
 
         async with maker() as db:
             user = User(
@@ -3272,9 +3231,7 @@ async def test_track_b2_audio_concat_purpose_derived_edges_and_oneshot_rough_cut
                         "op": "export_rough_cut",
                         "video_targets": [vid_al],
                         "audio_target": vo_al,
-                        "subtitles": [
-                            {"start": 0.1, "end": 2.1, "text": "我宣布**取消上班**！"}
-                        ],
+                        "subtitles": [{"start": 0.1, "end": 2.1, "text": "我宣布**取消上班**！"}],
                         "ref": "rc_oneshot",
                         "title": "一步花字成片",
                     },
@@ -3296,9 +3253,7 @@ async def test_track_b2_audio_concat_purpose_derived_edges_and_oneshot_rough_cut
 
             # 2) Edges for `audio_clip(concat)`, `audio_clip(process, save_as_new=True)`, and `extract_video_frame`
             #    all carry `edge_meta={"relation": "derived"}`!
-            edges_all = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all()
-            )
+            edges_all = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == canvas.id))).all())
             concat_edges = [e for e in edges_all if e.target_node_id == merged_nd.id]
             proc_edges = [e for e in edges_all if e.target_node_id == proc_nd.id]
             frame_edges = [e for e in edges_all if e.target_node_id == frame_nd.id]
@@ -3361,12 +3316,8 @@ async def test_track_b2_audio_inspect_parallel_sauc_asr_and_subgrid_layout(
     try:
         wav_b = _synth_wav_bytes(1.5)
         vid_b = _synth_portrait_mp4_bytes(2.0)
-        stored_wav = await storage.put_bytes(
-            wav_b, object_key="canvas/cvs_b2_il/toddler.wav", content_type="audio/wav"
-        )
-        stored_vid = await storage.put_bytes(
-            vid_b, object_key="canvas/cvs_b2_il/src.mp4", content_type="video/mp4"
-        )
+        stored_wav = await storage.put_bytes(wav_b, object_key="canvas/cvs_b2_il/toddler.wav", content_type="audio/wav")
+        stored_vid = await storage.put_bytes(vid_b, object_key="canvas/cvs_b2_il/src.mp4", content_type="video/mp4")
 
         class _FakeSaucAudioProvider:
             async def stream_transcribe(
@@ -3542,10 +3493,7 @@ async def test_track_b2_audio_inspect_parallel_sauc_asr_and_subgrid_layout(
                 ],
             )
             assert lay_res["ok"] is True
-            slice_nodes = [
-                await db.get(CanvasNode, deps.aliases.resolve(r))
-                for r in ("s_a1", "s_a2", "s_f1", "s_f2")
-            ]
+            slice_nodes = [await db.get(CanvasNode, deps.aliases.resolve(r)) for r in ("s_a1", "s_a2", "s_f1", "s_f2")]
             gen_vo_nd = await db.get(CanvasNode, deps.aliases.resolve("gen_vo"))
             gen_vid_nd = await db.get(CanvasNode, deps.aliases.resolve("gen_vid"))
             assert all(s is not None for s in slice_nodes) and gen_vo_nd and gen_vid_nd
@@ -3558,9 +3506,7 @@ async def test_track_b2_audio_inspect_parallel_sauc_asr_and_subgrid_layout(
             assert (max_b - min_y) < 980.0
 
             # Downstream generative nodes advance strictly `+X` to the right of BOTH preprocess sub-columns!
-            max_slice_right = max(
-                float(s.position_x) + float(s.width or 260.0) for s in slice_nodes if s is not None
-            )
+            max_slice_right = max(float(s.position_x) + float(s.width or 260.0) for s in slice_nodes if s is not None)
             assert float(gen_vo_nd.position_x) > max_slice_right
             assert float(gen_vid_nd.position_x) > float(gen_vo_nd.position_x) + float(gen_vo_nd.width or 260.0)
     finally:

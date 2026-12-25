@@ -84,8 +84,7 @@ _KLING_RATIO_MAP: dict[str, str] = {
 
 
 _KLING_LONE_LAST_FRAME_ERR = (
-    "可灵 Kling 3.0 / 4.5 使用尾帧（last_frame）时必须同时绑定首帧画面（first_frame），"
-    "请补充首帧或改连至首帧槽位"
+    "可灵 Kling 3.0 / 4.5 使用尾帧（last_frame）时必须同时绑定首帧画面（first_frame），请补充首帧或改连至首帧槽位"
 )
 
 
@@ -174,9 +173,7 @@ def _build_kling_bearer_token(
         token_str = token.decode("ascii") if isinstance(token, bytes) else str(token)
         return token_str, "jwt_ak_sk"
 
-    raise RuntimeError(
-        "未配置快手可灵 API Key（或 AccessKey + SecretKey），请先在「个人设置 → 模型服务」中完成配置"
-    )
+    raise RuntimeError("未配置快手可灵 API Key（或 AccessKey + SecretKey），请先在「个人设置 → 模型服务」中完成配置")
 
 
 def _normalize_kling_image_input(url_or_data_uri: str) -> str:
@@ -254,9 +251,7 @@ def translate_kling_error(
 
     if status_code in (401, 403) or code in (1000, 1001, 1002, 1003, 1004):
         c_val = code if code is not None else (status_code or 1001)
-        err = RuntimeError(
-            f"Kling invalid_api_key ({c_val}): 可灵鉴权失败{f'（{message}）' if message else ''}"
-        )
+        err = RuntimeError(f"Kling invalid_api_key ({c_val}): 可灵鉴权失败{f'（{message}）' if message else ''}")
         return _attach_kling_err_meta(err, status_code=401, code=c_val, request_id=req_id)  # type: ignore[return-value]
 
     if status_code == 402 or code in (1100, 1101, 1102):
@@ -274,9 +269,7 @@ def translate_kling_error(
 
     if status_code == 429 or code in (1302, 1303):
         c_val = code if code is not None else 429
-        err = RuntimeError(
-            f"Kling rate limit ({c_val}): 可灵并发任务或请求频率已达上限，请稍后重试"
-        )
+        err = RuntimeError(f"Kling rate limit ({c_val}): 可灵并发任务或请求频率已达上限，请稍后重试")
         return _attach_kling_err_meta(err, status_code=429, code=c_val, request_id=req_id)  # type: ignore[return-value]
 
     if code in (1200, 1201, 1202, 1203) or status_code == 400:
@@ -288,15 +281,11 @@ def translate_kling_error(
 
     if (status_code is not None and status_code >= 500) or (code is not None and code >= 5000):
         c_val = code if code is not None else status_code
-        err = RuntimeError(
-            f"Kling transient service unavailable ({c_val}): 可灵服务暂时繁忙，请稍后重试"
-        )
+        err = RuntimeError(f"Kling transient service unavailable ({c_val}): 可灵服务暂时繁忙，请稍后重试")
         return _attach_kling_err_meta(err, status_code=503, code=c_val, request_id=req_id)  # type: ignore[return-value]
 
     c_label = code if code is not None else status_code
-    err = RuntimeError(
-        f"可灵 {model_id} 调用失败（{c_label}）{f'：{message}' if message else ''}"
-    )
+    err = RuntimeError(f"可灵 {model_id} 调用失败（{c_label}）{f'：{message}' if message else ''}")
     return _attach_kling_err_meta(
         err,
         status_code=status_code if (status_code and status_code >= 400) else 400,
@@ -452,20 +441,12 @@ def clamp_kling_aspect_ratio(raw_ratio: str | None) -> str:
 
 
 def _get_ref_images(request: VideoGenerationRequest) -> list[str]:
-    vals = (
-        getattr(request, "reference_image_urls", None)
-        or getattr(request, "reference_images", None)
-        or []
-    )
+    vals = getattr(request, "reference_image_urls", None) or getattr(request, "reference_images", None) or []
     return [str(u).strip() for u in vals if str(u or "").strip()]
 
 
 def _get_ref_videos(request: VideoGenerationRequest) -> list[str]:
-    vals = (
-        getattr(request, "reference_video_urls", None)
-        or getattr(request, "reference_videos", None)
-        or []
-    )
+    vals = getattr(request, "reference_video_urls", None) or getattr(request, "reference_videos", None) or []
     return [str(u).strip() for u in vals if str(u or "").strip()]
 
 
@@ -484,20 +465,14 @@ class KlingVideoProvider(VideoGenProvider):
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
         if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
-            ) as temp_client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False) as temp_client:
                 yield temp_client
             return
         loop_id = _current_loop_id()
         if (
             self._http_client is None
             or self._http_client.is_closed
-            or (
-                self._http_client_loop_id is not None
-                and loop_id is not None
-                and self._http_client_loop_id != loop_id
-            )
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
         ):
             old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
@@ -525,8 +500,7 @@ class KlingVideoProvider(VideoGenProvider):
         access_key = str(getattr(self.settings, "kling_access_key", "") or "").strip()
         secret_key = str(getattr(self.settings, "kling_secret_key", "") or "").strip()
         raw_base = str(
-            getattr(self.settings, "kling_base_url", DEFAULT_KLING_BASE_URL)
-            or DEFAULT_KLING_BASE_URL
+            getattr(self.settings, "kling_base_url", DEFAULT_KLING_BASE_URL) or DEFAULT_KLING_BASE_URL
         ).strip()
         base_url = resolve_kling_base_url(raw_base)
         return api_key, access_key, secret_key, base_url
@@ -542,9 +516,7 @@ class KlingVideoProvider(VideoGenProvider):
             kling_mode = raw_mode
         else:
             raw_res = str(request.resolution or "").strip().lower()
-            kling_mode = (
-                "pro" if (not request.draft and raw_res in ("1080p", "2k", "4k")) else "std"
-            )
+            kling_mode = "pro" if (not request.draft and raw_res in ("1080p", "2k", "4k")) else "std"
 
         raw_sound = params.get("sound")
         if raw_sound is not None:
@@ -589,11 +561,7 @@ class KlingVideoProvider(VideoGenProvider):
                         "请使用公网可访问的 http(s):// 视频链接或配置对象存储（S3/OSS/TOS）"
                     )
             eff_ref_vids = ref_vids[:1]
-            refer_type = (
-                "base"
-                if str(request.omni_reference_task_type or "").strip().lower() == "edit"
-                else "feature"
-            )
+            refer_type = "base" if str(request.omni_reference_task_type or "").strip().lower() == "edit" else "feature"
             max_omni_imgs = 4 if eff_ref_vids else 7
             allow_frame_tags = not (eff_ref_vids and refer_type == "base")
             clean_first = str(request.first_frame_url or "").strip()
@@ -642,9 +610,7 @@ class KlingVideoProvider(VideoGenProvider):
 
             payload_omni: dict[str, Any] = {
                 "model_name": "kling-v3-omni",
-                "prompt": re.sub(
-                    r"<{1,3}[A-Za-z0-9_]*>{0,2}$", "", (request.prompt or "").strip()[:2500]
-                ).rstrip(),
+                "prompt": re.sub(r"<{1,3}[A-Za-z0-9_]*>{0,2}$", "", (request.prompt or "").strip()[:2500]).rstrip(),
                 "aspect_ratio": aspect_ratio,
                 "duration": dur_str,
                 "mode": kling_mode,
@@ -653,9 +619,7 @@ class KlingVideoProvider(VideoGenProvider):
             if image_list:
                 payload_omni["image_list"] = image_list
             if eff_ref_vids:
-                payload_omni["video_list"] = [
-                    {"video_url": u, "refer_type": refer_type} for u in eff_ref_vids
-                ]
+                payload_omni["video_list"] = [{"video_url": u, "refer_type": refer_type} for u in eff_ref_vids]
             if neg_prompt:
                 payload_omni["negative_prompt"] = neg_prompt[:2500]
             return "v1/videos/omni-video", payload_omni
@@ -663,9 +627,7 @@ class KlingVideoProvider(VideoGenProvider):
         # 2. Image-to-Video (`v1/videos/image2video`)
         clean_last = str(request.last_frame_url or "").strip()
         non_last_refs = [u for u in ref_imgs if u != clean_last] if clean_last else ref_imgs
-        first_img = str(request.first_frame_url or "").strip() or (
-            non_last_refs[0] if non_last_refs else ""
-        )
+        first_img = str(request.first_frame_url or "").strip() or (non_last_refs[0] if non_last_refs else "")
         if bool(clean_last) and not bool(first_img):
             raise ValueError(_KLING_LONE_LAST_FRAME_ERR)
         if first_img:
@@ -725,9 +687,7 @@ class KlingVideoProvider(VideoGenProvider):
         ref_imgs = _get_ref_images(request)
         last_img = str(request.last_frame_url or "").strip()
         non_last_refs = [u for u in ref_imgs if u != last_img] if last_img else ref_imgs
-        first_img = str(request.first_frame_url or "").strip() or (
-            non_last_refs[0] if non_last_refs else ""
-        )
+        first_img = str(request.first_frame_url or "").strip() or (non_last_refs[0] if non_last_refs else "")
         if bool(last_img) and not bool(first_img):
             raise ValueError(_KLING_LONE_LAST_FRAME_ERR)
         extra_imgs = [u for u in ref_imgs if u and u not in (first_img, last_img)]
@@ -789,9 +749,7 @@ class KlingVideoProvider(VideoGenProvider):
             is_queue_busy = resp.status_code == 429 or code in (1302, 1303)
             if is_queue_busy and retry_idx < max_retries:
                 delay = _KLING_SUBMIT_BACKOFF_SECONDS[retry_idx]
-                await _safe_progress(
-                    on_progress, 5, "可灵并发队列繁忙，正在自动排队重试..."
-                )
+                await _safe_progress(on_progress, 5, "可灵并发队列繁忙，正在自动排队重试...")
                 await _sleep_with_cancel(delay, cancel_check)
                 continue
             return resp, body
@@ -819,10 +777,7 @@ class KlingVideoProvider(VideoGenProvider):
 
         def _get_fresh_token() -> str:
             nonlocal current_token, token_issued_at
-            if (
-                auth_mode == "jwt_ak_sk"
-                and (time.monotonic() - token_issued_at) >= _JWT_REFRESH_INTERVAL_SECONDS
-            ):
+            if auth_mode == "jwt_ak_sk" and (time.monotonic() - token_issued_at) >= _JWT_REFRESH_INTERVAL_SECONDS:
                 current_token, _ = _build_kling_bearer_token(
                     api_key=api_key,
                     access_key=access_key,
@@ -878,15 +833,11 @@ class KlingVideoProvider(VideoGenProvider):
         async with self._borrow_http_client() as client:
             submit_req_id: str | None = None
             if clean_resume:
-                await _safe_progress(
-                    on_progress, 12, f"正在恢复轮询已有快手可灵视频任务 ({vendor_task_id})..."
-                )
+                await _safe_progress(on_progress, 12, f"正在恢复轮询已有快手可灵视频任务 ({vendor_task_id})...")
                 with contextlib.suppress(Exception):
                     await notify_current_audit_vendor_ids(vendor_task_id=vendor_task_id)
             else:
-                await _safe_progress(
-                    on_progress, 8, f"正在提交快手可灵 {wire_model} 视频异步任务..."
-                )
+                await _safe_progress(on_progress, 8, f"正在提交快手可灵 {wire_model} 视频异步任务...")
                 if is_45:
                     v2_path, poll_sub, v2_payload = self.build_v2_route_and_payload(request)
                     served_resolution = str(
@@ -935,9 +886,7 @@ class KlingVideoProvider(VideoGenProvider):
 
                 submit_req_id = _extract_kling_request_id(create_body, create_resp)
                 create_code = _parse_kling_code(create_body)
-                if create_resp.status_code >= 400 or (
-                    create_code is not None and create_code != 0
-                ):
+                if create_resp.status_code >= 400 or (create_code is not None and create_code != 0):
                     raise translate_kling_error(
                         create_resp.status_code,
                         create_body,
@@ -1008,10 +957,7 @@ class KlingVideoProvider(VideoGenProvider):
                         if (
                             is_45
                             and active_poll_sub != "tasks"
-                            and (
-                                poll_resp.status_code == 404
-                                or _parse_kling_code(poll_body) in (404, 1202, 1203)
-                            )
+                            and (poll_resp.status_code == 404 or _parse_kling_code(poll_body) in (404, 1202, 1203))
                         ):
                             fallback_resp = await client.get(
                                 f"{base_url}/tasks/{quote(raw_task_id, safe='')}",
@@ -1021,18 +967,13 @@ class KlingVideoProvider(VideoGenProvider):
                                 fb_body: Any = fallback_resp.json()
                             except ValueError:
                                 fb_body = fallback_resp.text
-                            if fallback_resp.status_code != 404 and _parse_kling_code(
-                                fb_body
-                            ) not in (404, 1202, 1203):
+                            if fallback_resp.status_code != 404 and _parse_kling_code(fb_body) not in (404, 1202, 1203):
                                 active_poll_sub = "tasks"
                                 poll_resp = fallback_resp
                                 poll_body = fb_body
                     except httpx.HTTPError as poll_exc:
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                             _attach_kling_err_meta(
                                 poll_exc,
                                 task_id=vendor_task_id,
@@ -1053,10 +994,7 @@ class KlingVideoProvider(VideoGenProvider):
                         1303,
                     ):
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                             err_trans = translate_kling_error(
                                 poll_resp.status_code,
                                 poll_body,
@@ -1095,28 +1033,14 @@ class KlingVideoProvider(VideoGenProvider):
                     if isinstance(poll_body, dict) and isinstance(poll_body.get("data"), dict)
                     else (poll_body if isinstance(poll_body, dict) else {})
                 )
-                status_str = coerce_enum_str(
-                    data_obj.get("task_status") or data_obj.get("status")
-                )
+                status_str = coerce_enum_str(data_obj.get("task_status") or data_obj.get("status"))
                 st_low = status_str.lower()
 
                 if st_low in ("succeed", "succeeded", "completed", "success"):
-                    task_res = (
-                        data_obj.get("task_result")
-                        if isinstance(data_obj.get("task_result"), dict)
-                        else {}
-                    )
-                    videos = (
-                        task_res.get("videos")
-                        if isinstance(task_res.get("videos"), list)
-                        else []
-                    )
+                    task_res = data_obj.get("task_result") if isinstance(data_obj.get("task_result"), dict) else {}
+                    videos = task_res.get("videos") if isinstance(task_res.get("videos"), list) else []
                     first_vid = videos[0] if (videos and isinstance(videos[0], dict)) else {}
-                    out_sub = (
-                        data_obj.get("output")
-                        if isinstance(data_obj.get("output"), dict)
-                        else {}
-                    )
+                    out_sub = data_obj.get("output") if isinstance(data_obj.get("output"), dict) else {}
                     video_url = str(
                         first_vid.get("url")
                         or out_sub.get("video_url")
@@ -1181,18 +1105,13 @@ class KlingVideoProvider(VideoGenProvider):
                         or status_str
                     ).strip()
                     fail_low = fail_msg.lower()
-                    if any(
-                        kw in fail_low
-                        for kw in ("risk", "sensitive", "content", "policy", "审核", "违规", "1301")
-                    ):
+                    if any(kw in fail_low for kw in ("risk", "sensitive", "content", "policy", "审核", "违规", "1301")):
                         err_term = RuntimeError(
                             "Kling content_filter moderation (1301): "
                             f"可灵视频任务 {vendor_task_id} 触发安全审核（{fail_msg}）"
                         )
                     else:
-                        err_term = RuntimeError(
-                            f"快手可灵 {wire_model} 视频任务 {vendor_task_id} 失败：{fail_msg}"
-                        )
+                        err_term = RuntimeError(f"快手可灵 {wire_model} 视频任务 {vendor_task_id} 失败：{fail_msg}")
                     err_term._vendor_task_terminal = True  # type: ignore[attr-defined]
                     raise _attach_kling_err_meta(
                         err_term,
@@ -1203,9 +1122,7 @@ class KlingVideoProvider(VideoGenProvider):
                 if on_progress:
                     if st_low in ("submitted", "queued", "pending", ""):
                         est = min(25, 10 + attempt * 2)
-                        await _safe_progress(
-                            on_progress, est, f"可灵排队中 ({status_str or 'submitted'})..."
-                        )
+                        await _safe_progress(on_progress, est, f"可灵排队中 ({status_str or 'submitted'})...")
                     else:
                         running_attempts += 1
                         est = min(85, 25 + running_attempts * 3)

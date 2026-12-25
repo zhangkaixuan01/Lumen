@@ -92,9 +92,7 @@ async def build_canvas_runtime_snapshot(
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     # Capture Redis Stream cursor BEFORE querying DB so zero events published mid-query are missed!
     latest_stream_id = (
-        pre_captured_stream_id
-        if pre_captured_stream_id
-        else await _canvases_api.get_latest_stream_id(canvas_id)
+        pre_captured_stream_id if pre_captured_stream_id else await _canvases_api.get_latest_stream_id(canvas_id)
     )
 
     threads = (
@@ -102,11 +100,7 @@ async def build_canvas_runtime_snapshot(
         if preloaded_threads is not None
         else list(
             (
-                await db.scalars(
-                    select(Thread)
-                    .where(Thread.canvas_id == canvas_id)
-                    .order_by(Thread.created_at.asc())
-                )
+                await db.scalars(select(Thread).where(Thread.canvas_id == canvas_id).order_by(Thread.created_at.asc()))
             ).all()
         )
     )
@@ -116,15 +110,15 @@ async def build_canvas_runtime_snapshot(
     messages_oldest_id_by_thread: dict[str, str | None] = {tid: None for tid in thread_ids}
     if thread_ids:
         if messages_limit is not None and messages_limit > 0:
-            rn = func.row_number().over(
-                partition_by=Message.thread_id,
-                order_by=(Message.created_at.desc(), Message.id.desc()),
-            ).label("_rn")
-            ranked_subq = (
-                select(Message.id.label("_mid"), rn)
-                .where(Message.thread_id.in_(thread_ids))
-                .subquery()
+            rn = (
+                func.row_number()
+                .over(
+                    partition_by=Message.thread_id,
+                    order_by=(Message.created_at.desc(), Message.id.desc()),
+                )
+                .label("_rn")
             )
+            ranked_subq = select(Message.id.label("_mid"), rn).where(Message.thread_id.in_(thread_ids)).subquery()
             msgs_desc = (
                 await db.scalars(
                     select(Message)
@@ -180,9 +174,7 @@ async def build_canvas_runtime_snapshot(
             AgentRun.summary,
             AgentRun.state["reverted"].label("st_reverted"),
             AgentRun.state["pending_confirmations"].label("st_pending_confirmations"),
-            AgentRun.state.op("->")("run_config")
-            .op("->>")("requester_user_id")
-            .label("st_req_uid"),
+            AgentRun.state.op("->")("run_config").op("->>")("requester_user_id").label("st_req_uid"),
         )
         pg_rows = list(
             (
@@ -208,9 +200,7 @@ async def build_canvas_runtime_snapshot(
         extra_pg_rows = list((await db.execute(extra_pg_stmt)).all())
         if extra_pg_rows:
             pg_rows.extend(extra_pg_rows)
-        active_ids = [
-            str(row.id) for row in pg_rows if row.status in active_statuses
-        ]
+        active_ids = [str(row.id) for row in pg_rows if row.status in active_statuses]
         active_state_map: dict[str, dict[str, Any]] = {}
         if active_ids:
             active_proj_rows = (
@@ -225,9 +215,7 @@ async def build_canvas_runtime_snapshot(
                         AgentRun.state["suggestions"].label("st_suggestions"),
                         AgentRun.state.op("->>")("partial_thinking").label("st_partial_thinking"),
                         AgentRun.state.op("->>")("partial_text").label("st_partial_text"),
-                        AgentRun.state.op("->>")("approval_plan_note").label(
-                            "st_approval_plan_note"
-                        ),
+                        AgentRun.state.op("->>")("approval_plan_note").label("st_approval_plan_note"),
                         AgentRun.state["run_config"].label("st_run_config"),
                     ).where(AgentRun.id.in_(active_ids))
                 )
@@ -236,28 +224,16 @@ async def build_canvas_runtime_snapshot(
                 active_state_map[str(arow.id)] = {
                     "steps": arow.st_steps if isinstance(arow.st_steps, list) else [],
                     "pending_confirmations": (
-                        arow.st_pending_confirmations
-                        if isinstance(arow.st_pending_confirmations, list)
-                        else []
+                        arow.st_pending_confirmations if isinstance(arow.st_pending_confirmations, list) else []
                     ),
                     "cost": arow.st_cost,
-                    "queued_steers": (
-                        arow.st_queued_steers if isinstance(arow.st_queued_steers, list) else []
-                    ),
-                    "client_actions": (
-                        arow.st_client_actions if isinstance(arow.st_client_actions, list) else []
-                    ),
-                    "suggestions": (
-                        arow.st_suggestions if isinstance(arow.st_suggestions, list) else []
-                    ),
+                    "queued_steers": (arow.st_queued_steers if isinstance(arow.st_queued_steers, list) else []),
+                    "client_actions": (arow.st_client_actions if isinstance(arow.st_client_actions, list) else []),
+                    "suggestions": (arow.st_suggestions if isinstance(arow.st_suggestions, list) else []),
                     "partial_thinking": str(arow.st_partial_thinking or ""),
                     "partial_text": str(arow.st_partial_text or ""),
-                    "approval_plan_note": str(
-                        getattr(arow, "st_approval_plan_note", None) or ""
-                    ),
-                    "run_config": (
-                        arow.st_run_config if isinstance(arow.st_run_config, dict) else {}
-                    ),
+                    "approval_plan_note": str(getattr(arow, "st_approval_plan_note", None) or ""),
+                    "run_config": (arow.st_run_config if isinstance(arow.st_run_config, dict) else {}),
                 }
         for row in pg_rows:
             rid = str(row.id)
@@ -325,9 +301,7 @@ async def build_canvas_runtime_snapshot(
     run_thread_map = {r.id: r.thread_id for r in recent_run_rows}
     latest_run = recent_run_rows[0] if recent_run_rows else None
     active_runs = [
-        r
-        for r in recent_run_rows
-        if r.status in ("planning", "running", "waiting_generation", "waiting_approval")
+        r for r in recent_run_rows if r.status in ("planning", "running", "waiting_generation", "waiting_approval")
     ]
     run_ids_for_tasks = {r.id for r in active_runs}
     if latest_run is not None:
@@ -338,11 +312,7 @@ async def build_canvas_runtime_snapshot(
     if run_ids_for_tasks:
         task_cond = or_(TaskItem.run_id.in_(list(run_ids_for_tasks)), task_cond)
     raw_t_items = (
-        await db.scalars(
-            select(TaskItem)
-            .where(task_cond)
-            .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-        )
+        await db.scalars(select(TaskItem).where(task_cond).order_by(TaskItem.created_at.asc(), TaskItem.id.asc()))
     ).all()
     t_items = [
         ti
@@ -369,9 +339,7 @@ async def build_canvas_runtime_snapshot(
     )
     if missing_rids:
         extra_run_rows = (
-            await db.execute(
-                select(AgentRun.id, AgentRun.thread_id).where(AgentRun.id.in_(missing_rids))
-            )
+            await db.execute(select(AgentRun.id, AgentRun.thread_id).where(AgentRun.id.in_(missing_rids)))
         ).all()
         for er_id, er_tid in extra_run_rows:
             run_thread_map[str(er_id)] = er_tid
@@ -394,14 +362,9 @@ async def build_canvas_runtime_snapshot(
                 "awaiting_approval": ti.status == "pending" and bool(meta.get("awaiting_approval")),
                 "superseded_unapproved": bool(meta.get("superseded_unapproved")),
                 "graceful_landing": bool(meta.get("stop_after_land"))
-                and (
-                    ti.status == "running"
-                    or (ti.status == "ready" and bool(meta.get("provider_task_id")))
-                ),
+                and (ti.status == "running" or (ti.status == "ready" and bool(meta.get("provider_task_id")))),
                 "estimated_cny": float(meta.get("estimated_cny") or 0.0),
-                "modality": meta.get("modality")
-                or (ti.assigned_agent or "").removesuffix("_agent")
-                or None,
+                "modality": meta.get("modality") or (ti.assigned_agent or "").removesuffix("_agent") or None,
                 "model_spec": meta.get("model_spec"),
                 "params": meta.get("params") if isinstance(meta.get("params"), dict) else None,
                 "depends_on": list(ti.depends_on or []),
@@ -412,9 +375,7 @@ async def build_canvas_runtime_snapshot(
     for ar in active_runs:
         ar_state = dict(ar.active_state or {})
         pending_items = [
-            ti
-            for ti in tasks_out
-            if ti.get("run_id") == ar.id and ti.get("status") in ("pending", "ready", "running")
+            ti for ti in tasks_out if ti.get("run_id") == ar.id and ti.get("status") in ("pending", "ready", "running")
         ]
         if ar.status == "waiting_approval":
             scoped_items = [ti for ti in pending_items if ti.get("awaiting_approval")] or [
@@ -494,9 +455,7 @@ async def build_canvas_runtime_snapshot(
                 )
             ):
                 seen_cfm_ids.add(req_id)
-                all_pending_confirmations.append(
-                    _project_snapshot_confirm_item(c, run_id=r.id, thread_id=r.thread_id)
-                )
+                all_pending_confirmations.append(_project_snapshot_confirm_item(c, run_id=r.id, thread_id=r.thread_id))
 
     compact_spec = resolve_compact_spec(None)
     sys_tokens, tools_tokens = get_zone1_token_estimates()
@@ -506,8 +465,7 @@ async def build_canvas_runtime_snapshot(
         entry = dict(summaries_map.get(tid) or {})
         msg_toks = int(entry.get("last_tokens") or 0)
         has_msgs = bool(messages_has_more_by_thread.get(tid)) or any(
-            (m.sender_role if isinstance(m, MessageRead) else m.get("sender_role"))
-            in ("user", "assistant")
+            (m.sender_role if isinstance(m, MessageRead) else m.get("sender_role")) in ("user", "assistant")
             for m in messages_by_thread.get(tid, [])
         )
         proj_toks, _, _ = project_thread_context_tokens(msg_toks, entry, has_messages=has_msgs)
@@ -541,9 +499,7 @@ async def build_canvas_runtime_snapshot(
     folder_pending_request_id: str | None = None
     if folder is not None:
         if current_user_id:
-            folder_can_edit, folder_access_role = await resolve_folder_access(
-                db, folder, current_user_id
-            )
+            folder_can_edit, folder_access_role = await resolve_folder_access(db, folder, current_user_id)
             if not folder_can_edit and folder.space_type == "team":
                 folder_pending_request_id = await db.scalar(
                     select(EditPermissionRequest.id)
@@ -573,9 +529,7 @@ async def build_canvas_runtime_snapshot(
         "folder_access_role": folder_access_role,
         "folder_pending_request_id": folder_pending_request_id,
         "folder_memories": list((folder.settings or {}).get("memories") or []) if folder else [],
-        "folder_character_cards": (
-            list((folder.settings or {}).get("character_cards") or []) if folder else []
-        ),
+        "folder_character_cards": (list((folder.settings or {}).get("character_cards") or []) if folder else []),
         "canvas_character_cards": list((canvas.settings or {}).get("character_cards") or []),
         "production_bible": merge_production_bible(
             (folder.settings or {}).get("production_bible") if folder else None,
@@ -583,9 +537,7 @@ async def build_canvas_runtime_snapshot(
         ),
         "comments": list((canvas.settings or {}).get("comments") or []),
         "threads": [
-            ThreadRead.model_validate(t)
-            if as_models
-            else ThreadRead.model_validate(t).model_dump(mode="json")
+            ThreadRead.model_validate(t) if as_models else ThreadRead.model_validate(t).model_dump(mode="json")
             for t in threads
         ],
         "messages_by_thread": messages_by_thread,

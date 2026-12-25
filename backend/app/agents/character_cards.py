@@ -20,9 +20,7 @@ MAX_CHARACTER_CARDS = 30
 MAX_CARD_REF_IMAGES = 6
 MAX_CARD_SOURCE_NODES = 8
 MAX_CARD_ALIASES = 12
-ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset(
-    {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"}
-)
+ALLOWED_PRODUCTION_BIBLE_RATIOS = frozenset({"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "2:3", "3:2", "4:5"})
 
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _SNAKE_CASE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
@@ -79,6 +77,8 @@ def normalize_ark_asset_id(raw: Any) -> str | None:
     if not _ARK_ASSET_ID_RE.match(cleaned):
         return None
     return cleaned[:256]
+
+
 _GENERIC_TWO_CHAR_CJK_WORDS = frozenset(
     {
         "主角",
@@ -189,12 +189,7 @@ def sanitize_character_cards(
             if not isinstance(ec, dict):
                 continue
             ec_id = re.sub(r"[<>\r\n]+", "", str(ec.get("id") or "")).strip()[:64]
-            ec_name = (
-                re.sub(r"\s+", " ", str(ec.get("name") or "").strip())
-                .lstrip("@")
-                .strip()[:48]
-                .lower()
-            )
+            ec_name = re.sub(r"\s+", " ", str(ec.get("name") or "").strip()).lstrip("@").strip()[:48].lower()
             if ec_name and ec_id:
                 existing_id_by_name[ec_name] = ec_id
 
@@ -251,9 +246,7 @@ def sanitize_character_cards(
         if isinstance(raw_aliases_src, (list, tuple)):
             seen_aliases: set[str] = {name_key}
             for raw_al in raw_aliases_src:
-                clean_al = (
-                    re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
-                )
+                clean_al = re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
                 al_low = clean_al.lower()
                 if clean_al and al_low not in seen_aliases:
                     seen_aliases.add(al_low)
@@ -263,9 +256,7 @@ def sanitize_character_cards(
         elif isinstance(raw_aliases_src, str) and raw_aliases_src.strip():
             seen_aliases = {name_key}
             for raw_al in re.split(r"[,，、;/|]+", raw_aliases_src):
-                clean_al = (
-                    re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
-                )
+                clean_al = re.sub(r"\s+", " ", str(raw_al or "").strip()).lstrip("@").strip()[:48]
                 al_low = clean_al.lower()
                 if clean_al and al_low not in seen_aliases:
                     seen_aliases.add(al_low)
@@ -298,11 +289,9 @@ def sanitize_character_cards(
                         if len(src_node_ids) >= MAX_CARD_SOURCE_NODES:
                             break
         elif prev and isinstance(prev.get("source_node_ids"), list):
-            src_node_ids = [
-                str(s).strip()[:64]
-                for s in prev["source_node_ids"]
-                if str(s or "").strip()
-            ][:MAX_CARD_SOURCE_NODES]
+            src_node_ids = [str(s).strip()[:64] for s in prev["source_node_ids"] if str(s or "").strip()][
+                :MAX_CARD_SOURCE_NODES
+            ]
 
         raw_avatar = str(item.get("avatar_url") or "").strip()[:2048] if item.get("avatar_url") else ""
         avatar_url: str | None = raw_avatar or (ref_urls[0] if ref_urls else None)
@@ -313,10 +302,7 @@ def sanitize_character_cards(
         prev_vcl = str(prev.get("voice_clone_id") or "").strip()[:64] if prev else ""
         prev_vid = str(prev.get("voice_id") or "").strip()[:128] if prev else ""
         explicit_new_preset_without_clone = bool(
-            voice_id
-            and "voice_clone_id" not in item
-            and voice_id != prev_vcl
-            and (voice_id != prev_vid or prev_vcl)
+            voice_id and "voice_clone_id" not in item and voice_id != prev_vcl and (voice_id != prev_vid or prev_vcl)
         )
 
         if "voice_clone_id" in item:
@@ -347,9 +333,7 @@ def sanitize_character_cards(
             )
             voice_reference_audio_url: str | None = raw_vref or None
         elif prev and prev.get("voice_reference_audio_url"):
-            voice_reference_audio_url = (
-                str(prev.get("voice_reference_audio_url") or "").strip()[:2048] or None
-            )
+            voice_reference_audio_url = str(prev.get("voice_reference_audio_url") or "").strip()[:2048] or None
         else:
             voice_reference_audio_url = None
 
@@ -362,9 +346,7 @@ def sanitize_character_cards(
 
         negative_prompt = str(item.get("negative_prompt") or "").strip()[:300]
         created_at = (
-            str(item.get("created_at") or "").strip()[:64]
-            or (str(prev["created_at"]) if prev else "")
-            or now_iso
+            str(item.get("created_at") or "").strip()[:64] or (str(prev["created_at"]) if prev else "") or now_iso
         )
         updated_at = str(item.get("updated_at") or "").strip()[:64] or now_iso
 
@@ -453,11 +435,9 @@ async def resolve_character_card_live_urls(
     urls: list[str] = []
     seen: set[str] = set()
 
-    src_nids = [
-        str(nid).strip()[:64]
-        for nid in list(card.get("source_node_ids") or [])
-        if str(nid or "").strip()
-    ][:MAX_CARD_SOURCE_NODES]
+    src_nids = [str(nid).strip()[:64] for nid in list(card.get("source_node_ids") or []) if str(nid or "").strip()][
+        :MAX_CARD_SOURCE_NODES
+    ]
     if src_nids and canvas_id:
         rows = list(
             (
@@ -477,9 +457,7 @@ async def resolve_character_card_live_urls(
                 if cur_canvas.folder_id:
                     scope_clauses.append(Canvas.folder_id == cur_canvas.folder_id)
                 if cur_canvas.space_type != "team" and cur_canvas.user_id:
-                    scope_clauses.append(
-                        (Canvas.user_id == cur_canvas.user_id) & (Canvas.space_type != "team")
-                    )
+                    scope_clauses.append((Canvas.user_id == cur_canvas.user_id) & (Canvas.space_type != "team"))
                 if scope_clauses:
                     sibling_rows = list(
                         (
@@ -547,9 +525,7 @@ def _stringify_bible_value(raw_val: Any, max_len: int) -> str:
         joined = "、".join(str(x).strip() for x in raw_val if str(x or "").strip())
         return joined.strip()[:max_len]
     if isinstance(raw_val, dict):
-        joined = "；".join(
-            f"{sk}:{sv}" for sk, sv in raw_val.items() if sv not in (None, "", [], {})
-        )
+        joined = "；".join(f"{sk}:{sv}" for sk, sv in raw_val.items() if sv not in (None, "", [], {}))
         return joined.strip()[:max_len]
     return str(raw_val).strip()[:max_len]
 
@@ -583,11 +559,7 @@ def normalize_production_bible_keys(raw: dict[str, Any]) -> dict[str, Any]:
             cand_ratio = str(raw_v or "").strip().replace("：", ":")
             if cand_ratio not in ALLOWED_PRODUCTION_BIBLE_RATIOS and canon in normalized:
                 continue
-        if (
-            raw_v in (None, "", [], {})
-            and canon in normalized
-            and normalized[canon] not in (None, "", [], {})
-        ):
+        if raw_v in (None, "", [], {}) and canon in normalized and normalized[canon] not in (None, "", [], {}):
             continue
         normalized[canon] = raw_v
     return normalized
@@ -599,9 +571,7 @@ def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
         return None
     norm_raw = normalize_production_bible_keys(raw)
     raw_ratio = str(norm_raw.get("default_ratio") or "").strip().replace("：", ":")
-    default_ratio: str | None = (
-        raw_ratio if raw_ratio in ALLOWED_PRODUCTION_BIBLE_RATIOS else None
-    )
+    default_ratio: str | None = raw_ratio if raw_ratio in ALLOWED_PRODUCTION_BIBLE_RATIOS else None
 
     visual_style = _stringify_bible_value(norm_raw.get("visual_style"), 600)
     negative_constraints = _stringify_bible_value(norm_raw.get("negative_constraints"), 600)
@@ -633,9 +603,7 @@ def sanitize_production_bible(raw: Any) -> dict[str, Any] | None:
         preset_meta["preset_format_id"] = p_fid
     if isinstance(raw_managed, (list, tuple)):
         clean_mk = [
-            str(mk).strip()
-            for mk in raw_managed
-            if str(mk or "").strip() and _SNAKE_CASE_KEY_RE.match(str(mk).strip())
+            str(mk).strip() for mk in raw_managed if str(mk or "").strip() and _SNAKE_CASE_KEY_RE.match(str(mk).strip())
         ][:16]
         if clean_mk:
             preset_meta["preset_managed_keys"] = clean_mk
@@ -664,35 +632,22 @@ def merge_production_bible(
     if c_pb is None:
         return dict(f_pb)
 
-    c_managed = {
-        str(k).strip()
-        for k in (c_pb.get("preset_managed_keys") or [])
-        if str(k or "").strip()
-    }
+    c_managed = {str(k).strip() for k in (c_pb.get("preset_managed_keys") or []) if str(k or "").strip()}
     c_has_fallback_ratio = ("fallback_default_ratio" in c_managed) or (
         not c_pb.get("preset_style_id")
         and not c_pb.get("preset_format_id")
         and c_managed == {"default_ratio"}
         and c_pb.get("default_ratio") == "16:9"
     )
-    c_real_managed = c_managed - (
-        {"default_ratio", "fallback_default_ratio"} if c_has_fallback_ratio else set()
-    )
-    c_has_preset = bool(
-        c_pb.get("preset_style_id") or c_pb.get("preset_format_id") or c_real_managed
-    )
-    f_managed = {
-        str(k).strip()
-        for k in (f_pb.get("preset_managed_keys") or [])
-        if str(k or "").strip()
-    }
+    c_real_managed = c_managed - ({"default_ratio", "fallback_default_ratio"} if c_has_fallback_ratio else set())
+    c_has_preset = bool(c_pb.get("preset_style_id") or c_pb.get("preset_format_id") or c_real_managed)
+    f_managed = {str(k).strip() for k in (f_pb.get("preset_managed_keys") or []) if str(k or "").strip()}
 
     if c_has_preset:
         merged: dict[str, Any] = {
             k: v
             for k, v in f_pb.items()
-            if k not in f_managed
-            and k not in ("preset_style_id", "preset_format_id", "preset_managed_keys")
+            if k not in f_managed and k not in ("preset_style_id", "preset_format_id", "preset_managed_keys")
         }
         for k, v in c_pb.items():
             if k in ("updated_at", "preset_managed_keys"):
@@ -891,11 +846,7 @@ def match_character_cards_in_prompt(
 
             allow_bare = (not require_at_prefix) and (
                 len(term) > 2
-                or (
-                    len(term) == 2
-                    and bool(_CJK_CHAR_RE.search(term))
-                    and term not in _GENERIC_TWO_CHAR_CJK_WORDS
-                )
+                or (len(term) == 2 and bool(_CJK_CHAR_RE.search(term)) and term not in _GENERIC_TWO_CHAR_CJK_WORDS)
             )
             if allow_bare:
                 for m in re.finditer(rf"(?<![0-9a-z_]){esc_term}(?![0-9a-z_])", text_low):
@@ -917,11 +868,7 @@ def match_character_cards_in_prompt(
             continue
         explicit_rank = explicit_order.get(cid, len(explicit_order))
         if order_by_appearance:
-            sort_key = (
-                (0, earliest_pos, orig_idx)
-                if earliest_pos is not None
-                else (1, explicit_rank, orig_idx)
-            )
+            sort_key = (0, earliest_pos, orig_idx) if earliest_pos is not None else (1, explicit_rank, orig_idx)
         else:
             sort_key = (0, explicit_rank, orig_idx)
         matched_entries.append((sort_key, card))
@@ -938,9 +885,7 @@ def render_character_cards_blackboard(
     """Render concise Character Asset Cards index block for Agent Zone 4 blackboard."""
     if not character_cards:
         return ""
-    lines = [
-        "【项目/画布角色资产卡（提示词写 @角色名 执行生成时将自动注入参考图、外貌锚点与绑定音色）】"
-    ]
+    lines = ["【项目/画布角色资产卡（提示词写 @角色名 执行生成时将自动注入参考图、外貌锚点与绑定音色）】"]
     id_to_alias = getattr(aliases, "id_to_alias", None)
     has_alias_map = isinstance(id_to_alias, dict)
     added = 0
@@ -952,26 +897,14 @@ def render_character_cards_blackboard(
             continue
         name = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", name)
         raw_scope = str(c.get("_scope") or "").strip().lower()
-        scope_tag = (
-            "[项目] "
-            if raw_scope == "project"
-            else ("[画布] " if raw_scope == "canvas" else "")
-        )
+        scope_tag = "[项目] " if raw_scope == "project" else ("[画布] " if raw_scope == "canvas" else "")
         card_id = str(c.get("id") or "").strip()
-        role_tag = _RAW_ARK_ASSET_TOKEN_RE.sub(
-            "[已绑方舟AssetID]", str(c.get("role_tag") or "").strip()
-        )
+        role_tag = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", str(c.get("role_tag") or "").strip())
         desc = re.sub(r"\s+", " ", str(c.get("description") or "").strip())[:160]
         if desc:
             desc = _RAW_ARK_ASSET_TOKEN_RE.sub("[已绑方舟AssetID]", desc)
-        ref_cnt = len(
-            [u for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()]
-        )
-        src_nids = [
-            str(s).strip()
-            for s in list(c.get("source_node_ids") or [])
-            if str(s or "").strip()
-        ]
+        ref_cnt = len([u for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()])
+        src_nids = [str(s).strip() for s in list(c.get("source_node_ids") or []) if str(s or "").strip()]
         src_cnt = len(src_nids)
         voice_id = str(c.get("voice_id") or "").strip()
         ark_asset_id = normalize_ark_asset_id(c.get("ark_asset_id"))
@@ -1150,9 +1083,7 @@ def scrub_cross_user_params(
     def _should_strip_ref(val: Any) -> bool:
         if is_ark_asset_uri(val):
             return True
-        return bool(
-            strip_personal_voice_clone_urls and is_personal_voice_clone_storage_url(val)
-        )
+        return bool(strip_personal_voice_clone_urls and is_personal_voice_clone_storage_url(val))
 
     for list_k in _CROSS_USER_REF_LIST_PARAM_KEYS:
         raw_list = p.get(list_k)
@@ -1203,8 +1134,7 @@ def scrub_cross_user_private_bindings(
         )
     if isinstance(node_dict_or_params, dict):
         is_node_shape = any(
-            k in node_dict_or_params
-            for k in ("config", "output", "node_type", "modality", "dx", "position_x")
+            k in node_dict_or_params for k in ("config", "output", "node_type", "modality", "dx", "position_x")
         )
         if not is_node_shape:
             return scrub_cross_user_params(
@@ -1295,14 +1225,10 @@ def scrub_cross_user_character_cards(
         if is_private_voice_clone_id(c_copy.get("voice_id")):
             c_copy.pop("voice_id", None)
         if isinstance(c_copy.get("reference_image_urls"), list):
-            c_copy["reference_image_urls"] = [
-                u for u in c_copy["reference_image_urls"] if not is_ark_asset_uri(u)
-            ]
+            c_copy["reference_image_urls"] = [u for u in c_copy["reference_image_urls"] if not is_ark_asset_uri(u)]
         if is_ark_asset_uri(c_copy.get("avatar_url")):
             refs_after = c_copy.get("reference_image_urls")
-            c_copy["avatar_url"] = (
-                refs_after[0] if isinstance(refs_after, list) and refs_after else None
-            )
+            c_copy["avatar_url"] = refs_after[0] if isinstance(refs_after, list) and refs_after else None
         if is_ark_asset_uri(c_copy.get("voice_reference_audio_url")) or (
             strip_personal_voice_clone_urls
             and is_personal_voice_clone_storage_url(c_copy.get("voice_reference_audio_url"))
@@ -1348,21 +1274,14 @@ def refresh_character_cards_timestamps_on_change(
         if not isinstance(pc, dict):
             continue
         pid = str(pc.get("id") or "").strip()
-        pname = (
-            re.sub(r"\s+", " ", str(pc.get("name") or "").strip())
-            .lstrip("@")
-            .strip()[:48]
-            .lower()
-        )
+        pname = re.sub(r"\s+", " ", str(pc.get("name") or "").strip()).lstrip("@").strip()[:48].lower()
         if pid:
             prev_by_id[pid] = pc
         if pname:
             prev_by_name[pname] = pc
 
     claimed_next_ids = {
-        str(nc.get("id") or "").strip()
-        for nc in next_cards
-        if isinstance(nc, dict) and str(nc.get("id") or "").strip()
+        str(nc.get("id") or "").strip() for nc in next_cards if isinstance(nc, dict) and str(nc.get("id") or "").strip()
     }
 
     out: list[dict[str, Any]] = []
@@ -1370,12 +1289,7 @@ def refresh_character_cards_timestamps_on_change(
         if not isinstance(nc, dict):
             continue
         nid = str(nc.get("id") or "").strip()
-        nname = (
-            re.sub(r"\s+", " ", str(nc.get("name") or "").strip())
-            .lstrip("@")
-            .strip()[:48]
-            .lower()
-        )
+        nname = re.sub(r"\s+", " ", str(nc.get("name") or "").strip()).lstrip("@").strip()[:48].lower()
         prev_match: dict[str, Any] | None = None
         if nid:
             prev_match = prev_by_id.get(nid)
@@ -1391,12 +1305,8 @@ def refresh_character_cards_timestamps_on_change(
         if prev_match is not None:
             norm_prev_list = sanitize_character_cards([prev_match])
             norm_prev = norm_prev_list[0] if norm_prev_list else prev_match
-            prev_sem = {
-                k: v for k, v in norm_prev.items() if k not in ("updated_at", "created_at")
-            }
-            next_sem = {
-                k: v for k, v in nc.items() if k not in ("updated_at", "created_at")
-            }
+            prev_sem = {k: v for k, v in norm_prev.items() if k not in ("updated_at", "created_at")}
+            next_sem = {k: v for k, v in nc.items() if k not in ("updated_at", "created_at")}
             prev_ts = str(prev_match.get("updated_at") or "").strip()
             prev_created = str(prev_match.get("created_at") or "").strip()
             next_ts = str(nc.get("updated_at") or "").strip()

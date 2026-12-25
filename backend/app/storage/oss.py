@@ -130,10 +130,7 @@ class AliyunOSSProvider(StorageProvider):
             raise ValueError(f"Invalid storage object key: {object_key!r}")
         if content_length <= 0:
             return None
-        clean_ct = (
-            (content_type or "application/octet-stream").split(";", 1)[0].strip()
-            or "application/octet-stream"
-        )
+        clean_ct = (content_type or "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
         bucket = self._get_bucket()
 
         def _sign_sync() -> PresignedUpload:
@@ -153,9 +150,7 @@ class AliyunOSSProvider(StorageProvider):
 
         return await asyncio.to_thread(_sign_sync)
 
-    async def create_presigned_get(
-        self, object_key: str, *, expires_seconds: int = 900
-    ) -> str | None:
+    async def create_presigned_get(self, object_key: str, *, expires_seconds: int = 900) -> str | None:
         clean_key = normalize_storage_object_key(object_key)
         if clean_key is None:
             return None

@@ -252,7 +252,15 @@ async def test_volcengine_video_provider_protocol_isolation_draft_web_search_and
     assert kw_step2["resolution"] == "1080p"
     assert kw_step2["service_tier"] == "default"
     assert kw_step2["extra_body"] == {"output_format": "mov"}
-    for omitted in ("duration", "ratio", "generate_audio", "omni_reference_task_type", "draft", "tools", "camera_fixed"):
+    for omitted in (
+        "duration",
+        "ratio",
+        "generate_audio",
+        "omni_reference_task_type",
+        "draft",
+        "tools",
+        "camera_fixed",
+    ):
         assert omitted not in kw_step2
 
     for bad_mid in ("doubao-seedance-2-5-flash", "doubao-seedance-2-0"):
@@ -315,7 +323,10 @@ async def test_volcengine_video_provider_protocol_isolation_draft_web_search_and
         content_generation=SimpleNamespace(
             tasks=_FakeTasksAPI(
                 status="failed",
-                err={"code": "InputImageSensitiveContentDetected.PrivacyInformation", "message": "may contain real person"},
+                err={
+                    "code": "InputImageSensitiveContentDetected.PrivacyInformation",
+                    "message": "may contain real person",
+                },
             )
         )
     )
@@ -406,15 +417,14 @@ def test_volcengine_audio_provider_uri_schemes_and_tos_rules() -> None:
     p_tv2a = prov.build_ark_audio_1_5_payload(
         AudioGenerationRequest(
             model_id=SEED_AUDIO_1_5_MODEL_ID,
-            text='旁白：“出发吧！”',
+            text="旁白：“出发吧！”",
             reference_video_url="tos://my-bucket/clips/scene01.mp4",
             reference_audio_urls=["file://file-v-1001", "speaker://zh_female_vv_uranus_bigtts"],
             voice_id="zh_male_chunhou_mars_bigtts",
         )
     )
     roles_and_urls = [
-        (c.get("role"), (c.get("video_url") or c.get("audio_url") or {}).get("url"))
-        for c in p_tv2a["content"][1:]
+        (c.get("role"), (c.get("video_url") or c.get("audio_url") or {}).get("url")) for c in p_tv2a["content"][1:]
     ]
     assert roles_and_urls == [
         ("reference_video", "tos://my-bucket/clips/scene01.mp4"),
@@ -443,7 +453,7 @@ def test_volcengine_audio_provider_uri_schemes_and_tos_rules() -> None:
         prov.build_ark_audio_1_5_payload(
             AudioGenerationRequest(
                 model_id=SEED_AUDIO_1_5_MODEL_ID,
-                text='“台词”',
+                text="“台词”",
                 reference_audio_urls=["tos://my-bucket/ref.wav"],
             )
         )
@@ -451,7 +461,7 @@ def test_volcengine_audio_provider_uri_schemes_and_tos_rules() -> None:
         prov.build_ark_audio_1_5_payload(
             AudioGenerationRequest(
                 model_id=SEED_AUDIO_1_5_MODEL_ID,
-                text='“台词”',
+                text="“台词”",
                 voice_id="tos://my-bucket/voice.wav",
             )
         )
@@ -459,7 +469,7 @@ def test_volcengine_audio_provider_uri_schemes_and_tos_rules() -> None:
         prov.build_ark_audio_1_5_payload(
             AudioGenerationRequest(
                 model_id=SEED_AUDIO_1_5_MODEL_ID,
-                text='“台词”',
+                text="“台词”",
                 reference_image_url="tos://my-bucket/frame.png",
             )
         )
@@ -492,7 +502,10 @@ def test_pricing_seedance_durations_resolutions_draft_and_auto_adaptive() -> Non
     # Adaptive durations: -1, "auto", "adaptive" (case-insensitive) -> 10s
     for auto_tok in (-1, "-1", "auto", "AUTO", "adaptive", "Adaptive"):
         assert estimate_generation_cost_cny("video", flag, {"duration": auto_tok, "resolution": "720p"}) == (4.8, False)
-        assert estimate_generation_cost_cny("video", flash, {"duration": auto_tok, "resolution": "720p"}) == (3.0, False)
+        assert estimate_generation_cost_cny("video", flash, {"duration": auto_tok, "resolution": "720p"}) == (
+            3.0,
+            False,
+        )
 
     # Resolutions: 480p / 1080p / 4k
     assert estimate_generation_cost_cny("video", flag, {"duration": 5, "resolution": "480p"}) == (1.0, False)
@@ -523,9 +536,7 @@ async def test_connection_validator_serializers_approve_api_and_generation_tools
     # 5a. Seedance 2.0 omni-reference limits (9/3/3, no pure-audio without visual ref)
     v20 = _make_node("v20", "video", "视频2.0", model="volcengine:doubao-seedance-2-0")
     aud1 = _make_node("a1", "audio", "音频1")
-    res_pure_aud = validate_agent_connection(
-        source=aud1, target=v20, all_nodes=[v20, aud1], all_edges=[]
-    )
+    res_pure_aud = validate_agent_connection(source=aud1, target=v20, all_nodes=[v20, aud1], all_edges=[])
     assert not res_pure_aud.ok and "纯音频" in (res_pure_aud.reason or "")
 
     imgs9 = [_make_node(f"i{k}", "image", f"图{k}") for k in range(10)]
@@ -552,9 +563,7 @@ async def test_connection_validator_serializers_approve_api_and_generation_tools
 
     # video -> audio 1.0 returns upgrade + target_params_patch={"purpose": "voice", "audio_task_type": "generate"}
     aud10 = _make_node("a10", "audio", "音乐", model="volcengine:seed-audio-1.0", params={"purpose": "music"})
-    res_v2a = validate_agent_connection(
-        source=v25, target=aud10, all_nodes=[v25, aud10], all_edges=[]
-    )
+    res_v2a = validate_agent_connection(source=v25, target=aud10, all_nodes=[v25, aud10], all_edges=[])
     assert res_v2a.ok
     assert res_v2a.upgrade_target_model == SEED_AUDIO_1_5_UPGRADE_MODEL
     assert res_v2a.target_params_patch == {"purpose": "voice", "audio_task_type": "generate"}
@@ -567,7 +576,9 @@ async def test_connection_validator_serializers_approve_api_and_generation_tools
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-flash", params={"resolution": "4k"})[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-flash", params={"is_draft": True})[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-flash", params={"draft_task_id": "cgt-1"})[0]
-    assert can_downgrade_video_model("volcengine:doubao-seedance-2-5-flash", ref_image_count=10, params={"resolution": "720p"})[0]
+    assert can_downgrade_video_model(
+        "volcengine:doubao-seedance-2-5-flash", ref_image_count=10, params={"resolution": "720p"}
+    )[0]
     assert enforce_economy_tier_model_guard(
         "video",
         "volcengine:doubao-seedance-2-5-260628",
@@ -640,9 +651,7 @@ async def test_connection_validator_serializers_approve_api_and_generation_tools
 
     try:
         storage = _make_storage(tmp_path)
-        reg_models = ModelRegistry(
-            Settings(deepseek_api_key="sk-ds-test", volcengine_ark_api_key="ark-key-test")
-        )
+        reg_models = ModelRegistry(Settings(deepseek_api_key="sk-ds-test", volcengine_ark_api_key="ark-key-test"))
         async with maker() as db:
             user = User(
                 id="usr_p04",
@@ -1055,7 +1064,7 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
 
     # 7b. Seed Audio 1.5 SRT quoted-dialogue fallback
     srt_md = _build_subtitle_markdown(
-        '[整体要求] 温柔叙述。[0.0s:2.0s] 旁白低声说道：“夜幕降临了。” [2.0s:4.0s] 女主回应：“我们出发吧！”',
+        "[整体要求] 温柔叙述。[0.0s:2.0s] 旁白低声说道：“夜幕降临了。” [2.0s:4.0s] 女主回应：“我们出发吧！”",
         total_duration=4.0,
         strip_stage_directions=True,
     )
@@ -1104,7 +1113,8 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             return MediaGenerationResult(
                 provider="volcengine",
                 model_id=req.model_id,
-                media_bytes=b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00",
+                media_bytes=b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+                b"\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00",
                 mime_type="audio/wav",
                 metadata={"duration": 3.0, "extra_audios": list(self._extra_audios)},
             )
@@ -1265,9 +1275,21 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             db.add_all(
                 [
                     v_s25,
-                    CanvasEdge(id="es25_1", canvas_id="cvs_dr", source_node_id="up_img", target_node_id="v_s25", edge_meta={"slot": "reference"}),
+                    CanvasEdge(
+                        id="es25_1",
+                        canvas_id="cvs_dr",
+                        source_node_id="up_img",
+                        target_node_id="v_s25",
+                        edge_meta={"slot": "reference"},
+                    ),
                     CanvasEdge(id="es25_2", canvas_id="cvs_dr", source_node_id="up_txt", target_node_id="v_s25"),
-                    CanvasEdge(id="es25_3", canvas_id="cvs_dr", source_node_id="up_vid_pub", target_node_id="v_s25", edge_meta={"slot": "video_ref"}),
+                    CanvasEdge(
+                        id="es25_3",
+                        canvas_id="cvs_dr",
+                        source_node_id="up_vid_pub",
+                        target_node_id="v_s25",
+                        edge_meta={"slot": "video_ref"},
+                    ),
                 ]
             )
             await db.commit()
@@ -1328,7 +1350,13 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             db.add_all(
                 [
                     v_20,
-                    CanvasEdge(id="e20_ed", canvas_id="cvs_dr", source_node_id="up_vid_pub", target_node_id="v_20_ed", edge_meta={"slot": "video_ref"}),
+                    CanvasEdge(
+                        id="e20_ed",
+                        canvas_id="cvs_dr",
+                        source_node_id="up_vid_pub",
+                        target_node_id="v_20_ed",
+                        edge_meta={"slot": "video_ref"},
+                    ),
                 ]
             )
             await db.commit()
@@ -1368,7 +1396,13 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             db.add_all(
                 [
                     v_loc,
-                    CanvasEdge(id="eloc", canvas_id="cvs_dr", source_node_id="up_vid_local", target_node_id="v_loc_rej", edge_meta={"slot": "video_ref"}),
+                    CanvasEdge(
+                        id="eloc",
+                        canvas_id="cvs_dr",
+                        source_node_id="up_vid_local",
+                        target_node_id="v_loc_rej",
+                        edge_meta={"slot": "video_ref"},
+                    ),
                 ]
             )
             await db.commit()
@@ -1417,7 +1451,8 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
 
             # 7d. Audio: 1.5 @ sub mirrors audio.py order, 1.0 untouched, TI2A image protection, derived stem prompt=""
             stem_data_uri = "data:audio/wav;base64," + base64.b64encode(
-                b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+                b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+                b"\x44\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
             ).decode("ascii")
             fake_aud_prov = _FakeAudioProv(
                 extra_audios=[{"url": stem_data_uri, "type": "bgm", "description": "纯伴奏轨"}]
@@ -1431,13 +1466,16 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             # Seed Audio 1.5 with upstream audio + card + voice_id
             a_15_sub = CanvasNode(id="a_15_sub", canvas_id="cvs_dr", node_type="audio", title="1.5替换")
             db.add_all(
-                [a_15_sub, CanvasEdge(id="ea15_1", canvas_id="cvs_dr", source_node_id="up_aud", target_node_id="a_15_sub")]
+                [
+                    a_15_sub,
+                    CanvasEdge(id="ea15_1", canvas_id="cvs_dr", source_node_id="up_aud", target_node_id="a_15_sub"),
+                ]
             )
             await db.commit()
             await execute_node_directly(
                 db=db,
                 node=a_15_sub,
-                prompt='@参考原声 开场，@林小鱼 说道：“你好”，@沈墨 回应：“出发”',
+                prompt="@参考原声 开场，@林小鱼 说道：“你好”，@沈墨 回应：“出发”",
                 models=models,
                 storage=storage,
                 model_spec=f"volcengine:{SEED_AUDIO_1_5_MODEL_ID}",
@@ -1448,13 +1486,16 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             # P0-B4: character cards format as `角色（@音频N）` preserving official speaker syntax!
             assert (
                 captured_audio_reqs[-1].text
-                == '@音频1 开场，林小鱼（@音频2） 说道：“你好”，沈墨（@音频3） 回应：“出发”'
+                == "@音频1 开场，林小鱼（@音频2） 说道：“你好”，沈墨（@音频3） 回应：“出发”"
             )
 
             # Seed Audio 1.0 untouched!
             a_10_nd = CanvasNode(id="a_10_nd", canvas_id="cvs_dr", node_type="audio", title="1.0原样")
             db.add_all(
-                [a_10_nd, CanvasEdge(id="ea10_1", canvas_id="cvs_dr", source_node_id="up_aud", target_node_id="a_10_nd")]
+                [
+                    a_10_nd,
+                    CanvasEdge(id="ea10_1", canvas_id="cvs_dr", source_node_id="up_aud", target_node_id="a_10_nd"),
+                ]
             )
             await db.commit()
             await execute_node_directly(
@@ -1469,7 +1510,8 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             )
             assert captured_audio_reqs[-1].text == "@参考原声 今天天气真好"
 
-            # TI2A image protection: image connected without explicit voice_id must NOT be clobbered by @沈墨 card voice!
+            # TI2A image protection: image connected without explicit voice_id must NOT be clobbered by @沈墨
+            # card voice!
             a_ti2a = CanvasNode(id="a_ti2a", canvas_id="cvs_dr", node_type="audio", title="看图配音")
             db.add_all(
                 [a_ti2a, CanvasEdge(id="eti2a", canvas_id="cvs_dr", source_node_id="up_img", target_node_id="a_ti2a")]
@@ -1478,7 +1520,7 @@ async def test_direct_runner_ark_isolation_substitution_budgets_draft_and_audio_
             await execute_node_directly(
                 db=db,
                 node=a_ti2a,
-                prompt='画面里的 @沈墨 轻声说：“好安静的夜晚。”',
+                prompt="画面里的 @沈墨 轻声说：“好安静的夜晚。”",
                 models=models,
                 storage=storage,
                 model_spec=f"volcengine:{SEED_AUDIO_1_5_MODEL_ID}",
@@ -1567,8 +1609,7 @@ async def test_batch_executor_extend_video_native_target_params_patch_and_update
                 config={"model": "volcengine:doubao-seedance-2-5-260628", "params": {"resolution": "720p"}},
             )
             ref_imgs = [
-                CanvasNode(id=f"img_be_{k}", canvas_id="cvs_be", node_type="image", title=f"图{k}")
-                for k in range(11)
+                CanvasNode(id=f"img_be_{k}", canvas_id="cvs_be", node_type="image", title=f"图{k}") for k in range(11)
             ]
             db.add_all([cvs, src_vid, aud_10, v_upd, *ref_imgs])
             for k in range(11):
@@ -1706,12 +1747,12 @@ async def test_polish_prompt_audio_1_0_protection_stale_purpose_override_and_mov
                 return TextGenerationResult(
                     provider="deepseek",
                     model_id="deepseek-flash",
-                    text='“欢迎回到雨夜酒馆。”',
+                    text="“欢迎回到雨夜酒馆。”",
                 )
             return TextGenerationResult(
                 provider="deepseek",
                 model_id="deepseek-flash",
-                text='“欢迎回到雨夜酒馆。”',
+                text="“欢迎回到雨夜酒馆。”",
             )
 
     fake_llm = _MockPolishLLM()
@@ -1803,7 +1844,9 @@ async def test_polish_prompt_audio_1_0_protection_stale_purpose_override_and_mov
                     n_a15_stale_dub,
                     n_a15_stale_sep,
                     CanvasEdge(id="ep1", canvas_id="cvs_pol", source_node_id="pol_up_aud", target_node_id="pol_a10_vc"),
-                    CanvasEdge(id="ep2", canvas_id="cvs_pol", source_node_id="pol_up_img", target_node_id="pol_a10_i2m"),
+                    CanvasEdge(
+                        id="ep2", canvas_id="cvs_pol", source_node_id="pol_up_img", target_node_id="pol_a10_i2m"
+                    ),
                 ]
             )
             await db.commit()
@@ -2054,9 +2097,7 @@ async def test_p1_2_seed_audio_1_5_separate_inline_budget_and_p1_3_subtitle_fall
     monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _fake_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _fake_release)
     monkeypatch.setattr("app.orchestration.direct_runner.MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5", 1024)
-    monkeypatch.setattr(
-        "app.orchestration.direct_runner.MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5_SEPARATE", 4096
-    )
+    monkeypatch.setattr("app.orchestration.direct_runner.MAX_TOTAL_INLINE_BYTES_SEED_AUDIO_1_5_SEPARATE", 4096)
 
     storage = _make_storage(tmp_path)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'p1_2_sep.db'}")
@@ -2265,17 +2306,13 @@ async def test_p1_4_video_output_metadata_coercion_happywan_and_p2_11_need_live_
     cost_hw_draft, _ = estimate_generation_cost_cny(
         "video", "bailian:happywan", {"duration": 10, "draft": True, "resolution": "1080p"}
     )
-    cost_hw_480, _ = estimate_generation_cost_cny(
-        "video", "happy-wan", {"duration": 10, "resolution": "480p"}
-    )
+    cost_hw_480, _ = estimate_generation_cost_cny("video", "happy-wan", {"duration": 10, "resolution": "480p"})
     assert cost_hw_draft == cost_hw_480 == 3.0
 
     cost_s20_draft_ignored, _ = estimate_generation_cost_cny(
         "video", "seedance2.0", {"duration": 5, "is_draft": True, "resolution": "720p"}
     )
-    cost_s20_720, _ = estimate_generation_cost_cny(
-        "video", "seedance2-0", {"duration": 5, "resolution": "720p"}
-    )
+    cost_s20_720, _ = estimate_generation_cost_cny("video", "seedance2-0", {"duration": 5, "resolution": "720p"})
     assert cost_s20_draft_ignored == cost_s20_720 == 2.5
 
     storage = _make_storage(tmp_path)
@@ -2417,7 +2454,8 @@ async def test_p1_4_video_output_metadata_coercion_happywan_and_p2_11_need_live_
             )
             await db.commit()
 
-            # 1) Step-2 draft_task_id: resolution "720p" -> "1080p", ratio from vid_meta, fallback to prev_output["duration"]
+            # 1) Step-2 draft_task_id: resolution "720p" -> "1080p", ratio from vid_meta, fallback to
+            # prev_output["duration"]
             next_meta.clear()
             next_meta.update({"ratio": "9:16"})
             res_up_prev = await execute_node_directly(
@@ -2511,7 +2549,8 @@ async def test_p1_4_video_output_metadata_coercion_happywan_and_p2_11_need_live_
             )
             assert res_edit["duration"] == 14
 
-            # 5) P2-11: first_last with existing frame edge + ark_asset_id character card MUST NOT call resolve_character_card_live_urls!
+            # 5) P2-11: first_last with existing frame edge + ark_asset_id character card MUST NOT call
+            # resolve_character_card_live_urls!
             live_resolve_calls = 0
 
             async def _spy_resolve_live(*_a: Any, **_kw: Any) -> list[str]:
@@ -2571,16 +2610,24 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
     assert not can_downgrade_video_model("dashscope:happywan", ref_image_count=51)[0]
     assert not can_downgrade_video_model("dashscope:happywan", ref_video_count=11)[0]
     assert not can_downgrade_video_model("dashscope:happywan", ref_audio_count=11)[0]
-    assert not can_downgrade_video_model("dashscope:happywan", ref_image_count=50, ref_video_count=10, ref_audio_count=11)[0]
-    assert can_downgrade_video_model("dashscope:happywan", ref_image_count=50, params={"duration": 45, "resolution": "1080p"})[0]
+    assert not can_downgrade_video_model(
+        "dashscope:happywan", ref_image_count=50, ref_video_count=10, ref_audio_count=11
+    )[0]
+    assert can_downgrade_video_model(
+        "dashscope:happywan", ref_image_count=50, params={"duration": 45, "resolution": "1080p"}
+    )[0]
 
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-flash", params={"duration": 31})[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", params={"duration": 31})[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", ref_image_count=31)[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", ref_video_count=11)[0]
     assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", ref_audio_count=11)[0]
-    assert not can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", ref_image_count=30, ref_video_count=11, ref_audio_count=10)[0]
-    assert can_downgrade_video_model("volcengine:doubao-seedance-2-5-260628", ref_image_count=30, params={"duration": 30})[0]
+    assert not can_downgrade_video_model(
+        "volcengine:doubao-seedance-2-5-260628", ref_image_count=30, ref_video_count=11, ref_audio_count=10
+    )[0]
+    assert can_downgrade_video_model(
+        "volcengine:doubao-seedance-2-5-260628", ref_image_count=30, params={"duration": 30}
+    )[0]
 
     # DB tests for batch_executor (P1-5, P2-12, P2-14) and /approve union (P1-6b)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'p15_p16.db'}")
@@ -2598,9 +2645,7 @@ async def test_p1_5_p1_6_p2_12_p2_14_video_mode_sync_approve_union_and_native_ex
     monkeypatch.setattr("app.agents.ops.batch_executor._safe_publish", _noop_pub)
     monkeypatch.setattr("app.api.v1.runs.publish_canvas_event", _noop_pub)
     monkeypatch.setattr("app.api.v1.runs.registry_for_user", lambda *_a, **_kw: None)
-    monkeypatch.setattr(
-        "app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_kw: None
-    )
+    monkeypatch.setattr("app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_kw: None)
 
     async def _fake_approve(**_kw: Any) -> list[str]:
         return ["tsk_union_ok"]
@@ -2962,11 +3007,10 @@ async def test_p1_7_p2_8_p2_10_p2_15_p2_16_polish_mapping_retry_and_image_item_e
 
     img_prov._ark = SimpleNamespace(images=SimpleNamespace(generate=_fake_img_gen))
     with pytest.raises(RuntimeError, match="用量上限"):
-        await img_prov.generate_image(
-            ImageGenerationRequest(model_id="doubao-seedream-5-5-261028", prompt="测试图")
-        )
+        await img_prov.generate_image(ImageGenerationRequest(model_id="doubao-seedream-5-5-261028", prompt="测试图"))
 
-    # P2-10: compute_node_input_ref_mapping mirrors standalone char first_frame, manual_unslotted auto_dependency filter,
+    # P2-10: compute_node_input_ref_mapping mirrors standalone char first_frame, manual_unslotted
+    # auto_dependency filter,
     # slot_first_frame + unslotted last_frame fallback, and audio separate/dubbing filtering!
     v_fl = _make_node("v_fl", "video", "首尾帧", params={"video_mode": "first_last"})
     m_char_ff = compute_node_input_ref_mapping(
@@ -3149,7 +3193,8 @@ async def test_p1_7_p2_8_p2_10_p2_15_p2_16_polish_mapping_retry_and_image_item_e
         token = create_access_token("usr_p17")
         headers = {"Authorization": f"Bearer {token}"}
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-            # P1-7a: Switching 1.5 dubbing node to Seed Audio 1.0 clears stale dubbing (no 400!) + preserves multi-quote output
+            # P1-7a: Switching 1.5 dubbing node to Seed Audio 1.0 clears stale dubbing (no 400!) + preserves
+            # multi-quote output
             r_sw = await client.post(
                 "/api/v1/nodes/n_dub_15/polish-prompt",
                 headers=headers,
@@ -3227,9 +3272,7 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
         assert not can_downgrade_audio_model(target_m, params={"purpose": "split"})[0]
         assert not can_downgrade_audio_model(target_m, params={"audio_task_type": "dubbing"})[0]
         assert not can_downgrade_audio_model(target_m, params={"purpose": "translate_dub"})[0]
-        assert not can_downgrade_audio_model(
-            target_m, params={"dubbing_config": {"target_language": "en"}}
-        )[0]
+        assert not can_downgrade_audio_model(target_m, params={"dubbing_config": {"target_language": "en"}})[0]
         # Non-empty dubbing_config is allowed when audio_task_type == "generate"
         assert can_downgrade_audio_model(
             target_m,
@@ -3241,9 +3284,9 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
         )[0]
         # Video ref blocked
         assert not can_downgrade_audio_model(target_m, ref_video_count=1)[0]
-        assert not can_downgrade_audio_model(
-            target_m, params={"reference_videos": ["https://cdn.example.com/v1.mp4"]}
-        )[0]
+        assert not can_downgrade_audio_model(target_m, params={"reference_videos": ["https://cdn.example.com/v1.mp4"]})[
+            0
+        ]
         assert not can_downgrade_audio_model(
             target_m, params={"reference_video_url": "https://cdn.example.com/v1.mp4"}
         )[0]
@@ -3266,16 +3309,10 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
         assert not can_downgrade_audio_model(target_m, params={"voice_type": "file://abc123"})[0]
         assert not can_downgrade_audio_model(target_m, params={"speaker": "speaker://spk_02"})[0]
         assert not can_downgrade_audio_model(target_m, params={"voice": "file://local.wav"})[0]
-        assert not can_downgrade_audio_model(
-            target_m, params={"reference_audios": ["speaker://spk_ref"]}
-        )[0]
-        assert not can_downgrade_audio_model(
-            target_m, params={"reference_audios": ["file://f_ref"]}
-        )[0]
+        assert not can_downgrade_audio_model(target_m, params={"reference_audios": ["speaker://spk_ref"]})[0]
+        assert not can_downgrade_audio_model(target_m, params={"reference_audios": ["file://f_ref"]})[0]
         # TI2A: voice (or default non-music/sfx) + image blocked; music/sfx + image allowed
-        assert not can_downgrade_audio_model(
-            target_m, ref_image_count=1, params={"purpose": "voice"}
-        )[0]
+        assert not can_downgrade_audio_model(target_m, ref_image_count=1, params={"purpose": "voice"})[0]
         assert not can_downgrade_audio_model(target_m, ref_image_count=1, params={})[0]
         assert not can_downgrade_audio_model(
             target_m,
@@ -3285,12 +3322,8 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
             target_m,
             params={"image_url": "https://cdn.example.com/i.png"},
         )[0]
-        assert can_downgrade_audio_model(
-            target_m, ref_image_count=1, params={"purpose": "music"}
-        )[0]
-        assert can_downgrade_audio_model(
-            target_m, ref_image_count=1, params={"purpose": "sfx"}
-        )[0]
+        assert can_downgrade_audio_model(target_m, ref_image_count=1, params={"purpose": "music"})[0]
+        assert can_downgrade_audio_model(target_m, ref_image_count=1, params={"purpose": "sfx"})[0]
 
     # --- P1-2: sync_video_mode_params & can_downgrade_video_model ---
     p_edit = {
@@ -3305,7 +3338,11 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
     assert "first_frame_url" not in p_edit
     assert "last_frame_url" not in p_edit
 
-    p_auto = {"video_mode": "first_last", "first_frame": "https://cdn.example.com/ff.png", "omni_reference_task_type": "auto"}
+    p_auto = {
+        "video_mode": "first_last",
+        "first_frame": "https://cdn.example.com/ff.png",
+        "omni_reference_task_type": "auto",
+    }
     sync_video_mode_params(p_auto, {"omni_reference_task_type": "auto"})
     assert p_auto["video_mode"] == "reference"
     assert "first_frame" not in p_auto
@@ -3329,7 +3366,8 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
     sync_video_mode_params(p_explicit_ff, {"first_frame_url": "https://cdn.example.com/explicit_ff.png"})
     assert p_explicit_ff["first_frame_url"] == "https://cdn.example.com/explicit_ff.png"
 
-    # can_downgrade_video_model MUST still block Seedance 2.0 pure-audio even with stale first_frame_url in reference mode!
+    # can_downgrade_video_model MUST still block Seedance 2.0 pure-audio even with stale first_frame_url in
+    # reference mode!
     ok_20_stale_ff, reason_20_stale = can_downgrade_video_model(
         "volcengine:doubao-seedance-2-0",
         ref_audio_count=1,
@@ -3356,35 +3394,21 @@ def test_convergence_audio_downgrade_sync_video_mode_subtitle_mapping_and_p2_gua
     assert _extract_dialogue_for_subtitle_fallback(multiline_plain) == "今天天气不错"
 
     # 4b. [Background] with quoted SFX prose + [Timeline]
-    bg_quote_script = (
-        "[Background]\n"
-        "窗外传来轻柔的“沙沙”雨声\n"
-        "[Timeline]\n"
-        "[0.0s:3.0s] 旁白：“雨终于停了。”\n"
-    )
+    bg_quote_script = "[Background]\n窗外传来轻柔的“沙沙”雨声\n[Timeline]\n[0.0s:3.0s] 旁白：“雨终于停了。”\n"
     out_bg = _extract_dialogue_for_subtitle_fallback(bg_quote_script, force_strip=True)
     assert out_bg == "雨终于停了。"
     assert "沙沙" not in out_bg
 
     # 4c. [Speakers] with quoted voice-tone adjective + [Timeline]
     spk_quote_script = (
-        "[Speakers]\n"
-        "小红：25岁女性，声线清脆带点“俏皮”的语气。\n"
-        "[Timeline]\n"
-        "[0.0s:2.5s] 小红：“欢迎光临！”\n"
+        "[Speakers]\n小红：25岁女性，声线清脆带点“俏皮”的语气。\n[Timeline]\n[0.0s:2.5s] 小红：“欢迎光临！”\n"
     )
     out_spk = _extract_dialogue_for_subtitle_fallback(spk_quote_script, force_strip=True)
     assert out_spk == "欢迎光临！"
     assert "俏皮" not in out_spk
 
     # 4d. Untimestamped Tier-2 with meta prose quotes BEFORE real dialogue
-    tier2_mixed = (
-        "[整体要求]\n"
-        "风格沉稳\n"
-        "[Background]\n"
-        "窗外传来轻柔的“沙沙”雨声\n"
-        "旁白：“你好”\n"
-    )
+    tier2_mixed = "[整体要求]\n风格沉稳\n[Background]\n窗外传来轻柔的“沙沙”雨声\n旁白：“你好”\n"
     out_t2_mix = _extract_dialogue_for_subtitle_fallback(tier2_mixed, force_strip=True)
     assert out_t2_mix == "你好"
     assert "沙沙" not in out_t2_mix
@@ -3544,9 +3568,7 @@ async def test_convergence_approve_audio_guard_seedance20_draft_sandbox_blackboa
         if "happywan" in s or "happy-wan" in s or s.startswith(("dashscope:", "bailian:")):
             return _MockHappyWanProv(), "happywan"
         if "2-0" in s or "2.0" in s:
-            return _MockSeedance20Prov(), (
-                "doubao-seedance-2-0-fast" if "fast" in s else "doubao-seedance-2-0"
-            )
+            return _MockSeedance20Prov(), ("doubao-seedance-2-0-fast" if "fast" in s else "doubao-seedance-2-0")
         if "flash" in s:
             return _MockSeedance20Prov(), "doubao-seedance-2-5-flash"
         return _MockSeedance20Prov(), "doubao-seedance-2-5-260628"
@@ -3815,12 +3837,21 @@ async def test_convergence_approve_audio_guard_seedance20_draft_sandbox_blackboa
                     n_vid_gen,
                     run_aud,
                     *tasks_aud,
-                    CanvasEdge(id="ec_vref", canvas_id="cvs_conv", source_node_id="c_up_v", target_node_id="c_aud_vref"),
+                    CanvasEdge(
+                        id="ec_vref", canvas_id="cvs_conv", source_node_id="c_up_v", target_node_id="c_aud_vref"
+                    ),
                     *[
-                        CanvasEdge(id=f"ec_a4_{i}", canvas_id="cvs_conv", source_node_id=f"c_up_a{i}", target_node_id="c_aud_4ref")
+                        CanvasEdge(
+                            id=f"ec_a4_{i}",
+                            canvas_id="cvs_conv",
+                            source_node_id=f"c_up_a{i}",
+                            target_node_id="c_aud_4ref",
+                        )
                         for i in range(4)
                     ],
-                    CanvasEdge(id="ec_ti2a", canvas_id="cvs_conv", source_node_id="c_up_i", target_node_id="c_aud_ti2a"),
+                    CanvasEdge(
+                        id="ec_ti2a", canvas_id="cvs_conv", source_node_id="c_up_i", target_node_id="c_aud_ti2a"
+                    ),
                     CanvasEdge(
                         id="ec_p22_ref",
                         canvas_id="cvs_conv",

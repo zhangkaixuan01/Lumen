@@ -20,8 +20,7 @@ class UserStyleCard(TimestampMixin, Base):
     __tablename__ = "user_style_cards"
     __table_args__ = (
         CheckConstraint(
-            "(space_type = 'personal' AND team_id IS NULL) "
-            "OR (space_type = 'team' AND team_id IS NOT NULL)",
+            "(space_type = 'personal' AND team_id IS NULL) OR (space_type = 'team' AND team_id IS NOT NULL)",
             name="ck_user_style_cards_space_team",
         ),
         CheckConstraint(
@@ -45,15 +44,9 @@ class UserStyleCard(TimestampMixin, Base):
         ),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("stl")
-    )
-    user_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
-    )
-    team_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("teams.id", ondelete="CASCADE"), nullable=True
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("stl"))
+    user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    team_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("teams.id", ondelete="CASCADE"), nullable=True)
     # "personal" | "team"
     space_type: Mapped[str] = mapped_column(String(24), default="personal", nullable=False)
     # "style" | "format"

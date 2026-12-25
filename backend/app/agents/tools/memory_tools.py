@@ -96,11 +96,7 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
 
     user_txt_lower = (deps.latest_user_text or "").lower()
     has_explicit_remember = any(k in user_txt_lower for k in _EXPLICIT_REMEMBER_KEYWORDS)
-    if (
-        not deps.learn_from_generations
-        and norm_scope == "user"
-        and not has_explicit_remember
-    ):
+    if not deps.learn_from_generations and norm_scope == "user" and not has_explicit_remember:
         return _record_result(
             "用户已在偏好设置中关闭「学习创作习惯」，未自动写入个人全局记忆"
             "（若仅本画布需要设定，请改用 scope='canvas'；仅当用户明确说「记住…」时才写入个人记忆）。"
@@ -110,9 +106,7 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         return _record_result("当前会话缺少关联用户身份，无法写入个人全局记忆（请改用 scope='canvas'）。")
 
     cleaned_check = re.sub(r"\s+", " ", (text or "").strip())
-    stripped_meaningful = re.sub(
-        r"[\s，。！？、：；,.!?:;\"'“”‘’（）()\[\]【】]+", "", cleaned_check
-    )
+    stripped_meaningful = re.sub(r"[\s，。！？、：；,.!?:;\"'“”‘’（）()\[\]【】]+", "", cleaned_check)
     min_len = 2 if _CJK_CHAR_RE.search(cleaned_check) else 3
     if len(cleaned_check) < 2 or not stripped_meaningful:
         return _record_result("记忆内容过短（至少需要 2 个有效字符），未保存。")
@@ -123,9 +117,7 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
     async with deps.op_lock:
         canvas = (
             await deps.db.scalar(
-                select(Canvas)
-                .where(Canvas.id == deps.canvas_id)
-                .execution_options(populate_existing=True)
+                select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
             )
             if deps.canvas_id
             else None
@@ -154,29 +146,19 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
 
         if res is None:
             eff_dup_scope = (
-                "canvas"
-                if norm_scope == "project" and (canvas is None or canvas.folder_id is None)
-                else norm_scope
+                "canvas" if norm_scope == "project" and (canvas is None or canvas.folder_id is None) else norm_scope
             )
-            return _record_result(
-                f"该偏好已存在于{_SCOPE_NOUN[eff_dup_scope]}中，无需重复保存。"
-            )
+            return _record_result(f"该偏好已存在于{_SCOPE_NOUN[eff_dup_scope]}中，无需重复保存。")
 
         if res.get("paused_duplicate"):
-            return _record_result(
-                "该记忆已被用户手动暂停，未自动重新启用（仅当用户明确要求「记住…」时才恢复启用）。"
-            )
+            return _record_result("该记忆已被用户手动暂停，未自动重新启用（仅当用户明确要求「记住…」时才恢复启用）。")
 
         eff_scope = str(res.get("effective_scope") or norm_scope)
         if res.get("duplicate_replaced"):
             rep_id = str(res.get("replaced_id") or replaces or "").strip()
             proj_mems = getattr(deps, "project_memories", None)
             if isinstance(proj_mems, list) and rep_id:
-                proj_mems[:] = [
-                    m
-                    for m in proj_mems
-                    if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
-                ]
+                proj_mems[:] = [m for m in proj_mems if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)]
             noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
             await emit_step(
                 deps,
@@ -184,24 +166,16 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
                 summary=f"清理旧冲突记忆 [{rep_id}]",
                 tool_call_id=tc_id,
             )
-            return _record_result(
-                f"该偏好已存在于{noun}中，已同步清理旧冲突记忆 [{rep_id}]。"
-            )
+            return _record_result(f"该偏好已存在于{noun}中，已同步清理旧冲突记忆 [{rep_id}]。")
 
         saved = res["memory"]
         proj_mems = getattr(deps, "project_memories", None)
         if isinstance(proj_mems, list):
             if replaces and replaces.strip():
                 rep_id = replaces.strip()
-                proj_mems[:] = [
-                    m
-                    for m in proj_mems
-                    if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)
-                ]
+                proj_mems[:] = [m for m in proj_mems if not (isinstance(m, dict) and str(m.get("id") or "") == rep_id)]
             saved_id = str(saved.get("id") or "")
-            if not any(
-                isinstance(m, dict) and str(m.get("id") or "") == saved_id for m in proj_mems
-            ):
+            if not any(isinstance(m, dict) and str(m.get("id") or "") == saved_id for m in proj_mems):
                 proj_mems.append(dict(saved))
         step_prefix = _SCOPE_STEP_VERB.get(eff_scope, "记录画布记忆")
         txt = str(saved.get("text") or "")
@@ -219,9 +193,7 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
             else:
                 fallback_suffix = "（当前画布未归属项目文件夹，已自动存入本画布记忆）"
         noun = _SCOPE_NOUN.get(eff_scope, "画布记忆")
-        return _record_result(
-            f"已保存{noun} [{saved['id']}] ({saved['category']})：{saved['text']}{fallback_suffix}"
-        )
+        return _record_result(f"已保存{noun} [{saved['id']}] ({saved['category']})：{saved['text']}{fallback_suffix}")
 
 
 async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> str:
@@ -259,9 +231,7 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
         if target_run is None or target_run.canvas_id != deps.canvas_id:
             return _with_reminder("未找到可撤销的上一次操作记录。")
         try:
-            res = await revert_run_changeset(
-                db=db, run=target_run, actor_user_id=deps.requester_user_id
-            )
+            res = await revert_run_changeset(db=db, run=target_run, actor_user_id=deps.requester_user_id)
         except (PermissionError, RuntimeError) as exc:
             return _with_reminder(str(exc))
         except Exception as exc:
@@ -277,9 +247,5 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
             tool_call_id=tc_id,
         )
     skipped = list(res.get("skipped") or [])
-    skip_str = (
-        "；已跳过用户随后手动改过的节点：" + "、".join(f"[{s['title']}]" for s in skipped)
-        if skipped
-        else ""
-    )
+    skip_str = "；已跳过用户随后手动改过的节点：" + "、".join(f"[{s['title']}]" for s in skipped) if skipped else ""
     return _with_reminder(f"已撤销上一次操作，共恢复 {res['reverted']} 项变更{skip_str}。")

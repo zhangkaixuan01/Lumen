@@ -65,16 +65,14 @@ class VolcengineTOSProvider(StorageProvider):
     def __init__(self, settings: Settings) -> None:
         self.access_key = settings.tos_access_key
         self.secret_key = settings.tos_secret_key
-        self.endpoint = re.sub(
-            r"^https?://", "", (settings.tos_endpoint or "").strip(), flags=re.IGNORECASE
-        ).rstrip("/")
+        self.endpoint = re.sub(r"^https?://", "", (settings.tos_endpoint or "").strip(), flags=re.IGNORECASE).rstrip(
+            "/"
+        )
         self.region = settings.tos_region
         self.bucket = settings.tos_bucket
         self.cdn_domain = normalize_cdn_domain(settings.tos_cdn_domain)
         raw_local_root = (settings.storage_local_root or "").strip()
-        self._legacy_local_root = (
-            resolve_local_storage_root(raw_local_root) if raw_local_root else None
-        )
+        self._legacy_local_root = resolve_local_storage_root(raw_local_root) if raw_local_root else None
         self._client: Any = None
 
     def _get_client(self) -> Any:
@@ -82,9 +80,7 @@ class VolcengineTOSProvider(StorageProvider):
             try:
                 import tos  # type: ignore[import-not-found]
             except ImportError as exc:
-                raise RuntimeError(
-                    "Volcengine TOS SDK not installed. Run: uv sync --extra volcengine"
-                ) from exc
+                raise RuntimeError("Volcengine TOS SDK not installed. Run: uv sync --extra volcengine") from exc
             self._client = tos.TosClientV2(
                 ak=self.access_key,
                 sk=self.secret_key,
@@ -224,9 +220,7 @@ class VolcengineTOSProvider(StorageProvider):
 
         return await asyncio.to_thread(_sign_sync)
 
-    async def create_presigned_get(
-        self, object_key: str, *, expires_seconds: int = 900
-    ) -> str | None:
+    async def create_presigned_get(self, object_key: str, *, expires_seconds: int = 900) -> str | None:
         clean_key = normalize_storage_object_key(object_key)
         if clean_key is None:
             return None
@@ -314,9 +308,7 @@ class VolcengineTOSProvider(StorageProvider):
         except StorageObjectTooLargeError:
             raise
         except Exception:
-            return await read_legacy_local_bytes(
-                self._legacy_local_root, clean_key, max_bytes=max_bytes
-            )
+            return await read_legacy_local_bytes(self._legacy_local_root, clean_key, max_bytes=max_bytes)
 
     async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
         clean_key = normalize_storage_object_key(object_key)
@@ -326,9 +318,7 @@ class VolcengineTOSProvider(StorageProvider):
         if eff_max == 0:
             if await self.head_object(clean_key) is not None:
                 return b""
-            return await read_legacy_local_prefix_bytes(
-                self._legacy_local_root, clean_key, max_bytes=0
-            )
+            return await read_legacy_local_prefix_bytes(self._legacy_local_root, clean_key, max_bytes=0)
         range_end = eff_max - 1
         try:
             client = self._get_client()
@@ -353,14 +343,9 @@ class VolcengineTOSProvider(StorageProvider):
 
             return await asyncio.to_thread(_read_prefix_sync)
         except Exception as exc:
-            if (
-                getattr(exc, "status_code", None) == 416
-                or str(getattr(exc, "code", "") or "") == "InvalidRange"
-            ):
+            if getattr(exc, "status_code", None) == 416 or str(getattr(exc, "code", "") or "") == "InvalidRange":
                 return b""
-            return await read_legacy_local_prefix_bytes(
-                self._legacy_local_root, clean_key, max_bytes=eff_max
-            )
+            return await read_legacy_local_prefix_bytes(self._legacy_local_root, clean_key, max_bytes=eff_max)
 
     async def download_to_file(
         self,

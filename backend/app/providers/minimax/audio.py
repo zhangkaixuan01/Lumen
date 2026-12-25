@@ -242,9 +242,7 @@ def _check_minimax_base_resp(
         raise _attach_minimax_err_meta(err, status_code=400, code=sc, request_id=trace_id)
 
     if sc == 2013:
-        err = RuntimeError(
-            f"MiniMax InvalidParameter (2013): {status_msg or '请求参数校验未通过'}"
-        )
+        err = RuntimeError(f"MiniMax InvalidParameter (2013): {status_msg or '请求参数校验未通过'}")
         raise _attach_minimax_err_meta(err, status_code=400, code=2013, request_id=trace_id)
 
     if sc == 2153 or http_status == 410:
@@ -256,15 +254,11 @@ def _check_minimax_base_resp(
 
     if sc in (1000, 1001, 1024) or (http_status is not None and http_status >= 500):
         code_val = sc if sc is not None else http_status
-        err = RuntimeError(
-            f"MiniMax transient service unavailable ({code_val}): 服务暂时繁忙或超时，稍后重试"
-        )
+        err = RuntimeError(f"MiniMax transient service unavailable ({code_val}): 服务暂时繁忙或超时，稍后重试")
         raise _attach_minimax_err_meta(err, status_code=503, code=code_val, request_id=trace_id)
 
     if sc is not None and sc != 0:
-        err = RuntimeError(
-            f"MiniMax 调用失败 ({sc}): {status_msg or '未知错误'}"
-        )
+        err = RuntimeError(f"MiniMax 调用失败 ({sc}): {status_msg or '未知错误'}")
         raise _attach_minimax_err_meta(
             err,
             status_code=http_status if (http_status and http_status >= 400) else 400,
@@ -496,11 +490,7 @@ class MiniMaxAudioProvider(AudioProvider):
         if (
             self._http_client is None
             or self._http_client.is_closed
-            or (
-                self._http_client_loop_id is not None
-                and loop_id is not None
-                and self._http_client_loop_id != loop_id
-            )
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
         ):
             old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
@@ -528,12 +518,9 @@ class MiniMaxAudioProvider(AudioProvider):
         if api_key.lower().startswith("bearer "):
             api_key = api_key[7:].strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key"
-            )
+            raise RuntimeError("未配置 MiniMax API Key，请先在「个人设置 → 模型服务」中配置你的 MiniMax API Key")
         raw_base = str(
-            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL)
-            or DEFAULT_MINIMAX_BASE_URL
+            getattr(self.settings, "minimax_base_url", DEFAULT_MINIMAX_BASE_URL) or DEFAULT_MINIMAX_BASE_URL
         ).strip()
         root_url = resolve_minimax_root_url(raw_base)
         return api_key, root_url
@@ -683,9 +670,7 @@ class MiniMaxAudioProvider(AudioProvider):
             "Accept": "application/json",
         }
 
-        await _safe_progress(
-            on_progress, 20, f"正在调用 MiniMax {wire_model} 生成完整音乐..."
-        )
+        await _safe_progress(on_progress, 20, f"正在调用 MiniMax {wire_model} 生成完整音乐...")
 
         async with self._borrow_http_client(timeout=300.0) as client:
             try:
@@ -712,9 +697,7 @@ class MiniMaxAudioProvider(AudioProvider):
                     try:
                         resp = await client.post(url, headers=headers, json=fallback_payload)
                     except httpx.HTTPError as exc:
-                        raise RuntimeError(
-                            f"连接 MiniMax 音乐生成服务失败（{root_url}）：{exc}"
-                        ) from exc
+                        raise RuntimeError(f"连接 MiniMax 音乐生成服务失败（{root_url}）：{exc}") from exc
                     try:
                         body = resp.json()
                     except ValueError:
@@ -732,17 +715,13 @@ class MiniMaxAudioProvider(AudioProvider):
             data_obj = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
             audio_bytes, audio_url = _decode_minimax_audio_data(data_obj.get("audio"))
             extra_info = (
-                body.get("extra_info")
-                if isinstance(body, dict) and isinstance(body.get("extra_info"), dict)
-                else {}
+                body.get("extra_info") if isinstance(body, dict) and isinstance(body.get("extra_info"), dict) else {}
             )
             raw_dur_ms = extra_info.get("music_duration") or extra_info.get("audio_length") or 0
             duration_sec = round(float(raw_dur_ms) / 1000.0, 2) if raw_dur_ms else None
             eff_fmt = payload["audio_setting"]["format"]
 
-            await _safe_progress(
-                on_progress, 85, "MiniMax 音乐合成完成，正在转存至对象存储..."
-            )
+            await _safe_progress(on_progress, 85, "MiniMax 音乐合成完成，正在转存至对象存储...")
 
             usage_obj: dict[str, Any] = {
                 "songs": 1,
@@ -797,9 +776,7 @@ class MiniMaxAudioProvider(AudioProvider):
             "Accept": "application/json",
         }
 
-        await _safe_progress(
-            on_progress, 20, f"正在调用 MiniMax {wire_model} 合成语音..."
-        )
+        await _safe_progress(on_progress, 20, f"正在调用 MiniMax {wire_model} 合成语音...")
 
         async with self._borrow_http_client(timeout=180.0) as client:
             try:
@@ -822,9 +799,7 @@ class MiniMaxAudioProvider(AudioProvider):
             data_obj = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
             audio_bytes, audio_url = _decode_minimax_audio_data(data_obj.get("audio"))
             extra_info = (
-                body.get("extra_info")
-                if isinstance(body, dict) and isinstance(body.get("extra_info"), dict)
-                else {}
+                body.get("extra_info") if isinstance(body, dict) and isinstance(body.get("extra_info"), dict) else {}
             )
             raw_dur_ms = extra_info.get("audio_length") or 0
             duration_sec = round(float(raw_dur_ms) / 1000.0, 2) if raw_dur_ms else None
@@ -836,15 +811,15 @@ class MiniMaxAudioProvider(AudioProvider):
             if raw_vendor_chars is not None and not isinstance(raw_vendor_chars, bool):
                 with contextlib.suppress(TypeError, ValueError):
                     char_count = max(0, int(raw_vendor_chars))
-            if char_count <= 0 and extra_info.get("word_count") is not None and not isinstance(
-                extra_info.get("word_count"), bool
+            if (
+                char_count <= 0
+                and extra_info.get("word_count") is not None
+                and not isinstance(extra_info.get("word_count"), bool)
             ):
                 with contextlib.suppress(TypeError, ValueError):
                     char_count = max(0, int(extra_info["word_count"]))
 
-            await _safe_progress(
-                on_progress, 85, "MiniMax 语音合成完成，正在转存至对象存储..."
-            )
+            await _safe_progress(on_progress, 85, "MiniMax 语音合成完成，正在转存至对象存储...")
 
             usage_obj: dict[str, Any] = {
                 **extra_info,
@@ -904,6 +879,4 @@ class MiniMaxAudioProvider(AudioProvider):
     ) -> AsyncIterator[ASRTranscriptChunk]:
         if False:
             yield ASRTranscriptChunk(text="")
-        raise NotImplementedError(
-            "MiniMaxAudioProvider 仅支持语音与音乐合成，实时流式语音识别请使用 Volcengine SAUC。"
-        )
+        raise NotImplementedError("MiniMaxAudioProvider 仅支持语音与音乐合成，实时流式语音识别请使用 Volcengine SAUC。")

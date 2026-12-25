@@ -55,7 +55,7 @@ SKILL_CARDS: dict[str, str] = {
         "  - **场景 B · 用户已上传/选中外部人物或萌娃图要求保样貌**：Seedream 生图正常支持外部人像 "
         '`connect(slot:"reference")` I2I 锁脸出新动作关键帧'
         "（**严禁偷偷丢掉用户参考图去盲抽陌生人 T2I**！用角色卡时画布仍须保持可见 `reference` 连线；"
-        "原图为中远景时先 `image_process(mode:\"crop\")` 裁紧脸部特写做 `图1`，"
+        '原图为中远景时先 `image_process(mode:"crop")` 裁紧脸部特写做 `图1`，'
         "并显式锁死穿戴状态如 `连帽垂在脑后不戴帽`）；"
         "但外部人像及其 I2I 派生写实图入 Seedance 均会触发 `PrivacyInformation`（见 `video_motion` ④ 分流）。\n"
         '- `generate` 单项支持 `character_ids:[card_id,...]` 显式锁角；修图用 `connect(slot:"reference")`。\n'
@@ -82,7 +82,7 @@ SKILL_CARDS: dict[str, str] = {
         "**10图/5视/5音(总≤20)**，**仅 `480p/720p`，无 `1080p/4k/is_draft`**。\n"
         '- `"volcengine:doubao-seedance-2-0"`（2.0 全模态）：`4~15`s/`-1`，'
         "**9图/3视/3音(总≤15)**，无 `mov/is_draft`，**禁纯音频或「文+音」**（须含≥1图或视频）。\n"
-        '- **阿里云百炼万相**：\n'
+        "- **阿里云百炼万相**：\n"
         '  - `"dashscope:wan2.2-s2v"`（**数字人说话/唱歌口型直驱**，仅需 `dashscope_api_key`）：'
         "**严格 1 张人像 (`first_frame`/`reference`) + 1 段干声 (`audio_drive` ≤20s)**，`480p/720p`（无 `1080p`），"
         "**`prompt` 可留空**（音画直驱，禁连 `last_frame`/`video_ref`）；\n"
@@ -180,7 +180,7 @@ SKILL_CARDS: dict[str, str] = {
         "当原视频帧**干净无烧录旧字幕/贴纸/水印**、"
         "**同画幅**且**无需大改姿态/场景**时，"
         "直接抽最清晰有表现力的原帧 + 克隆配音 → `dashscope:happywan`"
-        "（`video_mode=\"reference\"` + 原帧 `reference` + 音轨 `audio_drive`，"
+        '（`video_mode="reference"` + 原帧 `reference` + 音轨 `audio_drive`，'
         "100% 原脸/肤质/连帽保真，省 1 次生图且支持 `[vo, happywan(depends_on=[vo])]` 单卡片 DAG 一键审批）；\n"
         "     - **Seedream 5.5 重绘首帧**：仅当原视频有**烧录旧字幕/贴纸**、**改画幅**或**大改姿态/场景**时，"
         "才用 `Seedream 5.5` I2I 显式连 `reference` 出首帧"
@@ -308,7 +308,7 @@ SKILL_CARDS: dict[str, str] = {
         'default_ratio?:"9:16", visual_style?:"...", negative_constraints?:"...", audio_pacing?:"..."}])`'
         '（可用 `search_workspace(scope="styles")` 检索 `style_id`/`format_id` 预设并按用户要求覆写；'
         '跨集项目传 `scope:"project"`；单图/单视频自由探索勿写全局圣经，'
-        '异质试验节点可在 `params` 设 `ignore_production_bible:true`）；'
+        "异质试验节点可在 `params` 设 `ignore_production_bible:true`）；"
         "圣经常驻黑板 Zone 4，确保全片多镜色调、镜头语言与审美禁区前后如一。\n"
         "- **角色/资产锚点固化与全生命周期管理 (`upsert_character_card` / `delete_character_card`)**：\n"
         "  - 从零原创角色先用纯零图 Seedream T2I 生成核心定妆图，"
@@ -317,7 +317,7 @@ SKILL_CARDS: dict[str, str] = {
         "请拆为独立「大头特写 + 全身定妆」单图，2.0 超 4 人场景先合 `<=4` 人群像图）；\n"
         '  - 创建/更新：`{op:"upsert_character_card", card_id?, name?, '
         'aliases?:["小雨","Rain"], scope?:"project"|"canvas", '
-        'source_nodes?:[定妆图别名], voice_node?:参考干声别名, '
+        "source_nodes?:[定妆图别名], voice_node?:参考干声别名, "
         'attachment_index?, asset_id?, ark_asset_id?:"asset://...", '
         "role_tag?, description?, negative_prompt?, voice_id?}`（有参考干声时**必传 `voice_node`** 闭环音色锚点）；\n"
         '  - 精确改名/改别名：传黑板或 `search_workspace(scope="characters")` 返回的 `card_id` + '
@@ -352,7 +352,7 @@ SKILL_CARDS: dict[str, str] = {
         'subtitle_style?:"cinema_clean"|"classic_box"|"bold_short"(黄字黑边)|'
         '"bold_short_white"(白字黑边)|"top_caption", '
         'sfx_items?:[{sfx_id:"sfx://...", anchor_clip_id?:"v_02", '
-        'anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], '
+        "anchor_offset_sec?:-0.15, start_sec?, volume_db?:-6}], "
         'ratio?:"auto"|"16:9"|"9:16"|"1:1", transition?:"none"|"fade_black"|"dissolve"|'
         '"fadewhite"|"wipeleft"|"slideleft"|"circleopen", '
         'resolution?:"720p"|"1080p", title?}`；\n'
@@ -402,7 +402,7 @@ SKILL_CARDS: dict[str, str] = {
         "  - **三轨标准分工**：**`A1 人声轨`**（`audio_target`/分镜配音/`add_voice` 承载角色对白与旁白）、"
         "**`A2 音效轨`**（`sfx_items`/`add_sfx` 承载切镜点缀及暴雨雷夜、"
         "滋滋煎炸厨房等强声学场景的克制 `-16~-20dB` 场景拟音/环境音）、"
-        "**`A3 配乐轨`**（`bgm_target`/`set_bgm` 承载 `purpose=\"music\"` 音乐配乐，"
+        '**`A3 配乐轨`**（`bgm_target`/`set_bgm` 承载 `purpose="music"` 音乐配乐，'
         "严禁把整首配乐塞进 `sfx_items`）；\n"
         "  1. 默认**每个切镜点最多放 1 个转场音效**，绝不密集堆砌廉价音效；\n"
         "  2. **不在对白/旁白正下方叠加非剧情音效**，确保台词清晰不被掩蔽；\n"
@@ -423,7 +423,7 @@ SKILL_CARDS: dict[str, str] = {
         "（弹确认卡片软删，支持撤销）。\n"
         "- **工作流模板全链路管理 (`save_template` / `update_template` / `delete_templates`)**：\n"
         '  - 新建或覆写：`{op:"save_template", name:"模板名称", description:"...", '
-        'targets?:[...], group?, overwrite_template_id?}`；\n'
+        "targets?:[...], group?, overwrite_template_id?}`；\n"
         '  - 编辑名称/描述：`{op:"update_template", template_id, name?, description?}`；\n'
         '  - 删除模板：`{op:"delete_templates", template_ids:[...]}`（弹确认卡片，仅限创建者本人且非公开系统模板）。'
     ),

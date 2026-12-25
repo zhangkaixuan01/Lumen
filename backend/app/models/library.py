@@ -15,13 +15,9 @@ if TYPE_CHECKING:
 
 class WorkflowTemplate(TimestampMixin, Base):
     __tablename__ = "workflow_templates"
-    __table_args__ = (
-        Index("ix_workflow_templates_space_created", "space_type", desc("created_at")),
-    )
+    __table_args__ = (Index("ix_workflow_templates_space_created", "space_type", desc("created_at")),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("tpl")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("tpl"))
     user_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True
     )

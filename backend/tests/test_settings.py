@@ -44,9 +44,7 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
 
             async def register(username: str) -> tuple[str, dict[str, str]]:
                 res = await client.post(
@@ -183,9 +181,7 @@ async def test_profile_and_strict_per_user_provider_keys(tmp_path, monkeypatch) 
                     "百炼 API Key 连通正常（声音复刻可用；如需 HappyWan 视频需再配置专属部署 URL）",
                 )
 
-            monkeypatch.setattr(
-                "app.api.v1.settings.probe_dashscope_audio_connection", _fake_audio_probe
-            )
+            monkeypatch.setattr("app.api.v1.settings.probe_dashscope_audio_connection", _fake_audio_probe)
             key_only_check = await client.post(
                 "/api/v1/settings/providers/dashscope/check",
                 json={"api_key": "sk-bob-audio-only"},

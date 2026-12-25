@@ -33,8 +33,7 @@ def _get_default_storage_provider() -> StorageProvider:
     builder = _STORAGE_REGISTRY.get(settings.storage_provider)
     if builder is None:
         raise ValueError(
-            f"Unsupported STORAGE_PROVIDER={settings.storage_provider!r}. "
-            f"Available: {list_storage_providers()}"
+            f"Unsupported STORAGE_PROVIDER={settings.storage_provider!r}. Available: {list_storage_providers()}"
         )
     return builder(settings)
 

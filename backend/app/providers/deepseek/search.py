@@ -35,18 +35,14 @@ _SEARCH_QPS_LIMIT = 50
 _FETCH_QPS_LIMIT = 15
 _RATE_WINDOW_SEC = 1.01
 _SEARCH_TIMESTAMPS: deque[float] = deque()
-_SEARCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-    weakref.WeakKeyDictionary()
-)
+_SEARCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _FETCH_TIMESTAMPS: deque[float] = deque()
-_FETCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-    weakref.WeakKeyDictionary()
-)
+_FETCH_LOCK_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_TRANSIENT_RETRIES = 2
-_SEARCH_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, _RealHttpxAsyncClient
-] = weakref.WeakKeyDictionary()
+_SEARCH_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _RealHttpxAsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 async def aclose_deepseek_search_clients() -> None:
@@ -64,9 +60,7 @@ async def aclose_deepseek_search_clients() -> None:
 @contextlib.asynccontextmanager
 async def _borrow_search_http_client(timeout: float) -> AsyncIterator[httpx.AsyncClient]:
     if httpx.AsyncClient is not _RealHttpxAsyncClient:
-        async with httpx.AsyncClient(
-            timeout=timeout, trust_env=False, follow_redirects=False
-        ) as temp_client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as temp_client:
             yield temp_client
         return
     loop = asyncio.get_running_loop()
@@ -161,11 +155,7 @@ def _is_safe_public_fetch_url(url: str) -> bool:
     if port not in (None, 80, 443):
         return False
     host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if (
-        not host
-        or host in ("localhost", "0.0.0.0")
-        or host.endswith((".local", ".internal", ".localhost"))
-    ):
+    if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal", ".localhost")):
         return False
     if host.isdigit() or host.startswith("0x"):
         return False
@@ -277,9 +267,7 @@ async def call_deepseek_search_api(
             for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
                 await _acquire_search_rate_slot()
                 try:
-                    resp = await client.post(
-                        endpoint, headers=headers, json=payload, timeout=30.0
-                    )
+                    resp = await client.post(endpoint, headers=headers, json=payload, timeout=30.0)
                 except (
                     httpx.TimeoutException,
                     httpx.ConnectError,
@@ -310,11 +298,7 @@ async def call_deepseek_search_api(
         err_code = (
             None
             if is_cancel
-            else (
-                f"HTTP_{last_http_status}"
-                if last_http_status is not None and last_http_status >= 400
-                else None
-            )
+            else (f"HTTP_{last_http_status}" if last_http_status is not None and last_http_status >= 400 else None)
         )
         with contextlib.suppress(Exception, asyncio.CancelledError):
             await _safe_record_web_search_audit(
@@ -411,9 +395,7 @@ async def call_deepseek_fetch_api(
             for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
                 await _acquire_fetch_rate_slot()
                 try:
-                    resp = await client.post(
-                        endpoint, headers=headers, json={"url": clean_url}, timeout=35.0
-                    )
+                    resp = await client.post(endpoint, headers=headers, json={"url": clean_url}, timeout=35.0)
                 except (
                     httpx.TimeoutException,
                     httpx.ConnectError,
@@ -471,11 +453,7 @@ async def call_deepseek_fetch_api(
         err_code = (
             None
             if is_cancel
-            else (
-                f"HTTP_{last_http_status}"
-                if last_http_status is not None and last_http_status >= 400
-                else None
-            )
+            else (f"HTTP_{last_http_status}" if last_http_status is not None and last_http_status >= 400 else None)
         )
         with contextlib.suppress(Exception, asyncio.CancelledError):
             await _safe_record_web_search_audit(

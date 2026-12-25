@@ -198,9 +198,7 @@ async def test_get_accessible_node_enforces_canvas_acl_even_with_canvas_id(tmp_p
 
 @pytest.mark.asyncio
 async def test_apply_template_schema_and_lock_false_refusal(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.agents.canvas_ops.publish_canvas_event", lambda *_a, **_k: _async_val(None)
-    )
+    monkeypatch.setattr("app.agents.canvas_ops.publish_canvas_event", lambda *_a, **_k: _async_val(None))
     monkeypatch.setattr("app.agents.canvas_ops.is_node_locked", lambda _nid: _async_val(False))
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tpl.db'}")
@@ -270,12 +268,8 @@ async def test_apply_template_schema_and_lock_false_refusal(tmp_path: Path, monk
             assert "新建 2 项" in res["results_text"]
             assert "开场双镜头组" in res["results_text"]
 
-            nodes = list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all()
-            )
-            edges = list(
-                (await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all()
-            )
+            nodes = list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == cvs.id))).all())
+            edges = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == cvs.id))).all())
             assert len(nodes) == 3  # 2 media nodes + 1 wrapper group
             assert len(edges) == 1
 
@@ -314,29 +308,17 @@ async def test_apply_template_schema_and_lock_false_refusal(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_scoped_approval_rejection_preserves_batch1_and_run_goal(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_scoped_approval_rejection_preserves_batch1_and_run_goal(tmp_path: Path, monkeypatch) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         "app.orchestration.agent_runner.publish_canvas_event",
         lambda _cid, ev: _record_ev(events, ev),
     )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.is_run_cancelled", lambda _rid: _async_val(False)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([])
-    )
+    monkeypatch.setattr("app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None))
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _rid: _async_val(False))
+    monkeypatch.setattr("app.orchestration.agent_runner.get_canvas_presence_entries", lambda _c: _async_val([]))
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'appr.db'}")
     async with engine.begin() as conn:
@@ -357,15 +339,9 @@ async def test_scoped_approval_rejection_preserves_batch1_and_run_goal(
             await db.flush()
             db.add(Message(thread_id=thd.id, sender_role="user", content="原始创作目标"))
 
-            n_b1 = CanvasNode(
-                canvas_id=cvs.id, node_type="image", title="Batch1Node", status="queued"
-            )
-            n_b2 = CanvasNode(
-                canvas_id=cvs.id, node_type="image", title="Batch2Node", status="needs_review"
-            )
-            n_b2_dep = CanvasNode(
-                canvas_id=cvs.id, node_type="video", title="Batch2Dep", status="needs_review"
-            )
+            n_b1 = CanvasNode(canvas_id=cvs.id, node_type="image", title="Batch1Node", status="queued")
+            n_b2 = CanvasNode(canvas_id=cvs.id, node_type="image", title="Batch2Node", status="needs_review")
+            n_b2_dep = CanvasNode(canvas_id=cvs.id, node_type="video", title="Batch2Dep", status="needs_review")
             db.add_all([n_b1, n_b2, n_b2_dep])
             await db.flush()
 
@@ -471,23 +447,15 @@ async def test_scoped_approval_rejection_preserves_batch1_and_run_goal(
 
 
 @pytest.mark.asyncio
-async def test_recover_orphaned_work_heals_queued_node_and_emits_sse(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_recover_orphaned_work_heals_queued_node_and_emits_sse(tmp_path: Path, monkeypatch) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         "app.orchestration.agent_runner.publish_canvas_event",
         lambda _cid, ev: _record_ev(events, ev),
     )
-    monkeypatch.setattr(
-        "app.orchestration.recovery.is_node_locked", lambda _nid: _async_val(False)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.recovery.is_run_lease_held", lambda _rid: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.agent_runner.is_run_cancelled", lambda _rid: _async_val(False)
-    )
+    monkeypatch.setattr("app.orchestration.recovery.is_node_locked", lambda _nid: _async_val(False))
+    monkeypatch.setattr("app.orchestration.recovery.is_run_lease_held", lambda _rid: _async_val(True))
+    monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", lambda _rid: _async_val(False))
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rec.db'}")
     async with engine.begin() as conn:
@@ -501,9 +469,7 @@ async def test_recover_orphaned_work_heals_queued_node_and_emits_sse(
             cvs = Canvas(title="Recovery")
             db.add(cvs)
             await db.flush()
-            nd = CanvasNode(
-                canvas_id=cvs.id, node_type="image", title="QueuedNode", status="queued"
-            )
+            nd = CanvasNode(canvas_id=cvs.id, node_type="image", title="QueuedNode", status="queued")
             run = AgentRun(canvas_id=cvs.id, goal="g", status="running")
             db.add_all([nd, run])
             await db.flush()
@@ -591,9 +557,7 @@ async def test_arq_max_tries_alias_url_safety_and_throttler_hydration(monkeypatc
     nd = CanvasNode(id="nod_deadbeef1234", canvas_id="cvs_1", node_type="image", title="赛博海报")
     reg = AliasRegistry([nd])
     alias = reg.alias_of(nd.id)
-    raw_reply = (
-        f"已生成 [{alias}] 与 {nd.id}，预览地址：/static/storage/canvas/cvs_1/{nd.id}.svg"
-    )
+    raw_reply = f"已生成 [{alias}] 与 {nd.id}，预览地址：/static/storage/canvas/cvs_1/{nd.id}.svg"
     cleaned = sanitize_reply_aliases(raw_reply, reg)
     assert "[[赛博海报]]" not in cleaned
     assert cleaned.count("[赛博海报]") == 2

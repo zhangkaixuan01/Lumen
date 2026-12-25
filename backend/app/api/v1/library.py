@@ -202,9 +202,7 @@ async def list_templates(
             else None
         )
     else:
-        team_vis_clauses: list[Any] = [
-            and_(tpl_tid_empty, WorkflowTemplate.user_id == current_user.id)
-        ]
+        team_vis_clauses: list[Any] = [and_(tpl_tid_empty, WorkflowTemplate.user_id == current_user.id)]
         if accessible_tids:
             team_vis_clauses.append(tpl_tid_expr.in_(list(accessible_tids)))
         team_clause = and_(
@@ -217,10 +215,7 @@ async def list_templates(
             return []
         rows = (
             await db.scalars(
-                select(WorkflowTemplate)
-                .where(team_clause)
-                .order_by(WorkflowTemplate.created_at.desc())
-                .limit(limit)
+                select(WorkflowTemplate).where(team_clause).order_by(WorkflowTemplate.created_at.desc()).limit(limit)
             )
         ).all()
         return [
@@ -246,10 +241,7 @@ async def list_templates(
 
     rows = (
         await db.scalars(
-            select(WorkflowTemplate)
-            .where(or_(*all_clauses))
-            .order_by(WorkflowTemplate.created_at.desc())
-            .limit(limit)
+            select(WorkflowTemplate).where(or_(*all_clauses)).order_by(WorkflowTemplate.created_at.desc()).limit(limit)
         )
     ).all()
 

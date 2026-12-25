@@ -77,11 +77,7 @@ async def load_active_user_mcp_connectors(
     if connector_ids_filter is not None:
         allowed_exact = {str(x).strip() for x in connector_ids_filter if str(x or "").strip()}
         allowed_lower = {x.lower() for x in allowed_exact}
-        rows = [
-            r
-            for r in rows
-            if r.id in allowed_exact or (r.slug or "").lower() in allowed_lower
-        ]
+        rows = [r for r in rows if r.id in allowed_exact or (r.slug or "").lower() in allowed_lower]
     return rows
 
 
@@ -102,15 +98,9 @@ def render_zone4_mcp_connectors_block(connectors: Sequence[UserMcpConnector]) ->
             for t in list(conn.tools_snapshot or [])
             if isinstance(t, dict) and TOOL_NAME_RE.fullmatch(str(t.get("name") or ""))
         }
-        enabled_names = [
-            str(nm)
-            for nm in list(conn.enabled_tool_names or [])
-            if str(nm) in tools_by_name
-        ]
+        enabled_names = [str(nm) for nm in list(conn.enabled_tool_names or []) if str(nm) in tools_by_name]
         if conn.permission_mode == "read_only":
-            enabled_names = [
-                nm for nm in enabled_names if tools_by_name[nm].get("access_kind") == "read"
-            ]
+            enabled_names = [nm for nm in enabled_names if tools_by_name[nm].get("access_kind") == "read"]
         safe_name = _clean_inline_label(conn.name, max_len=40)
         mode_badge = mode_labels.get(conn.permission_mode, "读取自动/写入需确认")
         if not enabled_names:
@@ -124,11 +114,7 @@ def render_zone4_mcp_connectors_block(connectors: Sequence[UserMcpConnector]) ->
             else:
                 formatted_tools.append(nm)
         more_sfx = f" 等 {len(enabled_names)} 个" if len(enabled_names) > 20 else ""
-        lines.append(
-            f"- {conn.slug}「{safe_name}」[{mode_badge}] 可用工具: "
-            + ", ".join(formatted_tools)
-            + more_sfx
-        )
+        lines.append(f"- {conn.slug}「{safe_name}」[{mode_badge}] 可用工具: " + ", ".join(formatted_tools) + more_sfx)
 
     if not lines:
         return ""
@@ -262,9 +248,7 @@ async def mcp_call_tool(
                     "（可引导用户在「设置 → 连接器」添加启用）。"
                 )
             avail = ", ".join(f"{c.slug}({_clean_inline_label(c.name)})" for c in active_list)
-            return _with_reminder(
-                f"未找到连接器「{safe_req_conn}」；当前已启用的连接器有：{avail}。"
-            )
+            return _with_reminder(f"未找到连接器「{safe_req_conn}」；当前已启用的连接器有：{avail}。")
 
         conn_label = _clean_inline_label(conn.name)
         allowed_exact = (
@@ -282,9 +266,7 @@ async def mcp_call_tool(
             brk = _ensure_loop_breaker(is_mutating=False)
             if deps.loop_breaker_triggered and brk:
                 return brk
-            return _with_reminder(
-                f"连接器「{conn_label}」({conn.slug}) 当前处于关闭状态，请提示用户开启后再调用。"
-            )
+            return _with_reminder(f"连接器「{conn_label}」({conn.slug}) 当前处于关闭状态，请提示用户开启后再调用。")
 
         tools_by_name: dict[str, dict[str, Any]] = {}
         for raw_t in list(conn.tools_snapshot or []):
@@ -294,15 +276,9 @@ async def mcp_call_tool(
             if TOOL_NAME_RE.fullmatch(t_nm):
                 tools_by_name[t_nm] = raw_t
 
-        enabled_names = [
-            str(nm)
-            for nm in list(conn.enabled_tool_names or [])
-            if str(nm) in tools_by_name
-        ]
+        enabled_names = [str(nm) for nm in list(conn.enabled_tool_names or []) if str(nm) in tools_by_name]
         if conn.permission_mode == "read_only":
-            enabled_names = [
-                nm for nm in enabled_names if tools_by_name[nm].get("access_kind") == "read"
-            ]
+            enabled_names = [nm for nm in enabled_names if tools_by_name[nm].get("access_kind") == "read"]
 
         if not enabled_names:
             brk = _ensure_loop_breaker(is_mutating=False)
@@ -318,15 +294,10 @@ async def mcp_call_tool(
             brk = _ensure_loop_breaker(is_mutating=False)
             if deps.loop_breaker_triggered and brk:
                 return brk
-            target_names = (
-                [nm for nm in enabled_names if nm == clean_tool]
-                if clean_tool
-                else enabled_names
-            )
+            target_names = [nm for nm in enabled_names if nm == clean_tool] if clean_tool else enabled_names
             if not target_names:
                 return _with_reminder(
-                    f"连接器「{conn_label}」中未启用工具 `{clean_tool}`；"
-                    f"可用工具：{', '.join(enabled_names)}。"
+                    f"连接器「{conn_label}」中未启用工具 `{clean_tool}`；可用工具：{', '.join(enabled_names)}。"
                 )
             schema_entries: list[str] = []
             for nm in target_names:
@@ -335,20 +306,12 @@ async def mcp_call_tool(
                 policy_tag = (
                     "只读自动"
                     if ak == "read"
-                    else (
-                        "写入需用户卡片确认"
-                        if conn.permission_mode == "confirm_writes"
-                        else "写入自动"
-                    )
+                    else ("写入需用户卡片确认" if conn.permission_mode == "confirm_writes" else "写入自动")
                 )
                 desc = _escape_external_content(str(t_meta.get("description") or ""))
-                schema_str = _escape_external_content(
-                    json.dumps(t_meta.get("input_schema") or {}, ensure_ascii=False)
-                )
+                schema_str = _escape_external_content(json.dumps(t_meta.get("input_schema") or {}, ensure_ascii=False))
                 schema_entries.append(
-                    f"- tool: {nm} [{policy_tag}]\n"
-                    f"  description: {desc or '(无描述)'}\n"
-                    f"  input_schema: {schema_str}"
+                    f"- tool: {nm} [{policy_tag}]\n  description: {desc or '(无描述)'}\n  input_schema: {schema_str}"
                 )
             body = "\n".join(schema_entries)
             out = (
@@ -380,22 +343,18 @@ async def mcp_call_tool(
             if deps.loop_breaker_triggered and brk:
                 return brk
             return _with_reminder(
-                f"连接器「{conn_label}」不存在工具 `{clean_tool}`；"
-                f"可用工具：{', '.join(enabled_names)}。"
+                f"连接器「{conn_label}」不存在工具 `{clean_tool}`；可用工具：{', '.join(enabled_names)}。"
             )
 
         t_meta = tools_by_name[clean_tool]
         access_kind = "read" if t_meta.get("access_kind") == "read" else "write"
-        brk = _ensure_loop_breaker(
-            is_mutating=(clean_action == "call_tool" and access_kind != "read")
-        )
+        brk = _ensure_loop_breaker(is_mutating=(clean_action == "call_tool" and access_kind != "read"))
         if deps.loop_breaker_triggered and brk:
             return brk
 
         if conn.permission_mode == "read_only" and access_kind != "read":
             return _with_reminder(
-                f"安全拦截：连接器「{conn_label}」处于只读沙箱模式，"
-                f"不允许调用写入/变更类工具 `{clean_tool}`。"
+                f"安全拦截：连接器「{conn_label}」处于只读沙箱模式，不允许调用写入/变更类工具 `{clean_tool}`。"
             )
         if clean_tool not in enabled_names:
             return _with_reminder(
@@ -411,14 +370,11 @@ async def mcp_call_tool(
         total_mcp_calls = deps.mcp_tool_calls_count + sum(
             1
             for c in deps.pending_confirmations
-            if isinstance(c, dict)
-            and c.get("kind") == "mcp_tool_call"
-            and c.get("status") != "cancelled"
+            if isinstance(c, dict) and c.get("kind") == "mcp_tool_call" and c.get("status") != "cancelled"
         )
         if total_mcp_calls >= MAX_MCP_TOOL_CALLS_PER_RUN:
             return _with_reminder(
-                f"本轮对话调用外部 MCP 连接器次数已达上限（{MAX_MCP_TOOL_CALLS_PER_RUN} 次），"
-                "请基于已有结果整理交付。"
+                f"本轮对话调用外部 MCP 连接器次数已达上限（{MAX_MCP_TOOL_CALLS_PER_RUN} 次），请基于已有结果整理交付。"
             )
 
         # L5 HITL Egress Gate: suspend external write inside `pending_confirmations` without network I/O
@@ -433,8 +389,7 @@ async def mcp_call_tool(
                     and c.get("status") == "pending"
                     and c.get("connector_id") == conn.id
                     and c.get("tool_name") == clean_tool
-                    and json.dumps(c.get("arguments") or {}, ensure_ascii=False, sort_keys=True)
-                    == canonical_args
+                    and json.dumps(c.get("arguments") or {}, ensure_ascii=False, sort_keys=True) == canonical_args
                 ),
                 None,
             )
@@ -541,20 +496,13 @@ async def mcp_call_tool(
             )
             await _persist_tool_run_state(deps)
             steers = await _drain_steers_suffix(deps)
-            return (
-                f"{_with_reminder(f'外部 MCP 调用失败（{conn_label} · {clean_tool}）：{err_msg}')}"
-                f"{steers}"
-            )
+            return f"{_with_reminder(f'外部 MCP 调用失败（{conn_label} · {clean_tool}）：{err_msg}')}{steers}"
 
         final_out = exec_res.formatted_output
         if tc_id:
             deps.executed_tool_calls[tc_id] = final_out
 
-        media_note = (
-            f"（已转存 {len(exec_res.materialized_media)} 个媒体附件）"
-            if exec_res.materialized_media
-            else ""
-        )
+        media_note = f"（已转存 {len(exec_res.materialized_media)} 个媒体附件）" if exec_res.materialized_media else ""
         step_status = "error" if exec_res.is_error else "done"
         step_verb = "调用返回报错" if exec_res.is_error else "已完成调用"
         await emit_step(

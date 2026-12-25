@@ -83,9 +83,7 @@ _DEDUPABLE_SSE_TYPES = frozenset(
     }
 )
 _FORBIDDEN_ACTIVE_EXTENSIONS = (".svg", ".svgz", ".html", ".htm", ".xhtml")
-_FORBIDDEN_ACTIVE_MIMES = frozenset(
-    {"image/svg+xml", "text/html", "application/xhtml+xml"}
-)
+_FORBIDDEN_ACTIVE_MIMES = frozenset({"image/svg+xml", "text/html", "application/xhtml+xml"})
 _NON_IMAGE_MEDIA_EXTENSIONS = (
     ".mp4",
     ".mov",
@@ -440,18 +438,12 @@ async def handle_save_to_assets(
     """Save a canvas node OR chat attachment to Asset Library (promoting uploaded Assets in-place)."""
     raw_title = str(raw_op.get("title") or raw_op.get("name") or "").strip()[:200]
     folder_key = next(
-        (
-            k
-            for k in ("folder", "folder_name", "category")
-            if k in raw_op and raw_op.get(k) is not None
-        ),
+        (k for k in ("folder", "folder_name", "category") if k in raw_op and raw_op.get(k) is not None),
         None,
     )
     has_folder = folder_key is not None
     raw_folder = _normalize_asset_folder_arg(raw_op.get(folder_key)) if has_folder else ""
-    raw_space = str(
-        raw_op.get("space_type") or raw_op.get("space") or raw_op.get("scope") or ""
-    ).strip().lower()
+    raw_space = str(raw_op.get("space_type") or raw_op.get("space") or raw_op.get("scope") or "").strip().lower()
     if raw_space and raw_space not in ("personal", "team"):
         results_lines.append(
             f"#{idx + 1} save_to_assets 失败: 不支持的 space_type '{raw_space}'（仅支持 personal 或 team）"
@@ -504,14 +496,9 @@ async def handle_save_to_assets(
                 c_meta = dict(cand.meta or {})
                 if not await is_asset_owner(db, cand, c_meta, deps.requester_user_id):
                     continue
-                key_matches = bool(
-                    eff_obj_key
-                    and str(cand.object_key or "").strip().lower() == eff_obj_key.lower()
-                )
+                key_matches = bool(eff_obj_key and str(cand.object_key or "").strip().lower() == eff_obj_key.lower())
                 url_matches = bool(
-                    not eff_obj_key
-                    and eff_pub_url
-                    and str(cand.public_url or "").strip() == eff_pub_url
+                    not eff_obj_key and eff_pub_url and str(cand.public_url or "").strip() == eff_pub_url
                 )
                 if key_matches or url_matches:
                     existing_ast = cand
@@ -523,9 +510,7 @@ async def handle_save_to_assets(
             meta = copy.deepcopy(before_meta)
 
             eff_space_type = (
-                raw_space
-                if raw_space in ("personal", "team")
-                else str(meta.get("space_type") or "personal")
+                raw_space if raw_space in ("personal", "team") else str(meta.get("space_type") or "personal")
             )
             eff_team_id: str | None = None
             if eff_space_type == "team":
@@ -573,9 +558,7 @@ async def handle_save_to_assets(
                 if eff_space_type == "personal":
                     if ast_cvs is not None and ast_cvs.space_type == "team":
                         existing_ast.canvas_id = None
-                elif ast_cvs is not None and (
-                    ast_cvs.space_type != "team" or ast_cvs.team_id != eff_team_id
-                ):
+                elif ast_cvs is not None and (ast_cvs.space_type != "team" or ast_cvs.team_id != eff_team_id):
                     existing_ast.canvas_id = None
 
             existing_ast.meta = meta
@@ -593,9 +576,7 @@ async def handle_save_to_assets(
                     "folder_name": raw_folder if created_folder else None,
                     "folder_space_type": eff_space_type if created_folder else None,
                     "team_id": eff_team_id if created_folder else None,
-                    "after_updated_at": (
-                        existing_ast.updated_at.isoformat() if existing_ast.updated_at else ""
-                    ),
+                    "after_updated_at": (existing_ast.updated_at.isoformat() if existing_ast.updated_at else ""),
                 }
             )
             _enqueue_library_event(
@@ -633,9 +614,7 @@ async def handle_save_to_assets(
             elif canvas.space_type == "team" and canvas.team_id:
                 eff_team_id = canvas.team_id
             else:
-                results_lines.append(
-                    f"#{idx + 1} save_to_assets 失败: 团队空间素材必须指定有效的所属团队"
-                )
+                results_lines.append(f"#{idx + 1} save_to_assets 失败: 团队空间素材必须指定有效的所属团队")
                 return
 
         created_folder = False
@@ -654,10 +633,7 @@ async def handle_save_to_assets(
                 return
 
         title_val = (
-            raw_title
-            or str(att.get("title") or att.get("name") or att.get("filename") or "上传素材").strip()[
-                :200
-            ]
+            raw_title or str(att.get("title") or att.get("name") or att.get("filename") or "上传素材").strip()[:200]
         )
         media_type_val = _infer_attachment_media_type(att, att_mime)
         meta_new: dict[str, Any] = {
@@ -705,9 +681,7 @@ async def handle_save_to_assets(
         )
         folder_sfx = f"，目录「{raw_folder}」" if raw_folder else ""
         space_sfx = "，团队空间" if eff_space_type == "team" else ""
-        results_lines.append(
-            f"#{idx + 1} 已将附件「{title_val}」存入素材库 ({asset.id}{folder_sfx}{space_sfx})"
-        )
+        results_lines.append(f"#{idx + 1} 已将附件「{title_val}」存入素材库 ({asset.id}{folder_sfx}{space_sfx})")
         summary_tags.append("存入素材库")
         return
 
@@ -725,22 +699,17 @@ async def handle_save_to_assets(
         results_lines.append(f"#{idx + 1} save_to_assets 失败: 节点暂无可保存的内容")
         return
 
-    storage_provider_name = str(
-        out.get("storage_provider") or getattr(deps.storage, "name", "local") or "local"
-    )
+    storage_provider_name = str(out.get("storage_provider") or getattr(deps.storage, "name", "local") or "local")
     raw_out_obj_key = str(out.get("object_key") or "").strip()
     mime_val = str(
-        out.get("mime_type")
-        or ("text/markdown" if target.node_type == "text" else "application/octet-stream")
+        out.get("mime_type") or ("text/markdown" if target.node_type == "text" else "application/octet-stream")
     )
     if (
         _is_forbidden_active_media_url(url)
         or _is_forbidden_active_media_url(raw_out_obj_key)
         or _is_forbidden_active_mime(mime_val)
     ):
-        results_lines.append(
-            f"#{idx + 1} save_to_assets 拒绝: 不允许保存 SVG/HTML 等可执行文档作为素材"
-        )
+        results_lines.append(f"#{idx + 1} save_to_assets 拒绝: 不允许保存 SVG/HTML 等可执行文档作为素材")
         return
 
     allow_unauth_same_canvas = deps.requester_user_id is None
@@ -748,9 +717,7 @@ async def handle_save_to_assets(
     if raw_out_obj_key:
         norm_obj_key = normalize_storage_object_key(raw_out_obj_key)
         if not norm_obj_key or _is_forbidden_active_media_url(norm_obj_key):
-            results_lines.append(
-                f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象"
-            )
+            results_lines.append(f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象")
             return
         key_ok = await is_storage_object_key_authorized(
             norm_obj_key,
@@ -760,9 +727,7 @@ async def handle_save_to_assets(
             allow_unauthenticated_same_canvas=allow_unauth_same_canvas,
         )
         if not key_ok:
-            results_lines.append(
-                f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象"
-            )
+            results_lines.append(f"#{idx + 1} save_to_assets 拒绝: 无权绑定目标节点的本地存储对象")
             return
 
     url_key: str | None = None
@@ -774,9 +739,7 @@ async def handle_save_to_assets(
             allow_unauthenticated_same_canvas=allow_unauth_same_canvas,
         )
         if not url_ok:
-            results_lines.append(
-                f"#{idx + 1} save_to_assets 拒绝: 目标节点的媒体链接未授权或不合法"
-            )
+            results_lines.append(f"#{idx + 1} save_to_assets 拒绝: 目标节点的媒体链接未授权或不合法")
             return
 
     if norm_obj_key and url_key and norm_obj_key.lower() != url_key.lower():
@@ -809,14 +772,9 @@ async def handle_save_to_assets(
                 ):
                     key_ok_match = (
                         not eff_real_obj_key
-                        or str(cand_by_id.object_key or "").strip().lower()
-                        == eff_real_obj_key.lower()
+                        or str(cand_by_id.object_key or "").strip().lower() == eff_real_obj_key.lower()
                     )
-                    url_ok_match = (
-                        bool(eff_real_obj_key)
-                        or not url
-                        or str(cand_by_id.public_url or "").strip() == url
-                    )
+                    url_ok_match = bool(eff_real_obj_key) or not url or str(cand_by_id.public_url or "").strip() == url
                     if key_ok_match and url_ok_match:
                         existing_node_ast = cand_by_id
         if existing_node_ast is None and eff_real_obj_key:
@@ -851,11 +809,7 @@ async def handle_save_to_assets(
         eff_space_type = (
             raw_space
             if raw_space in ("personal", "team")
-            else (
-                existing_meta_space
-                if existing_meta_space in ("personal", "team")
-                else canvas.space_type
-            )
+            else (existing_meta_space if existing_meta_space in ("personal", "team") else canvas.space_type)
         )
         eff_team_id: str | None = None
         if eff_space_type == "team":
@@ -910,9 +864,7 @@ async def handle_save_to_assets(
             if eff_space_type == "personal":
                 if ast_cvs is not None and ast_cvs.space_type == "team":
                     existing_node_ast.canvas_id = None
-            elif ast_cvs is not None and (
-                ast_cvs.space_type != "team" or ast_cvs.team_id != eff_team_id
-            ):
+            elif ast_cvs is not None and (ast_cvs.space_type != "team" or ast_cvs.team_id != eff_team_id):
                 existing_node_ast.canvas_id = None
 
         existing_node_ast.meta = meta
@@ -930,11 +882,7 @@ async def handle_save_to_assets(
                 "folder_name": raw_folder if created_folder else None,
                 "folder_space_type": eff_space_type if created_folder else None,
                 "team_id": eff_team_id if created_folder else None,
-                "after_updated_at": (
-                    existing_node_ast.updated_at.isoformat()
-                    if existing_node_ast.updated_at
-                    else ""
-                ),
+                "after_updated_at": (existing_node_ast.updated_at.isoformat() if existing_node_ast.updated_at else ""),
             }
         )
         _enqueue_library_event(
@@ -971,9 +919,7 @@ async def handle_save_to_assets(
         elif canvas.space_type == "team" and canvas.team_id:
             eff_team_id = canvas.team_id
         else:
-            results_lines.append(
-                f"#{idx + 1} save_to_assets 失败: 团队空间素材必须指定有效的所属团队"
-            )
+            results_lines.append(f"#{idx + 1} save_to_assets 失败: 团队空间素材必须指定有效的所属团队")
             return
 
     created_folder = False
@@ -1070,9 +1016,7 @@ async def handle_save_to_assets(
     )
     folder_sfx = f"，目录「{raw_folder}」" if raw_folder else ""
     space_sfx = "，团队空间" if eff_space_type == "team" else ""
-    results_lines.append(
-        f"#{idx + 1} 已将「{target.title}」存入素材库 ({asset.id}{folder_sfx}{space_sfx})"
-    )
+    results_lines.append(f"#{idx + 1} 已将「{target.title}」存入素材库 ({asset.id}{folder_sfx}{space_sfx})")
     summary_tags.append("存入素材库")
 
 
@@ -1110,9 +1054,7 @@ async def handle_update_asset(
         return
 
     if meta.get("deleted_from_library"):
-        results_lines.append(
-            f"#{idx + 1} update_asset 失败: 素材 ({asset_id}) 已从素材库中删除，无法更新"
-        )
+        results_lines.append(f"#{idx + 1} update_asset 失败: 素材 ({asset_id}) 已从素材库中删除，无法更新")
         return
 
     title_key = next(
@@ -1132,9 +1074,7 @@ async def handle_update_asset(
     has_space = space_key is not None
     has_team_id = "team_id" in raw_op and raw_op.get("team_id") is not None
     if not any((has_title, has_folder, has_space, has_team_id)):
-        results_lines.append(
-            f"#{idx + 1} update_asset 失败: 未提供需要更新的字段（title/folder/space_type）"
-        )
+        results_lines.append(f"#{idx + 1} update_asset 失败: 未提供需要更新的字段（title/folder/space_type）")
         return
 
     new_title = ""
@@ -1173,11 +1113,7 @@ async def handle_update_asset(
             results_lines.append(f"#{idx + 1} update_asset 失败: {exc}")
             return
 
-    new_folder = (
-        _normalize_asset_folder_arg(raw_op.get(folder_key))
-        if (has_folder and folder_key is not None)
-        else ""
-    )
+    new_folder = _normalize_asset_folder_arg(raw_op.get(folder_key)) if (has_folder and folder_key is not None) else ""
     before_meta = copy.deepcopy(meta)
     before_canvas_id = asset.canvas_id
 
@@ -1203,9 +1139,7 @@ async def handle_update_asset(
     if target_space == "team" and eff_team_id:
         meta["space_type"] = "team"
         meta["team_id"] = eff_team_id
-        if asset_cvs is not None and (
-            asset_cvs.space_type != "team" or asset_cvs.team_id != eff_team_id
-        ):
+        if asset_cvs is not None and (asset_cvs.space_type != "team" or asset_cvs.team_id != eff_team_id):
             asset.canvas_id = None
     else:
         if has_space or (asset_cvs is not None and asset_cvs.space_type == "team"):
@@ -1247,9 +1181,7 @@ async def handle_update_asset(
     if has_space:
         details.append("团队空间" if target_space == "team" else "个人空间")
     detail_sfx = f"（{' · '.join(details)}）" if details else ""
-    results_lines.append(
-        f"#{idx + 1} 已更新素材「{meta.get('title') or asset.id}」({asset.id}){detail_sfx}"
-    )
+    results_lines.append(f"#{idx + 1} 已更新素材「{meta.get('title') or asset.id}」({asset.id}){detail_sfx}")
     summary_tags.append("更新素材")
 
 
@@ -1279,9 +1211,7 @@ async def handle_manage_asset_folder(
         )
         return
 
-    folder_name = str(
-        raw_op.get("name") or raw_op.get("folder_name") or raw_op.get("folder") or ""
-    ).strip()
+    folder_name = str(raw_op.get("name") or raw_op.get("folder_name") or raw_op.get("folder") or "").strip()
     if not folder_name:
         results_lines.append(f"#{idx + 1} manage_asset_folder 失败: 目录名称不能为空")
         return
@@ -1299,9 +1229,7 @@ async def handle_manage_asset_folder(
     if eff_space == "team":
         req_tid = str(raw_op.get("team_id") or "").strip() or None
         must_fail_closed = bool(
-            action == "create"
-            or req_tid
-            or (canvas is not None and canvas.space_type == "team" and canvas.team_id)
+            action == "create" or req_tid or (canvas is not None and canvas.space_type == "team" and canvas.team_id)
         )
         try:
             eff_tid = await resolve_team_id_for_asset_write(
@@ -1454,19 +1382,13 @@ async def handle_delete_assets(
             continue
         meta = dict(ast.meta or {})
         if not await is_asset_owner(db, ast, meta, uid, canvas_cache=canvas_cache):
-            results_lines.append(
-                f"#{idx + 1} delete_assets 拒绝: 无权删除他人创建的素材 ({aid})"
-            )
+            results_lines.append(f"#{idx + 1} delete_assets 拒绝: 无权删除他人创建的素材 ({aid})")
             continue
         if del_scope == "library" and meta.get("deleted_from_library"):
-            results_lines.append(
-                f"#{idx + 1} delete_assets 失败: 素材 ({aid}) 已从素材库中删除"
-            )
+            results_lines.append(f"#{idx + 1} delete_assets 失败: 素材 ({aid}) 已从素材库中删除")
             continue
         if del_scope == "history" and meta.get("deleted_from_history"):
-            results_lines.append(
-                f"#{idx + 1} delete_assets 失败: 素材 ({aid}) 已从生成历史中删除"
-            )
+            results_lines.append(f"#{idx + 1} delete_assets 失败: 素材 ({aid}) 已从生成历史中删除")
             continue
         valid_rows.append((ast, meta))
 
@@ -1486,16 +1408,13 @@ async def handle_delete_assets(
                 "id": ast.id,
                 "title": title,
                 "media_type": ast.media_type,
-                "thumbnail_url": ast.thumbnail_url
-                or (ast.public_url if ast.media_type == "image" else None),
+                "thumbnail_url": ast.thumbnail_url or (ast.public_url if ast.media_type == "image" else None),
                 "folder": meta.get("folder"),
                 "space_type": str(meta.get("space_type") or "personal"),
             }
         )
 
-    joined_titles = "、".join(titles[:6]) + (
-        f" 等 {len(titles)} 项" if len(titles) > 6 else ""
-    )
+    joined_titles = "、".join(titles[:6]) + (f" 等 {len(titles)} 项" if len(titles) > 6 else "")
     noun = "生成历史" if del_scope == "history" else "素材"
     confirm_item: dict[str, Any] = {
         "run_id": deps.run_id,
@@ -1616,9 +1535,7 @@ async def handle_delete_character_card(
         )
         return
     top_scope: str | None = (
-        "folder"
-        if raw_scope in ("project", "folder")
-        else ("canvas" if raw_scope == "canvas" else None)
+        "folder" if raw_scope in ("project", "folder") else ("canvas" if raw_scope == "canvas" else None)
     )
 
     # Each spec: (explicit_card_id, explicit_name, scope_override, flexible_token)
@@ -1631,9 +1548,7 @@ async def handle_delete_character_card(
                 c_nm = str(entry.get("name") or "").strip().lstrip("@").strip() or None
                 e_sc_raw = str(entry.get("scope") or "").strip().lower()
                 e_sc = (
-                    "folder"
-                    if e_sc_raw in ("project", "folder")
-                    else ("canvas" if e_sc_raw == "canvas" else top_scope)
+                    "folder" if e_sc_raw in ("project", "folder") else ("canvas" if e_sc_raw == "canvas" else top_scope)
                 )
                 if c_id or c_nm:
                     specs.append((c_id, c_nm, e_sc, None))
@@ -1669,29 +1584,19 @@ async def handle_delete_character_card(
         specs.append((single_cid, single_nm, top_scope, None))
 
     if not specs:
-        results_lines.append(
-            f"#{idx + 1} delete_character_card 失败: 请提供要删除的角色 card_id、name 或 cards 列表"
-        )
+        results_lines.append(f"#{idx + 1} delete_character_card 失败: 请提供要删除的角色 card_id、name 或 cards 列表")
         return
 
-    canvas_cards = [
-        dict(c)
-        for c in list((canvas.settings or {}).get("character_cards") or [])
-        if isinstance(c, dict)
-    ]
+    canvas_cards = [dict(c) for c in list((canvas.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
     folder_obj: CanvasFolder | None = None
     folder_cards: list[dict[str, Any]] = []
     if canvas.folder_id:
         folder_obj = await db.scalar(
-            select(CanvasFolder)
-            .where(CanvasFolder.id == canvas.folder_id)
-            .execution_options(populate_existing=True)
+            select(CanvasFolder).where(CanvasFolder.id == canvas.folder_id).execution_options(populate_existing=True)
         )
         if folder_obj is not None:
             folder_cards = [
-                dict(c)
-                for c in list((folder_obj.settings or {}).get("character_cards") or [])
-                if isinstance(c, dict)
+                dict(c) for c in list((folder_obj.settings or {}).get("character_cards") or []) if isinstance(c, dict)
             ]
 
     def _match_spec(
@@ -1729,9 +1634,7 @@ async def handle_delete_character_card(
                 )
                 continue
             if hit is None:
-                results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 未在项目角色库中找到目标角色卡 ({label})"
-                )
+                results_lines.append(f"#{idx + 1} delete_character_card 失败: 未在项目角色库中找到目标角色卡 ({label})")
                 continue
             hit_id = str(hit.get("id") or "").strip()
             if hit_id and hit_id not in seen_ids_by_scope["folder"]:
@@ -1747,9 +1650,7 @@ async def handle_delete_character_card(
                 )
                 continue
             if hit is None:
-                results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 未在画布角色库中找到目标角色卡 ({label})"
-                )
+                results_lines.append(f"#{idx + 1} delete_character_card 失败: 未在画布角色库中找到目标角色卡 ({label})")
                 continue
             hit_id = str(hit.get("id") or "").strip()
             if hit_id and hit_id not in seen_ids_by_scope["canvas"]:
@@ -1758,9 +1659,7 @@ async def handle_delete_character_card(
         else:
             c_hit, c_ambig, c_by_id = _match_spec(canvas_cards, spec_cid, spec_nm, flex_tok)
             f_hit, f_ambig, f_by_id = (
-                _match_spec(folder_cards, spec_cid, spec_nm, flex_tok)
-                if folder_obj is not None
-                else (None, [], False)
+                _match_spec(folder_cards, spec_cid, spec_nm, flex_tok) if folder_obj is not None else (None, [], False)
             )
             if c_ambig or f_ambig:
                 amb_pairs: list[tuple[dict[str, Any], str | None]] = [
@@ -1796,9 +1695,7 @@ async def handle_delete_character_card(
                     seen_ids_by_scope["folder"].add(hit_id)
                     resolved_by_scope["folder"].append(f_hit)
             else:
-                results_lines.append(
-                    f"#{idx + 1} delete_character_card 失败: 未找到目标角色卡 ({label})"
-                )
+                results_lines.append(f"#{idx + 1} delete_character_card 失败: 未找到目标角色卡 ({label})")
 
     # Strictly enforce folder edit permission for project cards (never silently downgrade!)
     if resolved_by_scope["folder"]:
@@ -1807,9 +1704,7 @@ async def handle_delete_character_card(
         elif deps.requester_user_id:
             can_edit_fld, _ = await resolve_folder_access(db, folder_obj, deps.requester_user_id)
             if not can_edit_fld:
-                results_lines.append(
-                    f"#{idx + 1} delete_character_card 拒绝: 无权编辑项目角色库"
-                )
+                results_lines.append(f"#{idx + 1} delete_character_card 拒绝: 无权编辑项目角色库")
                 resolved_by_scope["folder"] = []
 
     for grp_scope in ("canvas", "folder"):
@@ -1825,11 +1720,7 @@ async def handle_delete_character_card(
             cname = str(c.get("name") or "").strip().lstrip("@").strip() or cid
             refs = [str(u).strip() for u in list(c.get("reference_image_urls") or []) if str(u or "").strip()]
             thumb = str(c.get("avatar_url") or "").strip() or (refs[0] if refs else None)
-            subtitle = (
-                str(c.get("role_tag") or "").strip()
-                or str(c.get("description") or "").strip()[:40]
-                or None
-            )
+            subtitle = str(c.get("role_tag") or "").strip() or str(c.get("description") or "").strip()[:40] or None
             card_ids.append(cid)
             titles.append(f"@{cname}")
             items.append(
@@ -1841,9 +1732,7 @@ async def handle_delete_character_card(
                     "scope": "project" if grp_scope == "folder" else "canvas",
                 }
             )
-        joined_titles = "、".join(titles[:6]) + (
-            f" 等 {len(titles)} 张" if len(titles) > 6 else ""
-        )
+        joined_titles = "、".join(titles[:6]) + (f" 等 {len(titles)} 张" if len(titles) > 6 else "")
         scope_noun = "项目" if grp_scope == "folder" else "画布"
         confirm_item: dict[str, Any] = {
             "run_id": deps.run_id,
@@ -1891,11 +1780,7 @@ async def handle_update_template(
         results_lines.append(f"#{idx + 1} update_template 失败: 未找到模板 ({tpl_id})")
         return
 
-    accessible_tids = (
-        await get_user_team_ids(db, deps.requester_user_id)
-        if deps.requester_user_id
-        else set()
-    )
+    accessible_tids = await get_user_team_ids(db, deps.requester_user_id) if deps.requester_user_id else set()
     if not can_modify_template(tpl, deps.requester_user_id, accessible_team_ids=accessible_tids):
         reason = "系统预置模板不可修改" if tpl.space_type == "public" else "仅模板创建者本人可修改"
         results_lines.append(f"#{idx + 1} update_template 拒绝: {reason} ({tpl_id})")
@@ -1913,9 +1798,7 @@ async def handle_update_template(
     has_desc = desc_key is not None
     has_tags = "tags" in raw_op
     if not has_name and not has_desc and not has_tags:
-        results_lines.append(
-            f"#{idx + 1} update_template 失败: 未提供需要更新的 name、description 或 tags"
-        )
+        results_lines.append(f"#{idx + 1} update_template 失败: 未提供需要更新的 name、description 或 tags")
         return
 
     clean_name = ""
@@ -1972,9 +1855,7 @@ async def handle_update_template(
         data={"action": "update", "template_id": tpl.id},
     )
     tag_sfx = (
-        f"（标签：{'、'.join(after_tags)}）"
-        if (has_tags and after_tags)
-        else ("（已清空标签）" if has_tags else "")
+        f"（标签：{'、'.join(after_tags)}）" if (has_tags and after_tags) else ("（已清空标签）" if has_tags else "")
     )
     results_lines.append(f"#{idx + 1} 已更新模板「{tpl.name}」({tpl.id}){tag_sfx}")
     summary_tags.append("更新模板")
@@ -2041,9 +1922,7 @@ async def handle_delete_templates(
         }
         for t in valid_tpls
     ]
-    joined_titles = "、".join(titles[:6]) + (
-        f" 等 {len(titles)} 个" if len(titles) > 6 else ""
-    )
+    joined_titles = "、".join(titles[:6]) + (f" 等 {len(titles)} 个" if len(titles) > 6 else "")
     confirm_item: dict[str, Any] = {
         "run_id": deps.run_id,
         "thread_id": deps.thread_id,
@@ -2075,11 +1954,7 @@ async def _resolve_folder_card_canvas_ids(
 ) -> list[str]:
     """Return ordered accessible canvas IDs in `folder`, prioritizing canvases owning `card['source_node_ids']`."""
     ordered: list[str] = []
-    src_nids = [
-        str(s).strip()
-        for s in list(card.get("source_node_ids") or [])
-        if str(s or "").strip()
-    ]
+    src_nids = [str(s).strip() for s in list(card.get("source_node_ids") or []) if str(s or "").strip()]
     if src_nids:
         owner_canvases = (
             await db.scalars(
@@ -2096,10 +1971,7 @@ async def _resolve_folder_card_canvas_ids(
 
     sibling_canvases = (
         await db.scalars(
-            select(Canvas)
-            .where(Canvas.folder_id == folder.id)
-            .order_by(Canvas.updated_at.desc())
-            .limit(20)
+            select(Canvas).where(Canvas.folder_id == folder.id).order_by(Canvas.updated_at.desc()).limit(20)
         )
     ).all()
     for sc in sibling_canvases:
@@ -2136,17 +2008,11 @@ async def _find_copy_source_card(
                 return None, [], None, f"拒绝: 无权访问来源项目文件夹 ({from_folder_id})"
         elif from_folder_id != canvas.folder_id:
             return None, [], None, f"拒绝: 无权访问来源项目文件夹 ({from_folder_id})"
-        f_cards = [
-            dict(c)
-            for c in list((src_fld.settings or {}).get("character_cards") or [])
-            if isinstance(c, dict)
-        ]
+        f_cards = [dict(c) for c in list((src_fld.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
         hit = _find_card_in_list(f_cards, card_id=copy_from_card_id, name=None)
         if hit is None:
             return None, [], None, f"失败: 未在来源项目中找到角色卡 ({copy_from_card_id})"
-        cand_cids = await _resolve_folder_card_canvas_ids(
-            db, src_fld, hit, uid=uid, fallback_canvas_id=deps.canvas_id
-        )
+        cand_cids = await _resolve_folder_card_canvas_ids(db, src_fld, hit, uid=uid, fallback_canvas_id=deps.canvas_id)
         return hit, cand_cids, src_fld.user_id, None
 
     if from_canvas_id:
@@ -2158,11 +2024,7 @@ async def _find_copy_source_card(
                 return None, [], None, f"拒绝: 无权访问来源画布 ({from_canvas_id})"
         elif from_canvas_id != canvas.id:
             return None, [], None, f"拒绝: 无权访问来源画布 ({from_canvas_id})"
-        c_cards = [
-            dict(c)
-            for c in list((src_cvs.settings or {}).get("character_cards") or [])
-            if isinstance(c, dict)
-        ]
+        c_cards = [dict(c) for c in list((src_cvs.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
         hit = _find_card_in_list(c_cards, card_id=copy_from_card_id, name=None)
         if hit is not None:
             return hit, [src_cvs.id], src_cvs.user_id, None
@@ -2170,9 +2032,7 @@ async def _find_copy_source_card(
             src_fld = await db.get(CanvasFolder, src_cvs.folder_id)
             if src_fld is not None and (not uid or await has_folder_access(db, src_fld, uid)):
                 f_cards = [
-                    dict(c)
-                    for c in list((src_fld.settings or {}).get("character_cards") or [])
-                    if isinstance(c, dict)
+                    dict(c) for c in list((src_fld.settings or {}).get("character_cards") or []) if isinstance(c, dict)
                 ]
                 f_hit = _find_card_in_list(f_cards, card_id=copy_from_card_id, name=None)
                 if f_hit is not None:
@@ -2185,11 +2045,7 @@ async def _find_copy_source_card(
         return None, [], None, f"失败: 未在来源画布中找到角色卡 ({copy_from_card_id})"
 
     # Auto-search: current canvas & folder first, then bounded accessible folders & canvases
-    cur_c_cards = [
-        dict(c)
-        for c in list((canvas.settings or {}).get("character_cards") or [])
-        if isinstance(c, dict)
-    ]
+    cur_c_cards = [dict(c) for c in list((canvas.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
     hit = _find_card_in_list(cur_c_cards, card_id=copy_from_card_id, name=None)
     if hit is not None:
         return hit, [canvas.id], canvas.user_id, None
@@ -2198,9 +2054,7 @@ async def _find_copy_source_card(
         cur_fld = await db.get(CanvasFolder, canvas.folder_id)
         if cur_fld is not None:
             f_cards = [
-                dict(c)
-                for c in list((cur_fld.settings or {}).get("character_cards") or [])
-                if isinstance(c, dict)
+                dict(c) for c in list((cur_fld.settings or {}).get("character_cards") or []) if isinstance(c, dict)
             ]
             f_hit = _find_card_in_list(f_cards, card_id=copy_from_card_id, name=None)
             if f_hit is not None:
@@ -2236,12 +2090,8 @@ async def _find_copy_source_card(
     fld_clauses: list[Any] = [CanvasFolder.user_id == uid]
     cvs_clauses: list[Any] = [Canvas.user_id == uid]
     if accessible_tids:
-        fld_clauses.append(
-            (CanvasFolder.space_type == "team") & CanvasFolder.team_id.in_(list(accessible_tids))
-        )
-        cvs_clauses.append(
-            (Canvas.space_type == "team") & Canvas.team_id.in_(list(accessible_tids))
-        )
+        fld_clauses.append((CanvasFolder.space_type == "team") & CanvasFolder.team_id.in_(list(accessible_tids)))
+        cvs_clauses.append((Canvas.space_type == "team") & Canvas.team_id.in_(list(accessible_tids)))
     if granted_fids:
         fld_clauses.append(CanvasFolder.id.in_(granted_fids))
         cvs_clauses.append(Canvas.folder_id.in_(granted_fids))
@@ -2250,9 +2100,7 @@ async def _find_copy_source_card(
 
     def _card_id_prefilter(settings_col: Any) -> Any:
         if is_pg:
-            return cast(settings_col, JSONB).contains(
-                {"character_cards": [{"id": copy_from_card_id}]}
-            )
+            return cast(settings_col, JSONB).contains({"character_cards": [{"id": copy_from_card_id}]})
         return cast(settings_col, String).contains(copy_from_card_id)
 
     cand_folders = (
@@ -2270,11 +2118,7 @@ async def _find_copy_source_card(
     for cfld in cand_folders:
         if not await has_folder_access(db, cfld, uid):
             continue
-        f_cards = [
-            dict(c)
-            for c in list((cfld.settings or {}).get("character_cards") or [])
-            if isinstance(c, dict)
-        ]
+        f_cards = [dict(c) for c in list((cfld.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
         f_hit = _find_card_in_list(f_cards, card_id=copy_from_card_id, name=None)
         if f_hit is not None:
             cand_cids = await _resolve_folder_card_canvas_ids(
@@ -2297,11 +2141,7 @@ async def _find_copy_source_card(
     for ccvs in cand_canvases:
         if not await has_canvas_access(db, ccvs, uid):
             continue
-        c_cards = [
-            dict(c)
-            for c in list((ccvs.settings or {}).get("character_cards") or [])
-            if isinstance(c, dict)
-        ]
+        c_cards = [dict(c) for c in list((ccvs.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
         c_hit = _find_card_in_list(c_cards, card_id=copy_from_card_id, name=None)
         if c_hit is not None:
             return c_hit, [ccvs.id], ccvs.user_id, None
@@ -2337,10 +2177,7 @@ async def handle_upsert_character_card(
     copy_from_id = str(raw_op.get("copy_from_card_id") or "").strip()
     if copy_from_id:
         from_cid = str(raw_op.get("from_canvas_id") or "").strip() or None
-        from_fid = (
-            str(raw_op.get("from_folder_id") or raw_op.get("from_project_id") or "").strip()
-            or None
-        )
+        from_fid = str(raw_op.get("from_folder_id") or raw_op.get("from_project_id") or "").strip() or None
         src_card, src_cids, src_owner_id, copy_err = await _find_copy_source_card(
             copy_from_card_id=copy_from_id,
             from_canvas_id=from_cid,
@@ -2384,9 +2221,7 @@ async def handle_upsert_character_card(
         if not copied_avatar and auth_copied_urls:
             copied_avatar = auth_copied_urls[0]
 
-        copied_base = {
-            k: v for k, v in copy.deepcopy(src_card).items() if not str(k).startswith("_")
-        }
+        copied_base = {k: v for k, v in copy.deepcopy(src_card).items() if not str(k).startswith("_")}
         copied_base.pop("id", None)
         copied_base["source_node_ids"] = []
         copied_base["reference_image_urls"] = auth_copied_urls
@@ -2395,17 +2230,13 @@ async def handle_upsert_character_card(
         raw_copied_vref = str(copied_base.get("voice_reference_audio_url") or "").strip()
         if raw_copied_vref:
             copied_vref_ok = False
-            if not _is_forbidden_active_media_url(raw_copied_vref) and not _is_pure_image_media_url(
-                raw_copied_vref
-            ):
+            if not _is_forbidden_active_media_url(raw_copied_vref) and not _is_pure_image_media_url(raw_copied_vref):
                 for cand_cid in auth_cids_to_try:
                     ok_cvr, _ = await _authorize_media_url(
                         raw_copied_vref,
                         deps=deps,
                         db=db,
-                        allow_unauthenticated_same_canvas=(
-                            allow_unauth_same_canvas and cand_cid == deps.canvas_id
-                        ),
+                        allow_unauthenticated_same_canvas=(allow_unauth_same_canvas and cand_cid == deps.canvas_id),
                         canvas_id_override=cand_cid,
                     )
                     if ok_cvr:
@@ -2446,11 +2277,7 @@ async def handle_upsert_character_card(
 
     # 2) Load current canvas cards & optional folder (locked in canonical PG order after Canvas)
     canvas_cards = copy.deepcopy(
-        [
-            dict(c)
-            for c in list((canvas.settings or {}).get("character_cards") or [])
-            if isinstance(c, dict)
-        ]
+        [dict(c) for c in list((canvas.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
     )
     folder_obj: CanvasFolder | None = None
     folder_cards: list[dict[str, Any]] = []
@@ -2462,27 +2289,19 @@ async def handle_upsert_character_card(
     need_folder = bool(canvas.folder_id and req_scope != "canvas")
     if need_folder and canvas.folder_id:
         fld_stmt = (
-            select(CanvasFolder)
-            .where(CanvasFolder.id == canvas.folder_id)
-            .execution_options(populate_existing=True)
+            select(CanvasFolder).where(CanvasFolder.id == canvas.folder_id).execution_options(populate_existing=True)
         )
         if is_pg:
             fld_stmt = fld_stmt.with_for_update()
         folder_obj = await db.scalar(fld_stmt)
         if folder_obj is not None:
             folder_cards = copy.deepcopy(
-                [
-                    dict(c)
-                    for c in list((folder_obj.settings or {}).get("character_cards") or [])
-                    if isinstance(c, dict)
-                ]
+                [dict(c) for c in list((folder_obj.settings or {}).get("character_cards") or []) if isinstance(c, dict)]
             )
 
     has_name_param = "name" in raw_op and raw_op.get("name") is not None
     raw_clean_name = (
-        re.sub(r"\s+", " ", str(raw_op.get("name") or "").strip()).lstrip("@").strip()[:48]
-        if has_name_param
-        else ""
+        re.sub(r"\s+", " ", str(raw_op.get("name") or "").strip()).lstrip("@").strip()[:48] if has_name_param else ""
     )
     if has_name_param and not raw_clean_name:
         results_lines.append(f"#{idx + 1} upsert_character_card 失败: 角色名称不能为空")
@@ -2496,23 +2315,17 @@ async def handle_upsert_character_card(
 
     if target_card_id:
         hit_folder = (
-            _find_card_in_list(folder_cards, card_id=target_card_id, name=None)
-            if folder_obj is not None
-            else None
+            _find_card_in_list(folder_cards, card_id=target_card_id, name=None) if folder_obj is not None else None
         )
         hit_canvas = _find_card_in_list(canvas_cards, card_id=target_card_id, name=None)
         if req_scope in ("project", "folder"):
             if folder_obj is None:
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 当前画布未归属项目文件夹"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 失败: 当前画布未归属项目文件夹")
                 return False
             if uid:
                 can_edit_fld, _ = await resolve_folder_access(db, folder_obj, uid)
                 if not can_edit_fld:
-                    results_lines.append(
-                        f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库"
-                    )
+                    results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库")
                     return False
             if hit_folder is None:
                 results_lines.append(
@@ -2534,9 +2347,7 @@ async def handle_upsert_character_card(
                 if uid and folder_obj is not None:
                     can_edit_fld, _ = await resolve_folder_access(db, folder_obj, uid)
                     if not can_edit_fld:
-                        results_lines.append(
-                            f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库"
-                        )
+                        results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库")
                         return False
                 is_folder = True
                 target_folder = folder_obj
@@ -2544,18 +2355,14 @@ async def handle_upsert_character_card(
             elif hit_canvas is not None:
                 existing_card = hit_canvas
             else:
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 失败: 未找到目标角色卡 ({target_card_id})"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 失败: 未找到目标角色卡 ({target_card_id})")
                 return False
     elif req_scope in ("project", "folder") and canvas.folder_id and folder_obj is not None:
         can_edit_fld = True
         if uid:
             can_edit_fld, _ = await resolve_folder_access(db, folder_obj, uid)
         f_hit, f_ambig = (
-            _resolve_card_in_list(folder_cards, card_id=None, name=lookup_name)
-            if lookup_name
-            else (None, [])
+            _resolve_card_in_list(folder_cards, card_id=None, name=lookup_name) if lookup_name else (None, [])
         )
         if f_ambig:
             amb_desc = _format_ambiguous_cards([(c, "项目") for c in f_ambig])
@@ -2569,15 +2376,11 @@ async def handle_upsert_character_card(
             target_folder = folder_obj
             existing_card = f_hit
         elif f_hit is not None:
-            results_lines.append(
-                f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库"
-            )
+            results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权编辑项目角色库")
             return False
         else:
             c_hit, c_ambig = (
-                _resolve_card_in_list(canvas_cards, card_id=None, name=lookup_name)
-                if lookup_name
-                else (None, [])
+                _resolve_card_in_list(canvas_cards, card_id=None, name=lookup_name) if lookup_name else (None, [])
             )
             if c_ambig:
                 amb_desc = _format_ambiguous_cards([(c, "画布") for c in c_ambig])
@@ -2641,7 +2444,7 @@ async def handle_upsert_character_card(
                     f_nm = str(f_hit.get("name") or lookup_name).strip().lstrip("@").strip()
                     results_lines.append(
                         f"#{idx + 1} upsert_character_card 拒绝: 角色 @{f_nm} 属于项目角色库，"
-                        "当前用户无权编辑项目角色库（如需在当前画布创建独立副本，请显式指定 scope=\"canvas\"）"
+                        '当前用户无权编辑项目角色库（如需在当前画布创建独立副本，请显式指定 scope="canvas"）'
                     )
                     return False
                 is_folder = True
@@ -2651,13 +2454,11 @@ async def handle_upsert_character_card(
     prev_cards = folder_cards if (is_folder and target_folder is not None) else canvas_cards
     if is_folder and target_folder is not None:
         is_shared_target_scope = bool(
-            target_folder.space_type == "team"
-            or (target_folder.user_id and uid and str(target_folder.user_id) != uid)
+            target_folder.space_type == "team" or (target_folder.user_id and uid and str(target_folder.user_id) != uid)
         )
     else:
         is_shared_target_scope = bool(
-            canvas.space_type == "team"
-            or (canvas.user_id and uid and str(canvas.user_id) != uid)
+            canvas.space_type == "team" or (canvas.user_id and uid and str(canvas.user_id) != uid)
         )
 
     shared_scope_cids: list[str] | None = None
@@ -2665,11 +2466,7 @@ async def handle_upsert_character_card(
     async def _is_voice_url_shared_safe(cand_url: str) -> bool:
         nonlocal shared_scope_cids
         clean_u = str(cand_url or "").strip()
-        if (
-            not clean_u
-            or _is_forbidden_active_media_url(clean_u)
-            or _is_pure_image_media_url(clean_u)
-        ):
+        if not clean_u or _is_forbidden_active_media_url(clean_u) or _is_pure_image_media_url(clean_u):
             return False
         if not is_internal_storage_url(clean_u, deps.storage):
             return bool(_is_public_http_url(clean_u))
@@ -2678,13 +2475,7 @@ async def handle_upsert_character_card(
             return False
         if shared_scope_cids is None:
             if is_folder and target_folder is not None:
-                sib_ids = list(
-                    (
-                        await db.scalars(
-                            select(Canvas.id).where(Canvas.folder_id == target_folder.id)
-                        )
-                    ).all()
-                )
+                sib_ids = list((await db.scalars(select(Canvas.id).where(Canvas.folder_id == target_folder.id))).all())
                 shared_scope_cids = list(dict.fromkeys([deps.canvas_id, *sib_ids]))
             else:
                 shared_scope_cids = [deps.canvas_id]
@@ -2699,16 +2490,10 @@ async def handle_upsert_character_card(
                 return False
         return True
 
-    async def _authorize_voice_ref_audio_url(
-        cand_url: str, *, require_shared: bool
-    ) -> tuple[bool, bool]:
+    async def _authorize_voice_ref_audio_url(cand_url: str, *, require_shared: bool) -> tuple[bool, bool]:
         """Return `(is_authorized_for_requester, is_shared_safe_if_required)`."""
         clean_u = str(cand_url or "").strip()
-        if (
-            not clean_u
-            or _is_forbidden_active_media_url(clean_u)
-            or _is_pure_image_media_url(clean_u)
-        ):
+        if not clean_u or _is_forbidden_active_media_url(clean_u) or _is_pure_image_media_url(clean_u):
             return False, False
         ok_u, _ = await _authorize_media_url(
             clean_u,
@@ -2742,13 +2527,9 @@ async def handle_upsert_character_card(
     if raw_clean_name and not matched_by_alias:
         clean_name = raw_clean_name
     elif existing_card is not None:
-        clean_name = (
-            str(existing_card.get("name") or "").strip().lstrip("@").strip()[:48]
-        )
+        clean_name = str(existing_card.get("name") or "").strip().lstrip("@").strip()[:48]
     elif copied_base is not None:
-        clean_name = (
-            str(copied_base.get("name") or "").strip().lstrip("@").strip()[:48]
-        )
+        clean_name = str(copied_base.get("name") or "").strip().lstrip("@").strip()[:48]
     else:
         clean_name = ""
 
@@ -2795,9 +2576,7 @@ async def handle_upsert_character_card(
     if "attachment_indices" in raw_op and raw_op.get("attachment_indices") is not None:
         raw_att_list = raw_op.get("attachment_indices")
         if not isinstance(raw_att_list, list):
-            results_lines.append(
-                f"#{idx + 1} upsert_character_card 失败: attachment_indices 必须是整数列表"
-            )
+            results_lines.append(f"#{idx + 1} upsert_character_card 失败: attachment_indices 必须是整数列表")
             return False
         for raw_ai in raw_att_list:
             a_idx, a_err = _parse_attachment_index(raw_ai, deps.attachments)
@@ -2811,9 +2590,7 @@ async def handle_upsert_character_card(
     skipped_non_image_notes: list[str] = []
     for a_idx in att_indices:
         raw_att = deps.attachments[a_idx]
-        validated_att, att_val_err = await _validate_attachment_media(
-            raw_att, deps=deps, db=db
-        )
+        validated_att, att_val_err = await _validate_attachment_media(raw_att, deps=deps, db=db)
         if att_val_err is not None or validated_att is None:
             results_lines.append(f"#{idx + 1} upsert_character_card {att_val_err}")
             return False
@@ -2874,12 +2651,7 @@ async def handle_upsert_character_card(
                 else (canvas if (ast is not None and ast.canvas_id == canvas.id) else None)
             )
             auth_cids: set[str] = set()
-            if (
-                ast_cvs is not None
-                and ast_cvs.id != canvas.id
-                and uid
-                and await has_canvas_access(db, ast_cvs, uid)
-            ):
+            if ast_cvs is not None and ast_cvs.id != canvas.id and uid and await has_canvas_access(db, ast_cvs, uid):
                 auth_cids.add(ast_cvs.id)
             if ast is None or not _is_asset_authorized(
                 ast,
@@ -2889,17 +2661,13 @@ async def handle_upsert_character_card(
                 authorized_canvas_ids=auth_cids,
                 accessible_team_ids=acc_tids,
             ):
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 拒绝: 素材不存在或无权访问 ({aid})"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 素材不存在或无权访问 ({aid})")
                 return False
             ast_mt = str(ast.media_type or "").strip().lower()
             if ast_mt == "image":
                 cand_u = str(ast.public_url or "").strip()
                 if not cand_u or cand_u.startswith("node://") or _is_non_image_media_url(cand_u):
-                    results_lines.append(
-                        f"#{idx + 1} upsert_character_card 失败: 图片素材 ({aid}) 缺少可用图片链接"
-                    )
+                    results_lines.append(f"#{idx + 1} upsert_character_card 失败: 图片素材 ({aid}) 缺少可用图片链接")
                     return False
             elif ast_mt == "video":
                 raw_pub = str(ast.public_url or "").strip()
@@ -2932,9 +2700,7 @@ async def handle_upsert_character_card(
                 canvas_id_override=ast.canvas_id or deps.canvas_id,
             )
             if not u_ok:
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 拒绝: 素材链接未授权或不安全 ({aid})"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 素材链接未授权或不安全 ({aid})")
                 return False
             if cand_u not in asset_urls:
                 asset_urls.append(cand_u)
@@ -2961,9 +2727,7 @@ async def handle_upsert_character_card(
 
     for check_u in (*explicit_ref_urls, *add_ref_urls):
         if _is_non_image_media_url(check_u):
-            results_lines.append(
-                f"#{idx + 1} upsert_character_card 失败: 角色参考图仅支持图片链接，拒绝绑定非图片媒体"
-            )
+            results_lines.append(f"#{idx + 1} upsert_character_card 失败: 角色参考图仅支持图片链接，拒绝绑定非图片媒体")
             return False
         ok_u, _ = await _authorize_media_url(
             check_u,
@@ -2972,9 +2736,7 @@ async def handle_upsert_character_card(
             allow_unauthenticated_same_canvas=allow_unauth_same_canvas,
         )
         if not ok_u:
-            results_lines.append(
-                f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的参考图链接"
-            )
+            results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的参考图链接")
             return False
 
     has_avatar_param = "avatar_url" in raw_op
@@ -2994,9 +2756,7 @@ async def handle_upsert_character_card(
                 allow_unauthenticated_same_canvas=allow_unauth_same_canvas,
             )
             if not ok_av:
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的头像链接"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的头像链接")
                 return False
             explicit_avatar_url = cand_av
 
@@ -3030,13 +2790,9 @@ async def handle_upsert_character_card(
         if not cand_vref:
             merged_card["voice_reference_audio_url"] = None
         else:
-            ok_vr, shared_vr_ok = await _authorize_voice_ref_audio_url(
-                cand_vref, require_shared=is_shared_target_scope
-            )
+            ok_vr, shared_vr_ok = await _authorize_voice_ref_audio_url(cand_vref, require_shared=is_shared_target_scope)
             if not ok_vr:
-                results_lines.append(
-                    f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的参考音频链接"
-                )
+                results_lines.append(f"#{idx + 1} upsert_character_card 拒绝: 无权绑定未授权或不安全的参考音频链接")
                 return False
             if not shared_vr_ok:
                 results_lines.append(
@@ -3071,9 +2827,7 @@ async def handle_upsert_character_card(
             explicit_vcl_row = vcl_row_explicit
             merged_card["voice_clone_id"] = vcl_row_explicit.id
             if not str(raw_op.get("voice_model_spec") or "").strip():
-                merged_card["voice_model_spec"] = (
-                    f"{vcl_row_explicit.provider}:{vcl_row_explicit.target_model}"
-                )
+                merged_card["voice_model_spec"] = f"{vcl_row_explicit.provider}:{vcl_row_explicit.target_model}"
             vcl_src_cand = str(vcl_row_explicit.source_audio_url or "").strip()
             if not has_explicit_vref and vcl_src_cand:
                 ok_vsrc, shared_vsrc_ok = await _authorize_voice_ref_audio_url(
@@ -3087,9 +2841,7 @@ async def handle_upsert_character_card(
 
     # Alias merging: `aliases` (replace), `alias` (singular merge), `add_aliases` / `remove_aliases`
     has_replace_aliases = "aliases" in raw_op
-    singular_aliases = (
-        _parse_alias_tokens(raw_op.get("alias")) if raw_op.get("alias") is not None else []
-    )
+    singular_aliases = _parse_alias_tokens(raw_op.get("alias")) if raw_op.get("alias") is not None else []
     add_alias_tokens = [
         *_parse_alias_tokens(raw_op.get("add_aliases")),
         *_parse_alias_tokens(raw_op.get("add_alias")),
@@ -3100,11 +2852,7 @@ async def handle_upsert_character_card(
     ]
     if has_replace_aliases or singular_aliases or add_alias_tokens or rem_alias_tokens:
         if has_replace_aliases:
-            cur_als = (
-                []
-                if raw_op.get("aliases") is None
-                else _parse_alias_tokens(raw_op.get("aliases"))
-            )
+            cur_als = [] if raw_op.get("aliases") is None else _parse_alias_tokens(raw_op.get("aliases"))
         else:
             cur_als = _parse_alias_tokens(merged_card.get("aliases"))
         seen_al_low = {a.lower() for a in cur_als}
@@ -3118,16 +2866,10 @@ async def handle_upsert_character_card(
         merged_card["aliases"] = cur_als
 
     # 9) Resolve `source_nodes` + incremental `add_source_nodes` / `remove_source_nodes`
-    has_src_node_param = any(
-        k in raw_op for k in ("source_node_ids", "source_nodes", "source_node")
-    )
+    has_src_node_param = any(k in raw_op for k in ("source_node_ids", "source_nodes", "source_node"))
     src_node_tokens = [
         *_as_str_list(raw_op.get("source_node_ids")),
-        *_as_str_list(
-            raw_op.get("source_nodes")
-            if "source_nodes" in raw_op
-            else raw_op.get("source_node")
-        ),
+        *_as_str_list(raw_op.get("source_nodes") if "source_nodes" in raw_op else raw_op.get("source_node")),
     ]
     add_src_tokens = [
         *_as_str_list(raw_op.get("add_source_nodes")),
@@ -3190,10 +2932,7 @@ async def handle_upsert_character_card(
         return found
 
     explicit_voice_tok = str(
-        raw_op.get("voice_node")
-        or raw_op.get("voice_reference_node")
-        or raw_op.get("audio_node")
-        or ""
+        raw_op.get("voice_node") or raw_op.get("voice_reference_node") or raw_op.get("audio_node") or ""
     ).strip()
     auto_voice_node: CanvasNode | None = None
 
@@ -3207,9 +2946,7 @@ async def handle_upsert_character_card(
                 touch_node(snd.id)
                 continue
             if snd.node_type not in ("image", "video"):
-                skipped_non_image_notes.append(
-                    f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）"
-                )
+                skipped_non_image_notes.append(f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）")
                 continue
             if snd.id not in resolved_replace_sids:
                 resolved_replace_sids.append(snd.id)
@@ -3244,9 +2981,7 @@ async def handle_upsert_character_card(
                 touch_node(snd.id)
                 continue
             if snd.node_type not in ("image", "video"):
-                skipped_non_image_notes.append(
-                    f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）"
-                )
+                skipped_non_image_notes.append(f"节点「{snd.title or snd.id}」（{snd.node_type} 非视觉节点）")
                 continue
             if snd.id not in eff_src_nids:
                 eff_src_nids.append(snd.id)
@@ -3272,9 +3007,7 @@ async def handle_upsert_character_card(
     elif auto_voice_node is not None:
         voice_target_nd = auto_voice_node
 
-    async def _bind_voice_from_audio_node(
-        aud_nd: CanvasNode, *, _visited: set[str] | None = None
-    ) -> None:
+    async def _bind_voice_from_audio_node(aud_nd: CanvasNode, *, _visited: set[str] | None = None) -> None:
         seen = _visited or set()
         if aud_nd.id in seen or len(seen) >= 3:
             return
@@ -3282,15 +3015,10 @@ async def handle_upsert_character_card(
         aud_out = dict(aud_nd.output or {})
         aud_cfg = dict(aud_nd.config or {})
         aud_params = dict(aud_cfg.get("params") or {})
-        vcl_id = str(
-            aud_out.get("voice_clone_id") or aud_params.get("voice_clone_id") or ""
-        ).strip()
-        aud_src_tag = (
-            str(aud_out.get("source") or "").strip().lower()
-        )
+        vcl_id = str(aud_out.get("voice_clone_id") or aud_params.get("voice_clone_id") or "").strip()
+        aud_src_tag = str(aud_out.get("source") or "").strip().lower()
         is_synthesized_tts = bool(vcl_id) or (
-            bool(aud_cfg.get("model"))
-            and aud_src_tag not in ("upload", "clip", "extracted")
+            bool(aud_cfg.get("model")) and aud_src_tag not in ("upload", "clip", "extracted")
         )
         if is_synthesized_tts:
             # CRITICAL SAFETY: NEVER bind a synthesized TTS node's `output.url` (spoken target lines)
@@ -3306,25 +3034,19 @@ async def handle_upsert_character_card(
                 if vcl_row is not None:
                     cand_vsrc = str(vcl_row.source_audio_url or "").strip()
                     ok_vsrc, shared_vsrc_ok = (
-                        await _authorize_voice_ref_audio_url(
-                            cand_vsrc, require_shared=is_shared_target_scope
-                        )
+                        await _authorize_voice_ref_audio_url(cand_vsrc, require_shared=is_shared_target_scope)
                         if cand_vsrc
                         else (False, False)
                     )
                     if not is_shared_target_scope:
                         merged_card["voice_clone_id"] = vcl_row.id
-                        merged_card["voice_model_spec"] = (
-                            f"{vcl_row.provider}:{vcl_row.target_model}"
-                        )
+                        merged_card["voice_model_spec"] = f"{vcl_row.provider}:{vcl_row.target_model}"
                         if ok_vsrc:
                             merged_card["voice_reference_audio_url"] = cand_vsrc
                         return
                     if ok_vsrc and shared_vsrc_ok:
                         merged_card["voice_clone_id"] = vcl_row.id
-                        merged_card["voice_model_spec"] = (
-                            f"{vcl_row.provider}:{vcl_row.target_model}"
-                        )
+                        merged_card["voice_model_spec"] = f"{vcl_row.provider}:{vcl_row.target_model}"
                         merged_card["voice_reference_audio_url"] = cand_vsrc
                         return
             in_edges = list(
@@ -3355,9 +3077,7 @@ async def handle_upsert_character_card(
 
         ref_url = str(aud_out.get("url") or "").strip()
         if ref_url:
-            ok_ref, shared_ref_ok = await _authorize_voice_ref_audio_url(
-                ref_url, require_shared=is_shared_target_scope
-            )
+            ok_ref, shared_ref_ok = await _authorize_voice_ref_audio_url(ref_url, require_shared=is_shared_target_scope)
             if ok_ref and shared_ref_ok:
                 merged_card["voice_reference_audio_url"] = ref_url
                 if uid:
@@ -3372,9 +3092,7 @@ async def handle_upsert_character_card(
                     )
                     if cached_vcl is not None:
                         merged_card["voice_clone_id"] = cached_vcl.id
-                        merged_card["voice_model_spec"] = (
-                            f"{cached_vcl.provider}:{cached_vcl.target_model}"
-                        )
+                        merged_card["voice_model_spec"] = f"{cached_vcl.provider}:{cached_vcl.target_model}"
 
     if voice_target_nd is not None:
         await _bind_voice_from_audio_node(voice_target_nd)
@@ -3416,9 +3134,7 @@ async def handle_upsert_character_card(
 
     # 10) Compute final `reference_image_urls` & `avatar_url` + 6-image overflow tracking
     cur_avatar = str(merged_card.get("avatar_url") or "").strip()
-    has_incremental_ops = bool(
-        add_ref_urls or rem_ref_urls or add_src_urls or removed_node_urls
-    )
+    has_incremental_ops = bool(add_ref_urls or rem_ref_urls or add_src_urls or removed_node_urls)
     has_direct_bind = bool(att_urls or asset_urls)
 
     truncated_refs = False
@@ -3426,9 +3142,7 @@ async def handle_upsert_character_card(
     refs_updated = False
     new_refs = list(cur_refs)
 
-    use_replace_mode = (
-        (has_ref_urls_param or has_src_node_param) and not guard_merge_instead_of_replace
-    )
+    use_replace_mode = (has_ref_urls_param or has_src_node_param) and not guard_merge_instead_of_replace
     if use_replace_mode:
         combined = list(
             dict.fromkeys(
@@ -3442,13 +3156,7 @@ async def handle_upsert_character_card(
                 ]
             )
         )
-        explicit_keep = (
-            set(explicit_ref_urls)
-            | set(add_ref_urls)
-            | set(att_urls)
-            | set(asset_urls)
-            | set(add_src_urls)
-        )
+        explicit_keep = set(explicit_ref_urls) | set(add_ref_urls) | set(att_urls) | set(asset_urls) | set(add_src_urls)
         removed_url_set = (set(rem_ref_urls) | removed_node_urls) - explicit_keep
         combined = [u for u in combined if u not in removed_url_set]
         if combined or (has_ref_urls_param and raw_op.get("reference_image_urls") == []):
@@ -3456,11 +3164,7 @@ async def handle_upsert_character_card(
             refs_updated = True
     elif has_incremental_ops or has_direct_bind or guard_merge_instead_of_replace:
         explicit_retain = (
-            set(replace_src_urls)
-            | set(add_ref_urls)
-            | set(att_urls)
-            | set(asset_urls)
-            | set(add_src_urls)
+            set(replace_src_urls) | set(add_ref_urls) | set(att_urls) | set(asset_urls) | set(add_src_urls)
         )
         removed_url_set = (set(rem_ref_urls) | removed_node_urls) - explicit_retain
         kept_refs = [u for u in cur_refs if u not in removed_url_set]
@@ -3487,27 +3191,15 @@ async def handle_upsert_character_card(
 
     # Recompute `avatar_url` cleanly
     if has_avatar_param:
-        merged_card["avatar_url"] = (
-            explicit_avatar_url if explicit_avatar_url else (new_refs[0] if new_refs else None)
-        )
+        merged_card["avatar_url"] = explicit_avatar_url if explicit_avatar_url else (new_refs[0] if new_refs else None)
     elif refs_updated:
-        if (
-            not cur_avatar
-            or cur_avatar in removed_url_set
-            or (use_replace_mode and cur_avatar not in new_refs)
-        ):
+        if not cur_avatar or cur_avatar in removed_url_set or (use_replace_mode and cur_avatar not in new_refs):
             merged_card["avatar_url"] = new_refs[0] if new_refs else None
 
     # 11) Sanitize, persist & broadcast SSE
-    sanitized = sanitize_character_cards(
-        [*base_cards, merged_card], max_items=MAX_CHARACTER_CARDS
-    )
+    sanitized = sanitize_character_cards([*base_cards, merged_card], max_items=MAX_CHARACTER_CARDS)
     saved_entry = next(
-        (
-            c
-            for c in sanitized
-            if str(c.get("name") or "").strip().lower() == clean_name.lower()
-        ),
+        (c for c in sanitized if str(c.get("name") or "").strip().lower() == clean_name.lower()),
         merged_card,
     )
     if eff_src_nids or "source_node_ids" in merged_card:
@@ -3523,13 +3215,7 @@ async def handle_upsert_character_card(
         target_folder.settings = f_settings
         target_folder.updated_at = datetime.now(UTC)
         flag_modified(target_folder, "settings")
-        sibling_cids = list(
-            (
-                await db.scalars(
-                    select(Canvas.id).where(Canvas.folder_id == target_folder.id)
-                )
-            ).all()
-        )
+        sibling_cids = list((await db.scalars(select(Canvas.id).where(Canvas.folder_id == target_folder.id))).all())
         ev_payload = {
             "scope": "folder",
             "folder_id": target_folder.id,
@@ -3570,9 +3256,7 @@ async def handle_upsert_character_card(
         {
             "kind": "upsert_character_card",
             "scope": "folder" if is_folder else "canvas",
-            "folder_id": (
-                target_folder.id if (is_folder and target_folder is not None) else None
-            ),
+            "folder_id": (target_folder.id if (is_folder and target_folder is not None) else None),
             "card_id": card_id_val,
             "before_card": before_card_snap,
             "before_cards": prev_cards,
@@ -3586,16 +3270,8 @@ async def handle_upsert_character_card(
         if saved_entry.get("voice_clone_id")
         else ("，已绑定参考音色" if saved_entry.get("voice_reference_audio_url") else "")
     )
-    trunc_note = (
-        f"；注意：角色参考图上限为 {MAX_CARD_REF_IMAGES} 张，超出部分未写入"
-        if truncated_refs
-        else ""
-    )
-    skip_note = (
-        f"；已跳过非图片项：{'、'.join(skipped_non_image_notes)}"
-        if skipped_non_image_notes
-        else ""
-    )
+    trunc_note = f"；注意：角色参考图上限为 {MAX_CARD_REF_IMAGES} 张，超出部分未写入" if truncated_refs else ""
+    skip_note = f"；已跳过非图片项：{'、'.join(skipped_non_image_notes)}" if skipped_non_image_notes else ""
     results_lines.append(
         f"#{idx + 1} 已保存角色卡 @{clean_name} 至{scope_label}"
         f"（参考图 {ref_cnt} 张{dyn_note}{ark_note}{voice_note}） "

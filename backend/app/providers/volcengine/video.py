@@ -46,6 +46,7 @@ def _is_non_retryable_poll_error(exc: Exception) -> bool:
         status_code = getattr(resp, "status_code", None)
     return isinstance(status_code, int) and status_code in _NON_RETRYABLE_POLL_STATUSES
 
+
 _ARK_VIDEO_WIRE_MODEL_ALIASES: dict[str, str] = {
     "doubao-seedance-2-6": "doubao-seedance-2-6-261215",
     "doubao-seedance-2.6": "doubao-seedance-2-6-261215",
@@ -99,12 +100,7 @@ def _resolve_ark_video_model_id(model_id: str) -> str:
 
 def _is_seedance_2_0(model_id: str) -> bool:
     low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
-    return (
-        "seedance-2-0" in low
-        or "seedance-2.0" in low
-        or "seedance2.0" in low
-        or "seedance2-0" in low
-    )
+    return "seedance-2-0" in low or "seedance-2.0" in low or "seedance2.0" in low or "seedance2-0" in low
 
 
 def _is_seedance_2_0_fast_or_mini(model_id: str) -> bool:
@@ -119,12 +115,7 @@ def _is_seedance_2_5_flash(model_id: str) -> bool:
 
 def _is_seedance_2_6(model_id: str) -> bool:
     low = _resolve_ark_video_model_id(model_id).lower().replace("_", "-")
-    return (
-        "seedance-2-6" in low
-        or "seedance-2.6" in low
-        or "seedance2.6" in low
-        or "seedance2-6" in low
-    )
+    return "seedance-2-6" in low or "seedance-2.6" in low or "seedance2.6" in low or "seedance2-6" in low
 
 
 is_seedance_2_6 = _is_seedance_2_6
@@ -254,9 +245,7 @@ class VolcengineVideoProvider(VideoGenProvider):
     def _get_ark(self) -> Any:
         if self._ark is None:
             self._ark_http_client = build_volcengine_http_client()
-            self._ark = build_volcengine_ark_client(
-                self.settings, http_client=self._ark_http_client
-            )
+            self._ark = build_volcengine_ark_client(self.settings, http_client=self._ark_http_client)
         return self._ark
 
     async def aclose(self) -> None:
@@ -365,9 +354,7 @@ class VolcengineVideoProvider(VideoGenProvider):
 
         ratio = req.ratio
         task_type = req.omni_reference_task_type
-        has_any_refs = bool(
-            req.reference_image_urls or req.reference_video_urls or req.reference_audio_urls
-        )
+        has_any_refs = bool(req.reference_image_urls or req.reference_video_urls or req.reference_audio_urls)
         res_norm = str(req.resolution or "").strip().lower() or None
         emit_draft = False
 
@@ -624,10 +611,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                         _attach_video_err_ids(poll_exc, task_id=task_id, request_id=err_rid)
                         raise
                     consecutive_poll_errors += 1
-                    if (
-                        consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                        or time.monotonic() >= deadline
-                    ):
+                    if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                         _attach_video_err_ids(poll_exc, task_id=task_id, request_id=err_rid)
                         raise
                     backoff = min(16.0, 2.0 * (1.6 ** (consecutive_poll_errors - 1)))
@@ -652,9 +636,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                     _attach_video_err_ids(err_no_url, task_id=task_id, request_id=eff_req_id)
                     raise err_no_url
                 await _safe_progress(on_progress, 90, "视频生成完成，正在转存至对象存储...")
-                last_frame_url = (
-                    getattr(task_content, "last_frame_url", None) if task_content else None
-                )
+                last_frame_url = getattr(task_content, "last_frame_url", None) if task_content else None
                 sent_mov = (
                     isinstance(create_kwargs.get("extra_body"), dict)
                     and create_kwargs["extra_body"].get("output_format") == "mov"
@@ -725,13 +707,10 @@ class VolcengineVideoProvider(VideoGenProvider):
                     raw_meta["served_model"] = served_model_out
                     raw_meta["fallback_from"] = fallback_from_model
                 elif clean_resume_id:
-                    task_model = str(
-                        getattr(task, "model", "") or raw_meta.get("model") or ""
-                    ).strip()
+                    task_model = str(getattr(task, "model", "") or raw_meta.get("model") or "").strip()
                     if (
                         task_model
-                        and _resolve_ark_video_model_id(task_model).lower()
-                        != requested_wire_model_id.lower()
+                        and _resolve_ark_video_model_id(task_model).lower() != requested_wire_model_id.lower()
                     ):
                         served_model_out = task_model
                         raw_meta["served_model"] = served_model_out
@@ -755,9 +734,7 @@ class VolcengineVideoProvider(VideoGenProvider):
             if status_low in ("failed", "cancelled", "canceled", "expired"):
                 task_err_obj = getattr(task, "error", None)
                 task_err_code = (
-                    task_err_obj.get("code")
-                    if isinstance(task_err_obj, dict)
-                    else getattr(task_err_obj, "code", None)
+                    task_err_obj.get("code") if isinstance(task_err_obj, dict) else getattr(task_err_obj, "code", None)
                 )
                 err_str = _format_task_error(task_err_obj, status)
                 raw_err = f"Volcengine video task {task_id} ended with {err_str}"

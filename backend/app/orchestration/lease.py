@@ -41,6 +41,7 @@ def resolve_user_concurrency_limit(node_type: str, provider_key: str = "default"
         return PROVIDER_USER_CONCURRENCY_LIMITS[pk]
     return USER_CONCURRENCY_LIMITS.get(str(node_type or "").strip().lower(), 4)
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,15 +55,11 @@ def pop_run_messages_checkpoint_meta(
     """
     raw_prev_cp_epoch = state.get("messages_checkpoint_epoch")
     prev_cp_epoch = (
-        raw_prev_cp_epoch
-        if isinstance(raw_prev_cp_epoch, int) and not isinstance(raw_prev_cp_epoch, bool)
-        else None
+        raw_prev_cp_epoch if isinstance(raw_prev_cp_epoch, int) and not isinstance(raw_prev_cp_epoch, bool) else None
     )
     raw_prev_cp_token = state.get("messages_checkpoint_token")
     prev_cp_token = (
-        raw_prev_cp_token.strip()
-        if isinstance(raw_prev_cp_token, str) and raw_prev_cp_token.strip()
-        else None
+        raw_prev_cp_token.strip() if isinstance(raw_prev_cp_token, str) and raw_prev_cp_token.strip() else None
     )
     raw_cur_lease_epoch = state.get("lease_epoch")
     cur_lease_epoch = (
@@ -232,22 +229,14 @@ def start_lease_heartbeat_task(
                 if is_pg:
                     try:
                         async with _ar.get_session_factory()() as hdb:
-                            h_is_pg = (
-                                hdb.bind is not None
-                                and getattr(hdb.bind.dialect, "name", "") == "postgresql"
-                            )
+                            h_is_pg = hdb.bind is not None and getattr(hdb.bind.dialect, "name", "") == "postgresql"
                             h_stmt = (
-                                select(AgentRun)
-                                .where(AgentRun.id == run_id)
-                                .execution_options(populate_existing=True)
+                                select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                             )
                             if h_is_pg:
                                 h_stmt = h_stmt.with_for_update()
                             hr = await hdb.scalar(h_stmt)
-                            if (
-                                hr is not None
-                                and int((hr.state or {}).get("lease_epoch") or 0) == lease_epoch
-                            ):
+                            if hr is not None and int((hr.state or {}).get("lease_epoch") or 0) == lease_epoch:
                                 hst = dict(hr.state or {})
                                 hst["heartbeat_at"] = datetime.now(UTC).isoformat()
                                 hr.state = hst
@@ -309,12 +298,8 @@ async def drain_queued_steers(
             if sdb is not db and sdb.in_transaction():
                 await sdb.rollback()
             return []
-        prior_in_flight = [
-            dict(s) for s in list(sst.get("in_flight_steers") or []) if isinstance(s, dict)
-        ]
-        fresh_queued = [
-            dict(s) for s in list(sst.get("queued_steers") or []) if isinstance(s, dict)
-        ]
+        prior_in_flight = [dict(s) for s in list(sst.get("in_flight_steers") or []) if isinstance(s, dict)]
+        fresh_queued = [dict(s) for s in list(sst.get("queued_steers") or []) if isinstance(s, dict)]
         if prior_in_flight or fresh_queued:
             seen_mids: set[str] = set()
             merged_steers: list[dict[str, Any]] = []
@@ -335,11 +320,7 @@ async def drain_queued_steers(
                 flag_modified(sr, "state")
                 await sdb.commit()
     if queued_steers_now and canvas_id:
-        msg_ids = [
-            str(s["message_id"])
-            for s in queued_steers_now
-            if isinstance(s, dict) and s.get("message_id")
-        ]
+        msg_ids = [str(s["message_id"]) for s in queued_steers_now if isinstance(s, dict) and s.get("message_id")]
         await _safe_publish(
             canvas_id,
             _build_canvas_event(
@@ -394,9 +375,7 @@ def _build_folded_action_log(
             media_urls = [str(u) for u in list(c.get("media_urls") or []) if str(u or "").strip()]
             prev_clause = f" (外部返回不可信摘要: {clean_prev})" if clean_prev else ""
             media_sfx = f"（已转存媒体: {', '.join(media_urls)}）" if media_urls else ""
-            resolved_mcp_entries.append(
-                f"用户已确认执行外部连接器「{t_desc}」{prev_clause}{media_sfx}"
-            )
+            resolved_mcp_entries.append(f"用户已确认执行外部连接器「{t_desc}」{prev_clause}{media_sfx}")
         elif st == "rejected":
             resolved_mcp_titles.add(t_desc)
             resolved_mcp_entries.append(f"用户已取消外部连接器写入「{t_desc}」")
@@ -431,9 +410,7 @@ async def _recompute_task_costs_ssot(db: AsyncSession, run_id: str) -> tuple[flo
     rows = list(
         (
             await db.scalars(
-                select(TaskItem)
-                .where(TaskItem.run_id == run_id)
-                .execution_options(populate_existing=True)
+                select(TaskItem).where(TaskItem.run_id == run_id).execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -449,9 +426,7 @@ async def _recompute_task_costs_ssot(db: AsyncSession, run_id: str) -> tuple[flo
     return round(gen_cny, 6), round(res_cny, 6)
 
 
-def _call_prune_observations_for_deps(
-    messages: list[ModelMessage], deps: AgentDeps
-) -> list[ModelMessage]:
+def _call_prune_observations_for_deps(messages: list[ModelMessage], deps: AgentDeps) -> list[ModelMessage]:
     sig = inspect.signature(prune_large_run_observations)
     kwargs: dict[str, Any] = {}
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -500,9 +475,7 @@ def _merge_single_changeset_entry(mem_e: dict[str, Any], db_e: dict[str, Any]) -
                 out[list_field] = list(dict.fromkeys([*(mem_vals or []), *db_vals]))
     if out.get("kind") == "layout" and isinstance(db_e.get("before_positions"), list):
         db_pos_by_nid = {
-            str(p.get("node_id")): p
-            for p in db_e["before_positions"]
-            if isinstance(p, dict) and p.get("node_id")
+            str(p.get("node_id")): p for p in db_e["before_positions"] if isinstance(p, dict) and p.get("node_id")
         }
         if db_pos_by_nid and isinstance(out.get("before_positions"), list):
             new_positions: list[dict[str, Any]] = []
@@ -557,9 +530,7 @@ def _merge_changesets(
             str(entry.get("comment_id") or ""),
         )
 
-    db_filtered: list[dict[str, Any]] = [
-        dict(e) for e in db_cs if isinstance(e, dict) and not _is_removed(e)
-    ]
+    db_filtered: list[dict[str, Any]] = [dict(e) for e in db_cs if isinstance(e, dict) and not _is_removed(e)]
     db_by_eid: dict[str, int] = {}
     db_by_fb: dict[tuple[tuple[str, str, str, str, str, str, str, str, str], int], int] = {}
     db_fb_counts: dict[tuple[str, str, str, str, str, str, str, str, str], int] = {}
@@ -707,9 +678,7 @@ async def _persist_run_state(
             # Idempotent key-based changeset merge preserving DB `task_executor` updates & explicit removals
             db_cs = list(state.get("changeset") or [])
             removed_tids = set(getattr(deps, "removed_changeset_task_ids", None) or set()) | {
-                str(t).strip()
-                for t in list(state.get("pruned_changeset_task_ids") or [])
-                if str(t or "").strip()
+                str(t).strip() for t in list(state.get("pruned_changeset_task_ids") or []) if str(t or "").strip()
             }
             deps.changeset = _merge_changesets(deps.changeset, db_cs, removed_task_ids=removed_tids)
 
@@ -722,9 +691,7 @@ async def _persist_run_state(
                 else None
             )
             had_prev_redis_cp = bool(
-                state.get("messages_checkpoint_in_redis")
-                or prev_cp_epoch is not None
-                or prev_cp_token is not None
+                state.get("messages_checkpoint_in_redis") or prev_cp_epoch is not None or prev_cp_token is not None
             )
 
             if prune_messages:
@@ -757,9 +724,7 @@ async def _persist_run_state(
                         state["messages_checkpoint_in_redis"] = True
                         state["messages_checkpoint_epoch"] = lease_epoch
                         state["messages_checkpoint_token"] = new_cp_token
-                        if had_prev_redis_cp and (
-                            prev_cp_epoch != lease_epoch or prev_cp_token != new_cp_token
-                        ):
+                        if had_prev_redis_cp and (prev_cp_epoch != lease_epoch or prev_cp_token != new_cp_token):
                             checkpoints_to_delete_after_commit.append((prev_cp_epoch, prev_cp_token))
                     else:
                         # Durable suspend/terminal state, enforce_lease=False, or Redis unavailable:
@@ -836,16 +801,12 @@ async def _persist_run_state(
                 []
                 if prune_messages
                 else sorted(
-                    str(s).strip()
-                    for s in (getattr(deps, "loaded_skills", None) or ())
-                    if str(s or "").strip()
+                    str(s).strip() for s in (getattr(deps, "loaded_skills", None) or ()) if str(s or "").strip()
                 )
             )
             state["steps"] = deps.steps
             state["pending_confirmations"] = deps.pending_confirmations
-            state["pending_spec_confirmation"] = bool(
-                getattr(deps, "pending_spec_confirmation", False)
-            )
+            state["pending_spec_confirmation"] = bool(getattr(deps, "pending_spec_confirmation", False))
             state["search_sources"] = deps.search_sources
             state["suggestions"] = deps.suggestions
             state["client_actions"] = deps.client_actions
@@ -856,39 +817,24 @@ async def _persist_run_state(
                 if not prune_messages
                 and (
                     new_status == "waiting_approval"
-                    or (
-                        new_status in (None, "running", "planning")
-                        and bool(deps.waiting_approval_task_ids)
-                    )
+                    or (new_status in (None, "running", "planning") and bool(deps.waiting_approval_task_ids))
                 )
                 else ""
             )
-            state["unapproved_spent_cny"] = round(
-                float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6
-            )
+            state["unapproved_spent_cny"] = round(float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6)
             state["active_generation_task_ids"] = deps.active_generation_task_ids
             state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
             state["node_retry_counts"] = deps.node_retry_counts
-            state["node_aesthetic_reroll_counts"] = dict(
-                getattr(deps, "node_aesthetic_reroll_counts", {}) or {}
-            )
-            state["turn_audio_voice_dispatches"] = int(
-                getattr(deps, "turn_audio_voice_dispatches", 0) or 0
-            )
-            state["approval_user_locked_models"] = dict(
-                getattr(deps, "approval_user_locked_models", None) or {}
-            )
-            state["recent_op_signatures"] = list(
-                getattr(deps, "recent_op_signatures", []) or []
-            )[-24:]
+            state["node_aesthetic_reroll_counts"] = dict(getattr(deps, "node_aesthetic_reroll_counts", {}) or {})
+            state["turn_audio_voice_dispatches"] = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
+            state["approval_user_locked_models"] = dict(getattr(deps, "approval_user_locked_models", None) or {})
+            state["recent_op_signatures"] = list(getattr(deps, "recent_op_signatures", []) or [])[-24:]
             state["step_counter"] = deps.step_counter
             state["mcp_tool_calls_count"] = int(getattr(deps, "mcp_tool_calls_count", 0) or 0)
             cur_cfg_mcp = (state.get("run_config") or {}).get("mcp_connector_ids")
             if "mcp_connector_ids" in state or deps.mcp_connector_ids != cur_cfg_mcp:
                 state["mcp_connector_ids"] = (
-                    list(deps.mcp_connector_ids)
-                    if isinstance(deps.mcp_connector_ids, list)
-                    else None
+                    list(deps.mcp_connector_ids) if isinstance(deps.mcp_connector_ids, list) else None
                 )
             state["repeat_tool_key"] = deps.repeat_tool_key
             state["repeat_tool_count"] = deps.repeat_tool_count
@@ -909,11 +855,7 @@ async def _persist_run_state(
                                         for x in list(state.get("bb_injected_style_ids") or [])
                                         if str(x or "").strip()
                                     ],
-                                    *[
-                                        str(x).strip()
-                                        for x in list(v or [])
-                                        if str(x or "").strip()
-                                    ],
+                                    *[str(x).strip() for x in list(v or []) if str(x or "").strip()],
                                     *dep_inj_styles,
                                 ]
                             )
@@ -922,14 +864,9 @@ async def _persist_run_state(
                         state[k] = v
             mid_guard_ti = getattr(deps, "mid_turn_guard_intent", None)
             if isinstance(mid_guard_ti, dict) and (
-                mid_guard_ti.get("label") == "internal_probe"
-                or bool(mid_guard_ti.get("is_internal_probe"))
+                mid_guard_ti.get("label") == "internal_probe" or bool(mid_guard_ti.get("is_internal_probe"))
             ):
-                prev_ti_dict = (
-                    state.get("turn_intent")
-                    if isinstance(state.get("turn_intent"), dict)
-                    else {}
-                )
+                prev_ti_dict = state.get("turn_intent") if isinstance(state.get("turn_intent"), dict) else {}
                 state["turn_intent"] = {**prev_ti_dict, **mid_guard_ti}
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
 
@@ -948,9 +885,7 @@ async def _persist_run_state(
     finally:
         if should_cleanup_orphan:
             try:
-                await delete_run_messages_checkpoint(
-                    run_id, epoch=lease_epoch, token=new_cp_token
-                )
+                await delete_run_messages_checkpoint(run_id, epoch=lease_epoch, token=new_cp_token)
             except Exception:
                 pass
 

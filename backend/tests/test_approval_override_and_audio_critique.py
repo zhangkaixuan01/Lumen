@@ -200,15 +200,11 @@ def test_blackboard_configured_media_engines_voice_clone_visibility() -> None:
         )
     )
     assert "火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)" in line_ds_audio_only
-    assert (
-        "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
-        in line_ds_audio_only
-    )
+    assert "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)" in line_ds_audio_only
     assert "火山语音(ICL 2.0声音复刻已配 S_ 槽位 / Seed Audio 1.0)" in line_ds_audio_only
     assert (
         "阿里云百炼视频(仅 dashscope:happywan / happywan-prime 需配业务空间域名；"
-        "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)"
-        in line_ds_audio_only
+        "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)" in line_ds_audio_only
     )
 
     # 2) Full Bailian (API key + workspace base_url) + Volcengine Speech without ICL S_ slot
@@ -223,8 +219,7 @@ def test_blackboard_configured_media_engines_voice_clone_visibility() -> None:
     )
     assert (
         "阿里云百炼(HappyWan/HappyWan Prime 2~45s视频；"
-        "高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
-        in line_full_ds
+        "高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)" in line_full_ds
     )
     assert "火山语音(Seed Audio 1.0；ICL 2.0复刻需配 S_ 槽位)" in line_full_ds
     assert "未配置不可直接执行" not in line_full_ds
@@ -241,10 +236,7 @@ async def test_approve_model_override_locks_model_and_sanitizes_seed_audio_direc
     events: list[CanvasEvent] = []
     _patch_orchestration_runtime(monkeypatch, maker, events)
 
-    director_prompt = (
-        "参考 @音频1 中宝宝原本的童声音色，以奶凶的语气说：“可恶，明天又要上班！” "
-        "重音落在“可恶”；无配乐"
-    )
+    director_prompt = "参考 @音频1 中宝宝原本的童声音色，以奶凶的语气说：“可恶，明天又要上班！” 重音落在“可恶”；无配乐"
     try:
         async with maker() as db:
             cvs = Canvas(id="cvs_ap", title="审批切换音色测试", settings={})
@@ -427,9 +419,7 @@ async def test_approve_same_model_is_noop_for_override_and_preserves_normal_quot
             assert (nd_same.config or {}).get("model_source") == "auto"
 
             # Switched model is locked, while normal quoted speech is preserved verbatim
-            assert (t_quote.result_payload or {}).get("user_overrode_model") == (
-                "volcengine:seed-audio-1.0"
-            )
+            assert (t_quote.result_payload or {}).get("user_overrode_model") == ("volcengine:seed-audio-1.0")
             assert (nd_normal_quotes.config or {}).get("model_source") == "user"
             assert (nd_normal_quotes.config or {}).get("prompt") == normal_quoted_script
             assert (t_quote.result_payload or {}).get("prompt") == normal_quoted_script
@@ -458,20 +448,14 @@ async def test_generation_done_wake_notice_state_persistence_and_new_turn_reset(
             captured_critique.append(q)
         return SimpleNamespace(context_block="[模拟音频审听：台词清晰准确]", binary_images=[])
 
-    monkeypatch.setattr(
-        "app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive
-    )
+    monkeypatch.setattr("app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive)
 
     seen_prompts: list[str] = []
     seen_deps_snapshots: list[dict[str, Any]] = []
 
     def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         last = messages[-1]
-        joined = "\n".join(
-            str(getattr(p, "content", ""))
-            for p in getattr(last, "parts", [])
-            if hasattr(p, "content")
-        )
+        joined = "\n".join(str(getattr(p, "content", "")) for p in getattr(last, "parts", []) if hasattr(p, "content"))
         seen_prompts.append(joined)
         return ModelResponse(parts=[TextPart(content="已完成配音质检，遵循您选择的百炼复刻模型。")])
 
@@ -603,14 +587,12 @@ async def test_generation_done_wake_notice_state_persistence_and_new_turn_reset(
             assert "模型 dashscope:cosyvoice-v3-flash" in gd_prompt
             assert (
                 "【⚠️ 用户在审批卡手动将模型由 volcengine:doubao-seed-audio-1-5-261128 "
-                "切换为 dashscope:cosyvoice-v3-flash，请严格尊重用户选择，本轮严禁擅自改回原模型】"
-                in gd_prompt
+                "切换为 dashscope:cosyvoice-v3-flash，请严格尊重用户选择，本轮严禁擅自改回原模型】" in gd_prompt
             )
             assert (
                 "未配置 S_ 复刻音色槽位 【⚠️ 用户在审批卡手动将模型由 "
                 "volcengine:doubao-seed-audio-1-5-261128 切换为 volcengine:seed-icl-2.0，"
-                "请严格尊重用户选择，本轮严禁擅自改回原模型】"
-                in gd_prompt
+                "请严格尊重用户选择，本轮严禁擅自改回原模型】" in gd_prompt
             )
             assert len(captured_critique) == 1
             assert "提示词指令" in captured_critique[0]
@@ -696,10 +678,7 @@ async def test_generation_done_wake_notice_state_persistence_and_new_turn_reset(
             assert st_after_init.get("approval_user_locked_models") == {}
             assert st_after_init.get("turn_audio_voice_dispatches") == 0
             init_prompt = seen_prompts[-1]
-            assert (
-                "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
-                in init_prompt
-            )
+            assert "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)" in init_prompt
             assert "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行" in init_prompt
     finally:
         await engine.dispose()
@@ -724,19 +703,13 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
     async def _fake_perceive(**_kwargs: Any) -> Any:
         return SimpleNamespace(context_block="[模拟音频审听通过]", binary_images=[])
 
-    monkeypatch.setattr(
-        "app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive
-    )
+    monkeypatch.setattr("app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive)
 
     seen_prompts: list[str] = []
 
     def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         last = messages[-1]
-        joined = "\n".join(
-            str(getattr(p, "content", ""))
-            for p in getattr(last, "parts", [])
-            if hasattr(p, "content")
-        )
+        joined = "\n".join(str(getattr(p, "content", "")) for p in getattr(last, "parts", []) if hasattr(p, "content"))
         seen_prompts.append(joined)
         return ModelResponse(parts=[TextPart(content="已确认您切换的音色复刻引擎。")])
 
@@ -749,12 +722,9 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
 
     long_spoken_line = "明天早上九点所有人取消打卡上班，睡到自然醒再来公司领下午茶！" * 16
     director_prompt_1 = (
-        f"参考 @音频1 中宝宝原本的童声音色，以欢呼雀跃的语气说：“{long_spoken_line}” "
-        "重音落在“取消打卡”；无配乐"
+        f"参考 @音频1 中宝宝原本的童声音色，以欢呼雀跃的语气说：“{long_spoken_line}” 重音落在“取消打卡”；无配乐"
     )
-    director_prompt_2 = (
-        "参考 @音频1 中主持人的沉稳音色，以新闻播报语气说：“欢迎收看今晚的特别节目！” 无配乐"
-    )
+    director_prompt_2 = "参考 @音频1 中主持人的沉稳音色，以新闻播报语气说：“欢迎收看今晚的特别节目！” 无配乐"
 
     try:
         async with maker() as db:
@@ -852,7 +822,8 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
             db.add_all([nd_browser, nd_card_edit, run, t_browser, t_card])
             await db.commit()
 
-            # Native `lease._persist_run_state` persists both `turn_audio_voice_dispatches` & `approval_user_locked_models`
+            # Native `lease._persist_run_state` persists both `turn_audio_voice_dispatches` &
+            # `approval_user_locked_models`
             deps_cp = AgentDeps(
                 canvas_id=cvs.id,
                 db=db,
@@ -870,9 +841,7 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
             )
             assert ok_cp is True
             assert persisted_st["turn_audio_voice_dispatches"] == 1
-            assert persisted_st["approval_user_locked_models"] == {
-                "nod_existing_lock": "volcengine:seed-icl-2.0"
-            }
+            assert persisted_st["approval_user_locked_models"] == {"nod_existing_lock": "volcengine:seed-icl-2.0"}
 
             await db.refresh(run)
             approved = await approve_run_pending_generations(
@@ -956,13 +925,11 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
             wake_prompt = seen_prompts[-1]
             assert (
                 "【⚠️ 用户在审批卡手动将模型由 volcengine:doubao-seed-audio-1-5-261128 "
-                "切换为 dashscope:cosyvoice-v3-flash，请严格尊重用户选择，本轮严禁擅自改回原模型】"
-                in wake_prompt
+                "切换为 dashscope:cosyvoice-v3-flash，请严格尊重用户选择，本轮严禁擅自改回原模型】" in wake_prompt
             )
             assert (
                 "【⚠️ 用户在审批卡手动将模型由 volcengine:doubao-seed-audio-1-5-261128 "
-                "切换为 deepseek:deepseek-tts，请严格尊重用户选择，本轮严禁擅自改回原模型】"
-                in wake_prompt
+                "切换为 deepseek:deepseek-tts，请严格尊重用户选择，本轮严禁擅自改回原模型】" in wake_prompt
             )
     finally:
         await engine.dispose()
@@ -980,9 +947,7 @@ async def test_approve_seed_audio_1_0_music_and_sfx_preserves_prompt_untouched(
     _patch_orchestration_runtime(monkeypatch, maker)
 
     epic_music_prompt = "参考原片氛围与节奏，演绎“破晓出征”史诗管弦乐"
-    director_framed_music_prompt = (
-        "参考 @音频1 原片音色与鼓点，以激昂恢弘的情绪说：“破晓出征”史诗管弦乐交响；无配乐"
-    )
+    director_framed_music_prompt = "参考 @音频1 原片音色与鼓点，以激昂恢弘的情绪说：“破晓出征”史诗管弦乐交响；无配乐"
     sfx_prompt = "参考 @视频1 动作节奏，生成“利剑出鞘”金属破空音效"
 
     try:
@@ -1112,9 +1077,7 @@ async def test_approve_seed_audio_1_0_music_and_sfx_preserves_prompt_untouched(
                 assert (nd_obj.config or {}).get("prompt") == orig_p
                 assert task_obj.instruction == orig_p
                 assert (task_obj.result_payload or {}).get("prompt") == orig_p
-                assert (task_obj.result_payload or {}).get("user_overrode_model") == (
-                    "volcengine:seed-audio-1.0"
-                )
+                assert (task_obj.result_payload or {}).get("user_overrode_model") == ("volcengine:seed-audio-1.0")
     finally:
         await engine.dispose()
 
@@ -1230,9 +1193,7 @@ async def test_direct_runner_cosyvoice_auto_backfills_character_card_voice_clone
                 filename="baby_ref.wav",
                 content_type="audio/wav",
             )
-            stored_ref = await storage.put_bytes(
-                sample_wav, object_key=ref_key, content_type="audio/wav"
-            )
+            stored_ref = await storage.put_bytes(sample_wav, object_key=ref_key, content_type="audio/wav")
 
             cvs = Canvas(
                 id="cvs_b3_baby",
@@ -1301,20 +1262,12 @@ async def test_direct_runner_cosyvoice_auto_backfills_character_card_voice_clone
             assert baby_card["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
             assert baby_card["voice_reference_audio_url"] == stored_ref.public_url
 
-            card_sse_events = [
-                e for e in published_events if e.type == "canvas.character_cards.updated"
-            ]
+            card_sse_events = [e for e in published_events if e.type == "canvas.character_cards.updated"]
             assert len(card_sse_events) == 1
             assert card_sse_events[0].data["scope"] == "canvas"
             assert card_sse_events[0].data["items"][0]["voice_clone_id"] == vcl_id
-            assert (
-                card_sse_events[0].data["items"][0]["voice_model_spec"]
-                == "dashscope:cosyvoice-v3-flash"
-            )
-            assert (
-                card_sse_events[0].data["items"][0]["voice_reference_audio_url"]
-                == stored_ref.public_url
-            )
+            assert card_sse_events[0].data["items"][0]["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
+            assert card_sse_events[0].data["items"][0]["voice_reference_audio_url"] == stored_ref.public_url
 
             # Ambiguity check: 2 cards without `voice_clone_id` on a canvas -> unattributed synthesis skips backfill,
             # while explicit `@角色乙` mention backfills ONLY `@角色乙`.
@@ -1368,9 +1321,7 @@ async def test_direct_runner_cosyvoice_auto_backfills_character_card_voice_clone
             multi_cards_1 = list((cvs_multi.settings or {}).get("character_cards") or [])
             assert multi_cards_1[0]["voice_clone_id"] is None
             assert multi_cards_1[1]["voice_clone_id"] is None
-            assert not [
-                e for e in published_events if e.type == "canvas.character_cards.updated"
-            ]
+            assert not [e for e in published_events if e.type == "canvas.character_cards.updated"]
 
             await execute_node_directly(
                 db=db,
@@ -1439,9 +1390,7 @@ async def test_focused_node_ids_plumbing_separate_from_selected_node_ids_and_hyd
     orig_persist = lease_mod._persist_run_state
 
     async def _spy_persist(run_id: str, deps: AgentDeps, **kwargs: Any) -> tuple[bool, dict[str, Any]]:
-        captured_deps_snapshots.append(
-            (list(deps.selected_node_ids), list(deps.focused_node_ids))
-        )
+        captured_deps_snapshots.append((list(deps.selected_node_ids), list(deps.focused_node_ids)))
         return await orig_persist(run_id, deps, **kwargs)
 
     monkeypatch.setattr(lease_mod, "_persist_run_state", _spy_persist)
@@ -1513,7 +1462,7 @@ async def test_focused_node_ids_plumbing_separate_from_selected_node_ids_and_hyd
 
             run_row = await db.get(AgentRun, run_resp.run_id)
             assert run_row is not None
-            rcfg = ((run_row.state or {}).get("run_config") or {})
+            rcfg = (run_row.state or {}).get("run_config") or {}
             assert rcfg["selected_node_ids"] == ["nod_explicit_chip"]
             assert rcfg["focused_node_ids"] == ["nod_focus_1", "nod_focus_2", long_id[:64]]
 
@@ -1647,19 +1596,13 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
             )
         return SimpleNamespace(context_block="", binary_images=[])
 
-    monkeypatch.setattr(
-        "app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive
-    )
+    monkeypatch.setattr("app.orchestration.session_runner._call_perceive_media_nodes", _fake_perceive)
 
     seen_wake_prompts: list[str] = []
 
     def _model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         last = messages[-1]
-        joined = "\n".join(
-            str(getattr(p, "content", ""))
-            for p in getattr(last, "parts", [])
-            if hasattr(p, "content")
-        )
+        joined = "\n".join(str(getattr(p, "content", "")) for p in getattr(last, "parts", []) if hasattr(p, "content"))
         seen_wake_prompts.append(joined)
         return ModelResponse(parts=[TextPart(content="审片无异常，直接交付成片。")])
 

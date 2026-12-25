@@ -151,9 +151,7 @@ class InitialEdgeModel(BaseModel):
 
     source: str = Field(min_length=1)
     target: str = Field(min_length=1)
-    slot: Literal["first_frame", "last_frame", "reference", "audio_drive", "video_ref"] | None = (
-        None
-    )
+    slot: Literal["first_frame", "last_frame", "reference", "audio_drive", "video_ref"] | None = None
 
 
 class InitialCanvasModel(BaseModel):
@@ -231,9 +229,7 @@ class CanvasChecksModel(BaseModel):
             return None
         bad = [s for s in v if s not in VALID_EDGE_SLOT_SET]
         if bad:
-            raise ValueError(
-                f"未知的边槽位 required_edge_slots: {bad}（合法值：{sorted(VALID_EDGE_SLOT_SET)}）"
-            )
+            raise ValueError(f"未知的边槽位 required_edge_slots: {bad}（合法值：{sorted(VALID_EDGE_SLOT_SET)}）")
         return v
 
 
@@ -280,9 +276,7 @@ class CodeChecksModel(BaseModel):
     def _validate_tool_names(cls, v: list[str]) -> list[str]:
         bad = [name for name in v if name not in VALID_AGENT_TOOL_NAMES]
         if bad:
-            raise ValueError(
-                f"未知的 Agent 工具名: {bad}（合法工具：{sorted(VALID_AGENT_TOOL_NAMES)}）"
-            )
+            raise ValueError(f"未知的 Agent 工具名: {bad}（合法工具：{sorted(VALID_AGENT_TOOL_NAMES)}）")
         return v
 
     @field_validator("must_load_skills")
@@ -290,9 +284,7 @@ class CodeChecksModel(BaseModel):
     def _validate_skill_names(cls, v: list[str]) -> list[str]:
         bad = [name for name in v if name not in VALID_SKILL_NAMES]
         if bad:
-            raise ValueError(
-                f"未知的 Skill 名称: {bad}（合法 Skill：{sorted(VALID_SKILL_NAMES)}）"
-            )
+            raise ValueError(f"未知的 Skill 名称: {bad}（合法 Skill：{sorted(VALID_SKILL_NAMES)}）")
         return v
 
     @field_validator("must_call_canvas_ops", "must_call_any_canvas_ops", "forbid_canvas_ops")
@@ -300,9 +292,7 @@ class CodeChecksModel(BaseModel):
     def _validate_canvas_op_names(cls, v: list[str]) -> list[str]:
         bad = [op for op in v if op not in CANVAS_OPS_SET]
         if bad:
-            raise ValueError(
-                f"未知的 canvas_ops 操作名: {bad}（请核对 ops_catalog.CANVAS_OPS_CATALOG）"
-            )
+            raise ValueError(f"未知的 canvas_ops 操作名: {bad}（请核对 ops_catalog.CANVAS_OPS_CATALOG）")
         return v
 
     @field_validator("must_emit_confirmations")
@@ -310,9 +300,7 @@ class CodeChecksModel(BaseModel):
     def _validate_confirmation_kinds(cls, v: list[str]) -> list[str]:
         bad = [k for k in v if k not in VALID_CONFIRMATION_KINDS]
         if bad:
-            raise ValueError(
-                f"未知的删除确认卡片类型: {bad}（合法值：{sorted(VALID_CONFIRMATION_KINDS)}）"
-            )
+            raise ValueError(f"未知的删除确认卡片类型: {bad}（合法值：{sorted(VALID_CONFIRMATION_KINDS)}）")
         return v
 
     @field_validator("must_emit_ui_actions")
@@ -320,9 +308,7 @@ class CodeChecksModel(BaseModel):
     def _validate_ui_action_kinds(cls, v: list[str]) -> list[str]:
         bad = [k for k in v if k not in VALID_UI_ACTION_KINDS]
         if bad:
-            raise ValueError(
-                f"未知的 ui_action 类型: {bad}（合法值：{sorted(VALID_UI_ACTION_KINDS)}）"
-            )
+            raise ValueError(f"未知的 ui_action 类型: {bad}（合法值：{sorted(VALID_UI_ACTION_KINDS)}）")
         return v
 
     @field_validator("expected_run_status")
@@ -333,9 +319,7 @@ class CodeChecksModel(BaseModel):
         items = [v] if isinstance(v, str) else list(v)
         bad = [s for s in items if s not in VALID_RUN_STATUSES]
         if bad:
-            raise ValueError(
-                f"未知的 expected_run_status: {bad}（合法值：{sorted(VALID_RUN_STATUSES)}）"
-            )
+            raise ValueError(f"未知的 expected_run_status: {bad}（合法值：{sorted(VALID_RUN_STATUSES)}）")
         return v
 
     @field_validator("must_hit_run_statuses")
@@ -343,9 +327,7 @@ class CodeChecksModel(BaseModel):
     def _validate_hit_run_statuses(cls, v: list[str]) -> list[str]:
         bad = [s for s in v if s not in VALID_RUN_STATUSES]
         if bad:
-            raise ValueError(
-                f"未知的 must_hit_run_statuses: {bad}（合法值：{sorted(VALID_RUN_STATUSES)}）"
-            )
+            raise ValueError(f"未知的 must_hit_run_statuses: {bad}（合法值：{sorted(VALID_RUN_STATUSES)}）")
         return v
 
     @field_validator("reply_must_match_regex")
@@ -365,9 +347,7 @@ class CodeChecksModel(BaseModel):
             raise ValueError(f"must_call_tools 与 forbid_tools 存在冲突：{sorted(tool_overlap)}")
         op_overlap = set(self.must_call_canvas_ops) & set(self.forbid_canvas_ops)
         if op_overlap:
-            raise ValueError(
-                f"must_call_canvas_ops 与 forbid_canvas_ops 存在冲突：{sorted(op_overlap)}"
-            )
+            raise ValueError(f"must_call_canvas_ops 与 forbid_canvas_ops 存在冲突：{sorted(op_overlap)}")
         if (
             self.tool_calls_count_min is not None
             and self.tool_calls_count_max is not None
@@ -451,9 +431,7 @@ class EvalCaseYamlModel(BaseModel):
     def _validate_case_key(cls, v: str) -> str:
         clean = v.strip()
         if not CASE_KEY_RE.match(clean):
-            raise ValueError(
-                f"非法 case_key {v!r}：须为小写字母/数字开头的 slug（允许 a-z、0-9、.、_、-，长度 2~128）"
-            )
+            raise ValueError(f"非法 case_key {v!r}：须为小写字母/数字开头的 slug（允许 a-z、0-9、.、_、-，长度 2~128）")
         return clean
 
     @field_validator("tags")
@@ -496,9 +474,7 @@ class EvalDatasetFileModel(BaseModel):
         if self.suite is not None:
             mismatched = [c.case_key for c in self.cases if c.suite != self.suite]
             if mismatched:
-                raise ValueError(
-                    f"文件顶层声明 suite={self.suite!r}，但以下用例 suite 不一致：{mismatched}"
-                )
+                raise ValueError(f"文件顶层声明 suite={self.suite!r}，但以下用例 suite 不一致：{mismatched}")
         return self
 
 
@@ -528,9 +504,7 @@ def validate_all_yaml_datasets(
     if not target_dir.is_dir():
         return [], [f"评测数据集目录不存在：{target_dir}"]
 
-    yaml_files = sorted(
-        p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")
-    )
+    yaml_files = sorted(p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml"))
     if not yaml_files:
         return [], [f"评测数据集目录下未找到任何 .yaml/.yml 文件：{target_dir}"]
 
@@ -546,9 +520,7 @@ def validate_all_yaml_datasets(
             errors.append(f"[{rel_path}] 无法读取文件信息：{exc}")
             continue
         if file_size > MAX_YAML_FILE_BYTES:
-            errors.append(
-                f"[{rel_path}] 文件大小 {file_size} 字节超出上限（{MAX_YAML_FILE_BYTES} 字节 / 512KB）"
-            )
+            errors.append(f"[{rel_path}] 文件大小 {file_size} 字节超出上限（{MAX_YAML_FILE_BYTES} 字节 / 512KB）")
             continue
 
         try:
@@ -574,9 +546,7 @@ def validate_all_yaml_datasets(
         for case in dataset_file.cases:
             prev_file = seen_case_keys.get(case.case_key)
             if prev_file is not None:
-                errors.append(
-                    f"[{rel_path}] 重复的 case_key={case.case_key!r}（此前已在 {prev_file} 中定义）"
-                )
+                errors.append(f"[{rel_path}] 重复的 case_key={case.case_key!r}（此前已在 {prev_file} 中定义）")
                 continue
             seen_case_keys[case.case_key] = rel_path
             content_hash = compute_case_content_hash(case)
@@ -661,9 +631,7 @@ async def _sync_git_eval_cases_in_session(
             continue
 
         effective_is_active = (
-            bool(existing.ui_active_override)
-            if existing.ui_active_override is not None
-            else bool(yaml_case.is_active)
+            bool(existing.ui_active_override) if existing.ui_active_override is not None else bool(yaml_case.is_active)
         )
         needs_update = (
             existing.yaml_content_hash != content_hash

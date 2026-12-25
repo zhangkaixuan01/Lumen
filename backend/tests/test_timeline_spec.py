@@ -57,7 +57,15 @@ NODES: dict[str, MediaRefInfo] = {
     "nod_bgm": MediaRefInfo("nod_bgm", "audio", 3, 20.0, True, "悬疑弦乐"),
     "nod_txt": MediaRefInfo("nod_txt", "text", None, None, True, "字幕"),
 }
-ALIASES = {"@V1": "nod_v1", "@V2": "nod_v2", "@V3": "nod_v3", "@V4": "nod_v4", "@A1": "nod_a1", "@A2": "nod_a2", "@B": "nod_bgm"}
+ALIASES = {
+    "@V1": "nod_v1",
+    "@V2": "nod_v2",
+    "@V3": "nod_v3",
+    "@V4": "nod_v4",
+    "@A1": "nod_a1",
+    "@A2": "nod_a2",
+    "@B": "nod_bgm",
+}
 SFX = {
     "sfx://whoosh_fast_01": SfxRefInfo("sfx://whoosh_fast_01", "快速 Whoosh", 0.75),
     "sfx://boom_low_01": SfxRefInfo("sfx://boom_low_01", "低频 Boom", 1.5),
@@ -164,9 +172,7 @@ def test_xfade_clamped_to_1_5_max():
 
 
 def test_fade_black_has_no_overlap():
-    spec = make(
-        video_clips=[V("v_01", "nod_v1", 4.0), V("v_02", "nod_v2", 5.0, transition_in="fade")]
-    )
+    spec = make(video_clips=[V("v_01", "nod_v1", 4.0), V("v_02", "nod_v2", 5.0, transition_in="fade")])
     cl = compute_timeline_layout(spec).clips[1]
     assert cl.transition_type == "fade_black"
     assert cl.start_sec == pytest.approx(4.0)
@@ -197,11 +203,29 @@ def test_xfade_zero_duration_defaults_and_tiny_becomes_cut():
 def test_anchor_positive_negative_and_clamped_offsets():
     spec = make(
         voice_clips=[
-            {"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2.0, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.2},
-            {"clip_id": "vo_02", "node_id": "nod_a2", "out_sec": 1.0, "anchor_clip_id": "v_01", "anchor_offset_sec": -1.0},
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 2.0,
+                "anchor_clip_id": "v_02",
+                "anchor_offset_sec": 0.2,
+            },
+            {
+                "clip_id": "vo_02",
+                "node_id": "nod_a2",
+                "out_sec": 1.0,
+                "anchor_clip_id": "v_01",
+                "anchor_offset_sec": -1.0,
+            },
         ],
         sfx_clips=[
-            {"clip_id": "sfx_01", "sfx_id": "whoosh_fast_01", "out_sec": 0.75, "anchor_clip_id": "v_02", "anchor_offset_sec": -0.15}
+            {
+                "clip_id": "sfx_01",
+                "sfx_id": "whoosh_fast_01",
+                "out_sec": 0.75,
+                "anchor_clip_id": "v_02",
+                "anchor_offset_sec": -0.15,
+            }
         ],
     )
     resolved, warns = resolve_timeline_anchors(spec)
@@ -214,7 +238,16 @@ def test_anchor_positive_negative_and_clamped_offsets():
 
 def test_dangling_anchor_detached_keeps_absolute():
     spec = make(
-        voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2.0, "start_sec": 7.5, "anchor_clip_id": "v_99", "anchor_offset_sec": 1.0}]
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 2.0,
+                "start_sec": 7.5,
+                "anchor_clip_id": "v_99",
+                "anchor_offset_sec": 1.0,
+            }
+        ]
     )
     resolved, warns = resolve_timeline_anchors(spec)
     vo = resolved.voice_clips[0]
@@ -226,7 +259,14 @@ def test_subtitle_cue_follows_anchor_and_keeps_duration():
     spec = make(
         subtitle={
             "cues": [
-                {"id": "sub_01", "start_sec": 4.5, "end_sec": 6.0, "text": "你好", "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5},
+                {
+                    "id": "sub_01",
+                    "start_sec": 4.5,
+                    "end_sec": 6.0,
+                    "text": "你好",
+                    "anchor_clip_id": "v_02",
+                    "anchor_offset_sec": 0.5,
+                },
                 {"id": "sub_02", "start_sec": 1.0, "end_sec": 2.0, "text": "绝对", "anchor_clip_id": None},
             ]
         }
@@ -247,7 +287,17 @@ def test_dangling_subtitle_anchor_warning():
 
 
 def test_anchor_follows_reorder():
-    spec = make(voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2.0, "anchor_clip_id": "v_03", "anchor_offset_sec": 0.5}])
+    spec = make(
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 2.0,
+                "anchor_clip_id": "v_03",
+                "anchor_offset_sec": 0.5,
+            }
+        ]
+    )
     res = ops(spec, {"type": "reorder_videos", "order": ["v_03", "v_01", "v_02"]})
     assert res.spec.voice_clips[0].start_sec == pytest.approx(0.5)
 
@@ -260,9 +310,36 @@ def test_anchor_follows_reorder():
 def _split_fixture() -> TimelineSpec:
     return make(
         video_clips=[V("v_01", "nod_v1", 4.0, hold_sec=1.0, transition_in="none"), V("v_02", "nod_v2", 5.0)],
-        voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 1.0, "anchor_clip_id": "v_01", "anchor_offset_sec": 1.0}],
-        sfx_clips=[{"clip_id": "sfx_01", "sfx_id": "boom_low_01", "out_sec": 1.0, "anchor_clip_id": "v_01", "anchor_offset_sec": 3.0}],
-        subtitle={"cues": [{"id": "sub_01", "start_sec": 2.5, "end_sec": 3.5, "text": "后半", "anchor_clip_id": "v_01", "anchor_offset_sec": 2.5}]},
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 1.0,
+                "anchor_clip_id": "v_01",
+                "anchor_offset_sec": 1.0,
+            }
+        ],
+        sfx_clips=[
+            {
+                "clip_id": "sfx_01",
+                "sfx_id": "boom_low_01",
+                "out_sec": 1.0,
+                "anchor_clip_id": "v_01",
+                "anchor_offset_sec": 3.0,
+            }
+        ],
+        subtitle={
+            "cues": [
+                {
+                    "id": "sub_01",
+                    "start_sec": 2.5,
+                    "end_sec": 3.5,
+                    "text": "后半",
+                    "anchor_clip_id": "v_01",
+                    "anchor_offset_sec": 2.5,
+                }
+            ]
+        },
     )
 
 
@@ -317,7 +394,9 @@ def test_normalize_clamps_and_warns():
             V("v_01", "nod_v1", 9.0, source_duration_sec=4.0, speed=5.0, volume_db=-100, hold_sec=20),
             V("v_01", "nod_v2", 1.0, in_sec=1.0),
         ],
-        sfx_clips=[{"clip_id": "sfx_01", "sfx_id": "sfx://whoosh_fast_01", "out_sec": 0.7, "lane": 9, "fade_in_sec": 30}],
+        sfx_clips=[
+            {"clip_id": "sfx_01", "sfx_id": "sfx://whoosh_fast_01", "out_sec": 0.7, "lane": 9, "fade_in_sec": 30}
+        ],
     )
     spec, warns = normalize_timeline_spec(raw)
     c0, c1 = spec.video_clips
@@ -386,10 +465,15 @@ def test_normalize_invalid_sfx_id_rejected():
 
 def test_normalize_drops_blank_cues_and_fixes_end():
     spec, warns = normalize_timeline_spec(
-        base_dict(subtitle={"style_preset": "weird", "cues": [
-            {"id": "a", "start_sec": 2, "end_sec": 1, "text": "x"},
-            {"id": "b", "start_sec": 0, "end_sec": 1, "text": "   "},
-        ]})
+        base_dict(
+            subtitle={
+                "style_preset": "weird",
+                "cues": [
+                    {"id": "a", "start_sec": 2, "end_sec": 1, "text": "x"},
+                    {"id": "b", "start_sec": 0, "end_sec": 1, "text": "   "},
+                ],
+            }
+        )
     )
     assert spec.subtitle.style_preset == "cinema_clean"
     assert len(spec.subtitle.cues) == 1 and spec.subtitle.cues[0].end_sec == pytest.approx(2.5)
@@ -397,7 +481,13 @@ def test_normalize_drops_blank_cues_and_fixes_end():
 
 
 def test_normalize_legacy_transition_aliases():
-    spec = make(video_clips=[V("v_01", "nod_v1", 4), V("v_02", "nod_v2", 5, transition_in="cut"), V("v_03", "nod_v3", 3, transition_in="crossfade")])
+    spec = make(
+        video_clips=[
+            V("v_01", "nod_v1", 4),
+            V("v_02", "nod_v2", 5, transition_in="cut"),
+            V("v_03", "nod_v3", 3, transition_in="crossfade"),
+        ]
+    )
     assert spec.video_clips[1].transition_in.type == "none"
     assert spec.video_clips[2].transition_in.type == "dissolve"
 
@@ -408,7 +498,16 @@ def test_normalize_legacy_transition_aliases():
 
 
 def test_op_add_video_by_alias_with_position_and_transition():
-    res = ops(make(), {"type": "add_video", "target": "@V4", "after_clip_id": "v_01", "transition": "dissolve", "transition_sec": 0.6})
+    res = ops(
+        make(),
+        {
+            "type": "add_video",
+            "target": "@V4",
+            "after_clip_id": "v_01",
+            "transition": "dissolve",
+            "transition_sec": 0.6,
+        },
+    )
     ids = [c.clip_id for c in res.spec.video_clips]
     assert ids == ["v_01", "v_04", "v_02", "v_03"]
     added = res.spec.video_clips[1]
@@ -427,7 +526,11 @@ def test_op_add_video_rejects_bad_nodes():
 
 
 def test_op_remove_video_detaches_anchored_audio():
-    spec = make(voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5}])
+    spec = make(
+        voice_clips=[
+            {"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5}
+        ]
+    )
     res = ops(spec, {"type": "remove_video", "clip_id": "v_02"})
     assert [c.clip_id for c in res.spec.video_clips] == ["v_01", "v_03"]
     vo = res.spec.voice_clips[0]
@@ -476,7 +579,11 @@ def test_op_set_speed_clamped():
 
 
 def test_op_set_video_audio():
-    res = ops(make(), {"type": "set_video_audio", "clip_id": "v_01", "muted": True, "volume_db": -3}, {"type": "set_video_audio", "clip_audio_mode": "keep"})
+    res = ops(
+        make(),
+        {"type": "set_video_audio", "clip_id": "v_01", "muted": True, "volume_db": -3},
+        {"type": "set_video_audio", "clip_audio_mode": "keep"},
+    )
     c = res.spec.video_clips[0]
     assert c.muted is True and c.volume_db == -3
     assert res.spec.clip_audio_mode == "keep"
@@ -524,7 +631,11 @@ def test_unknown_ref_and_op_type_errors():
     with pytest.raises(ValueError, match="不能为空"):
         ops(make())
     with pytest.raises(ValueError, match="第 2 个操作"):
-        ops(make(), {"type": "set_video_speed", "clip_id": "v_01", "speed": 1.5}, {"type": "set_video_speed", "clip_id": "v_01", "speed": "fast"})
+        ops(
+            make(),
+            {"type": "set_video_speed", "clip_id": "v_01", "speed": 1.5},
+            {"type": "set_video_speed", "clip_id": "v_01", "speed": "fast"},
+        )
 
 
 def test_ops_are_pure_and_do_not_bump_revision():
@@ -538,10 +649,27 @@ def test_ops_are_pure_and_do_not_bump_revision():
 
 def test_all_contract_op_types_registered():
     expected = {
-        "add_video", "remove_video", "reorder_videos", "trim_video", "set_video_speed", "set_video_audio",
-        "set_transition", "add_voice", "update_voice", "remove_voice", "add_sfx", "update_sfx", "remove_sfx",
-        "add_transition_sfx", "fit_video_to_voice", "snap_to_anchors", "set_bgm", "clear_bgm", "set_subtitle",
-        "set_canvas_format", "split_video",
+        "add_video",
+        "remove_video",
+        "reorder_videos",
+        "trim_video",
+        "set_video_speed",
+        "set_video_audio",
+        "set_transition",
+        "add_voice",
+        "update_voice",
+        "remove_voice",
+        "add_sfx",
+        "update_sfx",
+        "remove_sfx",
+        "add_transition_sfx",
+        "fit_video_to_voice",
+        "snap_to_anchors",
+        "set_bgm",
+        "clear_bgm",
+        "set_subtitle",
+        "set_canvas_format",
+        "split_video",
     }
     assert expected == set(TIMELINE_OP_TYPES)
 
@@ -567,7 +695,11 @@ def test_op_add_voice_anchored_and_auto_anchor():
 
 
 def test_op_update_voice_variants():
-    spec = make(voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5}])
+    spec = make(
+        voice_clips=[
+            {"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 2, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5}
+        ]
+    )
     res = ops(spec, {"type": "update_voice", "clip_id": "vo_01", "start_sec": 5.0, "volume_db": -3})
     vo = res.spec.voice_clips[0]
     assert vo.anchor_clip_id == "v_02" and vo.anchor_offset_sec == pytest.approx(1.0) and vo.volume_db == -3
@@ -578,7 +710,11 @@ def test_op_update_voice_variants():
     assert vo.anchor_clip_id is None and vo.start_sec == pytest.approx(4.5)
     res = ops(spec, {"type": "update_voice", "target": "@A1", "anchor_clip_id": "v_03"})
     vo = res.spec.voice_clips[0]
-    assert vo.anchor_clip_id == "v_03" and vo.start_sec == pytest.approx(4.5) and vo.anchor_offset_sec == pytest.approx(-4.5)
+    assert (
+        vo.anchor_clip_id == "v_03"
+        and vo.start_sec == pytest.approx(4.5)
+        and vo.anchor_offset_sec == pytest.approx(-4.5)
+    )
     with pytest.raises(ValueError, match="未提供"):
         ops(spec, {"type": "update_voice", "clip_id": "vo_01"})
 
@@ -607,10 +743,12 @@ def test_op_add_sfx_builtin_and_node_auto_lane():
 
 
 def test_op_update_and_remove_sfx():
-    spec = make(sfx_clips=[
-        {"clip_id": "sfx_01", "sfx_id": "boom_low_01", "out_sec": 1.5, "start_sec": 2},
-        {"clip_id": "sfx_02", "sfx_id": "whoosh_fast_01", "out_sec": 0.7, "start_sec": 6},
-    ])
+    spec = make(
+        sfx_clips=[
+            {"clip_id": "sfx_01", "sfx_id": "boom_low_01", "out_sec": 1.5, "start_sec": 2},
+            {"clip_id": "sfx_02", "sfx_id": "whoosh_fast_01", "out_sec": 0.7, "start_sec": 6},
+        ]
+    )
     res = ops(spec, {"type": "update_sfx", "clip_id": "sfx_01", "lane": 2, "muted": True})
     assert res.spec.sfx_clips[0].lane == 2 and res.spec.sfx_clips[0].muted
     res = ops(spec, {"type": "update_sfx", "target": "sfx://whoosh_fast_01", "volume_db": -12})
@@ -642,7 +780,12 @@ def test_op_add_transition_sfx_skips_crowded_cut_only():
 
 
 def test_op_add_transition_sfx_xfade_centres_on_overlap():
-    spec = make(video_clips=[V("v_01", "nod_v1", 4), V("v_02", "nod_v2", 5, transition_in={"type": "dissolve", "duration_sec": 1.0})])
+    spec = make(
+        video_clips=[
+            V("v_01", "nod_v1", 4),
+            V("v_02", "nod_v2", 5, transition_in={"type": "dissolve", "duration_sec": 1.0}),
+        ]
+    )
     res = ops(spec, {"type": "add_transition_sfx"})
     s = res.spec.sfx_clips[0]
     assert s.start_sec == pytest.approx(3.0 + 0.5 - 0.15)
@@ -650,7 +793,17 @@ def test_op_add_transition_sfx_xfade_centres_on_overlap():
 
 
 def test_op_fit_video_to_voice_hold_mode():
-    spec = make(voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 6.0, "anchor_clip_id": "v_01", "anchor_offset_sec": 0.0}])
+    spec = make(
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 6.0,
+                "anchor_clip_id": "v_01",
+                "anchor_offset_sec": 0.0,
+            }
+        ]
+    )
     res = ops(spec, {"type": "fit_video_to_voice", "voice_clip_id": "vo_01"})
     assert res.spec.video_clips[0].hold_sec == pytest.approx(2.0)
     assert starts(res.spec)[1] == pytest.approx(6.0)
@@ -663,7 +816,17 @@ def test_op_fit_video_to_voice_speed_mode_and_limits():
     res = ops(spec, {"type": "fit_video_to_voice", "clip_id": "v_01", "mode": "speed"})
     c = res.spec.video_clips[0]
     assert c.speed == pytest.approx(0.8) and c.hold_sec == 0.0
-    long_spec = make(voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 6.0, "anchor_clip_id": "v_03", "anchor_offset_sec": 1.0}])
+    long_spec = make(
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 6.0,
+                "anchor_clip_id": "v_03",
+                "anchor_offset_sec": 1.0,
+            }
+        ]
+    )
     res = ops(long_spec, {"type": "fit_video_to_voice", "clip_id": "v_03", "mode": "speed"})
     c = res.spec.video_clips[2]
     assert c.speed == 0.5 and c.hold_sec == pytest.approx(1.0)
@@ -675,10 +838,18 @@ def test_op_fit_video_to_voice_speed_mode_and_limits():
 
 
 def test_op_snap_to_anchors():
-    spec = make(sfx_clips=[
-        {"clip_id": "sfx_01", "sfx_id": "boom_low_01", "out_sec": 1.5, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.2},
-        {"clip_id": "sfx_02", "sfx_id": "boom_low_01", "out_sec": 1.5, "start_sec": 11.0, "anchor_clip_id": None},
-    ])
+    spec = make(
+        sfx_clips=[
+            {
+                "clip_id": "sfx_01",
+                "sfx_id": "boom_low_01",
+                "out_sec": 1.5,
+                "anchor_clip_id": "v_02",
+                "anchor_offset_sec": 0.2,
+            },
+            {"clip_id": "sfx_02", "sfx_id": "boom_low_01", "out_sec": 1.5, "start_sec": 11.0, "anchor_clip_id": None},
+        ]
+    )
     calls = []
 
     def provider(s: TimelineSpec) -> list[dict]:
@@ -690,9 +861,15 @@ def test_op_snap_to_anchors():
             {"t": float("nan"), "kind": "beat"},
         ]
 
-    res = ops(spec, {"type": "snap_to_anchors", "clip_ids": ["sfx_01", "sfx_02"], "kinds": ["beat"]}, anchor_provider=provider)
+    res = ops(
+        spec, {"type": "snap_to_anchors", "clip_ids": ["sfx_01", "sfx_02"], "kinds": ["beat"]}, anchor_provider=provider
+    )
     s1, s2 = res.spec.sfx_clips
-    assert s1.start_sec == pytest.approx(4.45) and s1.anchor_clip_id == "v_02" and s1.anchor_offset_sec == pytest.approx(0.45)
+    assert (
+        s1.start_sec == pytest.approx(4.45)
+        and s1.anchor_clip_id == "v_02"
+        and s1.anchor_offset_sec == pytest.approx(0.45)
+    )
     assert s2.start_sec == 11.0
     assert any("sfx_02" in w for w in res.warnings)
     assert calls
@@ -732,7 +909,23 @@ def test_op_set_subtitle_text_and_cues():
     assert sub.cues[1].anchor_offset_sec == pytest.approx(1.0)
     res2 = ops(res.spec, {"type": "trim_video", "clip_id": "v_01", "out_sec": 3.0})
     assert res2.spec.subtitle.cues[1].start_sec == pytest.approx(4.0)
-    res3 = ops(make(), {"type": "set_subtitle", "cues": [{"start_sec": 1, "end_sec": 2, "text": "a"}, {"id": "x", "start_sec": 0, "end_sec": 1, "text": "b", "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5}]})
+    res3 = ops(
+        make(),
+        {
+            "type": "set_subtitle",
+            "cues": [
+                {"start_sec": 1, "end_sec": 2, "text": "a"},
+                {
+                    "id": "x",
+                    "start_sec": 0,
+                    "end_sec": 1,
+                    "text": "b",
+                    "anchor_clip_id": "v_02",
+                    "anchor_offset_sec": 0.5,
+                },
+            ],
+        },
+    )
     cues = res3.spec.subtitle.cues
     assert [c.text for c in cues] == ["a", "b"]
     assert cues[1].start_sec == pytest.approx(4.5)
@@ -743,7 +936,10 @@ def test_op_set_subtitle_text_and_cues():
 
 
 def test_op_set_canvas_format():
-    res = ops(make(), {"type": "set_canvas_format", "ratio": "9:16", "resolution": "1080p", "fps": 30, "loudness_normalize": True})
+    res = ops(
+        make(),
+        {"type": "set_canvas_format", "ratio": "9:16", "resolution": "1080p", "fps": 30, "loudness_normalize": True},
+    )
     s = res.spec
     assert (s.canvas_ratio, s.resolution, s.fps, s.loudness_normalize) == ("9:16", "1080p", 30, True)
     with pytest.raises(ValueError, match="画幅"):
@@ -801,7 +997,9 @@ def test_validate_media_refs_classifies_without_mutation():
     assert "v_01" in rep2.offline
     rep3 = validate_media_refs(spec, {k: v for k, v in refs.items() if k != "nod_a1"})
     assert {"vo_01", "sfx_02"} <= set(rep3.offline)
-    rep4 = validate_media_refs(spec, {**refs, "sfx://boom_low_01": MediaRefInfo("sfx://boom_low_01", "sfx", None, 1.5, False)})
+    rep4 = validate_media_refs(
+        spec, {**refs, "sfx://boom_low_01": MediaRefInfo("sfx://boom_low_01", "sfx", None, 1.5, False)}
+    )
     assert "sfx_01" in rep4.offline
 
 
@@ -826,7 +1024,9 @@ def test_collect_media_refs_dedup_and_keys():
 def test_remap_node_ids_and_garbage_tolerance():
     raw = spec_to_storage_dict(_media_spec())
     raw["subtitle"] = {"source_node_id": "nod_txt", "cues": []}
-    out = remap_timeline_node_ids(raw, {"nod_v1": "new_v1", "nod_a1": "new_a1", "nod_bgm": "new_bgm", "nod_txt": "new_txt"})
+    out = remap_timeline_node_ids(
+        raw, {"nod_v1": "new_v1", "nod_a1": "new_a1", "nod_bgm": "new_bgm", "nod_txt": "new_txt"}
+    )
     assert out["video_clips"][0]["node_id"] == "new_v1"
     assert out["voice_clips"][0]["node_id"] == "new_a1"
     assert out["sfx_clips"][1]["node_id"] == "new_a1"
@@ -834,7 +1034,12 @@ def test_remap_node_ids_and_garbage_tolerance():
     assert raw["video_clips"][0]["node_id"] == "nod_v1"  # input untouched
     assert remap_timeline_node_ids(None, {"a": "b"}) is None  # type: ignore[arg-type]
     assert remap_timeline_node_ids([1, 2], {"a": "b"}) == [1, 2]  # type: ignore[arg-type]
-    junk = {"video_clips": [None, 3, "x", {"node_id": 5}, {"node_id": "a"}], "bgm": "oops", "subtitle": [1], "voice_clips": "bad"}
+    junk = {
+        "video_clips": [None, 3, "x", {"node_id": 5}, {"node_id": "a"}],
+        "bgm": "oops",
+        "subtitle": [1],
+        "voice_clips": "bad",
+    }
     out = remap_timeline_node_ids(junk, {"a": "b"})
     assert out["video_clips"][4]["node_id"] == "b" and out["bgm"] == "oops"
     assert remap_timeline_node_ids({"video_clips": []}, None) == {"video_clips": []}  # type: ignore[arg-type]
@@ -918,8 +1123,13 @@ def test_build_initial_global_voice_extends_last_clip():
 
 def test_build_initial_subtitles_and_cut():
     spec = build_initial_timeline_spec(
-        video=_infos(4.0, 4.0), per_clip_voice=[], global_voice=None, bgm=None,
-        subtitle_text="第一句台词\n第二句台词", subtitle_node_id="nod_txt", transition="cut",
+        video=_infos(4.0, 4.0),
+        per_clip_voice=[],
+        global_voice=None,
+        bgm=None,
+        subtitle_text="第一句台词\n第二句台词",
+        subtitle_node_id="nod_txt",
+        transition="cut",
     )
     assert spec.video_clips[1].transition_in.type == "none"
     sub = spec.subtitle
@@ -950,8 +1160,12 @@ def test_legacy_request_wrapper():
     assert spec.video_clips[1].transition_in.type == "fade_black"
     assert spec.video_clips[1].hold_sec == pytest.approx(1.0)
     assert compute_timeline_layout(spec).total_duration_sec == pytest.approx(10.0)
-    req2 = RoughCutExportRequest(video_node_ids=["nod_c1"], bgm_volume_db=-8.0, bgm_clip=RoughCutAudioSpec(volume_db=-20.0))
-    spec2 = build_timeline_spec_from_legacy_request(req2, video_infos=_infos(4.0), bgm_info=MediaRefInfo("nod_b", "audio", 1, 9.0, True))
+    req2 = RoughCutExportRequest(
+        video_node_ids=["nod_c1"], bgm_volume_db=-8.0, bgm_clip=RoughCutAudioSpec(volume_db=-20.0)
+    )
+    spec2 = build_timeline_spec_from_legacy_request(
+        req2, video_infos=_infos(4.0), bgm_info=MediaRefInfo("nod_b", "audio", 1, 9.0, True)
+    )
     assert spec2.bgm.volume_db == -8.0
     assert spec2.voice_clips == []
 
@@ -967,12 +1181,25 @@ def test_map_anchors_w2_shape():
             V("v_01", "nod_v1", 4.0),
             V("v_02", "nod_v2", 3.0, in_sec=1.0, speed=2.0, hold_sec=1.0),
         ],
-        voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "in_sec": 0.5, "out_sec": 3.0, "start_sec": 1.0, "anchor_clip_id": None}],
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "in_sec": 0.5,
+                "out_sec": 3.0,
+                "start_sec": 1.0,
+                "anchor_clip_id": None,
+            }
+        ],
         bgm={"node_id": "nod_bgm", "in_sec": 1.0, "loop": True},
     )
     # layout: v_01 0-4, v_02 4-6 (play 1s + hold 1s); total 6
     video_anchor = {
-        "kind": "video", "version": 1, "analyzed_sec": 5.0, "duration_sec": 5.0, "has_audio": True,
+        "kind": "video",
+        "version": 1,
+        "analyzed_sec": 5.0,
+        "duration_sec": 5.0,
+        "has_audio": True,
         "scene_cuts_sec": [0.5, 2.0, 4.5],
         "motion_peaks_sec": [{"t": 2.5, "strength": 0.8}],
         "onset_peaks_sec": [{"t": 3.0, "strength": 0.5}],
@@ -980,16 +1207,26 @@ def test_map_anchors_w2_shape():
         "silence_ranges": [[0.2, 1.4]],
     }
     audio_anchor = {
-        "kind": "audio", "version": 1, "duration_sec": 6.0,
+        "kind": "audio",
+        "version": 1,
+        "duration_sec": 6.0,
         "onset_peaks_sec": [{"t": 0.2, "strength": 1.0}, {"t": 1.5, "strength": 0.9}, 2.0],
         "beat_peaks_sec": [{"t": 0.25, "strength": 0.4}],
         "silence_ranges": [],
     }
-    bgm_anchor = {"kind": "audio", "duration_sec": 2.0, "beat_peaks_sec": [{"t": 0.5, "strength": 1.0}, {"t": 1.5, "strength": 1.0}], "onset_peaks_sec": []}
-    out = map_source_anchors_to_timeline(spec, {"nod_v1": video_anchor, "nod_v2": video_anchor, "nod_a1": audio_anchor, "nod_bgm": bgm_anchor})
+    bgm_anchor = {
+        "kind": "audio",
+        "duration_sec": 2.0,
+        "beat_peaks_sec": [{"t": 0.5, "strength": 1.0}, {"t": 1.5, "strength": 1.0}],
+        "onset_peaks_sec": [],
+    }
+    out = map_source_anchors_to_timeline(
+        spec, {"nod_v1": video_anchor, "nod_v2": video_anchor, "nod_a1": audio_anchor, "nod_bgm": bgm_anchor}
+    )
     assert out == sorted(out, key=lambda a: (a["t"], a["role"], a["kind"]))
     v2 = [a for a in out if a["clip_id"] == "v_02"]
-    # v_02 keeps source [1, 3]: scene cut 2.0 -> 4 + 0.5 ; motion 2.5 -> 4.75 ; onset 3.0 -> 5.0 ; silence_end 1.4 -> 4.2
+    # v_02 keeps source [1, 3]: scene cut 2.0 -> 4 + 0.5 ; motion 2.5 -> 4.75 ; onset 3.0 -> 5.0 ;
+    # silence_end 1.4 -> 4.2
     got = {(a["kind"], a["t"]) for a in v2}
     assert {("scene_cut", 4.5), ("motion", 4.75), ("onset", 5.0), ("silence_end", 4.2)} <= got
     assert all(a["role"] == "video" for a in v2)
@@ -1006,7 +1243,13 @@ def test_map_anchors_w2_shape():
 
 def test_map_anchors_tolerates_garbage():
     spec = make()
-    out = map_source_anchors_to_timeline(spec, {"nod_v1": {"scene_cuts_sec": "x", "motion_peaks_sec": [None, {"t": "a"}, {"t": -1}, [1.0, 0.3]]}, "nod_v2": None})
+    out = map_source_anchors_to_timeline(
+        spec,
+        {
+            "nod_v1": {"scene_cuts_sec": "x", "motion_peaks_sec": [None, {"t": "a"}, {"t": -1}, [1.0, 0.3]]},
+            "nod_v2": None,
+        },
+    )
     assert out == [{"t": 1.0, "kind": "motion", "clip_id": "v_01", "role": "video", "strength": 0.3}]
 
 
@@ -1052,14 +1295,29 @@ def test_fcpxml_structure_and_rational_times():
             V("v_02", "nod_v2", 5.0, in_sec=1.0, transition_in={"type": "dissolve", "duration_sec": 1.0}),
             V("v_03", "nod_v3", 3.0, speed=1.5, hold_sec=0.5, muted=True),
         ],
-        voice_clips=[{"clip_id": "vo_01", "node_id": "nod_a1", "out_sec": 3.0, "anchor_clip_id": "v_02", "anchor_offset_sec": 0.5, "volume_db": -2}],
+        voice_clips=[
+            {
+                "clip_id": "vo_01",
+                "node_id": "nod_a1",
+                "out_sec": 3.0,
+                "anchor_clip_id": "v_02",
+                "anchor_offset_sec": 0.5,
+                "volume_db": -2,
+            }
+        ],
         sfx_clips=[{"clip_id": "sfx_01", "sfx_id": "whoosh_fast_01", "out_sec": 0.75, "lane": 1, "start_sec": 3.4}],
         bgm={"node_id": "nod_bgm", "volume_db": -15},
     )
     media = {
         "nod_v1": {"rel_path": "media/v1.mp4", "duration_sec": 4.0, "width": 1920, "height": 1080, "has_audio": True},
         "nod_v2": {"rel_path": "media/v2.mp4", "duration_sec": 5.0, "width": 1920, "height": 1080, "has_audio": False},
-        "nod_v3": {"rel_path": "media/v3 & x.mp4", "duration_sec": 3.0, "width": 1920, "height": 1080, "has_audio": True},
+        "nod_v3": {
+            "rel_path": "media/v3 & x.mp4",
+            "duration_sec": 3.0,
+            "width": 1920,
+            "height": 1080,
+            "has_audio": True,
+        },
         "nod_a1": {"rel_path": "media/a1.wav", "duration_sec": 6.0},
         "sfx://whoosh_fast_01": {"rel_path": "media/whoosh.mp3", "duration_sec": 0.75},
         "nod_bgm": {"rel_path": "media/bgm.mp3", "duration_sec": 4.0},

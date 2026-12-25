@@ -189,13 +189,10 @@ def _build_state(user: User) -> ProviderSettingsRead:
         creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token")
     )
     dashscope_key_enabled = bool(creds.get("dashscope_api_key"))
-    dashscope_workspace_enabled = bool(
-        creds.get("dashscope_api_key") and creds.get("dashscope_endpoint")
-    )
+    dashscope_workspace_enabled = bool(creds.get("dashscope_api_key") and creds.get("dashscope_endpoint"))
     minimax_enabled = bool(creds.get("minimax_api_key"))
     kling_enabled = bool(
-        creds.get("kling_api_key")
-        or (creds.get("kling_access_key") and creds.get("kling_secret_key"))
+        creds.get("kling_api_key") or (creds.get("kling_access_key") and creds.get("kling_secret_key"))
     )
     return ProviderSettingsRead(
         fields=fields,
@@ -233,11 +230,7 @@ async def update_my_provider_settings(
             resolve_dashscope_base_url(raw_dash_ep.strip())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    stmt = (
-        select(User)
-        .where(User.id == current_user.id)
-        .execution_options(populate_existing=True)
-    )
+    stmt = select(User).where(User.id == current_user.id).execution_options(populate_existing=True)
     if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
     user = (await db.scalar(stmt)) or current_user
@@ -259,9 +252,7 @@ async def get_my_deepseek_balance(
 
     await release_readonly_tx(db)
     try:
-        result = await fetch_deepseek_user_balance(
-            api_key, base_url=get_settings().deepseek_base_url
-        )
+        result = await fetch_deepseek_user_balance(api_key, base_url=get_settings().deepseek_base_url)
     except DeepSeekAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return DeepSeekBalanceRead.model_validate(result)
@@ -282,9 +273,7 @@ async def query_my_deepseek_balance(
 
     await release_readonly_tx(db)
     try:
-        result = await fetch_deepseek_user_balance(
-            api_key, base_url=get_settings().deepseek_base_url
-        )
+        result = await fetch_deepseek_user_balance(api_key, base_url=get_settings().deepseek_base_url)
     except DeepSeekAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return DeepSeekBalanceRead.model_validate(result)

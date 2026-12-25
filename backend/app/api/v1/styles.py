@@ -77,9 +77,7 @@ def _normalize_optional_style_ratio(v: Any) -> str | None:
     if s in ("2.39:1", "2.35:1"):
         s = "21:9"
     if s not in ALLOWED_PRODUCTION_BIBLE_RATIOS:
-        raise ValueError(
-            f"不支持的默认画幅 {s!r}，仅支持：{', '.join(sorted(ALLOWED_PRODUCTION_BIBLE_RATIOS))}"
-        )
+        raise ValueError(f"不支持的默认画幅 {s!r}，仅支持：{', '.join(sorted(ALLOWED_PRODUCTION_BIBLE_RATIOS))}")
     return s
 
 
@@ -279,9 +277,7 @@ async def list_style_cards(
 
     items_with_score: list[tuple[float, int, dict[str, Any]]] = []
     order_counter = 0
-    row_snapshots: list[
-        tuple[float, int, StyleArchetypeCard, str, list[str], bool, str | None, str | None]
-    ] = []
+    row_snapshots: list[tuple[float, int, StyleArchetypeCard, str, list[str], bool, str | None, str | None]] = []
 
     # 1) Custom personal / team cards first
     if scope in ("all", "personal", "team"):
@@ -322,10 +318,7 @@ async def list_style_cards(
                 where_conds.append(UserStyleCard.category == norm_cat)
             rows = (
                 await db.scalars(
-                    select(UserStyleCard)
-                    .where(*where_conds)
-                    .order_by(UserStyleCard.updated_at.desc())
-                    .limit(300)
+                    select(UserStyleCard).where(*where_conds).order_by(UserStyleCard.updated_at.desc()).limit(300)
                 )
             ).all()
             for row in rows:
@@ -369,9 +362,7 @@ async def list_style_cards(
             presign_sem = asyncio.Semaphore(16)
             resolved_preview_lists = await asyncio.gather(
                 *(
-                    _resolve_preview_urls_for_response(
-                        row_id, raw_previews, sem=presign_sem
-                    )
+                    _resolve_preview_urls_for_response(row_id, raw_previews, sem=presign_sem)
                     for _, _, _, row_id, raw_previews, _, _, _ in row_snapshots
                 )
             )
@@ -455,12 +446,8 @@ async def create_style_card(
         team = await resolve_accessible_team(db, current_user, raw_tid)
         resolved_tid = team.id
 
-    clean_prev_aids = [
-        str(a).strip() for a in (payload.preview_asset_ids or []) if str(a or "").strip()
-    ]
-    clean_prev_nids = [
-        str(n).strip() for n in (payload.preview_node_ids or []) if str(n or "").strip()
-    ]
+    clean_prev_aids = [str(a).strip() for a in (payload.preview_asset_ids or []) if str(a or "").strip()]
+    clean_prev_nids = [str(n).strip() for n in (payload.preview_node_ids or []) if str(n or "").strip()]
     clean_prev_cid = (payload.preview_canvas_id or "").strip() or None
     if clean_prev_nids and not clean_prev_cid:
         raise HTTPException(
@@ -488,9 +475,7 @@ async def create_style_card(
             "shot_prompt_formula": payload.shot_prompt_formula,
             "positive_guardrails": payload.positive_guardrails,
             "recommended_models": (
-                payload.recommended_models.model_dump()
-                if payload.recommended_models is not None
-                else None
+                payload.recommended_models.model_dump() if payload.recommended_models is not None else None
             ),
             "inspect_checklist": payload.inspect_checklist,
         },
@@ -505,9 +490,7 @@ async def create_style_card(
     fork_src: str | None = None
     fork_src_row: UserStyleCard | None = None
     if fork_src_raw and ANY_STYLE_ID_RE.fullmatch(fork_src_raw):
-        src_card = await resolve_style_card_by_id(
-            db, fork_src_raw, requester_user_id=current_user.id
-        )
+        src_card = await resolve_style_card_by_id(db, fork_src_raw, requester_user_id=current_user.id)
         if src_card is not None:
             fork_src = src_card.style_id
             if fork_src.startswith("stl_"):
@@ -552,9 +535,7 @@ async def create_style_card(
         did_release_tx = True
         preview_urls = await persist_style_preview_thumbnails(new_id, prep_imgs, max_previews=4)
         uploaded_keys = [
-            k
-            for u in preview_urls
-            if (k := _extract_style_preview_key(u, style_id=new_id, storage=storage))
+            k for u in preview_urls if (k := _extract_style_preview_key(u, style_id=new_id, storage=storage))
         ]
     elif (
         payload.inherit_fork_previews
@@ -566,9 +547,7 @@ async def create_style_card(
         src_keys: list[str] = []
         for raw_u in list(fork_src_row.preview_image_urls or [])[:4]:
             sk = _extract_style_preview_key(str(raw_u or ""), style_id=fork_src, storage=storage)
-            if sk and await is_storage_object_key_authorized(
-                sk, requester_user_id=current_user.id, db=db
-            ):
+            if sk and await is_storage_object_key_authorized(sk, requester_user_id=current_user.id, db=db):
                 src_keys.append(sk)
         await release_readonly_tx(db)
         did_release_tx = True
@@ -613,9 +592,7 @@ async def create_style_card(
     updated_iso = row.updated_at.isoformat() if row.updated_at else None
     eff_settings = registry_for_user(current_user).settings
     await release_readonly_tx(db)
-    resolved_previews = await _resolve_preview_urls_for_response(
-        row_id, raw_previews
-    )
+    resolved_previews = await _resolve_preview_urls_for_response(row_id, raw_previews)
     return _serialize_archetype_card(
         card,
         preview_image_urls=resolved_previews,
@@ -655,14 +632,10 @@ async def update_style_card(
         raise HTTPException(status_code=403, detail="无权编辑该风格卡")
 
     next_space: Literal["personal", "team"] = (
-        payload.space_type
-        if payload.space_type is not None
-        else ("team" if row.space_type == "team" else "personal")
+        payload.space_type if payload.space_type is not None else ("team" if row.space_type == "team" else "personal")
     )
     raw_next_tid = (
-        (payload.team_id or "").strip()
-        if "team_id" in payload.model_fields_set
-        else (row.team_id or "").strip()
+        (payload.team_id or "").strip() if "team_id" in payload.model_fields_set else (row.team_id or "").strip()
     )
     next_tid: str | None = None if next_space == "personal" else (raw_next_tid or None)
     if next_space == "team" and not next_tid:
@@ -696,9 +669,7 @@ async def update_style_card(
         )
 
     eff_kind: StyleKind = (
-        payload.kind
-        if payload.kind in ("style", "format")
-        else ("format" if row.kind == "format" else "style")
+        payload.kind if payload.kind in ("style", "format") else ("format" if row.kind == "format" else "style")
     )
     eff_cat: StyleCategory = (
         normalize_style_category(payload.category)
@@ -753,11 +724,7 @@ async def update_style_card(
 
     if payload.summary_l0 is not None:
         s_clean = sanitize_custom_style_text(payload.summary_l0, 136)
-        next_summary = (
-            s_clean
-            if len(s_clean) >= 8
-            else f"{next_title} · {clean_payload['bible_medium_anchor']}"[:136]
-        )
+        next_summary = s_clean if len(s_clean) >= 8 else f"{next_title} · {clean_payload['bible_medium_anchor']}"[:136]
     else:
         next_summary = row.summary_l0
 
@@ -778,22 +745,14 @@ async def update_style_card(
         forked_from_style_id=row.forked_from_style_id,
     )
     prospective_card = user_style_row_to_archetype(prospective_row)
-    if prospective_card is None or validate_style_card_quality(
-        prospective_card, strict_official=False
-    ):
+    if prospective_card is None or validate_style_card_quality(prospective_card, strict_official=False):
         raise HTTPException(status_code=400, detail="风格卡更新后校验未通过")
 
     uid = str(current_user.id)
     storage = get_storage_provider()
     old_preview_urls = list(row.preview_image_urls or [])
-    old_keys = {
-        k
-        for u in old_preview_urls
-        if (k := _extract_style_preview_key(u, style_id=clean_id, storage=storage))
-    }
-    update_previews = (
-        payload.preview_asset_ids is not None or payload.preview_node_ids is not None
-    )
+    old_keys = {k for u in old_preview_urls if (k := _extract_style_preview_key(u, style_id=clean_id, storage=storage))}
+    update_previews = payload.preview_asset_ids is not None or payload.preview_node_ids is not None
     ran_external_preview_io = bool(update_previews and (clean_prev_aids or clean_prev_nids))
     next_preview_urls: list[str] = old_preview_urls
     new_keys: set[str] = set(old_keys)
@@ -818,9 +777,7 @@ async def update_style_card(
                 avoid_keys=old_keys,
             )
             new_keys = {
-                k
-                for u in next_preview_urls
-                if (k := _extract_style_preview_key(u, style_id=clean_id, storage=storage))
+                k for u in next_preview_urls if (k := _extract_style_preview_key(u, style_id=clean_id, storage=storage))
             }
             newly_uploaded_keys = new_keys - old_keys
 
@@ -882,9 +839,7 @@ async def update_style_card(
 
     if update_previews:
         orphan_keys = [
-            orphan_key
-            for orphan_key in (old_keys - new_keys)
-            if orphan_key.startswith(f"styles/{clean_id}/")
+            orphan_key for orphan_key in (old_keys - new_keys) if orphan_key.startswith(f"styles/{clean_id}/")
         ]
         if orphan_keys:
             await cleanup_orphan_storage_keys(storage, orphan_keys)
@@ -898,9 +853,7 @@ async def update_style_card(
     updated_iso = row.updated_at.isoformat() if row.updated_at else None
     eff_settings = registry_for_user(current_user).settings
     await release_readonly_tx(db)
-    resolved_previews = await _resolve_preview_urls_for_response(
-        row_id, raw_previews
-    )
+    resolved_previews = await _resolve_preview_urls_for_response(row_id, raw_previews)
     return _serialize_archetype_card(
         card,
         preview_image_urls=resolved_previews,
@@ -944,11 +897,7 @@ async def delete_style_card(
     orphan_keys = [
         obj_key
         for p_url in preview_urls
-        if (
-            obj_key := _extract_style_preview_key(
-                str(p_url or ""), style_id=clean_id, storage=storage
-            )
-        )
+        if (obj_key := _extract_style_preview_key(str(p_url or ""), style_id=clean_id, storage=storage))
         and obj_key.startswith(f"styles/{clean_id}/")
     ]
     if orphan_keys:
@@ -1017,13 +966,9 @@ async def extract_style_card_endpoint(
             raise HTTPException(status_code=400, detail="风格卡结构校验未通过")
 
         storage = get_storage_provider()
-        preview_urls = await persist_style_preview_thumbnails(
-            new_id, prepared_imgs, max_previews=4
-        )
+        preview_urls = await persist_style_preview_thumbnails(new_id, prepared_imgs, max_previews=4)
         uploaded_keys = [
-            k
-            for u in preview_urls
-            if (k := _extract_style_preview_key(u, style_id=new_id, storage=storage))
+            k for u in preview_urls if (k := _extract_style_preview_key(u, style_id=new_id, storage=storage))
         ]
         try:
             if payload.space_type == "team" and prepared_imgs:
@@ -1046,9 +991,7 @@ async def extract_style_card_endpoint(
             updated_iso = row.updated_at.isoformat() if row.updated_at else None
             eff_settings = registry_for_user(current_user).settings
             await release_readonly_tx(db)
-            resolved_previews = await _resolve_preview_urls_for_response(
-                row_id, preview_urls
-            )
+            resolved_previews = await _resolve_preview_urls_for_response(row_id, preview_urls)
             saved_item = _serialize_archetype_card(
                 card,
                 preview_image_urls=resolved_previews,

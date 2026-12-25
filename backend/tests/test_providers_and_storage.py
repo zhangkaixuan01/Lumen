@@ -221,12 +221,7 @@ def test_sauc_v3_binary_frame_codec() -> None:
 
     # Construct a mock SERVER_FULL_RESPONSE with gzipped JSON & last_package flag
     body = gzip.compress(json.dumps({"result": {"text": "你好世界"}}).encode("utf-8"))
-    mock_server_frame = (
-        bytes([0x11, 0x93, 0x11, 0x00])
-        + struct.pack(">i", 5)
-        + struct.pack(">I", len(body))
-        + body
-    )
+    mock_server_frame = bytes([0x11, 0x93, 0x11, 0x00]) + struct.pack(">i", 5) + struct.pack(">I", len(body)) + body
     decoded = decode_sauc_response(mock_server_frame)
     assert decoded["code"] == 0
     assert decoded["is_last_package"] is True
@@ -634,9 +629,7 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
             self.objects.pop(object_key, None)
             self.prefixes.pop(object_key, None)
 
-        async def get_prefix_bytes(
-            self, object_key: str, *, max_bytes: int = 512
-        ) -> bytes | None:
+        async def get_prefix_bytes(self, object_key: str, *, max_bytes: int = 512) -> bytes | None:
             if object_key in self.prefixes:
                 return self.prefixes[object_key][:max_bytes]
             if object_key in self.objects:

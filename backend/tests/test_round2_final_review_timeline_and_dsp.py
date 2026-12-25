@@ -217,9 +217,7 @@ def test_p1_1_ffmpeg_video_ken_burns_crop_keeps_center_locked(
 
         # 1) Exact center pixel (160, 90) must stay bright white (> 200) on start, mid, and end frames
         r_c, g_c, b_c = im.getpixel((cx_target, cy_target))
-        assert min(r_c, g_c, b_c) > 200, (
-            f"{motion} {label} frame center pixel drifted dark: RGB=({r_c},{g_c},{b_c})"
-        )
+        assert min(r_c, g_c, b_c) > 200, f"{motion} {label} frame center pixel drifted dark: RGB=({r_c},{g_c},{b_c})"
 
         # 2) Compute bright-pixel centroid to verify sub-pixel centering stability
         xs: list[int] = []
@@ -235,12 +233,8 @@ def test_p1_1_ffmpeg_video_ken_burns_crop_keeps_center_locked(
         assert xs and ys
         mean_x = sum(xs) / len(xs)
         mean_y = sum(ys) / len(ys)
-        assert abs(mean_x - (target_w - 1) * 0.5) <= 1.5, (
-            f"{motion} {label} X centroid drifted: {mean_x:.2f}"
-        )
-        assert abs(mean_y - (target_h - 1) * 0.5) <= 1.5, (
-            f"{motion} {label} Y centroid drifted: {mean_y:.2f}"
-        )
+        assert abs(mean_x - (target_w - 1) * 0.5) <= 1.5, f"{motion} {label} X centroid drifted: {mean_x:.2f}"
+        assert abs(mean_y - (target_h - 1) * 0.5) <= 1.5, f"{motion} {label} Y centroid drifted: {mean_y:.2f}"
 
 
 def test_p2_3_image_zoompan_honors_scale_pos_x_pos_y(tmp_path: Path) -> None:

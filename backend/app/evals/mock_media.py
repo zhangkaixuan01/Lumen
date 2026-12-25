@@ -269,13 +269,7 @@ def materialize_fixture_media_node(
             out_txt["prompt"] = str(m["prompt"])
         return out_txt
 
-    caption = str(
-        m.get("caption")
-        or m.get("media_caption")
-        or m.get("description")
-        or m.get("prompt")
-        or ""
-    ).strip()
+    caption = str(m.get("caption") or m.get("media_caption") or m.get("description") or m.get("prompt") or "").strip()
 
     if ntype == "image":
         w, h, ratio = _infer_dims_and_ratio("image", m)
@@ -302,9 +296,7 @@ def materialize_fixture_media_node(
         mp4_bytes = make_placeholder_mp4_bytes()
         url = _write_local_storage_file(storage, object_key, mp4_bytes)
         poster_key = f"{clean_prefix}/{safe_alias}_poster.png"
-        poster_url = _write_local_storage_file(
-            storage, poster_key, make_placeholder_png_bytes(width=64, height=36)
-        )
+        poster_url = _write_local_storage_file(storage, poster_key, make_placeholder_png_bytes(width=64, height=36))
         eff_caption = caption or (
             f"评测占位参考视频（{alias}，时长 {duration:.1f} 秒，{w}x{h}，比例 {ratio}，"
             "画面连贯稳定，含环境声效与清晰主体运动）。"
@@ -328,9 +320,7 @@ def materialize_fixture_media_node(
         object_key = f"{clean_prefix}/{safe_alias}.wav"
         wav_bytes = make_placeholder_wav_bytes(duration_sec=min(1.0, max(0.2, duration)))
         url = _write_local_storage_file(storage, object_key, wav_bytes)
-        eff_caption = caption or (
-            f"评测占位音频（{alias}，时长 {duration:.1f} 秒，音质清晰，无杂音）。"
-        )
+        eff_caption = caption or (f"评测占位音频（{alias}，时长 {duration:.1f} 秒，音质清晰，无杂音）。")
         out = {
             "url": url,
             "object_key": object_key,
@@ -530,9 +520,7 @@ class _EvalMockMultimodalLLMWrapper(LLMProvider):
         return f"file-eval-mock-{Path(file_path).stem[:24]}-{uuid.uuid4().hex[:6]}"
 
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
-        is_multimodal = bool(
-            req.image_urls or req.video_urls or req.audio_urls or req.file_ids
-        )
+        is_multimodal = bool(req.image_urls or req.video_urls or req.audio_urls or req.file_ids)
         if is_multimodal or self._stub_all_text_generation:
             self._vlm_call_log.append(
                 {
@@ -545,23 +533,15 @@ class _EvalMockMultimodalLLMWrapper(LLMProvider):
                     "prompt_preview": (req.prompt or "")[:200],
                 }
             )
-            if req.video_urls or any(
-                str(f.get("type") or "") == "input_video" for f in (req.file_ids or ())
-            ):
+            if req.video_urls or any(str(f.get("type") or "") == "input_video" for f in (req.file_ids or ())):
                 mock_text = (
                     "画面主体清晰完整，镜头运动平稳连贯，色彩与光影统一，未见明显穿模、"
                     "闪烁或崩坏瑕疵；音频轨道清晰自然。"
                 )
-            elif req.audio_urls or any(
-                str(f.get("type") or "") == "input_audio" for f in (req.file_ids or ())
-            ):
-                mock_text = (
-                    "音频音质清晰、无明显底噪，人声情绪稳定自然，节奏与背景配乐协调。"
-                )
+            elif req.audio_urls or any(str(f.get("type") or "") == "input_audio" for f in (req.file_ids or ())):
+                mock_text = "音频音质清晰、无明显底噪，人声情绪稳定自然，节奏与背景配乐协调。"
             elif req.image_urls:
-                mock_text = (
-                    "参考图构图均衡、主体细节清晰、色彩光影协调统一，无明显畸变或多余水印。"
-                )
+                mock_text = "参考图构图均衡、主体细节清晰、色彩光影协调统一，无明显畸变或多余水印。"
             else:
                 mock_text = f"（评测模拟文本输出）已根据提示生成内容：{(req.prompt or '')[:120]}"
             return TextGenerationResult(
@@ -649,9 +629,7 @@ class EvalMockMediaRegistry(ModelRegistry):
             if not eff_ds_key:
                 eff_ds_key = _SENTINEL_DASHSCOPE_KEY
                 dashscope_uses_sentinel = True
-            eff_ds_url = (
-                (raw_settings.dashscope_base_url or "").strip() or _SENTINEL_DASHSCOPE_ENDPOINT
-            )
+            eff_ds_url = (raw_settings.dashscope_base_url or "").strip() or _SENTINEL_DASHSCOPE_ENDPOINT
         elif "dashscope_key" in engines or "bailian_key" in engines:
             eff_ds_key = (raw_settings.dashscope_api_key or "").strip()
             if not eff_ds_key:
@@ -666,9 +644,7 @@ class EvalMockMediaRegistry(ModelRegistry):
             eff_ds_url = ""
 
         if "speech" in engines:
-            eff_speech_key = (
-                (raw_settings.volcengine_speech_api_key or "").strip() or _SENTINEL_SPEECH_KEY
-            )
+            eff_speech_key = (raw_settings.volcengine_speech_api_key or "").strip() or _SENTINEL_SPEECH_KEY
         else:
             eff_speech_key = ""
 
@@ -678,28 +654,17 @@ class EvalMockMediaRegistry(ModelRegistry):
             if not eff_mm_key:
                 eff_mm_key = _SENTINEL_MINIMAX_KEY
                 minimax_uses_sentinel = True
-            eff_mm_url = (
-                (getattr(raw_settings, "minimax_base_url", "") or "").strip()
-                or _SENTINEL_MINIMAX_BASE_URL
-            )
+            eff_mm_url = (getattr(raw_settings, "minimax_base_url", "") or "").strip() or _SENTINEL_MINIMAX_BASE_URL
         elif cand_provider == "minimax":
             eff_mm_key = (getattr(raw_settings, "minimax_api_key", "") or "").strip()
-            eff_mm_url = (
-                (getattr(raw_settings, "minimax_base_url", "") or "").strip()
-                or _SENTINEL_MINIMAX_BASE_URL
-            )
+            eff_mm_url = (getattr(raw_settings, "minimax_base_url", "") or "").strip() or _SENTINEL_MINIMAX_BASE_URL
         else:
             eff_mm_key = ""
             eff_mm_url = _SENTINEL_MINIMAX_BASE_URL
 
         if "kling" in engines:
-            eff_kling_key = (
-                (getattr(raw_settings, "kling_api_key", "") or "").strip() or _SENTINEL_KLING_KEY
-            )
-            eff_kling_url = (
-                (getattr(raw_settings, "kling_base_url", "") or "").strip()
-                or _SENTINEL_KLING_BASE_URL
-            )
+            eff_kling_key = (getattr(raw_settings, "kling_api_key", "") or "").strip() or _SENTINEL_KLING_KEY
+            eff_kling_url = (getattr(raw_settings, "kling_base_url", "") or "").strip() or _SENTINEL_KLING_BASE_URL
         else:
             eff_kling_key = ""
             eff_kling_url = _SENTINEL_KLING_BASE_URL
@@ -754,8 +719,7 @@ class EvalMockMediaRegistry(ModelRegistry):
                 "volcengine",
                 _EvalMockMultimodalLLMWrapper(
                     self._llm["volcengine"],
-                    stub_all_text_generation=ark_uses_sentinel
-                    or ("ark" in engines and cand_provider != "volcengine"),
+                    stub_all_text_generation=ark_uses_sentinel or ("ark" in engines and cand_provider != "volcengine"),
                     vlm_call_log=self.vlm_calls,
                 ),
             )
@@ -766,10 +730,7 @@ class EvalMockMediaRegistry(ModelRegistry):
                     self._llm["dashscope"],
                     stub_all_text_generation=dashscope_uses_sentinel
                     or (
-                        bool(
-                            {"dashscope", "bailian", "dashscope_key", "bailian_key"}
-                            & engines
-                        )
+                        bool({"dashscope", "bailian", "dashscope_key", "bailian_key"} & engines)
                         and cand_provider != "dashscope"
                     ),
                     vlm_call_log=self.vlm_calls,
@@ -781,10 +742,7 @@ class EvalMockMediaRegistry(ModelRegistry):
                 _EvalMockMultimodalLLMWrapper(
                     self._llm["minimax"],
                     stub_all_text_generation=minimax_uses_sentinel
-                    or (
-                        ("minimax" in engines or "hailuo" in engines)
-                        and cand_provider != "minimax"
-                    ),
+                    or (("minimax" in engines or "hailuo" in engines) and cand_provider != "minimax"),
                     vlm_call_log=self.vlm_calls,
                 ),
             )
@@ -858,10 +816,7 @@ class EvalSearchStub:
                 "date": "2026-06-01",
                 "score": round(0.95 - idx * 0.05, 2),
                 "authority": 3 if idx == 1 else 2,
-                "snippet": (
-                    f"关于「{primary_q}」的第 {idx} 条模拟联网检索摘要，"
-                    "涵盖视觉风格、构图与最新趋势要点。"
-                ),
+                "snippet": (f"关于「{primary_q}」的第 {idx} 条模拟联网检索摘要，涵盖视觉风格、构图与最新趋势要点。"),
                 "summary": (
                     f"关于「{primary_q}」的模拟检索结果 #{idx}："
                     "整理了核心背景事实、视觉美学参考与实操建议，供创作策划参考。"

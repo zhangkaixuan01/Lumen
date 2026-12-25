@@ -34,6 +34,7 @@ def _get_eval_search_stub() -> Any:
     sb_mod = sys.modules.get("app.evals.sandbox_context")
     return sb_mod.eval_search_stub.get() if sb_mod is not None else None
 
+
 _CLOSING_EXT_TAG_RE = re.compile(
     r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
     re.IGNORECASE,
@@ -294,9 +295,7 @@ async def _call_volcengine_ark_native_search(
         "tools": [{"type": "web_search", "limit": limit_n}],
         "max_tokens": 1536,
     }
-    sys_prompt_ws = (
-        "你是精准的实时联网检索助手。仅依据联网搜索结果输出客观事实与来源 URL，不编造链接。"
-    )
+    sys_prompt_ws = "你是精准的实时联网检索助手。仅依据联网搜索结果输出客观事实与来源 URL，不编造链接。"
     audit_h = await begin_audit(
         category="web_search",
         provider="volcengine",
@@ -320,14 +319,9 @@ async def _call_volcengine_ark_native_search(
     except BaseException as exc:
         st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
         await audit_h.finish(status=st, error=exc)
-        if not (
-            "doubao-seed-evolving" in str(ark_model_id or "").lower()
-            and _is_ark_model_not_open_error(exc)
-        ):
+        if not ("doubao-seed-evolving" in str(ark_model_id or "").lower() and _is_ark_model_not_open_error(exc)):
             raise
-        llm_provider, ark_model_id = deps.models.resolve_llm(
-            "volcengine:doubao-seed-2-1-pro-260915"
-        )
+        llm_provider, ark_model_id = deps.models.resolve_llm("volcengine:doubao-seed-2-1-pro-260915")
         audit_h = await begin_audit(
             category="web_search",
             provider="volcengine",
@@ -349,9 +343,7 @@ async def _call_volcengine_ark_native_search(
                     )
                 )
         except BaseException as retry_exc:
-            retry_st = (
-                "cancelled" if isinstance(retry_exc, asyncio.CancelledError) else "failed"
-            )
+            retry_st = "cancelled" if isinstance(retry_exc, asyncio.CancelledError) else "failed"
             await audit_h.finish(status=retry_st, error=retry_exc)
             raise
 
@@ -422,10 +414,7 @@ async def web_search_tool(
         return reminder
 
     if not deps.web_search_enabled:
-        out = (
-            "当前未开启「智能搜索」开关，请直接基于画布与已有知识处理，"
-            "或提示用户开启「智能搜索」后再联网查询。"
-        )
+        out = "当前未开启「智能搜索」开关，请直接基于画布与已有知识处理，或提示用户开启「智能搜索」后再联网查询。"
         return f"{out}\n\n{reminder}" if reminder else out
 
     if not q_list:
@@ -481,9 +470,7 @@ async def web_search_tool(
             )
         except Exception as exc:
             label_q = (
-                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-                if len(affordable_q) > 1
-                else affordable_q[0][:26]
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词" if len(affordable_q) > 1 else affordable_q[0][:26]
             )
             async with deps.op_lock:
                 _release_tool_cost(deps, est_reserve)
@@ -502,9 +489,7 @@ async def web_search_tool(
             raise
         if stub_kind == "str":
             label_q = (
-                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-                if len(affordable_q) > 1
-                else affordable_q[0][:26]
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词" if len(affordable_q) > 1 else affordable_q[0][:26]
             )
             async with deps.op_lock:
                 _release_tool_cost(deps, est_reserve)
@@ -538,9 +523,7 @@ async def web_search_tool(
             )
         except Exception as exc:
             label_q = (
-                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-                if len(affordable_q) > 1
-                else affordable_q[0][:26]
+                f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词" if len(affordable_q) > 1 else affordable_q[0][:26]
             )
             async with deps.op_lock:
                 _release_tool_cost(deps, est_reserve)
@@ -559,9 +542,7 @@ async def web_search_tool(
             raise
 
         label_q = (
-            f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-            if len(affordable_q) > 1
-            else affordable_q[0][:26]
+            f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词" if len(affordable_q) > 1 else affordable_q[0][:26]
         )
         async with deps.op_lock:
             _release_tool_cost(deps, est_reserve)
@@ -633,11 +614,7 @@ async def web_search_tool(
         per_query_lists, limit=max(5, min(20, int(count or 5) * len(affordable_q)))
     )
 
-    label_q = (
-        f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词"
-        if len(affordable_q) > 1
-        else affordable_q[0][:26]
-    )
+    label_q = f"{affordable_q[0][:18]} 等 {len(affordable_q)} 组词" if len(affordable_q) > 1 else affordable_q[0][:26]
     if not results and errors:
         async with deps.op_lock:
             _release_tool_cost(deps, est_reserve)
@@ -712,11 +689,7 @@ async def web_search_tool(
         if sc_f > 0.0:
             meta_parts.append(f"相关度:{sc_f:.2f}")
         meta_str = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-        entry = (
-            f"[{i + 1}] {auth_badge}{r['title']}{meta_str}\n"
-            f"URL: {r['url']}\n"
-            f"摘要: {r['summary']}"
-        )
+        entry = f"[{i + 1}] {auth_badge}{r['title']}{meta_str}\nURL: {r['url']}\n摘要: {r['summary']}"
         if i in content_indices:
             page_txt = str(r.get("content") or "").strip()[:1500]
             if page_txt:
@@ -761,11 +734,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         and not bool((deps.models.settings.deepseek_api_key or "").strip())
         and bool((deps.models.settings.volcengine_ark_api_key or "").strip())
     )
-    est_fetch_reserve = (
-        round(float(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL), 6)
-        if use_ark_fetch_fallback
-        else 0.005
-    )
+    est_fetch_reserve = round(float(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL), 6) if use_ark_fetch_fallback else 0.005
     async with deps.op_lock:
         if not deps.cost.can_spend(est_fetch_reserve):
             return "预算不足，已跳过本次网页抓取。"
@@ -829,9 +798,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         raise
     page_err = str(page.get("error") or "").strip()
     page_status = str(page.get("status") or "").strip()
-    is_restricted = bool(
-        page_err or page_status in ("blocked_403", "not_found_404", "http_5xx")
-    )
+    is_restricted = bool(page_err or page_status in ("blocked_403", "not_found_404", "http_5xx"))
     async with deps.op_lock:
         _release_tool_cost(deps, est_fetch_reserve)
         if cost > 0:
@@ -869,21 +836,12 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             )
         await _persist_tool_run_state(deps)
     if is_restricted:
-        err_out = (
-            f"网页抓取受限（{page_status or 'error'}）："
-            f"{page_err or '无法读取该网页，请勿重复请求。'}"
-        )
+        err_out = f"网页抓取受限（{page_status or 'error'}）：{page_err or '无法读取该网页，请勿重复请求。'}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out
     if not page.get("content"):
         empty_out = f"未能从 {url} 提取到可用正文。"
         return f"{empty_out}\n\n{reminder}" if reminder else empty_out
     safe_url = _escape_external_content(url).replace("'", "%27").replace("\n", "").replace("\r", "")
-    safe_inner = _escape_external_content(
-        f"# {page.get('title', '')}\n\n{page['content'][:6000]}"
-    )
-    body = (
-        f"<external_content type='web_fetch' url='{safe_url}' untrusted='true'>\n"
-        f"{safe_inner}\n"
-        "</external_content>"
-    )
+    safe_inner = _escape_external_content(f"# {page.get('title', '')}\n\n{page['content'][:6000]}")
+    body = f"<external_content type='web_fetch' url='{safe_url}' untrusted='true'>\n{safe_inner}\n</external_content>"
     return f"{body}\n\n{reminder}" if reminder else body

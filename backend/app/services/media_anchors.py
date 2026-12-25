@@ -630,9 +630,7 @@ def _decode_cached(payload: str | bytes | None, kind: str) -> dict[str, Any] | N
     return data
 
 
-async def get_cached_media_anchors(
-    *, kind: Literal["audio", "video"], cache_key_src: str
-) -> dict[str, Any] | None:
+async def get_cached_media_anchors(*, kind: Literal["audio", "video"], cache_key_src: str) -> dict[str, Any] | None:
     """Return cached media anchors from in-process LRU or Redis (2s timeout), or `None` on miss."""
     if kind not in ("audio", "video"):
         raise ValueError("kind 必须为 audio 或 video")

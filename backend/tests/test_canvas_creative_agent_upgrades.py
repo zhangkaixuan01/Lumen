@@ -323,6 +323,7 @@ async def test_cross_resolution_1080p_to_2k_feathered_inpaint_and_multi_mask_uni
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pillar 2B: Multi-mask union in `ephemeral_inpaint` (zero `config.params` pollution) + 1080p -> 2K composite."""
+
     async def _noop_pub(*_a: Any, **_kw: Any) -> str:
         return "1-0"
 
@@ -341,17 +342,13 @@ async def test_cross_resolution_1080p_to_2k_feathered_inpaint_and_multi_mask_uni
     m1_img.paste(255, (48, 54, 144, 162))  # x: 10%..30%, y: 20%..60%
     b1 = io.BytesIO()
     m1_img.save(b1, format="PNG")
-    m1_stored = await storage.put_bytes(
-        b1.getvalue(), object_key="canvas/c_inp/mask1.png", content_type="image/png"
-    )
+    m1_stored = await storage.put_bytes(b1.getvalue(), object_key="canvas/c_inp/mask1.png", content_type="image/png")
 
     m2_img = Image.new("L", (480, 270), 0)
     m2_img.paste(255, (336, 54, 432, 162))  # x: 70%..90%, y: 20%..60%
     b2 = io.BytesIO()
     m2_img.save(b2, format="PNG")
-    m2_stored = await storage.put_bytes(
-        b2.getvalue(), object_key="canvas/c_inp/mask2.png", content_type="image/png"
-    )
+    m2_stored = await storage.put_bytes(b2.getvalue(), object_key="canvas/c_inp/mask2.png", content_type="image/png")
 
     class _Mock2KRedProvider(ImageGenProvider):
         provider_name = "mock_img"
@@ -762,6 +759,7 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pillar 3: Cross-team `assets` isolation, SSRF guard, `ask_specs` block, selective skip & fan-in recovery."""
+
     async def _noop_pub(*_a: Any, **_kw: Any) -> str:
         return "1-0"
 
@@ -825,12 +823,8 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
 
     try:
         async with maker() as db:
-            u_a = User(
-                id="usr_a", username="alice", nickname="Alice", email="a@test.com", password_hash="x"
-            )
-            u_b = User(
-                id="usr_b", username="bob", nickname="Bob", email="b@test.com", password_hash="x"
-            )
+            u_a = User(id="usr_a", username="alice", nickname="Alice", email="a@test.com", password_hash="x")
+            u_b = User(id="usr_b", username="bob", nickname="Bob", email="b@test.com", password_hash="x")
             t_a = Team(id="team_a", name="Team Alpha", owner_id="usr_a")
             t_b = Team(id="team_b", name="Team Beta", owner_id="usr_b")
             tm_a = TeamMember(team_id="team_a", user_id="usr_a", role="owner")
@@ -870,9 +864,7 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
                     "title": "赛博女主绝密商业原画",
                 },
             )
-            db.add_all(
-                [u_a, u_b, t_a, t_b, tm_a, tm_b, cvs_a, n_dup1, asset_team_a, asset_team_b_secret]
-            )
+            db.add_all([u_a, u_b, t_a, t_b, tm_a, tm_b, cvs_a, n_dup1, asset_team_a, asset_team_b_secret])
             await db.commit()
 
             # Dual-state prompt is visible AND stale mismatched `media_caption` is suppressed!
@@ -923,12 +915,8 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
             assert "ask_specs" in gen_blocked or "规格确认" in gen_blocked
 
             # 3) Selective Approval Cascade: skipping Keyframe A cascades to Video V while approving Keyframe B!
-            k_a = CanvasNode(
-                id="nod_ka", canvas_id="c_sec", node_type="image", title="关键帧A", status="needs_review"
-            )
-            k_b = CanvasNode(
-                id="nod_kb", canvas_id="c_sec", node_type="image", title="关键帧B", status="needs_review"
-            )
+            k_a = CanvasNode(id="nod_ka", canvas_id="c_sec", node_type="image", title="关键帧A", status="needs_review")
+            k_b = CanvasNode(id="nod_kb", canvas_id="c_sec", node_type="image", title="关键帧B", status="needs_review")
             v_dep = CanvasNode(
                 id="nod_vdep", canvas_id="c_sec", node_type="video", title="依赖A的视频", status="needs_review"
             )
@@ -1046,8 +1034,7 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
                 assert healed_nd is not None and healed_nd.status == "failed"
                 assert promoted_t is not None and promoted_t.status == "ready"
                 assert any(
-                    fn == "job_execute_generation_task" and args == ("tsk_fanin_stuck",)
-                    for fn, args in enqueued_jobs
+                    fn == "job_execute_generation_task" and args == ("tsk_fanin_stuck",) for fn, args in enqueued_jobs
                 )
     finally:
         await engine.dispose()

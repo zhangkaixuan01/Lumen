@@ -89,9 +89,7 @@ def _serialize_voice_clone(row: UserVoiceClone) -> dict[str, Any]:
         "source_duration_sec": row.source_duration_sec,
         "status": row.status,
         "train_count": int(row.train_count or 1),
-        "max_train_count": (
-            VOLCENGINE_ICL_MAX_TRAIN_COUNT if row.provider == "volcengine" else None
-        ),
+        "max_train_count": (VOLCENGINE_ICL_MAX_TRAIN_COUNT if row.provider == "volcengine" else None),
         "meta": meta,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -167,9 +165,7 @@ async def _load_source_audio_from_url(
         try:
             data = await storage.get_bytes(obj_key, max_bytes=_MAX_ENROLL_SOURCE_BYTES)
         except StorageObjectTooLargeError as exc:
-            raise HTTPException(
-                status_code=400, detail="参考音频文件体积超出 25MB 限制"
-            ) from exc
+            raise HTTPException(status_code=400, detail="参考音频文件体积超出 25MB 限制") from exc
         if not data:
             raise HTTPException(status_code=404, detail="未找到对应的参考音频文件")
         return data, _guess_audio_ext(obj_key)
@@ -185,12 +181,8 @@ async def _load_source_audio_from_url(
         ) as client:
             for _hop in range(5):
                 if not await is_safe_remote_http_url(current_url):
-                    raise HTTPException(
-                        status_code=400, detail="参考音频 URL 不安全或指向受限内网地址"
-                    )
-                async with client.stream(
-                    "GET", current_url, timeout=30.0, follow_redirects=False
-                ) as resp:
+                    raise HTTPException(status_code=400, detail="参考音频 URL 不安全或指向受限内网地址")
+                async with client.stream("GET", current_url, timeout=30.0, follow_redirects=False) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = (resp.headers.get("location") or "").strip()
                         if not loc or _hop == 4:
@@ -218,9 +210,7 @@ async def _load_source_audio_from_url(
     except HTTPException:
         raise
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail="参考音频 URL 不安全或指向受限内网地址"
-        ) from exc
+        raise HTTPException(status_code=400, detail="参考音频 URL 不安全或指向受限内网地址") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=400, detail=f"下载参考音频失败：{exc}") from exc
 
@@ -256,19 +246,14 @@ async def list_my_voice_clones(
         if is_dashscope_voice_clone_model(bare_m):
             bare_m = normalize_dashscope_audio_model_id(bare_m)
         if bare_m == QWEN_TTS_VC_MODEL_ID:
-            stmt = stmt.where(
-                UserVoiceClone.target_model.in_([QWEN_TTS_VC_MODEL_ID, LEGACY_QWEN_TTS_VC_MODEL_ID])
-            )
+            stmt = stmt.where(UserVoiceClone.target_model.in_([QWEN_TTS_VC_MODEL_ID, LEGACY_QWEN_TTS_VC_MODEL_ID]))
         else:
             stmt = stmt.where(UserVoiceClone.target_model == bare_m)
 
     rows = [
         r
         for r in (await db.scalars(stmt)).all()
-        if not (
-            r.target_model == LEGACY_QWEN_TTS_VC_MODEL_ID
-            and not (r.source_audio_url or "").strip()
-        )
+        if not (r.target_model == LEGACY_QWEN_TTS_VC_MODEL_ID and not (r.source_audio_url or "").strip())
     ]
     items = [_serialize_voice_clone(r) for r in rows]
     return {"items": items, "total": len(items)}
@@ -282,14 +267,8 @@ async def enroll_voice_clone(
 ) -> dict[str, Any]:
     """Preprocess reference audio and enroll/reuse a personal voice clone under the caller's own BYOK account."""
     if not (payload.audio_node_id or payload.source_audio_url):
-        raise HTTPException(
-            status_code=400, detail="请提供 `audio_node_id`（画布音频/视频节点）或 `source_audio_url`"
-        )
-    if (
-        payload.start_sec is not None
-        and payload.end_sec is not None
-        and payload.end_sec <= payload.start_sec
-    ):
+        raise HTTPException(status_code=400, detail="请提供 `audio_node_id`（画布音频/视频节点）或 `source_audio_url`")
+    if payload.start_sec is not None and payload.end_sec is not None and payload.end_sec <= payload.start_sec:
         raise HTTPException(status_code=400, detail="裁剪结束时间 `end_sec` 必须大于开始时间 `start_sec`")
 
     norm_model, norm_err = normalize_node_model_spec("audio", payload.target_model)
@@ -327,9 +306,7 @@ async def enroll_voice_clone(
     if payload.audio_node_id:
         node = await get_accessible_node(db, payload.audio_node_id.strip(), current_user.id)
         if node.node_type not in ("audio", "video"):
-            raise HTTPException(
-                status_code=400, detail="声音复刻仅支持从音频或视频节点提取参考人声"
-            )
+            raise HTTPException(status_code=400, detail="声音复刻仅支持从音频或视频节点提取参考人声")
         out = dict(node.output or {})
         node_url = str(out.get("url") or "").strip()
         if not node_url:
@@ -365,9 +342,7 @@ async def enroll_voice_clone(
                 preauthorized_keys=preauthorized_keys,
             )
         except ValueError as exc:
-            raise HTTPException(
-                status_code=400, detail="参考音频 URL 不安全或指向受限内网地址"
-            ) from exc
+            raise HTTPException(status_code=400, detail="参考音频 URL 不安全或指向受限内网地址") from exc
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=400, detail=f"下载参考音频失败：{exc}") from exc
         if media and not media.data and media.size and media.size > _MAX_ENROLL_SOURCE_BYTES:
@@ -390,10 +365,7 @@ async def enroll_voice_clone(
             source_is_video = True
 
     needs_clean_wav_upload = (
-        payload.start_sec is not None
-        or payload.end_sec is not None
-        or source_is_video
-        or eff_source_url is None
+        payload.start_sec is not None or payload.end_sec is not None or source_is_video or eff_source_url is None
     )
     persist_clean_wav_category = (
         (f"canvas/{canvas_id}/voice_clones" if canvas_id else f"users/{current_user.id}/voice_clones")
@@ -449,9 +421,7 @@ async def enroll_voice_clone(
             raise HTTPException(status_code=504, detail=str(to_exc)) from to_exc
         except RuntimeError as rt_exc:
             msg = str(rt_exc)
-            code_num = (
-                400 if ("未配置" in msg or "请先在" in msg or "需要先在" in msg) else 502
-            )
+            code_num = 400 if ("未配置" in msg or "请先在" in msg or "需要先在" in msg) else 502
             raise HTTPException(status_code=code_num, detail=msg) from rt_exc
 
     return {

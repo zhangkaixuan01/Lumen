@@ -200,9 +200,7 @@ def test_seedream_v3_sizes_aliases_whitelist_and_layer_decomposition() -> None:
         "volcengine:doubao-seedream-5-0-flash",
         None,
     )
-    assert not can_downgrade_image_model(
-        "volcengine:doubao-seedream-5-0-flash", params={"size": "4K"}
-    )[0]
+    assert not can_downgrade_image_model("volcengine:doubao-seedream-5-0-flash", params={"size": "4K"})[0]
     assert not can_downgrade_image_model(
         "volcengine:doubao-seedream-5-0-flash",
         ref_image_count=0,
@@ -425,15 +423,11 @@ def test_ark_errors_probe_and_task_executor_retry_ordering() -> None:
     assert st_401 == "error" and "账号状态异常" in msg_401
 
     # 3. 4-way QuotaExceeded & retry classification
-    err_queue = translate_volcengine_error(
-        "429 QuotaExceeded: The request has exceeded the quota."
-    )
+    err_queue = translate_volcengine_error("429 QuotaExceeded: The request has exceeded the quota.")
     assert err_queue is not None and "429" in str(err_queue)
     assert _is_transient_generation_error(err_queue) is True
 
-    err_trial = translate_volcengine_error(
-        "429 QuotaExceeded: Your free trial quota has been exhausted."
-    )
+    err_trial = translate_volcengine_error("429 QuotaExceeded: Your free trial quota has been exhausted.")
     assert err_trial is not None
     assert _is_transient_generation_error(err_trial) is False
 
@@ -452,15 +446,11 @@ def test_ark_errors_probe_and_task_executor_retry_ordering() -> None:
     assert _is_transient_generation_error(httpx.HTTPStatusError("413", request=req, response=resp_413)) is False
 
     # OperationDenied.InvalidState & ContentSecurityDetectionError & IPM 429 ARE retryable
-    assert _is_transient_generation_error(
-        RuntimeError("403 OperationDenied.InvalidState: file InProgress")
-    ) is True
-    assert _is_transient_generation_error(
-        RuntimeError("400 ContentSecurityDetectionError: transient check error")
-    ) is True
-    assert _is_transient_generation_error(
-        RuntimeError("429 ModelAccountIpmRateLimitExceeded")
-    ) is True
+    assert _is_transient_generation_error(RuntimeError("403 OperationDenied.InvalidState: file InProgress")) is True
+    assert (
+        _is_transient_generation_error(RuntimeError("400 ContentSecurityDetectionError: transient check error")) is True
+    )
+    assert _is_transient_generation_error(RuntimeError("429 ModelAccountIpmRateLimitExceeded")) is True
 
     # Context overflow recognizes new Ark / SSE codes
     assert _is_context_overflow_error(RuntimeError("OutofContextError: too long")) is True
@@ -478,12 +468,12 @@ def test_substitution_image_mapping_validator_skills_and_spatial_tags() -> None:
     assert vid_prompt == "小雨（@图片1）跑向门口"
 
     aud_prompt = _substitute_at_tokens_in_place(
-        '@小周说：“快叫@小周回来！”',
+        "@小周说：“快叫@小周回来！”",
         {"小周": "@音频1"},
         character_tokens={"小周"},
         skip_quotes=True,
     )
-    assert aud_prompt == '小周（@音频1）说：“快叫@小周回来！”'
+    assert aud_prompt == "小周（@音频1）说：“快叫@小周回来！”"
 
     # 2. Image `图1 / 图2` deterministic mapping
     img_ref1 = SimpleNamespace(
@@ -516,7 +506,9 @@ def test_substitution_image_mapping_validator_skills_and_spatial_tags() -> None:
         output={},
     )
     aud_srcs = [
-        SimpleNamespace(id=f"s{i}", node_type="audio", title=f"音{i}", config={}, output={"url": f"https://a.com/{i}.wav"})
+        SimpleNamespace(
+            id=f"s{i}", node_type="audio", title=f"音{i}", config={}, output={"url": f"https://a.com/{i}.wav"}
+        )
         for i in range(6)
     ]
     existing_5_edges = [
@@ -559,13 +551,26 @@ def test_substitution_image_mapping_validator_skills_and_spatial_tags() -> None:
     assert "40.00 kHz" in get_skill_card("audio_voice")
     assert set(SKILL_CARDS.keys()) == {"image_edit", "video_motion", "audio_voice", "storyboard", "layout"}
 
-    for k in ("layers_manifest", "z_index", "layer_name", "bounding_box", "text_recognition", "subtitle", "web_search_calls"):
+    for k in (
+        "layers_manifest",
+        "z_index",
+        "layer_name",
+        "bounding_box",
+        "text_recognition",
+        "subtitle",
+        "web_search_calls",
+    ):
         assert k in VERSIONED_MEDIA_OUTPUT_KEYS
 
     spatial_txt = _format_spatial_annotations(
         [
             {"kind": "point", "node_id": "n1", "node_title": "图1", "point_norm": {"x": 0.5, "y": 0.25}},
-            {"kind": "region", "node_id": "n1", "node_title": "图1", "bbox_norm": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}},
+            {
+                "kind": "region",
+                "node_id": "n1",
+                "node_title": "图1",
+                "bbox_norm": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4},
+            },
         ]
     )
     assert "<point>500 250</point>" in spatial_txt
@@ -713,14 +718,19 @@ async def test_deep_review_p0_p1_p2_fixes() -> None:
         request=req_ark,
         json={"error": {"type": "Forbidden", "code": "OperationDenied.InvalidState", "message": "InProgress"}},
     )
-    assert _is_transient_generation_error(httpx.HTTPStatusError("403 Forbidden", request=req_ark, response=resp_403_inv)) is True
+    assert (
+        _is_transient_generation_error(httpx.HTTPStatusError("403 Forbidden", request=req_ark, response=resp_403_inv))
+        is True
+    )
 
     resp_429_trial = httpx.Response(
         429,
         request=req_ark,
         json={"error": {"code": "QuotaExceeded", "message": "Your free trial quota has been exhausted."}},
     )
-    assert _is_transient_generation_error(httpx.HTTPStatusError("429", request=req_ark, response=resp_429_trial)) is False
+    assert (
+        _is_transient_generation_error(httpx.HTTPStatusError("429", request=req_ark, response=resp_429_trial)) is False
+    )
 
     resp_429_5h = httpx.Response(
         429,
@@ -730,7 +740,7 @@ async def test_deep_review_p0_p1_p2_fixes() -> None:
     assert _is_transient_generation_error(httpx.HTTPStatusError("429", request=req_ark, response=resp_429_5h)) is False
 
     # 5. P1-4 & P1-5: Plain narration with inline quotes preserved; 65-min podcast & float-sec sentences not mis-scaled
-    narration = '大家好，欢迎来到“光影工坊”，今天我们一起学习分镜设计。'
+    narration = "大家好，欢迎来到“光影工坊”，今天我们一起学习分镜设计。"
     assert _extract_dialogue_for_subtitle_fallback(narration, force_strip=True) == narration
 
     srt_float = _build_subtitle_markdown(
@@ -789,7 +799,7 @@ async def test_deep_review_p0_p1_p2_fixes() -> None:
 
     # 10. Final Pre-Commit Gate assertions:
     # - Inline colon+quote inside narration keeps full prose
-    proverb_narration = '古人云：“天行健，君子以自强不息。”接下来我们聊聊具体做法。'
+    proverb_narration = "古人云：“天行健，君子以自强不息。”接下来我们聊聊具体做法。"
     assert _extract_dialogue_for_subtitle_fallback(proverb_narration, force_strip=True) == proverb_narration
     # - Float-second >= 100s with total_duration=None is NOT divided by 1000
     srt_long_float = _build_subtitle_markdown(
@@ -800,13 +810,25 @@ async def test_deep_review_p0_p1_p2_fixes() -> None:
     assert "00:02:05,500" in srt_long_float
     # - SA1.5 connection_validator allows 3.97s (rounding tolerance) & blocks 2160p
     aud_t = SimpleNamespace(
-        id="a_tol", node_type="audio", title="配音", config={"model": f"volcengine:{SEED_AUDIO_1_5_MODEL_ID}"}, output={}
+        id="a_tol",
+        node_type="audio",
+        title="配音",
+        config={"model": f"volcengine:{SEED_AUDIO_1_5_MODEL_ID}"},
+        output={},
     )
     v_397 = SimpleNamespace(
-        id="v397", node_type="video", title="4秒视频", config={"params": {"resolution": "1080p"}}, output={"url": "https://a.com/v.mp4", "width": 1920, "height": 1080, "duration": 3.97}
+        id="v397",
+        node_type="video",
+        title="4秒视频",
+        config={"params": {"resolution": "1080p"}},
+        output={"url": "https://a.com/v.mp4", "width": 1920, "height": 1080, "duration": 3.97},
     )
     v_2160 = SimpleNamespace(
-        id="v2160", node_type="video", title="2160p视频", config={"params": {"resolution": "2160p"}}, output={"url": "https://a.com/v4.mp4", "duration": 6.0}
+        id="v2160",
+        node_type="video",
+        title="2160p视频",
+        config={"params": {"resolution": "2160p"}},
+        output={"url": "https://a.com/v4.mp4", "duration": 6.0},
     )
     assert validate_agent_connection(source=v_397, target=aud_t, all_nodes=[v_397, aud_t], all_edges=[]).ok
     assert not validate_agent_connection(source=v_2160, target=aud_t, all_nodes=[v_2160, aud_t], all_edges=[]).ok
@@ -822,5 +844,3 @@ async def test_deep_review_p0_p1_p2_fixes() -> None:
         params={"layer_decomposition": True, "max_images": 25},
     )
     assert c_flat > c_55_10 * 2
-
-

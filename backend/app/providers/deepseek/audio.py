@@ -212,9 +212,7 @@ class DeepSeekAudioProvider(AudioProvider):
         timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
         pcm_chunks: list[bytes] = []
         req_id: str | None = None
-        async with httpx.AsyncClient(
-            timeout=timeout, follow_redirects=False, trust_env=False
-        ) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
                 req_id = _extract_request_id(resp)
                 if resp.status_code == 401:
@@ -254,9 +252,7 @@ class DeepSeekAudioProvider(AudioProvider):
                 req_id,
             )
 
-        wav_bytes = wrap_pcm16_as_wav(
-            pcm_bytes, sample_rate=DEEPSEEK_TTS_SAMPLE_RATE, channels=1, bits_per_sample=16
-        )
+        wav_bytes = wrap_pcm16_as_wav(pcm_bytes, sample_rate=DEEPSEEK_TTS_SAMPLE_RATE, channels=1, bits_per_sample=16)
         duration_sec = round((len(wav_bytes) - 44) / float(DEEPSEEK_TTS_SAMPLE_RATE * 2), 2)
 
         if on_progress:
@@ -318,9 +314,7 @@ class DeepSeekAudioProvider(AudioProvider):
         else:
             if (len(raw_audio) / bytes_per_sec) > DEEPSEEK_ASR_MAX_DURATION_SEC:
                 raise ValueError("录音时长超出上限（最大支持 120 秒）")
-            wav_bytes = wrap_pcm16_as_wav(
-                raw_audio, sample_rate=safe_sr, channels=1, bits_per_sample=16
-            )
+            wav_bytes = wrap_pcm16_as_wav(raw_audio, sample_rate=safe_sr, channels=1, bits_per_sample=16)
 
         if len(wav_bytes) > DEEPSEEK_ASR_MAX_BYTES:
             raise ValueError("录音文件超出上限（最大支持 8MB）")
@@ -334,9 +328,7 @@ class DeepSeekAudioProvider(AudioProvider):
 
         req_id: str | None = None
         resp_status: int | None = None
-        async with httpx.AsyncClient(
-            timeout=30.0, follow_redirects=False, trust_env=False
-        ) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False, trust_env=False) as client:
             resp = await client.post(endpoint, headers=headers, content=body_bytes)
             req_id = _extract_request_id(resp)
             resp_status = resp.status_code
@@ -364,11 +356,9 @@ class DeepSeekAudioProvider(AudioProvider):
 
         if isinstance(payload, dict) and payload.get("error"):
             err_val = payload["error"]
-            err_msg = (
-                str(err_val.get("message") or err_val)
-                if isinstance(err_val, dict)
-                else str(err_val)
-            ).strip()[:200]
+            err_msg = (str(err_val.get("message") or err_val) if isinstance(err_val, dict) else str(err_val)).strip()[
+                :200
+            ]
             raise _attach_request_id(
                 RuntimeError(f"DeepSeek ASR failed: {err_msg}"),
                 req_id,

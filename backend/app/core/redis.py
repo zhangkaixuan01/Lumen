@@ -48,9 +48,7 @@ _STREAM_CURSOR_RE = re.compile(r"^(?:\$|0-0|\d+-\d+)$")
 PRESENCE_ACTIVE_TTL_SEC = 45.0
 
 # Ephemeral streaming delta events routed via Pub/Sub only (no durable stream entry or SSE id:)
-EPHEMERAL_DELTA_EVENT_TYPES: frozenset[str] = frozenset(
-    {"reception.thinking.delta", "reception.message.delta"}
-)
+EPHEMERAL_DELTA_EVENT_TYPES: frozenset[str] = frozenset({"reception.thinking.delta", "reception.message.delta"})
 DURABLE_CANVAS_STREAM_TTL_SEC = 86400  # 24h (BE-P1-13)
 DELTA_CANVAS_STREAM_TTL_SEC = 300  # 5m (legacy cleanup constant)
 DELTA_CANVAS_STREAM_MAXLEN = 300
@@ -322,11 +320,7 @@ class _RedisPubSubFanOutHub:
                         if existing_ack is not None and not existing_ack.is_set():
                             ack_to_wait = existing_ack
 
-                    if (
-                        self._pubsub is None
-                        or self._reader_task is None
-                        or self._reader_task.done()
-                    ):
+                    if self._pubsub is None or self._reader_task is None or self._reader_task.done():
                         old_task = self._reader_task
                         old_ps = self._pubsub
                         self._reader_task = None
@@ -344,9 +338,7 @@ class _RedisPubSubFanOutHub:
                             channels_to_sub = list(self._subscribers.keys())
                             try:
                                 async with self._write_lock:
-                                    await asyncio.wait_for(
-                                        ps.subscribe(*channels_to_sub), timeout=5.0
-                                    )
+                                    await asyncio.wait_for(ps.subscribe(*channels_to_sub), timeout=5.0)
                             except BaseException:
                                 ps_to_close.append(ps)
                                 raise
@@ -369,21 +361,15 @@ class _RedisPubSubFanOutHub:
                             if self._subscribers:
                                 if old_ps is not None:
                                     self._push_control(_HUB_DISCONNECTED_SENTINEL)
-                                if not self._closed and (
-                                    self._reader_task is None or self._reader_task.done()
-                                ):
+                                if not self._closed and (self._reader_task is None or self._reader_task.done()):
                                     self._reader_task = asyncio.create_task(
                                         self._reader_loop(), name=f"lumen-sse-hub-{self.name}"
                                     )
                     elif is_new_channel:
                         async with self._write_lock:
                             try:
-                                self._inflight_sub_acks[channel] = (
-                                    self._inflight_sub_acks.get(channel, 0) + 1
-                                )
-                                await asyncio.wait_for(
-                                    self._pubsub.subscribe(channel), timeout=5.0
-                                )
+                                self._inflight_sub_acks[channel] = self._inflight_sub_acks.get(channel, 0) + 1
+                                await asyncio.wait_for(self._pubsub.subscribe(channel), timeout=5.0)
                             except BaseException as exc:
                                 _rollback_queue_unlocked()
                                 broken_ps = self._pubsub
@@ -418,9 +404,7 @@ class _RedisPubSubFanOutHub:
                         and not self._closed
                         and (self._reader_task is None or self._reader_task.done())
                     ):
-                        self._reader_task = asyncio.create_task(
-                            self._reader_loop(), name=f"lumen-sse-hub-{self.name}"
-                        )
+                        self._reader_task = asyncio.create_task(self._reader_loop(), name=f"lumen-sse-hub-{self.name}")
                     raise
         except BaseException:
             _spawn_cleanup_detached()
@@ -474,9 +458,7 @@ class _RedisPubSubFanOutHub:
                     if self._pubsub is not None:
                         with contextlib.suppress(Exception):
                             async with self._write_lock:
-                                await asyncio.wait_for(
-                                    self._pubsub.unsubscribe(channel), timeout=5.0
-                                )
+                                await asyncio.wait_for(self._pubsub.unsubscribe(channel), timeout=5.0)
             if not self._subscribers:
                 task_to_stop = self._reader_task
                 ps_to_close = self._pubsub
@@ -562,9 +544,7 @@ class _RedisPubSubFanOutHub:
                                     should_break = True
                                 else:
                                     async with self._write_lock:
-                                        await asyncio.wait_for(
-                                            new_ps.subscribe(*channels), timeout=5.0
-                                        )
+                                        await asyncio.wait_for(new_ps.subscribe(*channels), timeout=5.0)
                                     for ch in channels:
                                         prev_ack = self._sub_ack.get(ch)
                                         if prev_ack is not None:
@@ -722,9 +702,7 @@ def _get_user_notif_hub() -> _RedisPubSubFanOutHub:
     global _user_notif_hub, _user_notif_hub_loop_id
     loop_id = _current_loop_id()
     if _user_notif_hub is None or (
-        _user_notif_hub_loop_id is not None
-        and loop_id is not None
-        and _user_notif_hub_loop_id != loop_id
+        _user_notif_hub_loop_id is not None and loop_id is not None and _user_notif_hub_loop_id != loop_id
     ):
         _user_notif_hub = _RedisPubSubFanOutHub("user_notif")
         _user_notif_hub_loop_id = loop_id
@@ -927,11 +905,7 @@ async def stream_user_notifications(
     channel = user_notification_pubsub_channel(user_id)
     req_cursor = normalize_stream_cursor(last_event_id)
     wait_timeout = max(0.05, block_ms / 1000.0)
-    local_cursor = (
-        get_latest_local_user_notification_cursor(user_id)
-        if req_cursor == "$"
-        else req_cursor
-    )
+    local_cursor = get_latest_local_user_notification_cursor(user_id) if req_cursor == "$" else req_cursor
 
     # Eval sandbox lightweight path (no real Redis Pub/Sub connection)
     sb = _get_eval_redis_sandbox()
@@ -1061,9 +1035,7 @@ async def stream_user_notifications(
 
             if item is _HUB_OVERFLOW_SENTINEL or item is _HUB_RECONNECTED_SENTINEL:
                 try:
-                    caught_up = await _xrange_catchup(
-                        stream_key, high_water_id, count=100, max_replay=500
-                    )
+                    caught_up = await _xrange_catchup(stream_key, high_water_id, count=100, max_replay=500)
                 except Exception:
                     old_q = queue
                     queue = None
@@ -1108,9 +1080,7 @@ def get_redis() -> Redis:
         return sb  # type: ignore[return-value]
     global _redis, _redis_loop_id
     loop_id = _current_loop_id()
-    if _redis is None or (
-        _redis_loop_id is not None and loop_id is not None and _redis_loop_id != loop_id
-    ):
+    if _redis is None or (_redis_loop_id is not None and loop_id is not None and _redis_loop_id != loop_id):
         settings = get_settings()
         _redis = Redis.from_url(
             settings.redis_url,
@@ -1132,9 +1102,7 @@ def get_sse_redis() -> Redis:
         return sb  # type: ignore[return-value]
     global _sse_redis, _sse_redis_loop_id
     loop_id = _current_loop_id()
-    if _sse_redis is None or (
-        _sse_redis_loop_id is not None and loop_id is not None and _sse_redis_loop_id != loop_id
-    ):
+    if _sse_redis is None or (_sse_redis_loop_id is not None and loop_id is not None and _sse_redis_loop_id != loop_id):
         settings = get_settings()
         # health_check_interval=0 so hub explicitly serializes PING with SUBSCRIBE/UNSUBSCRIBE
         _sse_redis = Redis.from_url(
@@ -1811,9 +1779,7 @@ async def stream_canvas_events(
 
             if item is _HUB_OVERFLOW_SENTINEL or item is _HUB_RECONNECTED_SENTINEL:
                 try:
-                    raw_entries = await _xrange_catchup(
-                        stream_key, high_water_id, count=500, max_replay=5000
-                    )
+                    raw_entries = await _xrange_catchup(stream_key, high_water_id, count=500, max_replay=5000)
                 except Exception:
                     old_q = queue
                     queue = None
@@ -1852,9 +1818,7 @@ async def stream_canvas_events(
             await hub._unsubscribe_shielded(channel, queue)
 
 
-async def acquire_node_lock(
-    node_id: str, owner_id: str | None = None, ttl_seconds: int = 300
-) -> str | None:
+async def acquire_node_lock(node_id: str, owner_id: str | None = None, ttl_seconds: int = 300) -> str | None:
     """Acquire an execution lease lock on a node to prevent human/Agent race conditions."""
     sb = _get_eval_redis_sandbox()
     if sb is not None:
@@ -1975,9 +1939,7 @@ async def renew_run_lease(run_id: str, owner_id: str, ttl_seconds: int = 90) -> 
     end
     """
     try:
-        return bool(
-            await get_redis().eval(script, 1, run_lease_key(run_id), owner_id, str(ttl_seconds))
-        )
+        return bool(await get_redis().eval(script, 1, run_lease_key(run_id), owner_id, str(ttl_seconds)))
     except Exception:
         return False
 
@@ -2017,9 +1979,7 @@ async def is_run_lease_held(run_id: str, *, default_on_error: bool = False) -> b
 async def acquire_leader_lock(lock_name: str, ttl_seconds: int = 40) -> bool:
     """Acquire a short-lived leader election key for periodic ARQ cron sweeps."""
     try:
-        return bool(
-            await get_redis().set(f"lumen:leader:{lock_name}", str(uuid.uuid4()), nx=True, ex=ttl_seconds)
-        )
+        return bool(await get_redis().set(f"lumen:leader:{lock_name}", str(uuid.uuid4()), nx=True, ex=ttl_seconds))
     except Exception:
         return False
 

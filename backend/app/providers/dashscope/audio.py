@@ -144,8 +144,7 @@ def _assert_official_dashscope_audio_host(hostname: str) -> str:
     ):
         return host_low
     raise ValueError(
-        "阿里云百炼音频接口仅允许官方域名 dashscope.aliyuncs.com "
-        "或百炼业务空间专属域名（*.maas.aliyuncs.com）"
+        "阿里云百炼音频接口仅允许官方域名 dashscope.aliyuncs.com 或百炼业务空间专属域名（*.maas.aliyuncs.com）"
     )
 
 
@@ -342,28 +341,17 @@ def translate_dashscope_audio_error(
             or ""
         ).strip()
         message = str(
-            body.get("message")
-            or err_obj.get("message")
-            or output.get("message")
-            or header.get("error_message")
-            or ""
+            body.get("message") or err_obj.get("message") or output.get("message") or header.get("error_message") or ""
         ).strip()
     elif isinstance(body, str):
         message = body.strip()[:300]
 
     code_low = code.lower()
     msg_low = message.lower()
-    suffix = (
-        f"（{code}: {message}）"
-        if (code and message)
-        else (f"（{message or code}）" if (message or code) else "")
-    )
+    suffix = f"（{code}: {message}）" if (code and message) else (f"（{message or code}）" if (message or code) else "")
 
     if status_code == 401 or "invalidapikey" in code_low or "unauthorized" in code_low:
-        return RuntimeError(
-            "阿里云百炼 API Key 无效或已过期，请在「个人设置 → 模型服务」核对你的百炼 API Key"
-            f"{suffix}"
-        )
+        return RuntimeError(f"阿里云百炼 API Key 无效或已过期，请在「个人设置 → 模型服务」核对你的百炼 API Key{suffix}")
     if status_code == 402 or "arrearage" in code_low or "quota" in code_low or "insufficient" in msg_low:
         return RuntimeError(f"阿里云百炼账户余额不足或音色/调用配额已达上限{suffix}")
     if "datainspection" in code_low or "inappropriate" in msg_low or "sensitive" in msg_low:
@@ -371,9 +359,7 @@ def translate_dashscope_audio_error(
     if "voice" in msg_low and ("not found" in msg_low or "invalid" in msg_low or "exist" in msg_low):
         return RuntimeError(f"百炼复刻音色无效或已被删除，请重新复刻参考音频后再试{suffix}")
     if "accessdenied" in code_low or "modelnotfound" in code_low or status_code == 403:
-        return RuntimeError(
-            f"当前百炼账号暂未开通 {model_id} 或无调用权限，请在阿里云百炼控制台确认模型权限{suffix}"
-        )
+        return RuntimeError(f"当前百炼账号暂未开通 {model_id} 或无调用权限，请在阿里云百炼控制台确认模型权限{suffix}")
     if status_code == 429 or "throttl" in code_low or "rate" in msg_low:
         return RuntimeError(f"阿里云百炼 {model_id} 调用频率受限，请稍后重试{suffix}")
     if status_code is not None:
@@ -408,12 +394,7 @@ def _assemble_streaming_wav_chunks(chunks: list[bytes]) -> bytes:
     for chunk in chunks:
         if not chunk:
             continue
-        if (
-            bool(cleaned)
-            and len(chunk) >= 44
-            and chunk[:4] == b"RIFF"
-            and chunk[8:12] == b"WAVE"
-        ):
+        if bool(cleaned) and len(chunk) >= 44 and chunk[:4] == b"RIFF" and chunk[8:12] == b"WAVE":
             stripped_duplicate_headers = True
             data_info = _find_wav_data_chunk(chunk)
             if data_info is not None and data_info[0] + 8 <= len(chunk):
@@ -436,11 +417,7 @@ def _assemble_streaming_wav_chunks(chunks: list[bytes]) -> bytes:
     if data_info is not None:
         data_pos, cur_data = data_info
         expected_data = len(audio_bytes) - (data_pos + 8)
-        if (
-            cur_data in (0, 0xFFFFFFFF)
-            or data_pos + 8 + cur_data > len(audio_bytes)
-            or stripped_duplicate_headers
-        ):
+        if cur_data in (0, 0xFFFFFFFF) or data_pos + 8 + cur_data > len(audio_bytes) or stripped_duplicate_headers:
             patch_data = cur_data != expected_data
 
     if patch_riff or patch_data:
@@ -558,11 +535,7 @@ class DashScopeAudioProvider(AudioProvider):
         if (
             self._http_client is None
             or self._http_client.is_closed
-            or (
-                self._http_client_loop_id is not None
-                and loop_id is not None
-                and self._http_client_loop_id != loop_id
-            )
+            or (self._http_client_loop_id is not None and loop_id is not None and self._http_client_loop_id != loop_id)
         ):
             old_cli, old_loop_id = self._http_client, self._http_client_loop_id
             self._http_client = _ORIG_HTTPX_ASYNC_CLIENT(
@@ -625,9 +598,7 @@ class DashScopeAudioProvider(AudioProvider):
     def _resolve_credentials(self) -> tuple[str, str]:
         api_key = (self.settings.dashscope_api_key or "").strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key"
-            )
+            raise RuntimeError("未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key")
         base_url = resolve_dashscope_audio_base_url(self.settings.dashscope_base_url)
         return api_key, base_url
 
@@ -638,14 +609,10 @@ class DashScopeAudioProvider(AudioProvider):
         async with self._borrow_download_client() as dl_client:
             is_mocked = is_mocked_http or not isinstance(dl_client, _ORIG_HTTPX_ASYNC_CLIENT)
             for _hop in range(5):
-                if not await is_safe_remote_http_url(
-                    current_url, allow_unresolvable_mock=is_mocked
-                ):
+                if not await is_safe_remote_http_url(current_url, allow_unresolvable_mock=is_mocked):
                     raise RuntimeError(f"百炼返回了不安全的音频下载地址，已拦截：{current_url[:120]}")
                 if isinstance(dl_client, _ORIG_HTTPX_ASYNC_CLIENT):
-                    async with dl_client.stream(
-                        "GET", current_url, timeout=60.0, follow_redirects=False
-                    ) as resp:
+                    async with dl_client.stream("GET", current_url, timeout=60.0, follow_redirects=False) as resp:
                         if resp.status_code in (301, 302, 303, 307, 308):
                             loc = (resp.headers.get("location") or "").strip()
                             if not loc or _hop == 4:
@@ -668,9 +635,7 @@ class DashScopeAudioProvider(AudioProvider):
                         mime = ct if ct.startswith("audio/") else "audio/wav"
                         return b"".join(chunks), mime
                 else:
-                    resp = await dl_client.get(
-                        current_url, timeout=60.0, follow_redirects=False
-                    )
+                    resp = await dl_client.get(current_url, timeout=60.0, follow_redirects=False)
                     resp_headers = getattr(resp, "headers", None) or {}
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = str(resp_headers.get("location") or "").strip()
@@ -735,9 +700,7 @@ class DashScopeAudioProvider(AudioProvider):
 
             req_id = _extract_dashscope_audio_request_id(body, resp)
             if resp.status_code >= 400 or (isinstance(body, dict) and body.get("code")):
-                err = translate_dashscope_audio_error(
-                    resp.status_code, body, model_id="qwen-voice-enrollment"
-                )
+                err = translate_dashscope_audio_error(resp.status_code, body, model_id="qwen-voice-enrollment")
                 raise _attach_err_meta(
                     err,
                     request_id=req_id,
@@ -819,19 +782,9 @@ class DashScopeAudioProvider(AudioProvider):
 
         def _raise_ws_error(ev: dict[str, Any]) -> None:
             ev_err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-            err_code = (
-                str(ev.get("code") or ev_err.get("code") or ev_err.get("type") or "").strip()
-                or None
-            )
+            err_code = str(ev.get("code") or ev_err.get("code") or ev_err.get("type") or "").strip() or None
             ev_req_id = (
-                str(
-                    ev.get("request_id")
-                    or session_id
-                    or ev.get("event_id")
-                    or last_event_id
-                    or ""
-                ).strip()
-                or None
+                str(ev.get("request_id") or session_id or ev.get("event_id") or last_event_id or "").strip() or None
             )
             raise _attach_err_meta(
                 translate_dashscope_audio_error(None, ev, model_id=eff_model),
@@ -908,9 +861,7 @@ class DashScopeAudioProvider(AudioProvider):
                         ev = json.loads(raw_msg)
                     except (ValueError, TypeError) as exc:
                         raise _attach_err_meta(
-                            RuntimeError(
-                                f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"
-                            ),
+                            RuntimeError(f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"),
                             request_id=session_id or last_event_id or None,
                         ) from exc
                     if not isinstance(ev, dict):
@@ -974,11 +925,7 @@ class DashScopeAudioProvider(AudioProvider):
                             break
                         raise
                     except websockets.exceptions.ConnectionClosed as closed_exc:
-                        if (
-                            getattr(closed_exc, "code", None) == 1000
-                            and saw_response_done
-                            and pcm_chunks
-                        ):
+                        if getattr(closed_exc, "code", None) == 1000 and saw_response_done and pcm_chunks:
                             break
                         raise
                     if isinstance(raw_msg, (bytes, bytearray)):
@@ -988,9 +935,7 @@ class DashScopeAudioProvider(AudioProvider):
                         ev = json.loads(raw_msg)
                     except (ValueError, TypeError) as exc:
                         raise _attach_err_meta(
-                            RuntimeError(
-                                f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"
-                            ),
+                            RuntimeError(f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"),
                             request_id=session_id or last_event_id or None,
                         ) from exc
                     if not isinstance(ev, dict):
@@ -1006,14 +951,10 @@ class DashScopeAudioProvider(AudioProvider):
                             session_id or last_event_id or None,
                         )
                     elif ev_type == "response.done":
-                        resp_obj = (
-                            ev.get("response") if isinstance(ev.get("response"), dict) else {}
-                        )
+                        resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
                         resp_status = str(resp_obj.get("status") or "").strip().lower()
                         st_details = (
-                            resp_obj.get("status_details")
-                            if isinstance(resp_obj.get("status_details"), dict)
-                            else {}
+                            resp_obj.get("status_details") if isinstance(resp_obj.get("status_details"), dict) else {}
                         )
                         if (
                             resp_status in ("failed", "cancelled", "incomplete")
@@ -1148,9 +1089,7 @@ class DashScopeAudioProvider(AudioProvider):
 
             req_id = _extract_dashscope_audio_request_id(body, resp)
             if resp.status_code >= 400 or (isinstance(body, dict) and body.get("code")):
-                err = translate_dashscope_audio_error(
-                    resp.status_code, body, model_id="voice-enrollment"
-                )
+                err = translate_dashscope_audio_error(resp.status_code, body, model_id="voice-enrollment")
                 raise _attach_err_meta(
                     err,
                     request_id=req_id,
@@ -1199,9 +1138,7 @@ class DashScopeAudioProvider(AudioProvider):
                         q_body = q_resp.text
                     q_req_id = _extract_dashscope_audio_request_id(q_body, q_resp) or req_id
                     if q_resp.status_code >= 400 or (isinstance(q_body, dict) and q_body.get("code")):
-                        q_err = translate_dashscope_audio_error(
-                            q_resp.status_code, q_body, model_id="voice-enrollment"
-                        )
+                        q_err = translate_dashscope_audio_error(q_resp.status_code, q_body, model_id="voice-enrollment")
                         raise _attach_err_meta(
                             q_err,
                             request_id=q_req_id,
@@ -1337,9 +1274,7 @@ class DashScopeAudioProvider(AudioProvider):
                         ev_body = json.loads(raw_msg)
                     except (ValueError, TypeError) as exc:
                         raise _attach_err_meta(
-                            RuntimeError(
-                                f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"
-                            ),
+                            RuntimeError(f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"),
                             request_id=task_id,
                         ) from exc
                     ev_hdr = ev_body.get("header") if isinstance(ev_body, dict) else {}
@@ -1413,9 +1348,7 @@ class DashScopeAudioProvider(AudioProvider):
                             ev_body = json.loads(raw_msg)
                         except (ValueError, TypeError) as exc:
                             raise _attach_err_meta(
-                                RuntimeError(
-                                    f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"
-                                ),
+                                RuntimeError(f"阿里云百炼 {eff_model} 返回了无法解析的控制帧：{str(raw_msg)[:120]}"),
                                 request_id=task_id,
                             ) from exc
                         ev_hdr = ev_body.get("header") if isinstance(ev_body, dict) else {}
@@ -1445,11 +1378,7 @@ class DashScopeAudioProvider(AudioProvider):
                 request_id=task_id,
             ) from exc
 
-        audio_bytes = (
-            _assemble_streaming_wav_chunks(audio_chunks)
-            if eff_fmt == "wav"
-            else b"".join(audio_chunks)
-        )
+        audio_bytes = _assemble_streaming_wav_chunks(audio_chunks) if eff_fmt == "wav" else b"".join(audio_chunks)
         if not audio_bytes:
             raise _attach_err_meta(
                 RuntimeError(f"阿里云百炼 {eff_model} 合成结束但未返回任何音频帧"),
@@ -1532,9 +1461,7 @@ class DashScopeAudioProvider(AudioProvider):
         eff_model = normalize_dashscope_audio_model_id(req.model_id)
         voice_id = (req.voice_id or "").strip()
         if not voice_id:
-            raise ValueError(
-                f"阿里云百炼 {eff_model} 需要绑定已复刻的音色 ID 或连接 3~20 秒参考音频节点"
-            )
+            raise ValueError(f"阿里云百炼 {eff_model} 需要绑定已复刻的音色 ID 或连接 3~20 秒参考音频节点")
         if is_qwen_tts_vc_model(eff_model):
             lang = str((req.params or {}).get("language_type") or "Chinese").strip() or "Chinese"
             return await self.synthesize_qwen_tts_vc(

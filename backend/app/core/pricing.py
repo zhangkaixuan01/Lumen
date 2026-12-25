@@ -59,6 +59,7 @@ def _is_4k_image_size(size_raw: Any) -> bool:
         return (w * h) > _SEEDREAM_2K_MAX_PIXELS
     return "3840" in size_str or "4096" in size_str
 
+
 GENERATION_ESTIMATE_CNY: dict[str, float] = {
     "text": 0.02,
     "image": 0.25,
@@ -155,13 +156,11 @@ def _coerce_duration_sec(
 
 def _resolve_kling_v3_mode(params: dict[str, Any], res_str: str, usage: dict[str, Any] | None = None) -> str:
     u = usage if isinstance(usage, dict) else {}
-    raw_mode = str(
-        u.get("kling_mode")
-        or u.get("mode")
-        or params.get("kling_mode")
-        or params.get("mode")
-        or ""
-    ).strip().lower()
+    raw_mode = (
+        str(u.get("kling_mode") or u.get("mode") or params.get("kling_mode") or params.get("mode") or "")
+        .strip()
+        .lower()
+    )
     if raw_mode == "pro":
         return "pro"
     if raw_mode == "std":
@@ -217,33 +216,26 @@ def estimate_generation_cost_cny(
         )
         if is_dashscope_img:
             bare_img = mspec.split(":", 1)[-1].strip() if ":" in mspec else mspec
-            unit_ds = DASHSCOPE_IMAGE_CNY_PER_IMAGE.get(
-                bare_img, DASHSCOPE_IMAGE_CNY_PER_IMAGE["default"]
-            )
+            unit_ds = DASHSCOPE_IMAGE_CNY_PER_IMAGE.get(bare_img, DASHSCOPE_IMAGE_CNY_PER_IMAGE["default"])
             norm_bare_img = bare_img.replace("_", "-")
             if norm_bare_img.startswith("qwen-image"):
                 mult_ds = 1
             else:
                 enable_seq_ds = _coerce_bool(p.get("enable_sequential")) or (
-                    str(p.get("sequential_image_generation") or "").strip().lower()
-                    in ("auto", "true", "enabled")
+                    str(p.get("sequential_image_generation") or "").strip().lower() in ("auto", "true", "enabled")
                 )
                 raw_cnt_ds: Any = p.get("n")
                 if raw_cnt_ds is None:
                     raw_cnt_ds = p.get("image_count")
                 if raw_cnt_ds is None:
                     raw_cnt_ds = p.get("sequential_count")
-                if raw_cnt_ds is None and isinstance(
-                    p.get("sequential_image_generation_options"), dict
-                ):
+                if raw_cnt_ds is None and isinstance(p.get("sequential_image_generation_options"), dict):
                     raw_cnt_ds = p["sequential_image_generation_options"].get("max_images")
                 parsed_cnt_ds = 1
                 if raw_cnt_ds is not None and not isinstance(raw_cnt_ds, bool):
                     parsed_cnt_ds = max(1, min(8, _safe_int(raw_cnt_ds, 1)))
                 if parsed_cnt_ds > 1 and (
-                    enable_seq_ds
-                    or "sequential_count" in p
-                    or "sequential_image_generation_options" in p
+                    enable_seq_ds or "sequential_count" in p or "sequential_image_generation_options" in p
                 ):
                     enable_seq_ds = True
                 if enable_seq_ds:
@@ -287,11 +279,7 @@ def estimate_generation_cost_cny(
                 raw_ld_max = (
                     ld_opt.get("max_images")
                     if isinstance(ld_opt, dict) and ld_opt.get("max_images") is not None
-                    else (
-                        p.get("layer_max_images")
-                        if p.get("layer_max_images") is not None
-                        else p.get("max_images")
-                    )
+                    else (p.get("layer_max_images") if p.get("layer_max_images") is not None else p.get("max_images"))
                 )
                 ld_est: int | None = None
                 if raw_ld_max is not None and not isinstance(raw_ld_max, bool):
@@ -343,34 +331,24 @@ def estimate_generation_cost_cny(
             mode_kv3 = _resolve_kling_v3_mode(p, res_str)
             sound_kv3 = _resolve_kling_sound_on(p)
             rates_kv3 = KLING_V3_CNY_PER_SECOND[variant_kv3]
-            rate_kv3 = rates_kv3[mode_kv3] + (
-                rates_kv3[f"{mode_kv3}_audio_add"] if sound_kv3 else 0.0
-            )
+            rate_kv3 = rates_kv3[mode_kv3] + (rates_kv3[f"{mode_kv3}_audio_add"] if sound_kv3 else 0.0)
             return round(rate_kv3 * dur_kv3, 4), False
 
         # 2. MiniMax (`MiniMax-H3`, `MiniMax-Hailuo-2.3`, `MiniMax-Hailuo-2.3-Fast`)
-        if mspec.startswith("minimax:") or any(
-            k in mspec for k in ("minimax-h3", "hailuo", "minimax-hailuo")
-        ):
+        if mspec.startswith("minimax:") or any(k in mspec for k in ("minimax-h3", "hailuo", "minimax-hailuo")):
             dur_src_mm = p.get("duration") if has_explicit_dur else raw_audio_dur
             if any(k in mspec for k in ("hailuo-2.3", "hailuo-2-3", "hailuo2.3")):
                 tier_h23 = "fast" if "fast" in mspec else "standard"
-                res_h23 = (
-                    "1080p" if any(k in res_str for k in ("1080", "2k", "4k")) else "768p"
-                )
+                res_h23 = "1080p" if any(k in res_str for k in ("1080", "2k", "4k")) else "768p"
                 if res_h23 == "1080p":
                     dur_h23 = 6
                 else:
-                    raw_d_h23 = _coerce_bounded_seconds(
-                        dur_src_mm, min_sec=6, max_sec=10, default_sec=6
-                    )
+                    raw_d_h23 = _coerce_bounded_seconds(dur_src_mm, min_sec=6, max_sec=10, default_sec=6)
                     dur_h23 = 10 if raw_d_h23 >= 8 else 6
                 return round(MINIMAX_HAILUO_23_CNY_PER_CLIP[tier_h23][res_h23][dur_h23], 4), False
 
             dur_h3 = _coerce_bounded_seconds(dur_src_mm, min_sec=4, max_sec=15, default_sec=6)
-            if "480" in res_str or _coerce_bool(
-                p.get("is_draft") if "is_draft" in p else p.get("draft")
-            ):
+            if "480" in res_str or _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")):
                 res_h3 = "480p"
             elif any(k in res_str for k in ("2k", "1080", "4k")):
                 res_h3 = "2k"
@@ -403,17 +381,12 @@ def estimate_generation_cost_cny(
                             dur_s2v_f = max(1.0, min(20.0, fv_s2v))
                         else:
                             dur_s2v_f = float(
-                                _coerce_bounded_seconds(
-                                    raw_s2v_dur, min_sec=1, max_sec=20, default_sec=5
-                                )
+                                _coerce_bounded_seconds(raw_s2v_dur, min_sec=1, max_sec=20, default_sec=5)
                             )
                 eff_s2v_dur = dur_s2v_f if dur_s2v_f is not None else 5.0
                 res_s2v = (
                     "480p"
-                    if (
-                        _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
-                        or "480" in res_str
-                    )
+                    if (_coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")) or "480" in res_str)
                     else "720p"
                 )
                 return round(WAN22_S2V_CNY_PER_SECOND[res_s2v] * eff_s2v_dur, 4), False
@@ -441,10 +414,7 @@ def estimate_generation_cost_cny(
             else:
                 dur = 5
             tier_wan = "prime" if is_prime else "standard"
-            if (
-                _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
-                or res_str == "480p"
-            ):
+            if _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")) or res_str == "480p":
                 rate = WAN3_VIDEO_CNY_PER_SECOND[tier_wan]["480p"]
             elif res_str in ("1080p", "4k"):
                 rate = WAN3_VIDEO_CNY_PER_SECOND[tier_wan]["1080p"]
@@ -454,24 +424,16 @@ def estimate_generation_cost_cny(
 
         is_flash_vid = "flash" in mspec
         is_seedance_20 = (
-            "seedance-2-0" in mspec
-            or "seedance-2.0" in mspec
-            or "seedance2.0" in mspec
-            or "seedance2-0" in mspec
+            "seedance-2-0" in mspec or "seedance-2.0" in mspec or "seedance2.0" in mspec or "seedance2-0" in mspec
         )
         is_seedance_26 = (
-            "seedance-2-6" in mspec
-            or "seedance-2.6" in mspec
-            or "seedance2.6" in mspec
-            or "seedance2-6" in mspec
+            "seedance-2-6" in mspec or "seedance-2.6" in mspec or "seedance2.6" in mspec or "seedance2-6" in mspec
         )
         if is_seedance_26 and res_str == "480p":
             res_str = "720p"
         max_seedance_dur = 15 if is_seedance_20 else 30
         has_draft_upscale = bool(str(p.get("draft_task_id") or "").strip())
-        is_draft_flag = (not is_seedance_26) and _coerce_bool(
-            p.get("is_draft") if "is_draft" in p else p.get("draft")
-        )
+        is_draft_flag = (not is_seedance_26) and _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
         if has_explicit_dur:
             dur = max(
                 4,
@@ -587,11 +549,7 @@ def estimate_generation_cost_cny(
         # - Seed Audio 1.5 standard: ¥1.00/min -> ¥0.50 / 30s
         # - Seed Audio 1.5 dubbing:  ¥1.50/min -> ¥0.75 / 30s
         # - Seed Audio 1.0 / TTS:    ¥0.16/min -> ¥0.08 / 30s
-        base_unit = (
-            SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5"] * 0.5
-            if is_sa15
-            else GENERATION_ESTIMATE_CNY["audio"]
-        )
+        base_unit = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5"] * 0.5 if is_sa15 else GENERATION_ESTIMATE_CNY["audio"]
         purpose_a = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
         has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
         if is_sa15 and purpose_a in ("separate", "split", "stem", "stems"):
@@ -626,9 +584,7 @@ def estimate_generation_cost_cny(
                     pass
             dur_factor = max(0.5, sep_dur_sec / 30.0)
             return round(base_unit * est_stems * dur_factor, 4), False
-        elif is_sa15 and (
-            purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)
-        ):
+        elif is_sa15 and (purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)):
             base_unit = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5_dubbing"] * 0.5
         raw_aud_dur = p.get("duration") or p.get("estimated_duration")
         if raw_aud_dur is not None and str(raw_aud_dur).strip() != "":
@@ -918,7 +874,7 @@ SEED_AUDIO_CNY_PER_MINUTE: dict[str, float] = {
     "seed_audio_1_5": 1.00,
     "seed_audio_1_5_dubbing": 1.50,
     "seed_audio_1_0": 0.16,  # Aligns with estimate_generation_cost_cny (¥0.08 / 30s)
-    "deepseek_tts": 0.16,    # Aligns with estimate_generation_cost_cny (¥0.08 / 30s)
+    "deepseek_tts": 0.16,  # Aligns with estimate_generation_cost_cny (¥0.08 / 30s)
     "default": 0.16,
     "dubbing": 1.50,
 }
@@ -931,11 +887,11 @@ VOICE_ENROLL_CNY_PER_CALL: dict[str, float] = {
 }
 
 VOICE_CLONE_TTS_CNY_PER_10K_CHARS: dict[str, float] = {
-    "cosyvoice-v3-flash": 1.00,                # ¥1.00 / 10k chars
-    "cosyvoice-v3-plus": 2.00,                 # ¥2.00 / 10k chars
+    "cosyvoice-v3-flash": 1.00,  # ¥1.00 / 10k chars
+    "cosyvoice-v3-plus": 2.00,  # ¥2.00 / 10k chars
     "qwen3-tts-vc-realtime-2026-01-15": 1.60,  # ¥1.60 / 10k chars
-    "qwen3-tts-vc-2026-01-22": 1.60,           # ¥1.60 / 10k chars (legacy alias)
-    "seed-icl-2.0": 4.50,                      # ¥4.50 / 10k chars
+    "qwen3-tts-vc-2026-01-22": 1.60,  # ¥1.60 / 10k chars (legacy alias)
+    "seed-icl-2.0": 4.50,  # ¥4.50 / 10k chars
 }
 
 VOICE_CLONE_TTS_CNY_PER_MINUTE: dict[str, float] = {
@@ -1002,14 +958,10 @@ def _extract_llm_token_counts(usage: dict[str, Any]) -> tuple[int, int, int, int
     or `details.audio_tokens`) is subsetted out of `input_tokens` without double-billing!
     """
     in_tok = _safe_int(
-        usage.get("input_tokens")
-        if usage.get("input_tokens") is not None
-        else usage.get("prompt_tokens")
+        usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("prompt_tokens")
     )
     out_tok = _safe_int(
-        usage.get("output_tokens")
-        if usage.get("output_tokens") is not None
-        else usage.get("completion_tokens")
+        usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens")
     )
     prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     if not isinstance(prompt_details, dict):
@@ -1126,11 +1078,7 @@ def calculate_actual_cost_cny(
     cat = (category or "").strip().lower()
     prov = (provider or "").strip().lower()
     mid = (model_id or "").strip().lower()
-    prov_norm = (
-        "volcengine"
-        if prov in ("ark", "doubao")
-        else ("dashscope" if prov == "bailian" else prov)
-    )
+    prov_norm = "volcengine" if prov in ("ark", "doubao") else ("dashscope" if prov == "bailian" else prov)
     if ":" in mid:
         mid_prov, mid_bare = mid.split(":", 1)
         mid_prov_clean = mid_prov.strip()
@@ -1152,9 +1100,7 @@ def calculate_actual_cost_cny(
 
     # 1. LLM / Agent / VLM / Polish — bill any consumed tokens even on partial/cancelled runs
     if cat in ("agent_chat", "text_gen", "vlm", "polish"):
-        in_tok, cache_tok, out_tok, reason_tok, audio_in_tok, audio_cache_tok = (
-            _extract_llm_token_counts(u)
-        )
+        in_tok, cache_tok, out_tok, reason_tok, audio_in_tok, audio_cache_tok = _extract_llm_token_counts(u)
         is_deepseek_llm = prov_norm == "deepseek" or (not prov_norm and "deepseek" in mid)
         is_volc_llm = prov_norm == "volcengine" or (
             not prov_norm and any(k in mid for k in ("doubao", "seed-2", "seed-1", "seed-evolving"))
@@ -1235,9 +1181,7 @@ def calculate_actual_cost_cny(
 
             if is_dashscope_llm:
                 bare_ds_llm = mid.split(":", 1)[-1].strip() if ":" in mid else mid
-                rates_ds = DASHSCOPE_LLM_CNY_PER_MILLION.get(
-                    bare_ds_llm, DASHSCOPE_LLM_CNY_PER_MILLION["default"]
-                )
+                rates_ds = DASHSCOPE_LLM_CNY_PER_MILLION.get(bare_ds_llm, DASHSCOPE_LLM_CNY_PER_MILLION["default"])
                 vid_in_tok = _extract_llm_video_input_tokens(u, max(0, in_tok - audio_in_tok))
                 vid_cache_tok = _extract_llm_video_cache_tokens(u, vid_in_tok)
                 mm_in_tok = min(in_tok, audio_in_tok + vid_in_tok)
@@ -1282,9 +1226,7 @@ def calculate_actual_cost_cny(
 
             if is_minimax_llm:
                 bare_mm_llm = mid.split(":", 1)[-1].strip() if ":" in mid else mid
-                rates_mm = MINIMAX_LLM_CNY_PER_MILLION.get(
-                    bare_mm_llm, MINIMAX_LLM_CNY_PER_MILLION["default"]
-                )
+                rates_mm = MINIMAX_LLM_CNY_PER_MILLION.get(bare_mm_llm, MINIMAX_LLM_CNY_PER_MILLION["default"])
                 uncached_mm_llm = max(0, in_tok - cache_tok)
                 cost_mm = round(
                     (cache_tok / 1_000_000.0) * rates_mm["cache_hit"]
@@ -1332,11 +1274,7 @@ def calculate_actual_cost_cny(
                     reasoning_tokens=reason_tok,
                 )
 
-            tier = (
-                "mini"
-                if any(k in mid for k in ("mini", "flash"))
-                else ("lite" if "lite" in mid else "pro")
-            )
+            tier = "mini" if any(k in mid for k in ("mini", "flash")) else ("lite" if "lite" in mid else "pro")
             rates_v = VOLCENGINE_LLM_CNY_PER_MILLION[tier]
             cost = round(
                 (cache_tok / 1_000_000.0) * rates_v["cache_hit"]
@@ -1448,11 +1386,7 @@ def calculate_actual_cost_cny(
                 media_count=0,
             )
         cnt = vendor_ws_cnt if status != "success" else max(0, safe_media_count or vendor_ws_cnt)
-        unit_cny = (
-            VOLCENGINE_WEB_SEARCH_CNY_PER_CALL
-            if prov in ("volcengine", "ark")
-            else DEEPSEEK_TOOL_REQUEST_CNY
-        )
+        unit_cny = VOLCENGINE_WEB_SEARCH_CNY_PER_CALL if prov in ("volcengine", "ark") else DEEPSEEK_TOOL_REQUEST_CNY
         search_cost = round(cnt * unit_cny, 6)
         cost = search_cost
         ws_detail: dict[str, Any] = {
@@ -1476,11 +1410,7 @@ def calculate_actual_cost_cny(
             ws_detail["token_pricing"] = tok_bd.pricing_detail
             return ActualCostBreakdown(
                 cost_cny=cost,
-                cost_basis=(
-                    "exact_usage"
-                    if (cnt > 0 or tok_bd.cost_basis == "exact_usage")
-                    else "zero"
-                ),
+                cost_basis=("exact_usage" if (cnt > 0 or tok_bd.cost_basis == "exact_usage") else "zero"),
                 pricing_detail=ws_detail,
                 input_tokens=tok_bd.input_tokens,
                 cache_read_tokens=tok_bd.cache_read_tokens,
@@ -1519,14 +1449,10 @@ def calculate_actual_cost_cny(
                 )
             param_cnt_ds = max(1, _safe_int(p.get("image_count") or p.get("n"), 1))
             eff_count_ds = (
-                gen_imgs_ds
-                if gen_imgs_ds > 0
-                else (safe_media_count if safe_media_count > 0 else param_cnt_ds)
+                gen_imgs_ds if gen_imgs_ds > 0 else (safe_media_count if safe_media_count > 0 else param_cnt_ds)
             )
             bare_mid_ds = mid.split(":", 1)[-1].strip() if ":" in mid else mid
-            unit_ds = DASHSCOPE_IMAGE_CNY_PER_IMAGE.get(
-                bare_mid_ds, DASHSCOPE_IMAGE_CNY_PER_IMAGE["default"]
-            )
+            unit_ds = DASHSCOPE_IMAGE_CNY_PER_IMAGE.get(bare_mid_ds, DASHSCOPE_IMAGE_CNY_PER_IMAGE["default"])
             cost_ds_img = round(eff_count_ds * unit_ds, 6)
             return ActualCostBreakdown(
                 cost_cny=cost_ds_img,
@@ -1602,13 +1528,11 @@ def calculate_actual_cost_cny(
             p_res_k = str(p.get("resolution") or "720p").strip().lower()
             res_raw_k = u_res_k or p_res_k
             if "4.5" in mid or "4-5" in mid:
-                mode_k45 = str(
-                    u.get("kling_mode")
-                    or u.get("mode")
-                    or p.get("kling_mode")
-                    or p.get("mode")
-                    or ""
-                ).strip().lower()
+                mode_k45 = (
+                    str(u.get("kling_mode") or u.get("mode") or p.get("kling_mode") or p.get("mode") or "")
+                    .strip()
+                    .lower()
+                )
                 is_draft_k45 = _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
                 if "480" in u_res_k:
                     res_bucket_k45 = "480p"
@@ -1629,9 +1553,7 @@ def calculate_actual_cost_cny(
                         cost_cny=cost_k45,
                         cost_basis="exact_usage" if vendor_vid_dur is not None else "estimated",
                         pricing_detail={
-                            "meter": "kling_45_seconds"
-                            if vendor_vid_dur is not None
-                            else "kling_45_caller_duration",
+                            "meter": "kling_45_seconds" if vendor_vid_dur is not None else "kling_45_caller_duration",
                             "resolution": res_bucket_k45,
                             "rate_cny_per_sec": rate_k45,
                             "duration_sec": eff_dur_k,
@@ -1653,18 +1575,14 @@ def calculate_actual_cost_cny(
             mode_kv3 = _resolve_kling_v3_mode(p, res_raw_k, usage=u)
             sound_kv3 = _resolve_kling_sound_on(p, usage=u)
             rates_kv3 = KLING_V3_CNY_PER_SECOND[variant_kv3]
-            rate_kv3 = rates_kv3[mode_kv3] + (
-                rates_kv3[f"{mode_kv3}_audio_add"] if sound_kv3 else 0.0
-            )
+            rate_kv3 = rates_kv3[mode_kv3] + (rates_kv3[f"{mode_kv3}_audio_add"] if sound_kv3 else 0.0)
             if eff_dur_k and eff_dur_k > 0:
                 cost_kv3 = round(eff_dur_k * rate_kv3 * v_cnt_k, 6)
                 return ActualCostBreakdown(
                     cost_cny=cost_kv3,
                     cost_basis="exact_usage" if vendor_vid_dur is not None else "estimated",
                     pricing_detail={
-                        "meter": "kling_v3_seconds"
-                        if vendor_vid_dur is not None
-                        else "kling_v3_caller_duration",
+                        "meter": "kling_v3_seconds" if vendor_vid_dur is not None else "kling_v3_caller_duration",
                         "variant": variant_kv3,
                         "mode": mode_kv3,
                         "sound_on": sound_kv3,
@@ -1685,9 +1603,7 @@ def calculate_actual_cost_cny(
             )
 
         # 4b. MiniMax (`MiniMax-H3`, `MiniMax-Hailuo-2.3`, `MiniMax-Hailuo-2.3-Fast`)
-        if prov_norm == "minimax" or any(
-            k in mid for k in ("minimax-h3", "hailuo", "minimax-hailuo")
-        ):
+        if prov_norm == "minimax" or any(k in mid for k in ("minimax-h3", "hailuo", "minimax-hailuo")):
             if status != "success" and vendor_vid_dur is None:
                 return ActualCostBreakdown(
                     cost_cny=0.0,
@@ -1695,20 +1611,14 @@ def calculate_actual_cost_cny(
                     pricing_detail={"reason": status},
                 )
             u_mm_meta = u.get("metadata") if isinstance(u.get("metadata"), dict) else {}
-            eff_mm_mid = str(
-                u.get("served_model") or u_mm_meta.get("served_model") or mid
-            ).strip().lower()
+            eff_mm_mid = str(u.get("served_model") or u_mm_meta.get("served_model") or mid).strip().lower()
             eff_dur_mm = vendor_vid_dur if vendor_vid_dur is not None else safe_caller_dur
             v_cnt_mm = max(1, _safe_int(u.get("video_count") or u.get("count"), 1))
             res_raw_mm = str(u.get("resolution") or p.get("resolution") or "768p").strip().lower()
             is_mm_h3 = "h3" in eff_mm_mid
-            if not is_mm_h3 and any(
-                k in eff_mm_mid for k in ("hailuo-2.3", "hailuo-2-3", "hailuo2.3")
-            ):
+            if not is_mm_h3 and any(k in eff_mm_mid for k in ("hailuo-2.3", "hailuo-2-3", "hailuo2.3")):
                 tier_h23 = "fast" if "fast" in eff_mm_mid else "standard"
-                res_h23 = (
-                    "1080p" if any(k in res_raw_mm for k in ("1080", "2k", "4k")) else "768p"
-                )
+                res_h23 = "1080p" if any(k in res_raw_mm for k in ("1080", "2k", "4k")) else "768p"
                 raw_sec_h23 = (
                     eff_dur_mm
                     if (eff_dur_mm is not None and eff_dur_mm > 0)
@@ -1731,9 +1641,7 @@ def calculate_actual_cost_cny(
                     duration_sec=eff_dur_mm or float(dur_h23),
                 )
 
-            if "480" in res_raw_mm or _coerce_bool(
-                p.get("is_draft") if "is_draft" in p else p.get("draft")
-            ):
+            if "480" in res_raw_mm or _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft")):
                 res_h3 = "480p"
             elif any(k in res_raw_mm for k in ("2k", "1080", "4k")):
                 res_h3 = "2k"
@@ -1746,9 +1654,7 @@ def calculate_actual_cost_cny(
                     cost_cny=cost_h3,
                     cost_basis="exact_usage" if vendor_vid_dur is not None else "estimated",
                     pricing_detail={
-                        "meter": "minimax_h3_seconds"
-                        if vendor_vid_dur is not None
-                        else "minimax_h3_caller_duration",
+                        "meter": "minimax_h3_seconds" if vendor_vid_dur is not None else "minimax_h3_caller_duration",
                         "resolution": res_h3,
                         "rate_cny_per_sec": rate_h3,
                         "duration_sec": eff_dur_mm,
@@ -1800,9 +1706,7 @@ def calculate_actual_cost_cny(
                         cost_cny=cost_s2v,
                         cost_basis="exact_usage" if is_exact_s2v else "estimated",
                         pricing_detail={
-                            "meter": "wan22_s2v_seconds"
-                            if is_exact_s2v
-                            else "wan22_s2v_caller_duration",
+                            "meter": "wan22_s2v_seconds" if is_exact_s2v else "wan22_s2v_caller_duration",
                             "resolution": res_s2v,
                             "rate_cny_per_sec": rate_s2v,
                             "duration_sec": eff_dur,
@@ -1820,20 +1724,20 @@ def calculate_actual_cost_cny(
                     duration_sec=safe_caller_dur,
                 )
 
-            res_bucket = (
-                "480p"
-                if "480" in res_raw
-                else ("1080p" if ("1080" in res_raw or "4k" in res_raw) else "720p")
-            )
+            res_bucket = "480p" if "480" in res_raw else ("1080p" if ("1080" in res_raw or "4k" in res_raw) else "720p")
             u_meta = u.get("metadata") if isinstance(u.get("metadata"), dict) else {}
             p_meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
-            served_model = str(
-                u.get("served_model")
-                or u_meta.get("served_model")
-                or p.get("served_model")
-                or p_meta.get("served_model")
-                or ""
-            ).strip().lower()
+            served_model = (
+                str(
+                    u.get("served_model")
+                    or u_meta.get("served_model")
+                    or p.get("served_model")
+                    or p_meta.get("served_model")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
             requested_tier = "prime" if "prime" in mid else "standard"
             if served_model:
                 tier = "prime" if "prime" in served_model else "standard"
@@ -1846,9 +1750,7 @@ def calculate_actual_cost_cny(
                 cost = round(eff_dur * rate * v_cnt, 6)
                 is_exact = vendor_vid_dur is not None
                 detail_wan: dict[str, Any] = {
-                    "meter": f"{meter_prefix}_seconds"
-                    if is_exact
-                    else f"{meter_prefix}_caller_duration",
+                    "meter": f"{meter_prefix}_seconds" if is_exact else f"{meter_prefix}_caller_duration",
                     "tier": tier,
                     "resolution": res_bucket,
                     "rate_cny_per_sec": rate,
@@ -1892,18 +1794,10 @@ def calculate_actual_cost_cny(
             or str(p.get("omni_reference_task_type") or "").lower() in ("edit", "extend")
         )
         u_volc_meta = u.get("metadata") if isinstance(u.get("metadata"), dict) else {}
-        eff_volc_mid = str(
-            u.get("served_model") or u_volc_meta.get("served_model") or mid
-        ).strip().lower()
-        is_15 = any(
-            k in eff_volc_mid for k in ("seedance-1-5", "seedance-1.5", "seedance1.5", "seedance1-5")
-        )
-        is_20 = any(
-            k in eff_volc_mid for k in ("seedance-2-0", "seedance-2.0", "seedance2.0", "seedance2-0")
-        )
-        is_26 = any(
-            k in eff_volc_mid for k in ("seedance-2-6", "seedance-2.6", "seedance2.6", "seedance2-6")
-        )
+        eff_volc_mid = str(u.get("served_model") or u_volc_meta.get("served_model") or mid).strip().lower()
+        is_15 = any(k in eff_volc_mid for k in ("seedance-1-5", "seedance-1.5", "seedance1.5", "seedance1-5"))
+        is_20 = any(k in eff_volc_mid for k in ("seedance-2-0", "seedance-2.0", "seedance2.0", "seedance2-0"))
+        is_26 = any(k in eff_volc_mid for k in ("seedance-2-6", "seedance-2.6", "seedance2.6", "seedance2-6"))
         is_fast = any(k in eff_volc_mid for k in ("flash", "fast", "mini", "lite"))
         if is_15:
             tier_key = "1.5-flash" if is_fast else "1.5"
@@ -2002,9 +1896,7 @@ def calculate_actual_cost_cny(
             or (prov_norm == "minimax" and "music" in mid)
             or mid.startswith("music-")
         ):
-            vendor_songs = _safe_int(
-                u.get("songs") or u.get("song_count") or u.get("count"), 0
-            )
+            vendor_songs = _safe_int(u.get("songs") or u.get("song_count") or u.get("count"), 0)
             has_vendor_song_usage = vendor_songs > 0 or vendor_mm_dur is not None
             if status != "success" and not has_vendor_song_usage:
                 return ActualCostBreakdown(
@@ -2016,9 +1908,7 @@ def calculate_actual_cost_cny(
             cost_music = round(eff_songs * MINIMAX_MUSIC_CNY_PER_SONG, 6)
             return ActualCostBreakdown(
                 cost_cny=cost_music,
-                cost_basis="exact_usage"
-                if (has_vendor_song_usage or safe_media_count > 0)
-                else "estimated",
+                cost_basis="exact_usage" if (has_vendor_song_usage or safe_media_count > 0) else "estimated",
                 pricing_detail={
                     "meter": "minimax_music_songs",
                     "model_tier": "music-3.0",
@@ -2112,19 +2002,11 @@ def calculate_actual_cost_cny(
         is_vc_dashscope = is_dashscope_voice_clone_model(model_spec)
         is_vc_icl2 = is_seed_icl_2_0_model(model_spec)
         if is_vc_dashscope or is_vc_icl2:
-            vc_tier = (
-                SEED_ICL_2_0_MODEL_ID
-                if is_vc_icl2
-                else normalize_dashscope_audio_model_id(model_spec)
-            )
+            vc_tier = SEED_ICL_2_0_MODEL_ID if is_vc_icl2 else normalize_dashscope_audio_model_id(model_spec)
             vendor_chars = _safe_int(
                 u.get("characters")
                 if u.get("characters") is not None
-                else (
-                    u.get("character_count")
-                    if u.get("character_count") is not None
-                    else u.get("text_words")
-                ),
+                else (u.get("character_count") if u.get("character_count") is not None else u.get("text_words")),
                 0,
             )
             vendor_dur_sec_vc = (
@@ -2183,12 +2065,8 @@ def calculate_actual_cost_cny(
             )
 
         is_sa15 = is_seed_audio_1_5_model(model_spec)
-        vendor_dur_ms = _safe_positive_float(u.get("final_duration_ms")) or _safe_positive_float(
-            u.get("duration_ms")
-        )
-        vendor_dur_sec = _safe_positive_float(u.get("duration_sec")) or _safe_positive_float(
-            u.get("duration")
-        )
+        vendor_dur_ms = _safe_positive_float(u.get("final_duration_ms")) or _safe_positive_float(u.get("duration_ms"))
+        vendor_dur_sec = _safe_positive_float(u.get("duration_sec")) or _safe_positive_float(u.get("duration"))
         has_vendor_dur = vendor_dur_ms is not None or vendor_dur_sec is not None
         if status != "success" and not has_vendor_dur:
             return ActualCostBreakdown(
@@ -2210,14 +2088,11 @@ def calculate_actual_cost_cny(
             task_type = str(p.get("audio_task_type") or p.get("purpose") or "").strip().lower()
             has_dubbing_cfg = isinstance(p.get("dubbing_config"), dict) and bool(p.get("dubbing_config"))
             is_dub = is_sa15 and (
-                task_type in ("dubbing", "dub", "translate_dub")
-                or (not task_type and has_dubbing_cfg)
+                task_type in ("dubbing", "dub", "translate_dub") or (not task_type and has_dubbing_cfg)
             )
             if is_sa15:
                 audio_tier = "seed_audio_1_5"
-                per_min = SEED_AUDIO_CNY_PER_MINUTE[
-                    "seed_audio_1_5_dubbing" if is_dub else "seed_audio_1_5"
-                ]
+                per_min = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5_dubbing" if is_dub else "seed_audio_1_5"]
             elif prov == "deepseek" or (not prov and "deepseek" in mid):
                 audio_tier = "deepseek_tts"
                 per_min = SEED_AUDIO_CNY_PER_MINUTE["deepseek_tts"]

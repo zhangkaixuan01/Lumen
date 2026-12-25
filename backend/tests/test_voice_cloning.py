@@ -244,9 +244,7 @@ def test_dashscope_audio_url_validator_and_catalog_and_pricing() -> None:
     assert is_seed_icl_2_0_model("volcengine:seed-icl-2.0")
     assert not is_voice_clone_audio_model("volcengine:seed-audio-1.0")
 
-    ok_music, reason_music = can_downgrade_audio_model(
-        f"dashscope:{QWEN_TTS_VC_MODEL_ID}", params={"purpose": "music"}
-    )
+    ok_music, reason_music = can_downgrade_audio_model(f"dashscope:{QWEN_TTS_VC_MODEL_ID}", params={"purpose": "music"})
     assert not ok_music and reason_music and "人声" in reason_music
 
     # Pricing: enroll ¥0.01 & TTS rates (both realtime and legacy model IDs)
@@ -316,9 +314,7 @@ def test_dashscope_audio_url_validator_and_catalog_and_pricing() -> None:
 def test_credentials_and_registry_routing_guards() -> None:
     # 1. Qwen3-TTS-VC requires ONLY dashscope_api_key (no dashscope_endpoint!)
     reg_ds_only = get_registry_for_credentials(dashscope_api_key="sk-ds-only")
-    assert_registry_can_generate(
-        reg_ds_only, modality="audio", model_spec=f"dashscope:{QWEN_TTS_VC_MODEL_ID}"
-    )
+    assert_registry_can_generate(reg_ds_only, modality="audio", model_spec=f"dashscope:{QWEN_TTS_VC_MODEL_ID}")
     prov, mid = reg_ds_only.resolve_audio(f"dashscope:{QWEN_TTS_VC_MODEL_ID}")
     assert isinstance(prov, DashScopeAudioProvider)
     assert mid == QWEN_TTS_VC_MODEL_ID
@@ -468,9 +464,7 @@ async def test_dashscope_audio_provider_qwen_http_and_cosyvoice_ws(
     prov = DashScopeAudioProvider(Settings(dashscope_api_key="sk-bailian-test", dashscope_base_url=""))
 
     # 1. Qwen3-TTS-VC enroll + Realtime WebSocket synthesis (including legacy ID normalization) + delete
-    enr = await prov.enroll_qwen_voice(
-        fake_wav, preferred_name="宝宝声音", target_model=LEGACY_QWEN_TTS_VC_MODEL_ID
-    )
+    enr = await prov.enroll_qwen_voice(fake_wav, preferred_name="宝宝声音", target_model=LEGACY_QWEN_TTS_VC_MODEL_ID)
     assert enr["voice_id"] == "qwen-vc-001"
     assert enr["target_model"] == QWEN_TTS_VC_MODEL_ID
     assert http_calls[0][1] == "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization"
@@ -549,12 +543,8 @@ async def test_dashscope_audio_provider_qwen_http_and_cosyvoice_ws(
     assert res_qwen.vendor_request_id == "sess_qwen_rt_1"
     assert res_qwen.vendor_task_id == "sess_qwen_rt_1"
     assert res_qwen.metadata["usage"]["characters"] == 12
-    assert qwen_ws_connects[0][0] == (
-        f"wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={QWEN_TTS_VC_MODEL_ID}"
-    )
-    assert qwen_ws_connects[0][1]["additional_headers"] == {
-        "Authorization": "Bearer sk-bailian-test"
-    }
+    assert qwen_ws_connects[0][0] == (f"wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={QWEN_TTS_VC_MODEL_ID}")
+    assert qwen_ws_connects[0][1]["additional_headers"] == {"Authorization": "Bearer sk-bailian-test"}
     assert [m["type"] for m in qwen_sent_msgs] == [
         "session.update",
         "input_text_buffer.append",
@@ -867,11 +857,7 @@ async def test_voice_clone_cache_team_byok_isolation_and_independent_audit(
 
             await drain_pending_audit_tasks()
             audit_rows = list(
-                (
-                    await db.scalars(
-                        select(UsageAuditLog).where(UsageAuditLog.category == "voice_enroll")
-                    )
-                ).all()
+                (await db.scalars(select(UsageAuditLog).where(UsageAuditLog.category == "voice_enroll"))).all()
             )
             assert len(audit_rows) == 2
             assert all(float(r.cost_cny) == pytest.approx(0.01) for r in audit_rows)
@@ -932,6 +918,7 @@ async def test_voice_clones_rest_api_and_volcengine_overwrite_guard(
     app.dependency_overrides[get_db] = _override_get_db
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+
             async def _reg(username: str) -> tuple[str, dict[str, str]]:
                 res = await client.post(
                     "/api/v1/auth/register",
@@ -1561,10 +1548,7 @@ async def test_alembic_0011_split_unique_indexes_and_prep_hardening(
     # 1. Verify Alembic 0010 -> 0011 upgrade & downgrade index behavior
     mig10_path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0010_user_voice_clones.py"
     mig11_path = (
-        Path(__file__).resolve().parents[1]
-        / "alembic"
-        / "versions"
-        / "0011_split_voice_clone_unique_indexes.py"
+        Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0011_split_voice_clone_unique_indexes.py"
     )
     spec10 = importlib.util.spec_from_file_location("mig_0010_b", mig10_path)
     spec11 = importlib.util.spec_from_file_location("mig_0011", mig11_path)
@@ -1792,9 +1776,7 @@ async def test_alembic_0011_split_unique_indexes_and_prep_hardening(
             ) as is_dist_local:
                 assert is_dist_local is False
                 with pytest.raises(RuntimeError, match="复刻注册中"):
-                    async with _acquire_distributed_lock(
-                        "test:lock:k1", ttl_seconds=10, wait_timeout_seconds=0.05
-                    ):
+                    async with _acquire_distributed_lock("test:lock:k1", ttl_seconds=10, wait_timeout_seconds=0.05):
                         pass
             assert "test:lock:k1" not in (_LOCAL_FALLBACK_LOCKS.get(loop) or {})
     finally:
@@ -1864,9 +1846,7 @@ async def test_volcengine_icl_retrain_race_and_probe_dashscope_audio(
             raise AssertionError(f"Unexpected URL {url}")
 
     monkeypatch.setattr(httpx, "AsyncClient", _RetrainClient)
-    prov = VolcengineAudioProvider(
-        Settings(volcengine_speech_app_id="app1", volcengine_speech_access_token="tok1")
-    )
+    prov = VolcengineAudioProvider(Settings(volcengine_speech_app_id="app1", volcengine_speech_access_token="tok1"))
     enr = await prov.enroll_icl_2_0(fake_wav, speaker_id="S_retrain", poll_interval_seconds=0.01)
     assert post_upload_polls == 2
     assert enr["version"] == "v2"
@@ -2073,14 +2053,9 @@ async def test_r2_audit_voice_clone_hardening_regressions(
     # 2. R2-P2-5: Empty leading chunk + RIFF subchunk walking + trailing metadata preservation
     base_wav = _make_sine_wav_bytes(0.5)
     # Empty leading chunk must NOT strip the real WAV header from chunk 1!
-    assembled_empty_lead = _assemble_streaming_wav_chunks(
-        [b"", base_wav[:500], base_wav[:44] + base_wav[500:]]
-    )
+    assembled_empty_lead = _assemble_streaming_wav_chunks([b"", base_wav[:500], base_wav[:44] + base_wav[500:]])
     assert assembled_empty_lead == base_wav
-    assert (
-        _assemble_icl_wav_audio([b"", base_wav[:500], base_wav[:44] + base_wav[500:]], 24000)
-        == base_wav
-    )
+    assert _assemble_icl_wav_audio([b"", base_wav[:500], base_wav[:44] + base_wav[500:]], 24000) == base_wav
 
     # Valid WAV with odd-sized leading LIST chunk containing b"data" + trailing LIST metadata chunk
     fmt_chunk = base_wav[12:36]  # 24 bytes: b"fmt " + size(16) + 16 bytes
@@ -2117,9 +2092,7 @@ async def test_r2_audit_voice_clone_hardening_regressions(
             if retry_polls == 1:
                 # Eventually-consistent stale status=3 -> MUST be tolerated within grace window!
                 return httpx.Response(200, json={"BaseResp": {"StatusCode": 0}, "status": 3})
-            return httpx.Response(
-                200, json={"BaseResp": {"StatusCode": 0}, "status": 2, "version": "v3"}
-            )
+            return httpx.Response(200, json={"BaseResp": {"StatusCode": 0}, "status": 2, "version": "v3"})
         raise AssertionError(f"Unexpected URL {url}")
 
     real_transport = httpx.MockTransport(_mock_transport_handler)
@@ -2145,7 +2118,8 @@ async def test_r2_audit_voice_clone_hardening_regressions(
     finally:
         await prov_volc.aclose()
 
-    # 4. R2-P1-1, R2-P1-3, R2-P2-1, R2-P2-4: Isolated failure cleanup, preflight creds, fallback age guard, ready race recovery
+    # 4. R2-P1-1, R2-P1-3, R2-P2-1, R2-P2-4: Isolated failure cleanup, preflight creds, fallback age guard,
+    # ready race recovery
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'r2_prep.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -2417,9 +2391,7 @@ async def test_verbatim_tts_prompt_sanitizer_and_direct_runner_cosyvoice_flash(
     assert spoken_2 == "呜呜，周末怎么一眨眼就过完了？我宣布明天全员放假，谁都不许去上班！"
 
     # Multi-clause without terminal punctuation on first quote inserts Chinese comma cleanly
-    multi_no_punct = (
-        "音色严格参考原片录音，先轻声问：“你们听见了吗”接着大喊：“明天取消上班！”重音落在“取消”；无配乐。"
-    )
+    multi_no_punct = "音色严格参考原片录音，先轻声问：“你们听见了吗”接着大喊：“明天取消上班！”重音落在“取消”；无配乐。"
     spoken_2b, extracted_2b = extract_spoken_script_for_verbatim_tts(multi_no_punct)
     assert extracted_2b is True
     assert spoken_2b == "你们听见了吗，明天取消上班！"
@@ -2432,9 +2404,7 @@ async def test_verbatim_tts_prompt_sanitizer_and_direct_runner_cosyvoice_flash(
     assert sanitize_verbatim_tts_prompt(plain_with_emphasis) == plain_with_emphasis
 
     # Seedance inline speech block & unquoted @音频1 fallback
-    sd_spoken, sd_ext = extract_spoken_script_for_verbatim_tts(
-        "{中文+奶凶童声+小宝宝+{可恶，明天又要上班！}}"
-    )
+    sd_spoken, sd_ext = extract_spoken_script_for_verbatim_tts("{中文+奶凶童声+小宝宝+{可恶，明天又要上班！}}")
     assert sd_ext is True and sd_spoken == "可恶，明天又要上班！"
 
     # 4. direct_runner integration: CosyVoice v3 Flash receives sanitized dialogue & stores clean transcript
@@ -2556,10 +2526,7 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
     from app.services.usage_audit import _split_model_spec
 
     # 1. Trailing slash on workspace ID + post-synthesis failure pricing + bare model audit mapping
-    assert (
-        resolve_dashscope_audio_base_url("llm-ws123/")
-        == "https://llm-ws123.cn-beijing.maas.aliyuncs.com"
-    )
+    assert resolve_dashscope_audio_base_url("llm-ws123/") == "https://llm-ws123.cn-beijing.maas.aliyuncs.com"
     failed_vc_cost = calculate_actual_cost_cny(
         category="audio",
         provider="dashscope",
@@ -2604,9 +2571,7 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
         True,
     )
 
-    char_dir_quoted = (
-        "参考 @小咕咕 的童声音色，叉腰气鼓鼓地喊道：“今天不许加班！”重音落在“不许”；无BGM。"
-    )
+    char_dir_quoted = "参考 @小咕咕 的童声音色，叉腰气鼓鼓地喊道：“今天不许加班！”重音落在“不许”；无BGM。"
     assert extract_spoken_script_for_verbatim_tts(char_dir_quoted) == ("今天不许加班！", True)
 
     char_dir_unquoted = "参考 @小咕咕 的音色奶凶地说：今天全员提前下班；无配乐，无其他声音。"
@@ -2723,15 +2688,9 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
             storage_public_base_url="http://testserver/static/storage",
         )
     )
-    monkeypatch.setattr(
-        "app.orchestration.direct_runner.acquire_node_lock", lambda *_a, **_kw: _async_val("tok")
-    )
-    monkeypatch.setattr(
-        "app.orchestration.direct_runner.release_node_lock", lambda *_a, **_kw: _async_val(True)
-    )
-    monkeypatch.setattr(
-        "app.orchestration.direct_runner.publish_canvas_event", lambda *_a, **_kw: _async_val("1-0")
-    )
+    monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", lambda *_a, **_kw: _async_val("tok"))
+    monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", lambda *_a, **_kw: _async_val(True))
+    monkeypatch.setattr("app.orchestration.direct_runner.publish_canvas_event", lambda *_a, **_kw: _async_val("1-0"))
 
     enroll_history: list[tuple[str, str]] = []
     ds_gen_reqs: list[AudioGenerationRequest] = []
@@ -2831,23 +2790,17 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
             ref_key_a = storage.build_object_key(
                 category="canvas/cvs_ga", filename="legacy_src.wav", content_type="audio/wav"
             )
-            stored_a = await storage.put_bytes(
-                sample_wav_a, object_key=ref_key_a, content_type="audio/wav"
-            )
+            stored_a = await storage.put_bytes(sample_wav_a, object_key=ref_key_a, content_type="audio/wav")
             ref_key_b = storage.build_object_key(
                 category="canvas/cvs_ga", filename="override_src.wav", content_type="audio/wav"
             )
-            stored_b = await storage.put_bytes(
-                sample_wav_b, object_key=ref_key_b, content_type="audio/wav"
-            )
+            stored_b = await storage.put_bytes(sample_wav_b, object_key=ref_key_b, content_type="audio/wav")
             vid_key = storage.build_object_key(
                 category=f"users/{user.id}/uploads",
                 filename="talk_clip.mp4",
                 content_type="video/mp4",
             )
-            stored_vid = await storage.put_bytes(
-                mp4_bytes, object_key=vid_key, content_type="video/mp4"
-            )
+            stored_vid = await storage.put_bytes(mp4_bytes, object_key=vid_key, content_type="video/mp4")
 
             # (a) Legacy Qwen rows: without source_audio_url is filtered out; WITH source_audio_url stays listed
             db.add_all(
@@ -3060,9 +3013,7 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
             )
             await db.commit()
 
-            reg_all = ModelRegistry(
-                Settings(dashscope_api_key="sk-ga-ds", deepseek_api_key="sk-ga-dp")
-            )
+            reg_all = ModelRegistry(Settings(dashscope_api_key="sk-ga-ds", deepseek_api_key="sk-ga-dp"))
 
             # Pure BGM/SFX guard on is_vc_model
             with pytest.raises(ValueError, match="仅支持人声配音"):

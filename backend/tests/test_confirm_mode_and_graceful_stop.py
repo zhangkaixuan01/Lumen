@@ -88,9 +88,7 @@ async def test_default_generation_mode_is_confirm_and_single_image_requires_appr
 
     monkeypatch.setattr("app.api.v1.runs.get_arq_pool", _get_pool)
     monkeypatch.setattr("app.api.v1.runs._safe_publish", _noop)
-    monkeypatch.setattr(
-        "app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_k: None
-    )
+    monkeypatch.setattr("app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_k: None)
     monkeypatch.setattr("app.agents.tools.generation_tools.get_arq_pool", _get_pool)
     monkeypatch.setattr("app.agents.tools.generation_tools._safe_publish", _noop)
     monkeypatch.setattr("app.agents.tools.generation_tools.is_nodes_locked_batch", lambda *_a, **_k: _empty_dict())
@@ -244,8 +242,12 @@ async def test_manual_stop_gracefully_lands_in_flight_vendor_image_without_runni
     monkeypatch.setattr("app.orchestration.task_executor._safe_publish", _pub)
     monkeypatch.setattr("app.orchestration.task_executor.get_arq_pool", _get_pool)
     monkeypatch.setattr("app.orchestration.task_executor._try_wake_run_if_ready", _fake_wake)
-    monkeypatch.setattr("app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async())
-    monkeypatch.setattr("app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async())
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
     monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _acquire_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
@@ -262,9 +264,7 @@ async def test_manual_stop_gracefully_lands_in_flight_vendor_image_without_runni
     class _FakeImageProvider:
         provider_name = "volcengine"
 
-        async def generate_image(
-            self, req: ImageGenerationRequest, **_k: Any
-        ) -> MediaGenerationResult:
+        async def generate_image(self, req: ImageGenerationRequest, **_k: Any) -> MediaGenerationResult:
             vendor_started.set()
             await allow_vendor_finish.wait()
             return MediaGenerationResult(
@@ -513,8 +513,12 @@ async def test_manual_stop_before_vendor_call_aborts_with_zero_spend(
     monkeypatch.setattr("app.orchestration.task_executor.is_task_cancelled", _is_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor._safe_publish", _pub)
-    monkeypatch.setattr("app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async())
-    monkeypatch.setattr("app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async())
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
     monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _acquire_lock_and_stop)
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
@@ -525,9 +529,7 @@ async def test_manual_stop_before_vendor_call_aborts_with_zero_spend(
     class _CountingImageProvider:
         provider_name = "volcengine"
 
-        async def generate_image(
-            self, req: ImageGenerationRequest, **_k: Any
-        ) -> MediaGenerationResult:
+        async def generate_image(self, req: ImageGenerationRequest, **_k: Any) -> MediaGenerationResult:
             nonlocal vendor_calls
             vendor_calls += 1
             return MediaGenerationResult(
@@ -651,8 +653,12 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
     monkeypatch.setattr("app.orchestration.task_executor.is_task_cancelled", _is_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor._safe_publish", _pub)
-    monkeypatch.setattr("app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async())
-    monkeypatch.setattr("app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async())
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._acquire_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
+    monkeypatch.setattr(
+        "app.orchestration.task_executor._release_concurrency_claim_lock", lambda *_a, **_k: _none_async()
+    )
     monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _acquire_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
@@ -665,9 +671,7 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
     class _FakeImageProvider:
         provider_name = "volcengine"
 
-        async def generate_image(
-            self, req: ImageGenerationRequest, **_k: Any
-        ) -> MediaGenerationResult:
+        async def generate_image(self, req: ImageGenerationRequest, **_k: Any) -> MediaGenerationResult:
             vendor_started.set()
             await allow_vendor_finish.wait()
             return MediaGenerationResult(
@@ -723,9 +727,7 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
         db.add_all([u, cvs, nd, thr, run, t_item])
         await db.commit()
 
-    worker_task = asyncio.create_task(
-        execute_generation_task(task_id="tsk_hc_1", models=fake_models, storage=storage)
-    )
+    worker_task = asyncio.create_task(execute_generation_task(task_id="tsk_hc_1", models=fake_models, storage=storage))
     await asyncio.wait_for(vendor_started.wait(), timeout=5.0)
 
     async with maker() as db_cancel:
@@ -797,9 +799,7 @@ async def test_generation_mode_validation_fail_closed_and_skipped_task_model_saf
 
     monkeypatch.setattr("app.api.v1.runs.get_arq_pool", _get_pool)
     monkeypatch.setattr("app.api.v1.runs._safe_publish", _noop)
-    monkeypatch.setattr(
-        "app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_k: None
-    )
+    monkeypatch.setattr("app.api.v1.runs.require_user_credentials_for_generation", lambda *_a, **_k: None)
     monkeypatch.setattr("app.agents.tools.generation_tools.get_arq_pool", _get_pool)
     monkeypatch.setattr("app.agents.tools.generation_tools._safe_publish", _noop)
     monkeypatch.setattr(
@@ -981,9 +981,7 @@ async def test_generation_mode_validation_fail_closed_and_skipped_task_model_saf
             # Skipped image node model MUST remain untouched!
             assert (nd_img_done.config or {}).get("model") == "volcengine:doubao-seedream-5-0-flash"
             # Skipped reroll MUST NOT increment reroll count!
-            assert ((run.state or {}).get("node_aesthetic_reroll_counts") or {}).get(
-                nd_img_done.id, 0
-            ) == 0
+            assert ((run.state or {}).get("node_aesthetic_reroll_counts") or {}).get(nd_img_done.id, 0) == 0
     finally:
         app.dependency_overrides.pop(get_db, None)
         await engine.dispose()
@@ -1050,9 +1048,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
     monkeypatch.setattr("app.core.redis.set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.core.redis.is_task_cancelled", _is_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor.is_task_cancelled", _is_task_cancelled)
-    monkeypatch.setattr(
-        "app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled
-    )
+    monkeypatch.setattr("app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.orchestration.task_executor._safe_publish", _pub)
     monkeypatch.setattr(
         "app.orchestration.task_executor._acquire_concurrency_claim_lock",
@@ -1161,9 +1157,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
         db.add_all([u, cvs, nd_v1, nd_v2, thr, run1, t_v1])
         await db.commit()
 
-    worker1 = asyncio.create_task(
-        execute_generation_task(task_id="tsk_vg_1", models=fake_models, storage=storage)
-    )
+    worker1 = asyncio.create_task(execute_generation_task(task_id="tsk_vg_1", models=fake_models, storage=storage))
     await asyncio.wait_for(poll_started.wait(), timeout=5.0)
 
     token = create_access_token("usr_vg_1")
@@ -1209,7 +1203,8 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
             assert hit["status"] == "running"
             assert hit["graceful_landing"] is True
 
-        # Let first poll raise transient TimeoutError -> MUST raise Retry (preserving stop_after_land & provider_task_id!)
+        # Let first poll raise transient TimeoutError -> MUST raise Retry (preserving stop_after_land &
+        # provider_task_id!)
         allow_poll_proceed.set()
         with pytest.raises(Retry):
             await asyncio.wait_for(worker1, timeout=10.0)
@@ -1220,9 +1215,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
             (
                 e
                 for e in reversed(published)
-                if e.type == "node.status"
-                and e.node_id == "nod_vg_1"
-                and e.data.get("status") == "queued"
+                if e.type == "node.status" and e.node_id == "nod_vg_1" and e.data.get("status") == "queued"
             ),
             None,
         )
@@ -1248,9 +1241,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert r_snap_retry.status_code == 200, r_snap_retry.text
-            hit_retry = next(
-                (t for t in r_snap_retry.json()["tasks"] if t["id"] == "tsk_vg_1"), None
-            )
+            hit_retry = next((t for t in r_snap_retry.json()["tasks"] if t["id"] == "tsk_vg_1"), None)
             assert hit_retry is not None
             assert hit_retry["status"] == "ready"
             assert hit_retry["graceful_landing"] is True
@@ -1264,21 +1255,18 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
             assert r_stop_retry.json()["landing_titles"] == ["续查视频"]
 
         # Resume worker -> MUST resume existing provider_task_id (0 extra create_calls) and land cleanly!
-        res_resume = await execute_generation_task(
-            task_id="tsk_vg_1", models=fake_models, storage=storage
-        )
+        res_resume = await execute_generation_task(task_id="tsk_vg_1", models=fake_models, storage=storage)
         assert res_resume["status"] == "completed"
         assert res_resume.get("graceful_landed") is True
         assert create_calls == 1
         assert resume_calls == 1
 
-        # P0-1 + P1-7: Terminal vendor failure during graceful landing MUST NOT retry/re-bill and MUST NOT emit graceful_landed=True!
+        # P0-1 + P1-7: Terminal vendor failure during graceful landing MUST NOT retry/re-bill and MUST NOT
+        # emit graceful_landed=True!
         class _TerminalFailVideoProvider:
             provider_name = "volcengine"
 
-            async def generate_video(
-                self, req: VideoGenerationRequest, **_k: Any
-            ) -> MediaGenerationResult:
+            async def generate_video(self, req: VideoGenerationRequest, **_k: Any) -> MediaGenerationResult:
                 err = RuntimeError("vendor task failed: content policy")
                 err._vendor_task_terminal = True  # type: ignore[attr-defined]
                 raise err
@@ -1308,9 +1296,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
             db_tf.add(t_v2)
             await db_tf.commit()
 
-        res_term = await execute_generation_task(
-            task_id="tsk_vg_2", models=fake_models, storage=storage
-        )
+        res_term = await execute_generation_task(task_id="tsk_vg_2", models=fake_models, storage=storage)
         assert res_term["status"] == "failed"
         assert "graceful_landed" not in res_term
         async with maker() as db_chk:
@@ -1460,15 +1446,11 @@ async def test_stop_commits_stop_after_land_before_redis_flag_and_never_regresse
         }
 
         # P0-2 assertion: already-done node MUST NOT get regressed to `status="generating"`!
-        done_node_evs = [
-            e for e in published if e.type == "node.status" and e.node_id == "nod_ord_done"
-        ]
+        done_node_evs = [e for e in published if e.type == "node.status" and e.node_id == "nod_ord_done"]
         assert done_node_evs == [], f"Done node must never regress on SSE: {done_node_evs}"
 
         # Active generating node STILL gets its graceful_landing badge SSE!
-        gen_node_evs = [
-            e for e in published if e.type == "node.status" and e.node_id == "nod_ord_gen"
-        ]
+        gen_node_evs = [e for e in published if e.type == "node.status" and e.node_id == "nod_ord_gen"]
         assert len(gen_node_evs) == 1
         assert gen_node_evs[0].data.get("status") == "generating"
         assert gen_node_evs[0].data.get("graceful_landing") is True
@@ -1522,9 +1504,7 @@ async def test_stop_commits_stop_after_land_before_redis_flag_and_never_regresse
         monkeypatch.setattr("app.orchestration.agent_runner.get_session_factory", lambda: maker)
         monkeypatch.setattr("app.orchestration.agent_runner.is_run_cancelled", _is_run_cancelled)
         monkeypatch.setattr("app.orchestration.task_executor.is_task_cancelled", _is_task_cancelled)
-        monkeypatch.setattr(
-            "app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled
-        )
+        monkeypatch.setattr("app.orchestration.task_executor._safe_set_task_cancelled", _set_task_cancelled)
         monkeypatch.setattr("app.orchestration.task_executor._safe_publish", _pub)
         monkeypatch.setattr("app.orchestration.task_executor._try_wake_run_if_ready", _fake_wake)
         monkeypatch.setattr(
@@ -1535,9 +1515,7 @@ async def test_stop_commits_stop_after_land_before_redis_flag_and_never_regresse
             "app.orchestration.task_executor._release_concurrency_claim_lock",
             lambda *_a, **_k: _none_async(),
         )
-        monkeypatch.setattr(
-            "app.orchestration.task_executor.execute_node_directly", _fake_direct_exec
-        )
+        monkeypatch.setattr("app.orchestration.task_executor.execute_node_directly", _fake_direct_exec)
         monkeypatch.setattr(
             "app.orchestration.task_executor._cascade_cancel_dependents_and_sync_cost",
             _racing_cascade,

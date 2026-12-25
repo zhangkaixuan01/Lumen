@@ -71,9 +71,7 @@ EVAL_SCALAR_KEYS: tuple[str, ...] = (
 EvalSettingSource = Literal["admin_db", "env", "unconfigured", "decryption_error"]
 
 _DEV_ENVS: frozenset[str] = frozenset({"development", "dev", "test", "local"})
-_EVAL_LLM_PROVIDERS: frozenset[str] = frozenset(
-    {"deepseek", "volcengine", "dashscope", "minimax", "openai"}
-)
+_EVAL_LLM_PROVIDERS: frozenset[str] = frozenset({"deepseek", "volcengine", "dashscope", "minimax", "openai"})
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
 
@@ -126,9 +124,7 @@ def _check_resolved_ip(
     is_dev: bool,
 ) -> None:
     norm_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-        ipaddress.IPv6Address(int(ip_obj))
-        if isinstance(ip_obj, ipaddress.IPv6Address)
-        else ip_obj
+        ipaddress.IPv6Address(int(ip_obj)) if isinstance(ip_obj, ipaddress.IPv6Address) else ip_obj
     )
     candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [
         norm_ip,
@@ -136,9 +132,7 @@ def _check_resolved_ip(
     ]
     for cand in candidates:
         norm_cand: ipaddress.IPv4Address | ipaddress.IPv6Address = (
-            ipaddress.IPv6Address(int(cand))
-            if isinstance(cand, ipaddress.IPv6Address)
-            else cand
+            ipaddress.IPv6Address(int(cand)) if isinstance(cand, ipaddress.IPv6Address) else cand
         )
         if norm_cand in _ALWAYS_BLOCKED_METADATA_IPS:
             raise ValueError(f"禁止指向云元数据地址：{ip_obj}")
@@ -198,15 +192,12 @@ def _parse_and_check_eval_endpoint(
         raise ValueError(f"禁止指向云元数据主机：{hostname}")
 
     if not is_dev and (
-        hostname in ("localhost", "localhost.localdomain")
-        or hostname.endswith((".localhost", ".local", ".internal"))
+        hostname in ("localhost", "localhost.localdomain") or hostname.endswith((".localhost", ".local", ".internal"))
     ):
         raise ValueError(f"非开发环境禁止指向本机或内网域名：{hostname}")
 
     try:
-        literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
-            hostname
-        )
+        literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(hostname)
     except ValueError:
         literal_ip = None
 
@@ -254,9 +245,7 @@ def validate_eval_endpoint_url(url: str, *, app_env: str) -> str:
     - Dev/local/test environments allow `http://` and loopback/dev hosts, while still always
       blocking cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, etc.).
     """
-    clean_url, hostname, target_port, is_dev, literal_ip = _parse_and_check_eval_endpoint(
-        url, app_env=app_env
-    )
+    clean_url, hostname, target_port, is_dev, literal_ip = _parse_and_check_eval_endpoint(url, app_env=app_env)
     if not clean_url:
         return ""
     if literal_ip is None:
@@ -274,9 +263,7 @@ async def validate_eval_endpoint_url_async(
     app_env: str,
 ) -> tuple[str, list[str]]:
     """Async SSRF validator using non-blocking `loop.getaddrinfo`, returning `(clean_url, resolved_ips)`."""
-    clean_url, hostname, target_port, is_dev, literal_ip = _parse_and_check_eval_endpoint(
-        url, app_env=app_env
-    )
+    clean_url, hostname, target_port, is_dev, literal_ip = _parse_and_check_eval_endpoint(url, app_env=app_env)
     if not clean_url:
         return "", []
     if literal_ip is not None:
@@ -327,15 +314,9 @@ def parse_eval_model_spec(model_spec: str | None) -> tuple[str, str]:
         return "deepseek", raw
     if low == "volcengine" or low.startswith(("doubao-", "seed-", "seedream-", "seedance-", "ep-")):
         return "volcengine", raw
-    if low in ("dashscope", "bailian") or low.startswith(
-        ("happywan", "happy-wan", "wan", "qwen", "cosyvoice")
-    ):
+    if low in ("dashscope", "bailian") or low.startswith(("happywan", "happy-wan", "wan", "qwen", "cosyvoice")):
         return "dashscope", raw
-    if (
-        low == "minimax"
-        or low == "minimax-m4"
-        or low.startswith(("minimax-", "hailuo", "speech-", "music-"))
-    ):
+    if low == "minimax" or low == "minimax-m4" or low.startswith(("minimax-", "hailuo", "speech-", "music-")):
         return "minimax", ("MiniMax-M4" if low == "minimax-m4" else raw)
     if low.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-", "claude-", "gemini-")):
         return "openai", raw
@@ -366,9 +347,7 @@ def normalize_eval_llm_model_spec(raw: str, *, field_name: str = "model_spec") -
         if provider == "minimax" and model_id.lower() == "minimax-m4":
             model_id = "MiniMax-M4"
         if not provider or not model_id:
-            raise ValueError(
-                f"{field_name} 缺少有效的 provider 或 model_id，请使用 '<provider>:<model_id>' 格式"
-            )
+            raise ValueError(f"{field_name} 缺少有效的 provider 或 model_id，请使用 '<provider>:<model_id>' 格式")
         if any(ch.isspace() for ch in provider) or any(ch.isspace() for ch in model_id):
             raise ValueError(f"{field_name} 不能包含空白字符")
         if provider not in _EVAL_LLM_PROVIDERS:
@@ -578,9 +557,7 @@ def build_eval_runtime_settings(
     need_openai, need_dashscope = _resolve_required_endpoint_flags(required_providers)
 
     if need_openai and resolved.eval_openai_base_url:
-        validated_openai_base = validate_eval_endpoint_url(
-            resolved.eval_openai_base_url, app_env=base.app_env
-        )
+        validated_openai_base = validate_eval_endpoint_url(resolved.eval_openai_base_url, app_env=base.app_env)
     else:
         validated_openai_base = DEFAULT_OPENAI_BASE_URL
 
@@ -886,14 +863,10 @@ async def update_eval_settings(
             endpoint_ops[key] = None
             continue
         if key == "eval_openai_base_url":
-            clean_ep, _ = await validate_eval_endpoint_url_async(
-                raw_ep, app_env=app_settings.app_env
-            )
+            clean_ep, _ = await validate_eval_endpoint_url_async(raw_ep, app_env=app_settings.app_env)
             endpoint_ops[key] = clean_ep
         elif key == "eval_dashscope_endpoint":
-            clean_ep, _ = await _validate_eval_dashscope_endpoint_async(
-                raw_ep, app_env=app_settings.app_env
-            )
+            clean_ep, _ = await _validate_eval_dashscope_endpoint_async(raw_ep, app_env=app_settings.app_env)
             endpoint_ops[key] = clean_ep
 
     # 2. Validate & stage scalar guardrails BEFORE mutating persistent state
@@ -906,9 +879,7 @@ async def update_eval_settings(
             if not isinstance(raw_val, str):
                 raise ValueError("默认候选模型必须为字符串")
             staged_scalars["default_candidate_model"] = (
-                None
-                if raw_val.strip() == ""
-                else _validate_model_spec_input(raw_val, field_label="默认候选模型")
+                None if raw_val.strip() == "" else _validate_model_spec_input(raw_val, field_label="默认候选模型")
             )
 
     if "default_judge_model" in payload:
@@ -919,9 +890,7 @@ async def update_eval_settings(
             if not isinstance(raw_val, str):
                 raise ValueError("默认裁判模型必须为字符串")
             staged_scalars["default_judge_model"] = (
-                None
-                if raw_val.strip() == ""
-                else _validate_model_spec_input(raw_val, field_label="默认裁判模型")
+                None if raw_val.strip() == "" else _validate_model_spec_input(raw_val, field_label="默认裁判模型")
             )
 
     if "default_concurrency" in payload:
@@ -1156,9 +1125,7 @@ async def _probe_provider_model(
         t0 = time.perf_counter()
         used_balance_endpoint = True
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0, trust_env=False, follow_redirects=False
-            ) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False) as client:
                 resp = await client.get(f"{base_url}/user/balance", headers=headers)
                 if resp.status_code in (404, 405):
                     used_balance_endpoint = False
@@ -1197,14 +1164,12 @@ async def _probe_provider_model(
         if not api_key:
             return _result(False, 0, "未配置评测专用火山方舟 API Key")
         base_url = (
-            app_settings.volcengine_ark_base_url or "https://ark.cn-beijing.volces.com/api/v3"
-        ).strip().rstrip("/")
+            (app_settings.volcengine_ark_base_url or "https://ark.cn-beijing.volces.com/api/v3").strip().rstrip("/")
+        )
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         t0 = time.perf_counter()
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0, trust_env=False, follow_redirects=False
-            ) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
                     headers=headers,
@@ -1237,17 +1202,11 @@ async def _probe_provider_model(
             return _result(False, 0, "未配置评测专用 OpenAI / 兼容网关 API Key")
         custom_base = endpoints.get("eval_openai_base_url", "").strip()
         if custom_base:
-            cached_ep = (
-                prevalidated_endpoints.get(f"openai:{custom_base}")
-                if prevalidated_endpoints
-                else None
-            )
+            cached_ep = prevalidated_endpoints.get(f"openai:{custom_base}") if prevalidated_endpoints else None
             if cached_ep is not None:
                 base_url, pinned_ips = cached_ep
             else:
-                base_url, pinned_ips = await validate_eval_endpoint_url_async(
-                    custom_base, app_env=app_settings.app_env
-                )
+                base_url, pinned_ips = await validate_eval_endpoint_url_async(custom_base, app_env=app_settings.app_env)
         else:
             base_url, pinned_ips = DEFAULT_OPENAI_BASE_URL, []
 
@@ -1293,8 +1252,7 @@ async def _probe_provider_model(
                         models_body = None
                     data_items = (
                         models_body.get("data")
-                        if isinstance(models_body, dict)
-                        and isinstance(models_body.get("data"), list)
+                        if isinstance(models_body, dict) and isinstance(models_body.get("data"), list)
                         else None
                     )
                     if data_items is not None:
@@ -1304,9 +1262,7 @@ async def _probe_provider_model(
                             if isinstance(item, dict) and item.get("id")
                         }
                         if listed_ids and model_id not in listed_ids:
-                            missing_model_error = (
-                                f"OpenAI 兼容端点可用模型列表中未找到指定模型 {model_id!r}"
-                            )
+                            missing_model_error = f"OpenAI 兼容端点可用模型列表中未找到指定模型 {model_id!r}"
                         elif not listed_ids or (
                             (urlparse(base_url).hostname or "").strip().lower().endswith("openrouter.ai")
                         ):
@@ -1316,9 +1272,7 @@ async def _probe_provider_model(
                         resp = await _chat_completion_probe(client)
             latency_ms = int((time.perf_counter() - t0) * 1000)
         except httpx.TimeoutException:
-            return _result(
-                False, int((time.perf_counter() - t0) * 1000), "连接 OpenAI 兼容端点超时 (10s)"
-            )
+            return _result(False, int((time.perf_counter() - t0) * 1000), "连接 OpenAI 兼容端点超时 (10s)")
         except httpx.HTTPError as exc:
             return _result(
                 False,
@@ -1331,9 +1285,7 @@ async def _probe_provider_model(
         if 200 <= resp.status_code < 300:
             return _result(True, latency_ms, None)
         if resp.status_code in (401, 403):
-            return _result(
-                False, latency_ms, f"OpenAI 兼容 API Key 无效或无权限 (HTTP {resp.status_code})"
-            )
+            return _result(False, latency_ms, f"OpenAI 兼容 API Key 无效或无权限 (HTTP {resp.status_code})")
         if 300 <= resp.status_code < 400:
             return _result(
                 False,
@@ -1348,25 +1300,17 @@ async def _probe_provider_model(
             return _result(False, 0, "未配置评测专用阿里云百炼 API Key")
         endpoint = endpoints.get("eval_dashscope_endpoint", "").strip()
         if endpoint:
-            cached_ep = (
-                prevalidated_endpoints.get(f"dashscope:{endpoint}")
-                if prevalidated_endpoints
-                else None
-            )
+            cached_ep = prevalidated_endpoints.get(f"dashscope:{endpoint}") if prevalidated_endpoints else None
             if cached_ep is not None:
                 validated_ep = cached_ep[0]
             else:
-                validated_ep, _ = await _validate_eval_dashscope_endpoint_async(
-                    endpoint, app_env=app_settings.app_env
-                )
+                validated_ep, _ = await _validate_eval_dashscope_endpoint_async(endpoint, app_env=app_settings.app_env)
             t0 = time.perf_counter()
             res = await probe_dashscope_connection(api_key, validated_ep)
             latency_ms = int((time.perf_counter() - t0) * 1000)
             if res.get("ok"):
                 return _result(True, latency_ms, None)
-            return _result(
-                False, latency_ms, str(res.get("detail") or "阿里云百炼连通性检测失败")
-            )
+            return _result(False, latency_ms, str(res.get("detail") or "阿里云百炼连通性检测失败"))
         t0 = time.perf_counter()
         ok_audio, detail_audio = await probe_dashscope_audio_connection(api_key)
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -1383,9 +1327,7 @@ async def _probe_provider_model(
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if res_mm.get("ok"):
             return _result(True, latency_ms, None)
-        return _result(
-            False, latency_ms, str(res_mm.get("detail") or "MiniMax 连通性检测失败")
-        )
+        return _result(False, latency_ms, str(res_mm.get("detail") or "MiniMax 连通性检测失败"))
 
     return _result(False, 0, f"暂不支持对提供商 {provider!r} 执行评测连通性检测")
 
@@ -1433,15 +1375,11 @@ async def test_eval_settings_connectivity(
             if not raw_ep:
                 merged_endpoints[key] = str(getattr(app_settings, key, "") or "").strip()
             elif key == "eval_openai_base_url":
-                clean_ep, ips = await validate_eval_endpoint_url_async(
-                    raw_ep, app_env=app_settings.app_env
-                )
+                clean_ep, ips = await validate_eval_endpoint_url_async(raw_ep, app_env=app_settings.app_env)
                 merged_endpoints[key] = clean_ep
                 prevalidated_endpoints[f"openai:{clean_ep}"] = (clean_ep, ips)
             elif key == "eval_dashscope_endpoint":
-                clean_ep, ips = await _validate_eval_dashscope_endpoint_async(
-                    raw_ep, app_env=app_settings.app_env
-                )
+                clean_ep, ips = await _validate_eval_dashscope_endpoint_async(raw_ep, app_env=app_settings.app_env)
                 merged_endpoints[key] = clean_ep
                 prevalidated_endpoints[f"dashscope:{clean_ep}"] = (clean_ep, ips)
 
@@ -1474,20 +1412,13 @@ async def test_eval_settings_connectivity(
     ):
         ep = merged_endpoints["eval_openai_base_url"].strip()
         if f"openai:{ep}" not in prevalidated_endpoints:
-            clean_ep, ips = await validate_eval_endpoint_url_async(
-                ep, app_env=app_settings.app_env
-            )
+            clean_ep, ips = await validate_eval_endpoint_url_async(ep, app_env=app_settings.app_env)
             merged_endpoints["eval_openai_base_url"] = clean_ep
             prevalidated_endpoints[f"openai:{clean_ep}"] = (clean_ep, ips)
-    if (
-        "dashscope" in (cand_provider, judge_provider)
-        and merged_endpoints.get("eval_dashscope_endpoint")
-    ):
+    if "dashscope" in (cand_provider, judge_provider) and merged_endpoints.get("eval_dashscope_endpoint"):
         ep = merged_endpoints["eval_dashscope_endpoint"].strip()
         if f"dashscope:{ep}" not in prevalidated_endpoints:
-            clean_ep, ips = await _validate_eval_dashscope_endpoint_async(
-                ep, app_env=app_settings.app_env
-            )
+            clean_ep, ips = await _validate_eval_dashscope_endpoint_async(ep, app_env=app_settings.app_env)
             merged_endpoints["eval_dashscope_endpoint"] = clean_ep
             prevalidated_endpoints[f"dashscope:{clean_ep}"] = (clean_ep, ips)
 

@@ -15,10 +15,7 @@ def reset_cancelled_node_status(nd: Any) -> str:
         or str(out.get("text") or "").strip()
         or (
             isinstance(versions, list)
-            and any(
-                isinstance(v, dict) and (v.get("url") or str(v.get("text") or "").strip())
-                for v in versions
-            )
+            and any(isinstance(v, dict) and (v.get("url") or str(v.get("text") or "").strip()) for v in versions)
         )
     )
     return "done" if has_output else "idle"

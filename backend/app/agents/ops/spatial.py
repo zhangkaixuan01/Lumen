@@ -68,9 +68,7 @@ def _estimate_node_dimensions(
         return 320.0, (360.0 if tlen > 240 else 272.0)
     p = params or {}
     out = output or {}
-    ratio = str(
-        p.get("ratio") or p.get("aspect_ratio") or out.get("ratio") or ""
-    ).strip()
+    ratio = str(p.get("ratio") or p.get("aspect_ratio") or out.get("ratio") or "").strip()
     if not ratio:
         ow = _safe_float(out.get("width"), 0.0)
         oh = _safe_float(out.get("height"), 0.0)
@@ -97,9 +95,7 @@ def _estimate_node_dimensions(
 
 def _safe_loaded_attr(n: Any, attr: str, default: Any = None) -> Any:
     insp = sa_inspect(n, raiseerr=False)
-    if insp is not None and (
-        attr in insp.unloaded or attr in getattr(insp, "expired_attributes", ())
-    ):
+    if insp is not None and (attr in insp.unloaded or attr in getattr(insp, "expired_attributes", ())):
         if attr == "id" and insp.identity:
             return insp.identity[0]
         return n.__dict__.get(attr, default)
@@ -154,9 +150,7 @@ def _is_preprocess_or_derived_node(n: CanvasNode) -> bool:
     cfg = dict(_safe_loaded_attr(n, "config") or {})
     params = cfg.get("params") if isinstance(cfg.get("params"), dict) else {}
     out = dict(_safe_loaded_attr(n, "output") or {})
-    src = str(
-        out.get("source") or cfg.get("source") or (params or {}).get("source") or ""
-    ).strip().lower()
+    src = str(out.get("source") or cfg.get("source") or (params or {}).get("source") or "").strip().lower()
     if bool(cfg.get("is_uploaded") or (params or {}).get("is_uploaded")):
         return True
     if src in ("upload", "clip", "extracted"):
@@ -219,9 +213,7 @@ def _boxes_overlap(
     ignore_ids: set[str] | None = None,
     target_group_id: str | None = None,
 ) -> bool:
-    return _boxes_overlap_tuples(
-        x, y, w, h, _build_obstacle_boxes(others, ignore_ids, target_group_id), pad=24.0
-    )
+    return _boxes_overlap_tuples(x, y, w, h, _build_obstacle_boxes(others, ignore_ids, target_group_id), pad=24.0)
 
 
 def _find_non_overlapping_pos(
@@ -254,25 +246,15 @@ def _find_non_overlapping_pos(
             nd
             for nd in nodes
             if _safe_loaded_attr(nd, "id", "") not in ign_set
-            and not (
-                target_group_id
-                and _safe_loaded_attr(nd, "id", "") == target_group_id
-                and is_group_node(nd)
-            )
+            and not (target_group_id and _safe_loaded_attr(nd, "id", "") == target_group_id and is_group_node(nd))
             and not is_group_node(nd)
         ]
         cx = x
         for sub_col_idx in range(3):
             if sub_col_idx > 0 and not _boxes_overlap_tuples(cx, y, w, h, obs_boxes):
                 return round(cx, 1), round(y, 1)
-            col_obs = [
-                b
-                for b in obs_boxes
-                if not (cx + w + 24.0 <= b[0] or b[0] + b[2] + 24.0 <= cx)
-            ]
-            band_items = [
-                b for b in col_obs if b[1] + b[3] > y - 24.0 and b[1] < y + 960.0
-            ]
+            col_obs = [b for b in obs_boxes if not (cx + w + 24.0 <= b[0] or b[0] + b[2] + 24.0 <= cx)]
+            band_items = [b for b in col_obs if b[1] + b[3] > y - 24.0 and b[1] < y + 960.0]
             band_preprocess_cnt = 0
             for nd in active_media_nodes:
                 nd_x, nd_y, nd_w, nd_h = _node_box(nd)
@@ -296,20 +278,12 @@ def _find_non_overlapping_pos(
                     cand_ys.append(max(y, round(oy + oh + v_gap, 1)))
             cand_ys.append(round(y + step_y, 1))
             for cy in sorted(set(cand_ys)):
-                within_two_rows = len(band_items) <= 1 and (cy - y) <= max(
-                    step_y * 1.35, 520.0
-                )
-                within_compact_three = (
-                    len(band_items) == 2 and (cy + h - y) <= MAX_SUBGRID_COL_SPAN_Y
-                )
+                within_two_rows = len(band_items) <= 1 and (cy - y) <= max(step_y * 1.35, 520.0)
+                within_compact_three = len(band_items) == 2 and (cy + h - y) <= MAX_SUBGRID_COL_SPAN_Y
                 within_generative_three = (
-                    not has_preprocess_band
-                    and len(band_items) == 2
-                    and (cy - y) <= max(step_y * 2.35, 980.0)
+                    not has_preprocess_band and len(band_items) == 2 and (cy - y) <= max(step_y * 2.35, 980.0)
                 )
-                if not (
-                    within_two_rows or within_compact_three or within_generative_three
-                ):
+                if not (within_two_rows or within_compact_three or within_generative_three):
                     continue
                 if not _boxes_overlap_tuples(cx, cy, w, h, obs_boxes):
                     return round(cx, 1), round(cy, 1)
@@ -445,9 +419,7 @@ def _find_pos_inside_viewport(
         _append_bounded_grid(max(120.0, w + GAP_X), max(100.0, h + GAP_Y), 200)
 
         if not prefer_center and len(candidates) < MAX_VIEWPORT_CANDIDATES:
-            candidates.append(
-                (max(min_cx, min(max_cx, center_x)), max(min_cy, min(max_cy, center_y)))
-            )
+            candidates.append((max(min_cx, min(max_cx, center_x)), max(min_cy, min(max_cy, center_y))))
 
         # Pass 2: finer half-grid scan inside viewport before giving up
         remaining_budget = max(0, MAX_VIEWPORT_CANDIDATES - len(candidates))
@@ -517,9 +489,7 @@ def compute_downstream_stage_x(
         if nd_grp_id != target_group_id:
             continue
         nx, ny, nw, nh = _node_box(nd)
-        if u_min_x - 24.0 <= nx <= base_rx + 140.0 and not (
-            ny + nh < u_min_y - 160.0 or ny > u_max_b + 520.0
-        ):
+        if u_min_x - 24.0 <= nx <= base_rx + 140.0 and not (ny + nh < u_min_y - 160.0 or ny > u_max_b + 520.0):
             rx = max(rx, nx + nw + gap_x)
     return rx
 
@@ -569,24 +539,17 @@ def _compute_semantic_position(
             up_min_y = min(_node_box(u)[1] for u in up_media)
             up_max_b = max(_node_box(u)[1] + _node_box(u)[3] for u in up_media)
             center_y = max(up_min_y, (up_min_y + up_max_b) / 2.0 - node_h / 2.0)
-            up_grps = [
-                _find_containing_group(str(_safe_loaded_attr(u, "id", "")), nodes) for u in up_media
-            ]
+            up_grps = [_find_containing_group(str(_safe_loaded_attr(u, "id", "")), nodes) for u in up_media]
             first_up_gid = _safe_loaded_attr(up_grps[0], "id", None) if (up_grps and up_grps[0] is not None) else None
             up_tgt_grp = (
                 first_up_gid
                 if (
                     first_up_gid is not None
-                    and all(
-                        g is not None and _safe_loaded_attr(g, "id", None) == first_up_gid
-                        for g in up_grps
-                    )
+                    and all(g is not None and _safe_loaded_attr(g, "id", None) == first_up_gid for g in up_grps)
                 )
                 else None
             )
-            rx = compute_downstream_stage_x(
-                up_media, nodes, gap_x=GAP_X, target_group_id=up_tgt_grp
-            )
+            rx = compute_downstream_stage_x(up_media, nodes, gap_x=GAP_X, target_group_id=up_tgt_grp)
             return _find_non_overlapping_pos(
                 rx,
                 center_y,
@@ -642,9 +605,7 @@ def _compute_semantic_position(
             )
         if mode == "in_group" and is_group_node(anchor_node):
             anchor_id = _safe_loaded_attr(anchor_node, "id", None)
-            members = list(
-                dict(_safe_loaded_attr(anchor_node, "config") or {}).get("member_node_ids") or []
-            )
+            members = list(dict(_safe_loaded_attr(anchor_node, "config") or {}).get("member_node_ids") or [])
             by_id = {_safe_loaded_attr(n, "id", ""): n for n in nodes}
             mem_nodes = [by_id[mid] for mid in members if mid in by_id]
             if mem_nodes:
@@ -694,10 +655,7 @@ def _compute_semantic_position(
             is_horizontal_strip = (
                 len(sel_nodes) >= 2
                 and span_w > 1.5 * avg_single_w
-                and (
-                    span_w > 1.3 * span_h
-                    or center_spread_x >= max(160.0, center_spread_y * 2.0)
-                )
+                and (span_w > 1.3 * span_h or center_spread_x >= max(160.0, center_spread_y * 2.0))
             )
             if not mode and is_horizontal_strip and (modality or "").strip().lower() == "text":
                 return _find_non_overlapping_pos(
@@ -722,17 +680,13 @@ def _compute_semantic_position(
             )
 
     if mode == "in_view" and viewport_rect:
-        vp_hit = _find_pos_inside_viewport(
-            viewport_rect, nodes, w=node_w, h=node_h, prefer_center=True
-        )
+        vp_hit = _find_pos_inside_viewport(viewport_rect, nodes, w=node_w, h=node_h, prefer_center=True)
         if vp_hit is not None:
             return vp_hit
         parsed = _parse_viewport_rect(viewport_rect)
         if parsed is not None:
             _, _, _, _, cx, cy = parsed
-            return _find_non_overlapping_pos(
-                cx - node_w / 2.0, cy - node_h / 2.0, nodes, w=node_w, h=node_h
-            )
+            return _find_non_overlapping_pos(cx - node_w / 2.0, cy - node_h / 2.0, nodes, w=node_w, h=node_h)
 
     if point_anchor and "x" in point_anchor and "y" in point_anchor:
         return _find_non_overlapping_pos(
@@ -751,18 +705,14 @@ def _compute_semantic_position(
 
     # Viewport-first placement on non-empty canvas (`#08`) before falling back to `(min_x, max_y + GAP_Y)`!
     if viewport_rect and media_nodes:
-        vp_hit = _find_pos_inside_viewport(
-            viewport_rect, nodes, w=node_w, h=node_h, prefer_center=False
-        )
+        vp_hit = _find_pos_inside_viewport(viewport_rect, nodes, w=node_w, h=node_h, prefer_center=False)
         if vp_hit is not None:
             return vp_hit
 
     if media_nodes:
         min_x = min(_node_box(n)[0] for n in media_nodes)
         max_y = max(_node_box(n)[1] + _node_box(n)[3] for n in media_nodes)
-        return _find_non_overlapping_pos(
-            min_x, max_y + GAP_Y, nodes, w=node_w, h=node_h, prefer_axis="row"
-        )
+        return _find_non_overlapping_pos(min_x, max_y + GAP_Y, nodes, w=node_w, h=node_h, prefer_axis="row")
 
     return 180.0, 180.0
 
@@ -778,12 +728,7 @@ def _rects_overlap(
     bh: float,
     pad: float = 0.0,
 ) -> bool:
-    return not (
-        ax + aw + pad <= bx
-        or bx + bw + pad <= ax
-        or ay + ah + pad <= by
-        or by + bh + pad <= ay
-    )
+    return not (ax + aw + pad <= bx or bx + bw + pad <= ax or ay + ah + pad <= by or by + bh + pad <= ay)
 
 
 def _compute_push_delta(
@@ -987,21 +932,15 @@ def _recompute_group_bounds(
                 dname, ddx, ddy = item
                 nx, ny = _gx + ddx, _gy + ddy
                 colls = sum(
-                    1
-                    for ob in locked_boxes
-                    if _rects_overlap(nx, ny, _gw, _gh, ob[0], ob[1], ob[2], ob[3], pad=0.0)
+                    1 for ob in locked_boxes if _rects_overlap(nx, ny, _gw, _gh, ob[0], ob[1], ob[2], ob[3], pad=0.0)
                 )
                 return (colls, -round(_opp[dname], 1), round(abs(ddx) + abs(ddy), 1))
 
             _, shift_dx, shift_dy = min(cand_deltas, key=_score_group_escape)
             if abs(shift_dx) < 0.1 and abs(shift_dy) < 0.1:
                 break
-            group.position_x = round(
-                _safe_float(_safe_loaded_attr(group, "position_x", 0.0), 0.0) + shift_dx, 1
-            )
-            group.position_y = round(
-                _safe_float(_safe_loaded_attr(group, "position_y", 0.0), 0.0) + shift_dy, 1
-            )
+            group.position_x = round(_safe_float(_safe_loaded_attr(group, "position_x", 0.0), 0.0) + shift_dx, 1)
+            group.position_y = round(_safe_float(_safe_loaded_attr(group, "position_y", 0.0), 0.0) + shift_dy, 1)
             for mem in members:
                 _mark_and_translate(mem, shift_dx, shift_dy)
             exp_r = max(exp_r, max(0.0, shift_dx))
@@ -1050,10 +989,7 @@ def _recompute_group_bounds(
             gutter=GROUP_GUTTER,
         )
         nx0, ny0 = ox + dx0, oy + dy0
-        if not any(
-            _rects_overlap(nx0, ny0, ow, oh, ib[0], ib[1], ib[2], ib[3], pad=0.0)
-            for ib in immovable_boxes
-        ):
+        if not any(_rects_overlap(nx0, ny0, ow, oh, ib[0], ib[1], ib[2], ib[3], pad=0.0) for ib in immovable_boxes):
             return dx0, dy0
 
         # Candidate cardinal jumps that clear both `src` AND every immovable obstacle (`group` + locked)
@@ -1101,9 +1037,7 @@ def _recompute_group_bounds(
     unit_boxes: dict[str, tuple[float, float, float, float]] = {
         uid: _node_box(u_node) for uid, (u_node, _) in macro_units.items()
     }
-    queue: deque[tuple[str, float, float, float, float]] = deque(
-        [(group_id, exp_r, exp_b, exp_l, exp_t)]
-    )
+    queue: deque[tuple[str, float, float, float, float]] = deque([(group_id, exp_r, exp_b, exp_l, exp_t)])
     steps = 0
     while queue and steps < 96:
         steps += 1
@@ -1168,10 +1102,7 @@ def _is_subtitle_text_node(
         return True
     if _SUBTITLE_HINT_RE.search(title):
         return True
-    if any(
-        str(_safe_loaded_attr(s, "node_type") or "").lower() in ("audio", "video")
-        for s in incoming_sources
-    ):
+    if any(str(_safe_loaded_attr(s, "node_type") or "").lower() in ("audio", "video") for s in incoming_sources):
         return True
     return False
 
@@ -1214,9 +1145,7 @@ def _topological_sort_subset(
         ny = _safe_float(_safe_loaded_attr(n, "position_y", 0.0), 0.0)
         return (round(ny / 80.0), nx, _safe_node_id(n))
 
-    ready_heap: list[tuple[int, float, str]] = [
-        _sort_key(n) for n in subset if indeg[_safe_node_id(n)] == 0
-    ]
+    ready_heap: list[tuple[int, float, str]] = [_sort_key(n) for n in subset if indeg[_safe_node_id(n)] == 0]
     heapq.heapify(ready_heap)
     ordered: list[CanvasNode] = []
     visited: set[str] = set()
@@ -1320,8 +1249,7 @@ def _layout_flow_dag(
             )
         single_h = _subcol_height(col_nodes)
         should_wrap_subgrid = len(col_nodes) >= 3 and (
-            single_h > MAX_SUBGRID_COL_SPAN_Y
-            or sum(1 for nd in col_nodes if _is_preprocess_or_derived_node(nd)) >= 2
+            single_h > MAX_SUBGRID_COL_SPAN_Y or sum(1 for nd in col_nodes if _is_preprocess_or_derived_node(nd)) >= 2
         )
         if should_wrap_subgrid:
             split_k = math.ceil(len(col_nodes) / 2)
@@ -1356,11 +1284,7 @@ def _layout_flow_dag(
                 )
                 nd.position_x = px
                 nd.position_y = py
-                next_gap = (
-                    _v_gap(nd, sc_nodes[nd_i + 1])
-                    if nd_i + 1 < len(sc_nodes)
-                    else GAP_Y
-                )
+                next_gap = _v_gap(nd, sc_nodes[nd_i + 1]) if nd_i + 1 < len(sc_nodes) else GAP_Y
                 cur_y = py + nh + next_gap
                 layout_obstacles.append(nd)
                 obs_boxes.append((px, py, nw, nh))
@@ -1423,9 +1347,7 @@ def _layout_storyboard_matrix(
         lanes[ln] = _topological_sort_subset(lanes[ln], all_edges, removed_edge_ids)
         lanes[ln].sort(
             key=lambda nd, ordered_idx={_safe_node_id(n): i for i, n in enumerate(lanes[ln])}: (
-                _extract_shot_hint(nd)
-                if _extract_shot_hint(nd) is not None
-                else ordered_idx[_safe_node_id(nd)],
+                _extract_shot_hint(nd) if _extract_shot_hint(nd) is not None else ordered_idx[_safe_node_id(nd)],
                 ordered_idx[_safe_node_id(nd)],
             )
         )
@@ -1435,9 +1357,7 @@ def _layout_storyboard_matrix(
     spine_lane = max((1, 2, 0, 3), key=lambda r: len(lanes[r]))
     for idx, nd in enumerate(lanes[spine_lane]):
         hint = _extract_shot_hint(nd)
-        shot_col[_safe_node_id(nd)] = (
-            hint if (hint is not None and hint < max(len(movable), 24)) else idx
-        )
+        shot_col[_safe_node_id(nd)] = hint if (hint is not None and hint < max(len(movable), 24)) else idx
 
     # Normalize spine columns to contiguous `0..K-1` while preserving order
     if shot_col:
@@ -1570,18 +1490,10 @@ def _layout_ab_compare(
             outdeg[src_id] += 1
             indeg[tgt_id] += 1
 
-    sources = [
-        n
-        for n in movable
-        if indeg[_safe_node_id(n)] == 0 and outdeg[_safe_node_id(n)] > 0
-    ]
+    sources = [n for n in movable if indeg[_safe_node_id(n)] == 0 and outdeg[_safe_node_id(n)] > 0]
     if not sources and len(movable) >= 3:
-        text_nodes = [
-            n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() == "text"
-        ]
-        non_text = [
-            n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() != "text"
-        ]
+        text_nodes = [n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() == "text"]
+        non_text = [n for n in movable if str(_safe_loaded_attr(n, "node_type") or "").lower() != "text"]
         if len(text_nodes) == 1 and len(non_text) >= 2:
             sources = text_nodes
 
@@ -1653,9 +1565,7 @@ def _layout_moodboard_masonry(
         col_buckets[shortest_c].append((nd, nw, nh))
         col_heights[shortest_c] += nh + MASONRY_GAP
 
-    col_widths = [
-        max((item[1] for item in col_buckets[c]), default=DEFAULT_NODE_W) for c in range(num_cols)
-    ]
+    col_widths = [max((item[1] for item in col_buckets[c]), default=DEFAULT_NODE_W) for c in range(num_cols)]
     total_w = sum(col_widths) + MASONRY_GAP * max(0, num_cols - 1)
     total_h = max((max(0.0, h - MASONRY_GAP) for h in col_heights), default=DEFAULT_NODE_H)
 
@@ -1706,9 +1616,7 @@ def _layout_scenes_macro(
     for g in groups_in_scope:
         g_cfg = dict(_safe_loaded_attr(g, "config") or {})
         mids = [
-            mid
-            for mid in list(g_cfg.get("member_node_ids") or [])
-            if mid in by_id and not is_group_node(by_id[mid])
+            mid for mid in list(g_cfg.get("member_node_ids") or []) if mid in by_id and not is_group_node(by_id[mid])
         ]
         all_m = [by_id[mid] for mid in mids]
         movable_m = [m for m in all_m if _safe_node_id(m) in m_set]
@@ -1919,9 +1827,7 @@ def apply_auto_layout(
         return before_positions
 
     if eff_mode == "scenes" or (
-        groups_in_scope
-        and layout_grp_id is None
-        and eff_mode in ("scenes", "flow", "dag", "")
+        groups_in_scope and layout_grp_id is None and eff_mode in ("scenes", "flow", "dag", "")
     ):
         _layout_scenes_macro(
             movable=movable,

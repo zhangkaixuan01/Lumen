@@ -151,9 +151,7 @@ async def job_run_reception(
 ) -> dict[str, Any]:
     factory = get_session_factory()
     async with factory() as db:
-        run = await db.scalar(
-            select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-        )
+        run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True))
         if run is None:
             return {"status": "not_found", "run_id": run_id}
         if run.status in TERMINAL_RUN_STATUSES:
@@ -202,14 +200,8 @@ async def job_run_reception(
             err_summary = str(exc)[:400]
             # Only mark `failed` if no other worker holds a live lease and status is still non-terminal!
             if not await _check_run_lease_fail_closed(run_id):
-                is_pg = (
-                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-                )
-                r_stmt = (
-                    select(AgentRun)
-                    .where(AgentRun.id == run_id)
-                    .execution_options(populate_existing=True)
-                )
+                is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+                r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                 if is_pg:
                     r_stmt = r_stmt.with_for_update()
                 fresh_run = await db.scalar(r_stmt)
@@ -229,17 +221,11 @@ async def job_run_reception(
                     ).all()
                 )
                 stranded_nids = list(
-                    dict.fromkeys(
-                        str(st_task.target_node_id)
-                        for st_task in stranded_tasks
-                        if st_task.target_node_id
-                    )
+                    dict.fromkeys(str(st_task.target_node_id) for st_task in stranded_tasks if st_task.target_node_id)
                 )
                 stranded_nodes_by_id: dict[str, CanvasNode] = {}
                 if stranded_nids:
-                    sn_rows = (
-                        await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(stranded_nids)))
-                    ).all()
+                    sn_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(stranded_nids)))).all()
                     stranded_nodes_by_id = {n.id: n for n in sn_rows}
                 reset_nodes: list[CanvasNode] = []
                 for st_task in stranded_tasks:
@@ -269,13 +255,17 @@ async def job_run_reception(
                 flag_modified(fresh_run, "state")
 
                 friendly_err = f"任务执行遇到未预期的后台异常：{err_summary[:300]}"
-                can_insert_msg = bool(fresh_run.thread_id) and (
-                    await db.scalar(
-                        select(Thread.id)
-                        .where(Thread.id == fresh_run.thread_id)
-                        .execution_options(populate_existing=True)
+                can_insert_msg = (
+                    bool(fresh_run.thread_id)
+                    and (
+                        await db.scalar(
+                            select(Thread.id)
+                            .where(Thread.id == fresh_run.thread_id)
+                            .execution_options(populate_existing=True)
+                        )
                     )
-                ) is not None
+                    is not None
+                )
                 err_msg_id: str | None = None
                 if can_insert_msg and fresh_run.thread_id:
                     err_msg_row = Message(
@@ -462,9 +452,7 @@ async def job_execute_node_direct(
     clean_nonce = (exec_nonce or "").strip() or None
     nonce_key = f"lumen:node_direct_nonce:{node_id}"
     bare_cancel_key = f"lumen:cancel:node_direct:{node_id}"
-    nonce_cancel_key = (
-        f"lumen:cancel:node_direct:{node_id}:{clean_nonce}" if clean_nonce else None
-    )
+    nonce_cancel_key = f"lumen:cancel:node_direct:{node_id}:{clean_nonce}" if clean_nonce else None
 
     async def _direct_cancel_check() -> bool:
         try:
@@ -484,11 +472,7 @@ async def job_execute_node_direct(
             return False
         return False
 
-    _cas_del_lua = (
-        'if redis.call("get", KEYS[1]) == ARGV[1] then '
-        'return redis.call("del", KEYS[1]) '
-        "else return 0 end"
-    )
+    _cas_del_lua = 'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end'
 
     try:
         if await _direct_cancel_check():
@@ -620,9 +604,7 @@ async def job_run_eval(
     factory = get_session_factory()
     async with factory() as db:
         eval_run = await db.scalar(
-            select(EvalRun)
-            .where(EvalRun.id == eval_run_id)
-            .execution_options(populate_existing=True)
+            select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
         )
         if eval_run is None:
             return {"status": "not_found", "eval_run_id": eval_run_id}
@@ -687,9 +669,7 @@ async def job_run_eval(
             )
             async with factory() as db:
                 fresh = await db.scalar(
-                    select(EvalRun)
-                    .where(EvalRun.id == eval_run_id)
-                    .execution_options(populate_existing=True)
+                    select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
                 )
                 if fresh is not None and fresh.status == "cancelling":
                     fresh.status = "cancelled"
@@ -699,9 +679,7 @@ async def job_run_eval(
                     await db.commit()
                 elif fresh is not None and fresh.status in ("queued", "running"):
                     fresh.status = "failed"
-                    fresh.error_message = (
-                        stderr_tail or f"Eval runner subprocess exited with code {rc}"
-                    )[:2000]
+                    fresh.error_message = (stderr_tail or f"Eval runner subprocess exited with code {rc}")[:2000]
                     fresh.completed_at = datetime.now(UTC)
                     await db.commit()
         return {

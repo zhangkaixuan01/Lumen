@@ -95,9 +95,7 @@ class AuditScopeContext:
 current_audit_context_var: ContextVar[AuditScopeContext | None] = ContextVar(
     "lumen_current_audit_context", default=None
 )
-current_audit_handle_var: ContextVar[AuditHandle | None] = ContextVar(
-    "lumen_current_audit_handle", default=None
-)
+current_audit_handle_var: ContextVar[AuditHandle | None] = ContextVar("lumen_current_audit_handle", default=None)
 
 _custom_session_factory: async_sessionmaker[AsyncSession] | None = None
 _VERIFIED_SPEC_VERSION_CACHE: set[tuple[int, str]] = set()
@@ -131,9 +129,7 @@ def _get_active_spec_version_id() -> str | None:
     return None
 
 
-async def _resolve_valid_spec_version_id(
-    db: AsyncSession, spec_ver_id: str | None
-) -> str | None:
+async def _resolve_valid_spec_version_id(db: AsyncSession, spec_ver_id: str | None) -> str | None:
     if not spec_ver_id or getattr(UsageAuditLog, "agent_spec_version_id", None) is None:
         return None
     clean_id = str(spec_ver_id)
@@ -150,9 +146,7 @@ async def _resolve_valid_spec_version_id(
         return clean_id
     from app.models.evals import AgentSpecVersion
 
-    exists = await db.scalar(
-        select(AgentSpecVersion.id).where(AgentSpecVersion.id == clean_id)
-    )
+    exists = await db.scalar(select(AgentSpecVersion.id).where(AgentSpecVersion.id == clean_id))
     if not exists:
         return None
     resolved = str(exists)
@@ -335,9 +329,7 @@ def audit_scope(
         task_item_id=task_item_id if task_item_id is not None else prev.task_item_id,
         client_ip=client_ip if client_ip is not None else (prev.client_ip or get_current_client_ip()),
         user_provider_credentials=(
-            user_provider_credentials
-            if user_provider_credentials is not None
-            else prev.user_provider_credentials
+            user_provider_credentials if user_provider_credentials is not None else prev.user_provider_credentials
         ),
         preloaded_user=snap_user if snap_user is not None else prev.preloaded_user,
         preloaded_canvas=snap_canvas if snap_canvas is not None else prev.preloaded_canvas,
@@ -368,9 +360,8 @@ def resolve_key_source(
         return "byok" if user_credentials.get("deepseek_api_key") else "platform"
     if prov == "volcengine":
         if cat == "asr":
-            if (
-                user_credentials.get("volcengine_speech_api_key")
-                or user_credentials.get("volcengine_speech_access_token")
+            if user_credentials.get("volcengine_speech_api_key") or user_credentials.get(
+                "volcengine_speech_access_token"
             ):
                 return "byok"
             return "platform"
@@ -379,9 +370,8 @@ def resolve_key_source(
 
             if is_seed_audio_1_5_model(model_id):
                 return "byok" if user_credentials.get("volcengine_ark_api_key") else "platform"
-            if (
-                user_credentials.get("volcengine_speech_api_key")
-                or user_credentials.get("volcengine_speech_access_token")
+            if user_credentials.get("volcengine_speech_api_key") or user_credentials.get(
+                "volcengine_speech_access_token"
             ):
                 return "byok"
             return "platform"
@@ -393,10 +383,7 @@ def resolve_key_source(
     if prov == "kling":
         has_user_kling = bool(
             user_credentials.get("kling_api_key")
-            or (
-                user_credentials.get("kling_access_key")
-                and user_credentials.get("kling_secret_key")
-            )
+            or (user_credentials.get("kling_access_key") and user_credentials.get("kling_secret_key"))
         )
         return "byok" if has_user_kling else "platform"
     if prov == "openai":
@@ -508,11 +495,7 @@ def _sanitize_audit_inner(
                 out.append(f"...(+{len(items) - idx} truncated)")
                 truncated_by_budget = True
                 break
-            out.append(
-                _sanitize_audit_inner(
-                    x, max_str=max_str, max_depth=max_depth - 1, budget=budget
-                )
-            )
+            out.append(_sanitize_audit_inner(x, max_str=max_str, max_depth=max_depth - 1, budget=budget))
         if not truncated_by_budget and len(items) > 30:
             out.append(f"...(+{len(items) - 30} items)")
         return out
@@ -532,9 +515,7 @@ def _sanitize_audit_inner(
                 cleaned[ks] = "***REDACTED***"
                 budget[1] = max(0, budget[1] - 16)
             else:
-                cleaned[ks] = _sanitize_audit_inner(
-                    v, max_str=max_str, max_depth=max_depth - 1, budget=budget
-                )
+                cleaned[ks] = _sanitize_audit_inner(v, max_str=max_str, max_depth=max_depth - 1, budget=budget)
         return cleaned
     return _sanitize_str_with_budget(str(val), max_str=max_str, budget=budget)
 
@@ -587,13 +568,11 @@ def _split_model_spec(provider: str | None, model_id: str | None) -> tuple[str, 
             raw_p = "deepseek"
         elif low_m.startswith("kling") or "kling-" in low_m:
             raw_p = "kling"
-        elif low_m.startswith(
-            ("minimax", "hailuo", "speech-2", "speech-0", "music-")
-        ) or any(k in low_m for k in ("minimax", "hailuo")):
+        elif low_m.startswith(("minimax", "hailuo", "speech-2", "speech-0", "music-")) or any(
+            k in low_m for k in ("minimax", "hailuo")
+        ):
             raw_p = "minimax"
-        elif low_m.startswith(
-            ("happywan", "happy-wan", "wan", "wanx", "qwen", "cosyvoice", "z-image")
-        ) or any(
+        elif low_m.startswith(("happywan", "happy-wan", "wan", "wanx", "qwen", "cosyvoice", "z-image")) or any(
             k in low_m
             for k in (
                 "happywan",
@@ -605,10 +584,7 @@ def _split_model_spec(provider: str | None, model_id: str | None) -> tuple[str, 
             )
         ):
             raw_p = "dashscope"
-        elif any(
-            k in low_m
-            for k in ("doubao", "seedream", "seedance", "seed-audio", "seed-icl", "icl-2", "ep-")
-        ):
+        elif any(k in low_m for k in ("doubao", "seedream", "seedance", "seed-audio", "seed-icl", "icl-2", "ep-")):
             raw_p = "volcengine"
         else:
             raw_p = "unknown"
@@ -768,9 +744,7 @@ async def _load_snapshots(
             user = await db.get(User, user_id)
             if user is not None:
                 snap["username_snapshot"] = (user.username or user.nickname or "")[:100] or None
-                snap["user_creds"] = (
-                    user.provider_credentials if isinstance(user.provider_credentials, dict) else None
-                )
+                snap["user_creds"] = user.provider_credentials if isinstance(user.provider_credentials, dict) else None
     if canvas_id:
         c_team_id: str | None = None
         c_folder_id: str | None = None
@@ -799,9 +773,7 @@ async def _load_snapshots(
             if owner is not None:
                 snap["username_snapshot"] = (owner.username or owner.nickname or "")[:100] or None
                 snap["user_creds"] = (
-                    owner.provider_credentials
-                    if isinstance(owner.provider_credentials, dict)
-                    else None
+                    owner.provider_credentials if isinstance(owner.provider_credentials, dict) else None
                 )
         if c_team_id:
             if pre.get("team_loaded_id") == c_team_id:
@@ -976,19 +948,13 @@ class AuditHandle:
             sanitized_params = sanitize_audit_value(eff_params, max_str=1000) if params else None
             if sanitized_params is not None and not isinstance(sanitized_params, dict):
                 sanitized_params = {}
-            sanitized_out = (
-                sanitize_audit_value(output_payload, max_str=2000)
-                if output_payload is not None
-                else None
-            )
+            sanitized_out = sanitize_audit_value(output_payload, max_str=2000) if output_payload is not None else None
             if sanitized_out is not None and not isinstance(sanitized_out, dict):
                 sanitized_out = {}
             clean_pricing = sanitize_audit_value(breakdown.pricing_detail, max_str=500)
             if not isinstance(clean_pricing, dict):
                 clean_pricing = {}
-            trunc_out_summary = (
-                _truncate_text(output_summary, 500) if output_summary is not None else None
-            )
+            trunc_out_summary = _truncate_text(output_summary, 500) if output_summary is not None else None
         except Exception as exc:
             logger.warning("Audit finish preparation failed for %s: %s", self.audit_id, exc)
             return
@@ -1146,6 +1112,7 @@ async def begin_audit(
             sanitized_in = {}
         if not isinstance(sanitized_params, dict):
             sanitized_params = {}
+
         async def _insert_audit_row() -> str:
             async with _get_session_factory()() as db:
                 snap = await _load_snapshots(
@@ -1251,6 +1218,7 @@ async def resume_audit_by_vendor_task(
     clean_parent = str(parent_vendor_task_id).strip()[:128] if parent_vendor_task_id else None
 
     if clean_vtid:
+
         async def _lookup_and_resume() -> AuditHandle | None:
             async with _get_session_factory()() as db:
                 stmt = select(UsageAuditLog).where(UsageAuditLog.vendor_task_id == clean_vtid)
@@ -1322,9 +1290,7 @@ async def resume_audit_by_vendor_task(
                 return handle
 
         try:
-            resumed = await asyncio.wait_for(
-                _lookup_and_resume(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC
-            )
+            resumed = await asyncio.wait_for(_lookup_and_resume(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
             if resumed is not None:
                 return resumed
         except Exception as exc:
@@ -1488,11 +1454,7 @@ async def record_completed_audit(
         sanitized_params = sanitize_audit_value(eff_params, max_str=1000)
         if not isinstance(sanitized_params, dict):
             sanitized_params = {}
-        sanitized_out = (
-            sanitize_audit_value(output_payload, max_str=2000)
-            if output_payload is not None
-            else {}
-        )
+        sanitized_out = sanitize_audit_value(output_payload, max_str=2000) if output_payload is not None else {}
         if not isinstance(sanitized_out, dict):
             sanitized_out = {}
         clean_usage = sanitize_audit_value(usage or {}, max_str=500)
@@ -1553,9 +1515,7 @@ async def record_completed_audit(
                 input_summary=_truncate_text(input_summary, 500),
                 input_payload=sanitized_in,
                 params=sanitized_params,
-                output_summary=(
-                    _truncate_text(output_summary, 500) if output_summary is not None else None
-                ),
+                output_summary=(_truncate_text(output_summary, 500) if output_summary is not None else None),
                 output_payload=sanitized_out,
                 error_code=err_c,
                 error_message=err_m,
@@ -1585,9 +1545,7 @@ async def record_completed_audit(
         try:
             await asyncio.wait_for(_commit_record(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
         except Exception as exc:
-            logger.warning(
-                "Audit record_completed_audit DB commit failed (%s/%s): %s", category, mid, exc
-            )
+            logger.warning("Audit record_completed_audit DB commit failed (%s/%s): %s", category, mid, exc)
 
     task = asyncio.create_task(_run_bounded())
     _track_pending_audit_task(task)
@@ -1601,7 +1559,5 @@ async def record_completed_audit(
         )
         raise
     except Exception as exc:
-        logger.warning(
-            "Audit record_completed_audit failed (%s/%s): %s", category, mid, exc
-        )
+        logger.warning("Audit record_completed_audit failed (%s/%s): %s", category, mid, exc)
     return created_id[0]

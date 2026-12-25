@@ -129,10 +129,7 @@ async def release_readonly_tx(db: AsyncSession | None) -> bool:
             if getattr(sync_sess, "_trans_context_manager", None) is not None:
                 return False
             tx = sync_sess.get_transaction()
-            if (
-                tx is None
-                or getattr(tx, "origin", None) is not SessionTransactionOrigin.AUTOBEGIN
-            ):
+            if tx is None or getattr(tx, "origin", None) is not SessionTransactionOrigin.AUTOBEGIN:
                 return False
         await db.commit()
         return True
@@ -147,20 +144,10 @@ async def init_db_tables() -> None:
         dialect_name = conn.dialect.name
         if dialect_name == "postgresql":
             await conn.execute(
-                text(
-                    "ALTER TABLE canvas_folders ADD COLUMN IF NOT EXISTS "
-                    "settings JSONB NOT NULL DEFAULT '{}'::jsonb"
-                )
+                text("ALTER TABLE canvas_folders ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb")
             )
-            await conn.execute(
-                text("ALTER TABLE teams ADD COLUMN IF NOT EXISTS invite_code VARCHAR(64)")
-            )
-            await conn.execute(
-                text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_teams_invite_code "
-                    "ON teams (invite_code)"
-                )
-            )
+            await conn.execute(text("ALTER TABLE teams ADD COLUMN IF NOT EXISTS invite_code VARCHAR(64)"))
+            await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_teams_invite_code ON teams (invite_code)"))
             has_is_admin_col = (
                 await conn.execute(
                     text(
@@ -171,16 +158,10 @@ async def init_db_tables() -> None:
                 )
             ).scalar() is not None
             await conn.execute(
-                text(
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
-                    "is_admin BOOLEAN NOT NULL DEFAULT FALSE"
-                )
+                text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
             )
             await conn.execute(
-                text(
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
-                    "must_change_password BOOLEAN NOT NULL DEFAULT FALSE"
-                )
+                text("ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE")
             )
             if not has_is_admin_col:
                 await conn.execute(
@@ -238,23 +219,13 @@ async def init_db_tables() -> None:
                 )
             )
             await conn.execute(
-                text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username "
-                    "ON users (lower(username))"
-                )
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username ON users (lower(username))")
             )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)"))
             await conn.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)")
+                text("CREATE INDEX IF NOT EXISTS ix_assets_lower_object_key ON assets (lower(object_key))")
             )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_assets_lower_object_key "
-                    "ON assets (lower(object_key))"
-                )
-            )
-            await conn.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)")
-            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)"))
             await conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_assets_meta_user_created "
@@ -268,40 +239,20 @@ async def init_db_tables() -> None:
                 )
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id "
-                    "ON canvas_edges (source_node_id)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id ON canvas_edges (source_node_id)")
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id "
-                    "ON canvas_edges (target_node_id)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id ON canvas_edges (target_node_id)")
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id ON threads (bound_node_id)"))
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id ON task_items (target_node_id)")
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id "
-                    "ON threads (bound_node_id)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_messages_thread_created ON messages (thread_id, created_at)")
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id "
-                    "ON task_items (target_node_id)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_messages_thread_created "
-                    "ON messages (thread_id, created_at)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created "
-                    "ON agent_runs (canvas_id, created_at)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created ON agent_runs (canvas_id, created_at)")
             )
             await conn.execute(
                 text(
@@ -350,10 +301,7 @@ async def init_db_tables() -> None:
                 )
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_task_items_run_created "
-                    "ON task_items (run_id, created_at)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_task_items_run_created ON task_items (run_id, created_at)")
             )
             await conn.execute(
                 text(
@@ -425,15 +373,11 @@ async def init_db_tables() -> None:
             pragma_rows = (await conn.execute(text("PRAGMA table_info(canvas_folders)"))).fetchall()
             col_names = {str(row[1]) for row in pragma_rows}
             if pragma_rows and "settings" not in col_names:
-                await conn.execute(
-                    text("ALTER TABLE canvas_folders ADD COLUMN settings JSON NOT NULL DEFAULT '{}'")
-                )
+                await conn.execute(text("ALTER TABLE canvas_folders ADD COLUMN settings JSON NOT NULL DEFAULT '{}'"))
             user_rows = (await conn.execute(text("PRAGMA table_info(users)"))).fetchall()
             user_cols = {str(row[1]) for row in user_rows}
             if user_rows and "is_admin" not in user_cols:
-                await conn.execute(
-                    text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
-                )
+                await conn.execute(text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
                 await conn.execute(
                     text(
                         "UPDATE users SET is_admin = 1 "
@@ -442,20 +386,13 @@ async def init_db_tables() -> None:
                     )
                 )
             if user_rows and "must_change_password" not in user_cols:
-                await conn.execute(
-                    text(
-                        "ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"
-                    )
-                )
+                await conn.execute(text("ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"))
             team_pragma = (await conn.execute(text("PRAGMA table_info(teams)"))).fetchall()
             team_cols = {str(row[1]) for row in team_pragma}
             if team_pragma and "invite_code" not in team_cols:
                 await conn.execute(text("ALTER TABLE teams ADD COLUMN invite_code VARCHAR(64)"))
                 await conn.execute(
-                    text(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS ix_teams_invite_code "
-                        "ON teams (invite_code)"
-                    )
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS ix_teams_invite_code ON teams (invite_code)")
                 )
             run_pragma = (await conn.execute(text("PRAGMA table_info(agent_runs)"))).fetchall()
             run_cols = {str(row[1]) for row in run_pragma}
@@ -472,9 +409,7 @@ async def init_db_tables() -> None:
                         "ON agent_runs (agent_spec_version_id)"
                     )
                 )
-            audit_pragma = (
-                await conn.execute(text("PRAGMA table_info(usage_audit_logs)"))
-            ).fetchall()
+            audit_pragma = (await conn.execute(text("PRAGMA table_info(usage_audit_logs)"))).fetchall()
             audit_cols = {str(row[1]) for row in audit_pragma}
             if audit_pragma and "agent_spec_version_id" not in audit_cols:
                 await conn.execute(
@@ -511,52 +446,25 @@ async def init_db_tables() -> None:
                 )
             )
             await conn.execute(
-                text(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username "
-                    "ON users (lower(username))"
-                )
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_lower_username ON users (lower(username))")
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)"))
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id ON canvas_edges (source_node_id)")
             )
             await conn.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_assets_object_key ON assets (object_key)")
+                text("CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id ON canvas_edges (target_node_id)")
+            )
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id ON threads (bound_node_id)"))
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id ON task_items (target_node_id)")
             )
             await conn.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_assets_created_at ON assets (created_at)")
+                text("CREATE INDEX IF NOT EXISTS ix_messages_thread_created ON messages (thread_id, created_at)")
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_source_node_id "
-                    "ON canvas_edges (source_node_id)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_canvas_edges_target_node_id "
-                    "ON canvas_edges (target_node_id)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_threads_bound_node_id "
-                    "ON threads (bound_node_id)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_task_items_target_node_id "
-                    "ON task_items (target_node_id)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_messages_thread_created "
-                    "ON messages (thread_id, created_at)"
-                )
-            )
-            await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created "
-                    "ON agent_runs (canvas_id, created_at)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_agent_runs_canvas_created ON agent_runs (canvas_id, created_at)")
             )
             await conn.execute(
                 text(
@@ -572,10 +480,7 @@ async def init_db_tables() -> None:
                 )
             )
             await conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_task_items_run_created "
-                    "ON task_items (run_id, created_at)"
-                )
+                text("CREATE INDEX IF NOT EXISTS ix_task_items_run_created ON task_items (run_id, created_at)")
             )
             await conn.execute(
                 text(
@@ -625,9 +530,7 @@ async def ensure_default_admin_user(
     async with factory() as db:
         has_any_user = await db.scalar(select(User.id).limit(1))
         if has_any_user is not None:
-            has_any_admin = await db.scalar(
-                select(User.id).where(User.is_admin.is_(True)).limit(1)
-            )
+            has_any_admin = await db.scalar(select(User.id).where(User.is_admin.is_(True)).limit(1))
             if has_any_admin is None:
                 logger.warning(
                     "No superadmin user exists; run `python -m app.cli admin grant <username>` to promote one."

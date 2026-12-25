@@ -126,9 +126,9 @@ def _tiny_png_bytes() -> bytes:
 
 def test_18_specs_catalog_frontend_backend_parity_and_multibrain_contracts() -> None:
     """Verify all 18 specs exist in both Backend `NODE_MODEL_CATALOG` and Frontend `models.ts` with matching caps."""
-    frontend_models_ts = (
-        Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "models.ts"
-    ).read_text(encoding="utf-8")
+    frontend_models_ts = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "models.ts").read_text(
+        encoding="utf-8"
+    )
     frontend_agent_prefs_ts = (
         Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "agentPreferences.ts"
     ).read_text(encoding="utf-8")
@@ -195,10 +195,7 @@ def test_18_specs_catalog_frontend_backend_parity_and_multibrain_contracts() -> 
     assert resolve_compact_spec("volcengine:doubao-seed-evolving")["context_window"] == 1_048_576
     assert resolve_compact_spec("minimax:MiniMax-M4")["context_window"] == 1_048_576
     # Chitchat downgrade must NEVER hijack Volcengine Seed Evolving to DeepSeek Flash!
-    assert (
-        downgrade_agent_model_for_chitchat("volcengine:doubao-seed-evolving")
-        == "volcengine:doubao-seed-evolving"
-    )
+    assert downgrade_agent_model_for_chitchat("volcengine:doubao-seed-evolving") == "volcengine:doubao-seed-evolving"
     assert downgrade_agent_model_for_chitchat("deepseek:deepseek-v4-pro") in (
         "deepseek-flash",
         "deepseek:deepseek-flash",
@@ -289,17 +286,13 @@ def test_pricing_tariffs_downgrade_billing_and_high_cost_guard() -> None:
     )[0] == pytest.approx(2.4, rel=1e-3)
 
     # MiniMax Speech 2.8 HD (¥0.70 / 1k chars) & Music 3.0 (¥0.80 / song) & Bailian Image (¥0.50 / img)
-    assert estimate_generation_cost_cny("audio", "minimax:music-3.0", {})[0] == pytest.approx(
-        0.8, rel=1e-3
-    )
+    assert estimate_generation_cost_cny("audio", "minimax:music-3.0", {})[0] == pytest.approx(0.8, rel=1e-3)
     assert estimate_generation_cost_cny(
         "audio",
         "minimax:speech-2.8-hd",
         {"prompt": "你好" * 500},  # 1000 chars -> ¥0.70
     )[0] == pytest.approx(0.7, rel=1e-3)
-    assert estimate_generation_cost_cny("image", "dashscope:qwen-image-3.0-pro", {})[
-        0
-    ] == pytest.approx(0.5, rel=1e-3)
+    assert estimate_generation_cost_cny("image", "dashscope:qwen-image-3.0-pro", {})[0] == pytest.approx(0.5, rel=1e-3)
 
     # `doubao-seed-evolving`: text input ¥3/M, audio input ¥45/M, cache hit ¥0.15/M, output ¥15/M
     ev_breakdown = calculate_actual_cost_cny(
@@ -394,7 +387,7 @@ def test_connection_validator_slots_and_tts_paralinguistic_isolation() -> None:
     assert r_m4.upgrade_target_model == "dashscope:qwen3.8-omni-flash"
 
     # 3) TTS paralinguistic tags `(laughs)` / `<#0.5#>` preserved ONLY on MiniMax Speech 2.8
-    raw_tts = '以开心的语气说：“太好啦 (laughs) <#0.5#> 明天放假咯！” 无配乐'
+    raw_tts = "以开心的语气说：“太好啦 (laughs) <#0.5#> 明天放假咯！” 无配乐"
     mm_clean = sanitize_verbatim_tts_prompt(raw_tts, preserve_paralinguistic_tags=True)
     assert "(laughs)" in mm_clean and "<#0.5#>" in mm_clean
     assert "无配乐" not in mm_clean
@@ -772,6 +765,7 @@ async def test_cross_vendor_prompt_dialect_compiler_and_share_clone_scrubbing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify `direct_runner` cross-vendor `@角色`/`<<<image_1>>>`/`图1`/I2V promotion & share/clone scrubbing."""
+
     async def _fake_lock(*_a: Any, **_kw: Any) -> str:
         return "tok_dom"
 
@@ -865,20 +859,15 @@ async def test_cross_vendor_prompt_dialect_compiler_and_share_clone_scrubbing(
             assert "sk-alice-1234567890" not in p_body["fields"]["kling_secret_key"]["value"]
 
             # Partial-BYOK smart default cascades to MiniMax / Kling when Ark is absent!
-            assert (
-                resolve_smart_default_node_model(
-                    "video",
-                    ark_enabled=False,
-                    dashscope_enabled=False,
-                    kling_enabled=True,
-                    minimax_enabled=True,
-                )
-                in ("kling:kling-v3", "minimax:MiniMax-H3", "minimax:MiniMax-Hailuo-2.3")
-            )
+            assert resolve_smart_default_node_model(
+                "video",
+                ark_enabled=False,
+                dashscope_enabled=False,
+                kling_enabled=True,
+                minimax_enabled=True,
+            ) in ("kling:kling-v3", "minimax:MiniMax-H3", "minimax:MiniMax-Hailuo-2.3")
             # Credential preflight allows `volcengine:doubao-seed-evolving` Agent brain without DeepSeek key!
-            ark_only_reg = ModelRegistry(
-                Settings(deepseek_api_key="", volcengine_ark_api_key="ark-only-key")
-            )
+            ark_only_reg = ModelRegistry(Settings(deepseek_api_key="", volcengine_ark_api_key="ark-only-key"))
             assert_registry_can_generate(
                 ark_only_reg,
                 requires_agent=True,
@@ -1211,9 +1200,7 @@ def test_round2_full_code_review_26_fixes_regressions() -> None:
     u_kl = User(id="u_kl", username="kl_user", password_hash="x", provider_credentials={})
     apply_user_credentials_patch(u_kl, {"kling_api_key": "kl-single-key"})
     assert read_user_credentials(u_kl).get("kling_api_key") == "kl-single-key"
-    apply_user_credentials_patch(
-        u_kl, {"kling_access_key": "kl-ak-1", "kling_secret_key": "kl-sk-1"}
-    )
+    apply_user_credentials_patch(u_kl, {"kling_access_key": "kl-ak-1", "kling_secret_key": "kl-sk-1"})
     creds_after_aksk = read_user_credentials(u_kl)
     assert "kling_api_key" not in creds_after_aksk
     assert creds_after_aksk.get("kling_access_key") == "kl-ak-1"
@@ -1223,28 +1210,32 @@ def test_round2_full_code_review_26_fixes_regressions() -> None:
     assert _image_model_max_refs("dashscope:qwen-image-3.0-pro", has_mask=True) == 2
     assert _image_model_max_refs("dashscope:wan2.7-image-pro", has_mask=True) == 3
     assert "extra_image_urls" in VERSIONED_MEDIA_OUTPUT_KEYS
-    assert estimate_generation_cost_cny(
-        "image", "dashscope:wan2.7-image-pro", {"enable_sequential": True}
-    )[0] == pytest.approx(2.0)
-    assert can_downgrade_video_model(
-        "dashscope:wan2.2-s2v",
-        params={"resolution": "1080p", "duration": 6},
-        ref_image_count=1,
-        ref_video_count=0,
-        ref_audio_count=1,
-    )[0] is True
-    assert can_downgrade_audio_model(
-        "dashscope:cosyvoice-v3-flash",
-        params={"purpose": "voice"},
-        ref_image_count=0,
-        ref_video_count=0,
-        ref_audio_count=0,
-    )[0] is False
+    assert estimate_generation_cost_cny("image", "dashscope:wan2.7-image-pro", {"enable_sequential": True})[
+        0
+    ] == pytest.approx(2.0)
+    assert (
+        can_downgrade_video_model(
+            "dashscope:wan2.2-s2v",
+            params={"resolution": "1080p", "duration": 6},
+            ref_image_count=1,
+            ref_video_count=0,
+            ref_audio_count=1,
+        )[0]
+        is True
+    )
+    assert (
+        can_downgrade_audio_model(
+            "dashscope:cosyvoice-v3-flash",
+            params={"purpose": "voice"},
+            ref_image_count=0,
+            ref_video_count=0,
+            ref_audio_count=0,
+        )[0]
+        is False
+    )
     res_ds_only_up = validate_agent_connection(
         source=SimpleNamespace(id="s_i", node_type="image", title="图", config={}),
-        target=SimpleNamespace(
-            id="t_t", node_type="text", title="文", config={"model": "deepseek:deepseek-v4-pro"}
-        ),
+        target=SimpleNamespace(id="t_t", node_type="text", title="文", config={"model": "deepseek:deepseek-v4-pro"}),
         all_nodes=[],
         all_edges=[],
         ark_enabled=False,
@@ -1277,9 +1268,7 @@ def test_round3_final_post_fix_review_20_items_regressions() -> None:
     assert k45_default_p["resolution"] == "1080p"
     k45_draft_p = clamp_video_params_for_model("kling:kling-4.5-preview", {"is_draft": True})
     assert k45_draft_p["resolution"] == "480p"
-    est_20s_k45, _ = estimate_generation_cost_cny(
-        "video", "kling:kling-4.5-preview", {"duration": 20}
-    )
+    est_20s_k45, _ = estimate_generation_cost_cny("video", "kling:kling-4.5-preview", {"duration": 20})
     assert est_20s_k45 == pytest.approx(11.40)
     assert requires_high_cost_approval(est_20s_k45) is True
     est_std_v1_k45, _ = estimate_generation_cost_cny(
@@ -1345,18 +1334,27 @@ def test_round3_final_post_fix_review_20_items_regressions() -> None:
         ],
     )
     assert routed_icl_vcl == "volcengine:seed-icl-2.0"
-    assert can_downgrade_audio_model(
-        "volcengine:seed-icl-2.0",
-        params={"voice_clone_id": "vcl_icl_ready"},
-    )[0] is True
-    assert can_downgrade_audio_model(
-        "volcengine:seed-icl-2.0",
-        params={"_has_default_volc_icl_slot": True},
-    )[0] is True
-    assert can_downgrade_audio_model(
-        "dashscope:cosyvoice-v3-flash",
-        params={"voice_clone_id": "vcl_volc_slot_only", "_vcl_db_compatible": False},
-    )[0] is False
+    assert (
+        can_downgrade_audio_model(
+            "volcengine:seed-icl-2.0",
+            params={"voice_clone_id": "vcl_icl_ready"},
+        )[0]
+        is True
+    )
+    assert (
+        can_downgrade_audio_model(
+            "volcengine:seed-icl-2.0",
+            params={"_has_default_volc_icl_slot": True},
+        )[0]
+        is True
+    )
+    assert (
+        can_downgrade_audio_model(
+            "dashscope:cosyvoice-v3-flash",
+            params={"voice_clone_id": "vcl_volc_slot_only", "_vcl_db_compatible": False},
+        )[0]
+        is False
+    )
 
     # 4. [P1-4] Video -> first_frame -> Video shot chaining on keyframe-only models & >20s S2V guard
     vid_src = SimpleNamespace(id="v_up", node_type="video", title="上一镜", config={}, status="done")
@@ -1465,18 +1463,8 @@ def test_round3_final_post_fix_review_20_items_regressions() -> None:
     assert clamp_video_params_for_model("minimax:MiniMax-H3", {"duration": 25})["duration"] == 15
     assert clamp_video_params_for_model("dashscope:wan3.0-video", {"duration": 40})["duration"] == 30
     assert clamp_video_params_for_model("dashscope:wan2.2-s2v", {"duration": 28})["duration"] == 20
-    assert (
-        clamp_video_params_for_model("volcengine:doubao-seedance-2-0-260128", {"duration": 25})[
-            "duration"
-        ]
-        == 15
-    )
-    assert (
-        clamp_video_params_for_model("volcengine:doubao-seedance-2-5-260628", {"duration": -1})[
-            "duration"
-        ]
-        == -1
-    )
+    assert clamp_video_params_for_model("volcengine:doubao-seedance-2-0-260128", {"duration": 25})["duration"] == 15
+    assert clamp_video_params_for_model("volcengine:doubao-seedance-2-5-260628", {"duration": -1})["duration"] == -1
 
     # 7. [P2-2] & [P2-5] Volcengine `web_search` companion token billing & Kling 3.0 default sound=on
     ark_ws_bd = calculate_actual_cost_cny(
@@ -1492,9 +1480,9 @@ def test_round3_final_post_fix_review_20_items_regressions() -> None:
     assert ark_ws_bd.output_tokens == 10_000
 
     # Kling 3.0 defaults to sound="on" (std 720p: ¥0.60/s * 5s = ¥3.00; silent: ¥0.48/s * 5s = ¥2.40)
-    assert estimate_generation_cost_cny(
-        "video", "kling:kling-v3", {"duration": 5, "resolution": "720p"}
-    )[0] == pytest.approx(3.0)
+    assert estimate_generation_cost_cny("video", "kling:kling-v3", {"duration": 5, "resolution": "720p"})[
+        0
+    ] == pytest.approx(3.0)
     assert estimate_generation_cost_cny(
         "video", "kling:kling-v3", {"duration": 5, "resolution": "720p", "generate_audio": False}
     )[0] == pytest.approx(2.4)
@@ -1544,10 +1532,7 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
         _resolve_effective_user_agent_model(ark_only_user, "deepseek:deepseek-flash")
         == "volcengine:doubao-seed-evolving"
     )
-    assert (
-        _resolve_effective_user_agent_model(ark_only_user, None)
-        == "volcengine:doubao-seed-evolving"
-    )
+    assert _resolve_effective_user_agent_model(ark_only_user, None) == "volcengine:doubao-seed-evolving"
 
     # 2. [P1-2] Pure-DashScope audio smart default & legacy Seedance 2.5 260128 alias (`P2-5`)
     assert (
@@ -1597,9 +1582,7 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
         output={},
     )
     # Offline default (`ark_enabled=None`) preserves `volcengine:doubao-seed-2-1-pro-260915`
-    res_offline = validate_agent_connection(
-        source=img_n, target=txt_v32, all_nodes=[img_n, txt_v32], all_edges=[]
-    )
+    res_offline = validate_agent_connection(source=img_n, target=txt_v32, all_nodes=[img_n, txt_v32], all_edges=[])
     assert res_offline.upgrade_target_model == "volcengine:doubao-seed-2-1-pro-260915"
     # Pure DeepSeek (`ark_enabled=False, dashscope_key_enabled=False, deepseek_enabled=True`) -> `deepseek-flash`
     res_ds_only = validate_agent_connection(
@@ -1724,10 +1707,7 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
     )
     assert "voice_reference_audio_url" not in team_scrubbed[0]
     assert "voice_model_spec" not in team_scrubbed[0]
-    assert (
-        team_scrubbed[1]["voice_reference_audio_url"]
-        == "https://cdn.example.com/assets/team_voice.wav"
-    )
+    assert team_scrubbed[1]["voice_reference_audio_url"] == "https://cdn.example.com/assets/team_voice.wav"
     assert team_scrubbed[1]["voice_model_spec"] == "dashscope:cosyvoice-v3-flash"
 
     # 8. [P2-2, P2-6, P2-8, P2-10, P2-11, OPT-6] Schema, draft clamp, sequential count, voice filter & node status
@@ -1745,26 +1725,11 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
     assert _resolve_sequential_count({"enable_sequential": True, "image_count": 6}) == (True, 6)
 
     # `vcl_*` MUST stay valid on Bailian (`dashscope`) and Volcengine VC, but stripped on MiniMax / Seed Audio 1.5
-    assert (
-        _filter_voice_id_for_audio_provider("vcl_abc", "dashscope", is_voice_clone_model=True)
-        == "vcl_abc"
-    )
-    assert (
-        _filter_voice_id_for_audio_provider("vcl_abc", "volcengine", is_voice_clone_model=True)
-        == "vcl_abc"
-    )
-    assert (
-        _filter_voice_id_for_audio_provider("vcl_abc", "volcengine", is_voice_clone_model=False)
-        is None
-    )
-    assert (
-        _filter_voice_id_for_audio_provider("vcl_abc", "minimax", is_voice_clone_model=False)
-        is None
-    )
-    assert (
-        _filter_voice_id_for_audio_provider("file://ark_1", "dashscope", is_voice_clone_model=True)
-        is None
-    )
+    assert _filter_voice_id_for_audio_provider("vcl_abc", "dashscope", is_voice_clone_model=True) == "vcl_abc"
+    assert _filter_voice_id_for_audio_provider("vcl_abc", "volcengine", is_voice_clone_model=True) == "vcl_abc"
+    assert _filter_voice_id_for_audio_provider("vcl_abc", "volcengine", is_voice_clone_model=False) is None
+    assert _filter_voice_id_for_audio_provider("vcl_abc", "minimax", is_voice_clone_model=False) is None
+    assert _filter_voice_id_for_audio_provider("file://ark_1", "dashscope", is_voice_clone_model=True) is None
 
     cosy_row = SimpleNamespace(
         provider="dashscope",
@@ -1786,24 +1751,9 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
     )
     assert vcl_row_matches_target_audio_model(cosy_row, "dashscope:cosyvoice-v3-flash") is True
     assert vcl_row_matches_target_audio_model(cosy_row, "dashscope:cosyvoice-v3-plus") is False
-    assert (
-        vcl_row_matches_target_audio_model(
-            cosy_row, "dashscope:qwen3-tts-vc-realtime-2026-01-15"
-        )
-        is False
-    )
-    assert (
-        vcl_row_matches_target_audio_model(
-            cosy_row_with_src, "dashscope:qwen3-tts-vc-realtime-2026-01-15"
-        )
-        is True
-    )
-    assert (
-        vcl_row_matches_target_audio_model(
-            qwen_vc_row, "dashscope:qwen3-tts-vc-realtime-2026-01-15"
-        )
-        is True
-    )
+    assert vcl_row_matches_target_audio_model(cosy_row, "dashscope:qwen3-tts-vc-realtime-2026-01-15") is False
+    assert vcl_row_matches_target_audio_model(cosy_row_with_src, "dashscope:qwen3-tts-vc-realtime-2026-01-15") is True
+    assert vcl_row_matches_target_audio_model(qwen_vc_row, "dashscope:qwen3-tts-vc-realtime-2026-01-15") is True
 
     mm_vid = MiniMaxVideoProvider(Settings(minimax_api_key="mm-test"))
     with pytest.raises(ValueError, match="无效的 MiniMax 视频恢复任务 ID"):
@@ -1815,9 +1765,6 @@ async def test_round4_uncommitted_diff_review_28_items_regressions() -> None:
 
     assert reset_cancelled_node_status(SimpleNamespace(output={})) == "idle"
     assert (
-        reset_cancelled_node_status(
-            SimpleNamespace(output={"versions": [{"url": "https://cdn.example.com/v1.png"}]})
-        )
+        reset_cancelled_node_status(SimpleNamespace(output={"versions": [{"url": "https://cdn.example.com/v1.png"}]}))
         == "done"
     )
-

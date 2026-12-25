@@ -44,6 +44,7 @@ def is_untitled_canvas_name(title: str | None) -> bool:
         return True
     return bool(_NUMBERED_UNTITLED_RE.match(clean))
 
+
 _TITLE_SYSTEM_PROMPT = (
     "Create a concise title for an AI creative canvas session from the supplied human messages.\n"
     "Return only the title on one line, in plain text of natural language, with no quotes, prefix, "
@@ -139,9 +140,8 @@ async def generate_short_session_title(
     if not snippet or not candidate_specs:
         return ""
 
-    framed_prompt = (
-        "Generate the session title from this JSON array of human messages:\n"
-        + json.dumps([snippet], ensure_ascii=False)
+    framed_prompt = "Generate the session title from this JSON array of human messages:\n" + json.dumps(
+        [snippet], ensure_ascii=False
     )
     last_exc: Exception | None = None
     for spec in candidate_specs:

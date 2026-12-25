@@ -32,9 +32,7 @@ async def _set_admin(username: str, is_admin: bool, *, force: bool = False) -> i
             active_admin_count = int(
                 (
                     await db.scalar(
-                        select(func.count())
-                        .select_from(User)
-                        .where(User.is_admin.is_(True), User.is_active.is_(True))
+                        select(func.count()).select_from(User).where(User.is_admin.is_(True), User.is_active.is_(True))
                     )
                 )
                 or 0
@@ -55,9 +53,7 @@ async def _set_admin(username: str, is_admin: bool, *, force: bool = False) -> i
 
 async def _list_admins() -> int:
     async with get_session_factory()() as db:
-        admins = (
-            await db.scalars(select(User).where(User.is_admin.is_(True)).order_by(User.created_at))
-        ).all()
+        admins = (await db.scalars(select(User).where(User.is_admin.is_(True)).order_by(User.created_at))).all()
         if not admins:
             print("No admin users configured.")
             return 0
@@ -101,10 +97,7 @@ async def _eval_sync_cases() -> int:
 
     async with get_session_factory()() as db:
         stats = await sync_git_eval_cases(db)
-    print(
-        "Synced Git YAML eval cases: "
-        + ", ".join(f"{k}={v}" for k, v in sorted(stats.items()))
-    )
+    print("Synced Git YAML eval cases: " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
     return 0
 
 
@@ -141,9 +134,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
     spec_ver = await ensure_current_agent_spec_version()
 
     async with get_session_factory()() as db:
-        existing_case_cnt = int(
-            (await db.scalar(select(func.count()).select_from(EvalCase))) or 0
-        )
+        existing_case_cnt = int((await db.scalar(select(func.count()).select_from(EvalCase))) or 0)
         if existing_case_cnt == 0:
             await sync_git_eval_cases(db)
 
@@ -152,9 +143,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
             args.model if args.model is not None else resolved_settings.default_candidate_model
         ) or ""
         try:
-            candidate_model = normalize_eval_llm_model_spec(
-                raw_candidate_model, field_name="candidate_model"
-            )
+            candidate_model = normalize_eval_llm_model_spec(raw_candidate_model, field_name="candidate_model")
         except ValueError as exc:
             print(f"Error: invalid candidate model spec: {exc}", file=sys.stderr)
             return 1
@@ -162,13 +151,9 @@ async def _eval_run(args: argparse.Namespace) -> int:
         enable_judge = not bool(args.no_judge)
         judge_model: str | None = None
         if enable_judge or args.judge is not None:
-            raw_judge_model = (
-                args.judge if args.judge is not None else resolved_settings.default_judge_model
-            ) or ""
+            raw_judge_model = (args.judge if args.judge is not None else resolved_settings.default_judge_model) or ""
             try:
-                normalized_judge = normalize_eval_llm_model_spec(
-                    raw_judge_model, field_name="judge_model"
-                )
+                normalized_judge = normalize_eval_llm_model_spec(raw_judge_model, field_name="judge_model")
             except ValueError as exc:
                 print(f"Error: invalid judge model spec: {exc}", file=sys.stderr)
                 return 1
@@ -179,9 +164,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
         if (
             cand_prov not in _EVAL_LLM_PROVIDERS
             or not cand_mid
-            or not _provider_has_credentials(
-                cand_prov, resolved_settings.secrets, resolved_settings.endpoints
-            )
+            or not _provider_has_credentials(cand_prov, resolved_settings.secrets, resolved_settings.endpoints)
         ):
             print(
                 f"Error: candidate model '{candidate_model}' is missing dedicated eval API credentials "
@@ -194,9 +177,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
             if (
                 judge_prov not in _EVAL_LLM_PROVIDERS
                 or not judge_mid
-                or not _provider_has_credentials(
-                    judge_prov, resolved_settings.secrets, resolved_settings.endpoints
-                )
+                or not _provider_has_credentials(judge_prov, resolved_settings.secrets, resolved_settings.endpoints)
             ):
                 print(
                     f"Error: judge model '{judge_model}' is missing dedicated eval API credentials "
@@ -209,9 +190,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
         if case_keys:
             case_stmt = case_stmt.where(EvalCase.case_key.in_(case_keys))
         else:
-            case_stmt = case_stmt.where(
-                func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(True)
-            )
+            case_stmt = case_stmt.where(func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(True))
             if suites:
                 case_stmt = case_stmt.where(EvalCase.suite.in_(suites))
         matching_cases = list((await db.scalars(case_stmt)).all())
@@ -225,16 +204,8 @@ async def _eval_run(args: argparse.Namespace) -> int:
             return 1
         trials_per_case = max(1, int(args.k or 1))
         concurrency = max(1, min(16, int(args.concurrency or resolved_settings.default_concurrency or 4)))
-        max_cost = float(
-            args.max_cost
-            if args.max_cost is not None
-            else resolved_settings.max_cost_cny_per_run
-        )
-        max_tokens = int(
-            args.max_tokens
-            if args.max_tokens is not None
-            else resolved_settings.max_total_tokens_per_run
-        )
+        max_cost = float(args.max_cost if args.max_cost is not None else resolved_settings.max_cost_cny_per_run)
+        max_tokens = int(args.max_tokens if args.max_tokens is not None else resolved_settings.max_total_tokens_per_run)
 
         baseline_run_id: str | None = None
         if args.baseline:
@@ -299,8 +270,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
         except IntegrityError:
             await db.rollback()
             print(
-                "Error: another active EvalRun is already queued or running "
-                "(single-active constraint conflict).",
+                "Error: another active EvalRun is already queued or running (single-active constraint conflict).",
                 file=sys.stderr,
             )
             return 1
@@ -343,35 +313,15 @@ async def _eval_run(args: argparse.Namespace) -> int:
             b_run = await db.get(EvalRun, finished.baseline_run_id)
             if b_run is not None:
                 b_trials = list(
-                    (
-                        await db.scalars(
-                            select(EvalTrialResult).where(EvalTrialResult.eval_run_id == b_run.id)
-                        )
-                    ).all()
+                    (await db.scalars(select(EvalTrialResult).where(EvalTrialResult.eval_run_id == b_run.id))).all()
                 )
                 c_trials = list(
-                    (
-                        await db.scalars(
-                            select(EvalTrialResult).where(EvalTrialResult.eval_run_id == finished.id)
-                        )
-                    ).all()
+                    (await db.scalars(select(EvalTrialResult).where(EvalTrialResult.eval_run_id == finished.id))).all()
                 )
-                all_cmp_keys = sorted(
-                    {
-                        t.case_key_snapshot
-                        for t in [*b_trials, *c_trials]
-                        if t.case_key_snapshot
-                    }
-                )
+                all_cmp_keys = sorted({t.case_key_snapshot for t in [*b_trials, *c_trials] if t.case_key_snapshot})
                 cases_meta: dict[str, dict[str, object]] = {}
                 if all_cmp_keys:
-                    c_rows = list(
-                        (
-                            await db.scalars(
-                                select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys))
-                            )
-                        ).all()
-                    )
+                    c_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys)))).all())
                     cases_meta = {
                         c.case_key: {
                             "suite": c.suite,
@@ -381,9 +331,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
                         }
                         for c in c_rows
                     }
-                comp = compare_eval_runs(
-                    b_run, b_trials, finished, c_trials, cases_meta=cases_meta
-                )
+                comp = compare_eval_runs(b_run, b_trials, finished, c_trials, cases_meta=cases_meta)
                 _print_comparison_report(comp)
     return rc
 
@@ -435,35 +383,15 @@ async def _eval_compare(
             print(f"Error: candidate run '{candidate_run_id}' not found.", file=sys.stderr)
             return 1
         base_trials = list(
-            (
-                await db.scalars(
-                    select(EvalTrialResult).where(EvalTrialResult.eval_run_id == base_run.id)
-                )
-            ).all()
+            (await db.scalars(select(EvalTrialResult).where(EvalTrialResult.eval_run_id == base_run.id))).all()
         )
         cand_trials = list(
-            (
-                await db.scalars(
-                    select(EvalTrialResult).where(EvalTrialResult.eval_run_id == cand_run.id)
-                )
-            ).all()
+            (await db.scalars(select(EvalTrialResult).where(EvalTrialResult.eval_run_id == cand_run.id))).all()
         )
-        all_cmp_keys = sorted(
-            {
-                t.case_key_snapshot
-                for t in [*base_trials, *cand_trials]
-                if t.case_key_snapshot
-            }
-        )
+        all_cmp_keys = sorted({t.case_key_snapshot for t in [*base_trials, *cand_trials] if t.case_key_snapshot})
         cases_meta: dict[str, dict[str, object]] = {}
         if all_cmp_keys:
-            c_rows = list(
-                (
-                    await db.scalars(
-                        select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys))
-                    )
-                ).all()
-            )
+            c_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys)))).all())
             cases_meta = {
                 c.case_key: {
                     "suite": c.suite,
@@ -581,11 +509,7 @@ def _dispatch_eval_cli(eval_argv: list[str]) -> int:
             )
         )
     if ns.eval_cmd == "export-cases":
-        return asyncio.run(
-            _run_with_db_cleanup(
-                _eval_export_cases(source=ns.source, suite=ns.suite, out_path=ns.out)
-            )
-        )
+        return asyncio.run(_run_with_db_cleanup(_eval_export_cases(source=ns.source, suite=ns.suite, out_path=ns.out)))
     return 2
 
 
@@ -604,18 +528,17 @@ def main(argv: list[str] | None = None) -> int:
             force = "--force" in rest
             usernames = [a for a in rest if a != "--force"]
             if len(usernames) == 1 and (len(rest) == 1 or (force and len(rest) == 2)):
-                return asyncio.run(
-                    _run_with_db_cleanup(_set_admin(usernames[0], False, force=force))
-                )
+                return asyncio.run(_run_with_db_cleanup(_set_admin(usernames[0], False, force=force)))
     print(
         "Usage:\n"
         "  python -m app.cli admin list\n"
         "  python -m app.cli admin grant <username>\n"
         "  python -m app.cli admin revoke <username> [--force]\n"
         "  python -m app.cli eval validate\n"
-        "  python -m app.cli eval snapshot [--note \"...\"]\n"
+        '  python -m app.cli eval snapshot [--note "..."]\n'
         "  python -m app.cli eval sync-cases\n"
-        "  python -m app.cli eval run --suite smoke [--case <key>] [--k 1] [--model ...] [--judge ...] [--no-judge] [--baseline latest-baseline|<run_id>] [--concurrency 4] [--max-cost 20]\n"
+        "  python -m app.cli eval run --suite smoke [--case <key>] [--k 1] [--model ...] [--judge ...] "
+        "[--no-judge] [--baseline latest-baseline|<run_id>] [--concurrency 4] [--max-cost 20]\n"
         "  python -m app.cli eval compare <baseline_run_id> <candidate_run_id> [--fail-on-regression]\n"
         "  python -m app.cli eval export-cases [--source prod_audit] [--out <file>]",
         file=sys.stderr,

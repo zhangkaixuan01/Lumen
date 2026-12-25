@@ -174,11 +174,7 @@ async def _validate_and_preauthorize_timeline_media(
             node_id=nd.id,
             node_type=nd.node_type,
             active_version=_extract_node_active_version(nout),
-            duration_sec=(
-                None
-                if nd.node_type == "image"
-                else (_safe_finite_float(nout.get("duration"), 0.0) or None)
-            ),
+            duration_sec=(None if nd.node_type == "image" else (_safe_finite_float(nout.get("duration"), 0.0) or None)),
             has_media=has_media,
             title=nd.title or "",
         )
@@ -281,16 +277,12 @@ async def _validate_and_preauthorize_timeline_media(
             "width": int(round(ow)) if ow > 0 else None,
             "height": int(round(oh)) if oh > 0 else None,
             "duration_sec": (
-                None
-                if nd.node_type == "image"
-                else (_safe_finite_float(nout.get("duration"), 0.0) or None)
+                None if nd.node_type == "image" else (_safe_finite_float(nout.get("duration"), 0.0) or None)
             ),
             "title": nd.title or nd.id,
         }
 
-    ordered_vnodes = [
-        by_id[vc.node_id] for vc in spec.video_clips if vc.node_id in by_id
-    ]
+    ordered_vnodes = [by_id[vc.node_id] for vc in spec.video_clips if vc.node_id in by_id]
     first_thumb = ""
     fallback_pos: tuple[float, float] | None = None
     if ordered_vnodes:
@@ -308,22 +300,14 @@ async def _validate_and_preauthorize_timeline_media(
     clips_changed = False
     for vc in spec.video_clips:
         nd = by_id.get(vc.node_id)
-        if (
-            nd is not None
-            and nd.node_type in ("image", "video")
-            and vc.media_type != nd.node_type
-        ):
-            reconciled_clips.append(
-                vc.model_copy(update={"media_type": nd.node_type}, deep=True)
-            )
+        if nd is not None and nd.node_type in ("image", "video") and vc.media_type != nd.node_type:
+            reconciled_clips.append(vc.model_copy(update={"media_type": nd.node_type}, deep=True))
             clips_changed = True
         else:
             reconciled_clips.append(vc)
     if clips_changed:
         try:
-            reconciled_spec = spec.model_copy(
-                update={"video_clips": reconciled_clips}, deep=True
-            )
+            reconciled_spec = spec.model_copy(update={"video_clips": reconciled_clips}, deep=True)
             reconciled_spec, _ = normalize_timeline_spec(reconciled_spec)
             reconciled_spec, _ = resolve_timeline_anchors(reconciled_spec)
         except ValueError as exc:
@@ -369,15 +353,13 @@ async def enqueue_canvas_timeline_render(
         existing_title = target_node.title or ""
 
     store = get_storage_provider()
-    authorized_media, first_thumb, fallback_pos, spec = (
-        await _validate_and_preauthorize_timeline_media(
-            db=db,
-            canvas_id=canvas_id,
-            requester_user_id=current_user.id,
-            spec=spec,
-            storage=store,
-            reject_offline=True,
-        )
+    authorized_media, first_thumb, fallback_pos, spec = await _validate_and_preauthorize_timeline_media(
+        db=db,
+        canvas_id=canvas_id,
+        requester_user_id=current_user.id,
+        spec=spec,
+        storage=store,
+        reject_offline=True,
     )
 
     await release_readonly_tx(db)
@@ -419,11 +401,7 @@ async def enqueue_canvas_timeline_render(
 
 
 def _is_personal_timeline_job(state: dict[str, Any]) -> bool:
-    return (
-        state.get("kind") == "bundle"
-        or state.get("quality") == "proxy"
-        or state.get("save_mode") == "export_only"
-    )
+    return state.get("kind") == "bundle" or state.get("quality") == "proxy" or state.get("save_mode") == "export_only"
 
 
 @router.get("/{canvas_id}/render-jobs/{job_id}")
@@ -538,8 +516,10 @@ async def create_canvas_timeline_draft_node(
 ) -> dict[str, Any]:
     canvas = await get_editable_canvas(db, canvas_id, current_user.id)
     spec = _parse_and_resolve_spec(payload.timeline_spec)
-    saved_spec = bump_revision(spec) if int(spec.revision) == 0 else spec.model_copy(
-        update={"revision": max(1, int(spec.revision))}, deep=True
+    saved_spec = (
+        bump_revision(spec)
+        if int(spec.revision) == 0
+        else spec.model_copy(update={"revision": max(1, int(spec.revision))}, deep=True)
     )
 
     candidate_src_ids: list[str] = []
@@ -581,11 +561,7 @@ async def create_canvas_timeline_draft_node(
         pos_x, pos_y = 420.0, 220.0
 
     layout = compute_timeline_layout(saved_spec)
-    eff_ratio = (
-        saved_spec.canvas_ratio
-        if saved_spec.canvas_ratio in SUPPORTED_CANVAS_RATIOS
-        else "16:9"
-    )
+    eff_ratio = saved_spec.canvas_ratio if saved_spec.canvas_ratio in SUPPORTED_CANVAS_RATIOS else "16:9"
     card_w, card_h = _estimate_node_dimensions("video", {"ratio": eff_ratio})
     clean_title = (payload.title or "").strip()[:200] or "分镜成片草稿"
     prompt_desc = f"时间轴成片工程草稿（共 {len(saved_spec.video_clips)} 镜）"
@@ -676,9 +652,7 @@ async def get_canvas_node_media_anchors(
     store = get_storage_provider()
     obj_key = _extract_storage_object_key(nout, nurl, store)
     norm_key = normalize_storage_object_key(obj_key) if obj_key else None
-    is_internal = bool(norm_key) or (
-        not nurl.startswith("data:") and is_internal_storage_url(nurl, storage=store)
-    )
+    is_internal = bool(norm_key) or (not nurl.startswith("data:") and is_internal_storage_url(nurl, storage=store))
     auth_internal = False
     if is_internal:
         if not norm_key:
@@ -785,8 +759,16 @@ async def get_canvas_node_timeline_snapshot(
             v
             for v in reversed(versions)
             if (
-                (isinstance(v.get("version"), int) and not isinstance(v.get("version"), bool) and v.get("version") == version)
-                or (isinstance(v.get("version"), str) and v["version"].strip().isdigit() and int(v["version"].strip()) == version)
+                (
+                    isinstance(v.get("version"), int)
+                    and not isinstance(v.get("version"), bool)
+                    and v.get("version") == version
+                )
+                or (
+                    isinstance(v.get("version"), str)
+                    and v["version"].strip().isdigit()
+                    and int(v["version"].strip()) == version
+                )
             )
         ),
         None,

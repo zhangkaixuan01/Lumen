@@ -175,9 +175,7 @@ class EvalMcpStub:
                     "is_error": bool(val.get("is_error", val.get("isError", False))),
                 }
             return {
-                "content": [
-                    {"type": "text", "text": json.dumps(val, ensure_ascii=False, indent=2)}
-                ],
+                "content": [{"type": "text", "text": json.dumps(val, ensure_ascii=False, indent=2)}],
                 "is_error": False,
             }
         if isinstance(val, list):
@@ -194,9 +192,7 @@ class EvalMcpStub:
         slug = (connector_slug or "").strip().lower()
         tname = (tool_name or "").strip()
         args_copy = copy.deepcopy(dict(arguments or {}))
-        self.calls.append(
-            {"connector_slug": slug, "tool_name": tname, "arguments": args_copy}
-        )
+        self.calls.append({"connector_slug": slug, "tool_name": tname, "arguments": args_copy})
         hit_key, entry, found = self._resolve_raw_entry(slug, tname)
         idx = self._call_counts.get(hit_key, 0)
         self._call_counts[hit_key] = idx + 1
@@ -213,8 +209,7 @@ class EvalMcpStub:
             }
         if isinstance(entry, list):
             is_content_blocks = bool(entry) and all(
-                isinstance(x, dict)
-                and x.get("type") in ("text", "image", "audio", "resource", "resource_link")
+                isinstance(x, dict) and x.get("type") in ("text", "image", "audio", "resource", "resource_link")
                 for x in entry
             )
             if is_content_blocks:
@@ -504,9 +499,7 @@ async def _seed_trial_database(
     alias_to_node_id: dict[str, str] = {}
     node_id_to_alias: dict[str, str] = {}
     node_rows_by_id: dict[str, CanvasNode] = {}
-    raw_nodes: list[dict[str, Any]] = [
-        dict(n) for n in list(ic.get("nodes") or []) if isinstance(n, dict)
-    ]
+    raw_nodes: list[dict[str, Any]] = [dict(n) for n in list(ic.get("nodes") or []) if isinstance(n, dict)]
 
     pending_group_members: list[tuple[CanvasNode, list[str]]] = []
     for idx, nspec in enumerate(raw_nodes):
@@ -603,9 +596,7 @@ async def _seed_trial_database(
                 if raw_tl_by_v and isinstance(out_dict.get("versions"), list):
                     for ov in out_dict["versions"]:
                         if isinstance(ov, dict) and int(ov.get("version") or -1) in raw_tl_by_v:
-                            ov["timeline_spec"] = copy.deepcopy(
-                                raw_tl_by_v[int(ov["version"])]
-                            )
+                            ov["timeline_spec"] = copy.deepcopy(raw_tl_by_v[int(ov["version"])])
             eff_status = raw_status or "done"
         elif eff_type == "text" and not is_grp:
             out_dict = dict(raw_out)
@@ -681,9 +672,7 @@ async def _seed_trial_database(
                 for vi in raw_vers:
                     if isinstance(vi, dict) and isinstance(vi.get("timeline_spec"), dict):
                         vi_copy = dict(vi)
-                        vi_copy["timeline_spec"] = remap_timeline_node_ids(
-                            vi["timeline_spec"], alias_to_node_id
-                        )
+                        vi_copy["timeline_spec"] = remap_timeline_node_ids(vi["timeline_spec"], alias_to_node_id)
                         new_vers.append(vi_copy)
                         vers_changed = True
                     else:
@@ -842,9 +831,7 @@ async def _seed_trial_database(
                         "name": str(rt["name"]).strip(),
                         "description": str(rt.get("description") or ""),
                         "input_schema": dict(
-                            rt.get("input_schema")
-                            or rt.get("inputSchema")
-                            or {"type": "object", "properties": {}}
+                            rt.get("input_schema") or rt.get("inputSchema") or {"type": "object", "properties": {}}
                         ),
                         "access_kind": "write" if ak_raw == "write" else "read",
                     }
@@ -963,10 +950,7 @@ async def _seed_trial_database(
             continue
         role = str(hmsg.get("role") or hmsg.get("sender_role") or "user").strip()
         content = str(hmsg.get("content") or "")
-        if (
-            role in ("user", "assistant", "system", "system_stopped", "system_compacted")
-            and content
-        ):
+        if role in ("user", "assistant", "system", "system_stopped", "system_compacted") and content:
             db.add(
                 Message(
                     id=generate_id("msg"),
@@ -1163,12 +1147,16 @@ async def _run_stub_generation_dag(
                 continue
 
             pl = dict(task.result_payload or {})
-            modality = str(
-                pl.get("modality")
-                or (nd.node_type if nd is not None else "")
-                or str(task.assigned_agent or "").removesuffix("_agent")
-                or "image"
-            ).strip().lower()
+            modality = (
+                str(
+                    pl.get("modality")
+                    or (nd.node_type if nd is not None else "")
+                    or str(task.assigned_agent or "").removesuffix("_agent")
+                    or "image"
+                )
+                .strip()
+                .lower()
+            )
             params = dict(pl.get("params") or {})
             custom_override = _resolve_mock_media_override(
                 mock_media_outputs,
@@ -1181,9 +1169,7 @@ async def _run_stub_generation_dag(
             if modality == "text":
                 gen_text = str(custom_override.get("text") or f"【模拟生成文本】{task.instruction[:240]}")
                 extra_txt = {
-                    k: v
-                    for k, v in custom_override.items()
-                    if k not in ("text", "versions", "active_version", "error")
+                    k: v for k, v in custom_override.items() if k not in ("text", "versions", "active_version", "error")
                 }
                 if nd is not None:
                     prev_out = dict(nd.output or {})
@@ -1272,9 +1258,7 @@ async def _run_stub_generation_dag(
         await db.flush()
 
     # Sync run cost & prepare for `generation_done` wake
-    fresh_run = await db.scalar(
-        select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
-    )
+    fresh_run = await db.scalar(select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True))
     if fresh_run is not None:
         st = dict(fresh_run.state or {})
         cost_obj = RunCostTracker.from_dict(st.get("cost"))
@@ -1338,9 +1322,7 @@ async def _replace_waiting_approval(
     st["pending_wake_reason"] = "approval_replaced"
     st.pop("resume_prompt", None)
     await db.execute(
-        update(AgentRun)
-        .where(AgentRun.id == run.id)
-        .values(status="running", goal=replacement_text, state=st)
+        update(AgentRun).where(AgentRun.id == run.id).values(status="running", goal=replacement_text, state=st)
     )
     await db.commit()
 
@@ -1354,24 +1336,16 @@ async def _snapshot_outcome_canvas(
     run_ids: list[str],
     team_id: str | None = None,
 ) -> dict[str, Any]:
-    canvas = await db.scalar(
-        select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True)
-    )
-    user = await db.scalar(
-        select(User).where(User.id == user_id).execution_options(populate_existing=True)
-    )
+    canvas = await db.scalar(select(Canvas).where(Canvas.id == canvas_id).execution_options(populate_existing=True))
+    user = await db.scalar(select(User).where(User.id == user_id).execution_options(populate_existing=True))
     team = (
-        await db.scalar(
-            select(Team).where(Team.id == team_id).execution_options(populate_existing=True)
-        )
+        await db.scalar(select(Team).where(Team.id == team_id).execution_options(populate_existing=True))
         if team_id
         else None
     )
     folder = (
         await db.scalar(
-            select(CanvasFolder)
-            .where(CanvasFolder.id == folder_id)
-            .execution_options(populate_existing=True)
+            select(CanvasFolder).where(CanvasFolder.id == folder_id).execution_options(populate_existing=True)
         )
         if folder_id
         else None
@@ -1409,9 +1383,7 @@ async def _snapshot_outcome_canvas(
     all_assets = list(
         (
             await db.scalars(
-                select(Asset)
-                .order_by(Asset.created_at.asc(), Asset.id.asc())
-                .execution_options(populate_existing=True)
+                select(Asset).order_by(Asset.created_at.asc(), Asset.id.asc()).execution_options(populate_existing=True)
             )
         ).all()
     )
@@ -1458,18 +1430,12 @@ async def _snapshot_outcome_canvas(
     pending_confirmations: list[dict[str, Any]] = []
     client_actions: list[dict[str, Any]] = []
     for rid in run_ids:
-        r_row = await db.scalar(
-            select(AgentRun).where(AgentRun.id == rid).execution_options(populate_existing=True)
-        )
+        r_row = await db.scalar(select(AgentRun).where(AgentRun.id == rid).execution_options(populate_existing=True))
         if r_row is None:
             continue
         rst = dict(r_row.state or {})
-        pending_confirmations.extend(
-            c for c in list(rst.get("pending_confirmations") or []) if isinstance(c, dict)
-        )
-        client_actions.extend(
-            a for a in list(rst.get("client_actions") or []) if isinstance(a, dict)
-        )
+        pending_confirmations.extend(c for c in list(rst.get("pending_confirmations") or []) if isinstance(c, dict))
+        client_actions.extend(a for a in list(rst.get("client_actions") or []) if isinstance(a, dict))
 
     return {
         "canvas_id": canvas_id,
@@ -1613,11 +1579,7 @@ async def execute_single_eval_trial(
     collector = EvalTraceCollector()
     pending_audit_tasks: set[asyncio.Task[Any]] = set()
     search_stub = EvalSearchStub(
-        canned_search=list(
-            lifecycle_hooks.get("mock_search_results")
-            or lifecycle_hooks.get("mock_web_search")
-            or []
-        ),
+        canned_search=list(lifecycle_hooks.get("mock_search_results") or lifecycle_hooks.get("mock_web_search") or []),
         canned_pages=dict(lifecycle_hooks.get("mock_fetch_pages") or {}),
     )
     canned_mcp_responses: dict[str, Any] = {}
@@ -1695,9 +1657,7 @@ async def execute_single_eval_trial(
                     if isinstance(lifecycle_hooks.get("mock_media_outputs"), dict)
                     else {}
                 )
-                on_waiting_generation = str(
-                    lifecycle_hooks.get("on_waiting_generation") or ""
-                ).strip().lower()
+                on_waiting_generation = str(lifecycle_hooks.get("on_waiting_generation") or "").strip().lower()
                 if on_waiting_generation == "fail_first" and not simulated_failures:
                     simulated_failures = [
                         {
@@ -1716,21 +1676,21 @@ async def execute_single_eval_trial(
                 stop_at = str(lifecycle_hooks.get("stop_at") or "").strip().lower()
                 if not stop_at and on_waiting_generation == "ignore":
                     stop_at = "waiting_generation"
-                on_waiting_approval = str(
-                    lifecycle_hooks.get("on_waiting_approval")
-                    or ("stop" if stop_at == "waiting_approval" else "stop")
-                ).strip().lower()
+                on_waiting_approval = (
+                    str(
+                        lifecycle_hooks.get("on_waiting_approval")
+                        or ("stop" if stop_at == "waiting_approval" else "stop")
+                    )
+                    .strip()
+                    .lower()
+                )
                 if on_waiting_approval == "ignore":
                     on_waiting_approval = "stop"
 
                 for turn_idx, raw_turn in enumerate(turns_list):
                     turn_start_pos = len(collector.turns)
                     turn_hit_statuses[turn_idx] = []
-                    turn_obj = (
-                        dict(raw_turn)
-                        if isinstance(raw_turn, dict)
-                        else {"content": str(raw_turn or "")}
-                    )
+                    turn_obj = dict(raw_turn) if isinstance(raw_turn, dict) else {"content": str(raw_turn or "")}
                     msg_content = str(
                         turn_obj.get("user")
                         or turn_obj.get("content")
@@ -1807,9 +1767,7 @@ async def execute_single_eval_trial(
                                 str(ac["target_node_id"]), str(ac["target_node_id"])
                             )
                         if ac.get("node_id"):
-                            ac["node_id"] = alias_to_node_id.get(
-                                str(ac["node_id"]), str(ac["node_id"])
-                            )
+                            ac["node_id"] = alias_to_node_id.get(str(ac["node_id"]), str(ac["node_id"]))
                         if ac.get("source_node_id"):
                             ac["source_node_id"] = alias_to_node_id.get(
                                 str(ac["source_node_id"]), str(ac["source_node_id"])
@@ -1834,9 +1792,7 @@ async def execute_single_eval_trial(
                             if mapped_titles:
                                 ac.setdefault("target_node_titles", mapped_titles)
 
-                        primary_ann_nid = str(
-                            ac.get("target_node_id") or ac.get("node_id") or ""
-                        ).strip()
+                        primary_ann_nid = str(ac.get("target_node_id") or ac.get("node_id") or "").strip()
                         if primary_ann_nid:
                             ann_title = node_id_to_title.get(primary_ann_nid)
                             if not ann_title:
@@ -1858,12 +1814,8 @@ async def execute_single_eval_trial(
                                 ac.setdefault("source_node_title", src_title)
                         resolved_anns.append(ac)
 
-                    eff_gen_mode = str(
-                        turn_obj.get("generation_mode") or run_config.get("generation_mode") or "auto"
-                    )
-                    eff_effort = str(
-                        turn_obj.get("thinking_effort") or run_config.get("thinking_effort") or "auto"
-                    )
+                    eff_gen_mode = str(turn_obj.get("generation_mode") or run_config.get("generation_mode") or "auto")
+                    eff_effort = str(turn_obj.get("thinking_effort") or run_config.get("thinking_effort") or "auto")
                     eff_tier = str(
                         turn_obj.get("media_tier")
                         or run_config.get("media_tier")
@@ -1974,9 +1926,7 @@ async def execute_single_eval_trial(
                         # In-run 4-flow state-machine loop (waiting_approval / waiting_generation / completed)
                         for _resume_round in range(max_resume_rounds + 1):
                             fresh_run = await db.scalar(
-                                select(AgentRun)
-                                .where(AgentRun.id == run_id)
-                                .execution_options(populate_existing=True)
+                                select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                             )
                             if fresh_run is None:
                                 break
@@ -1990,9 +1940,7 @@ async def execute_single_eval_trial(
                             if run.status in ("completed", "failed", "cancelled"):
                                 # Flow 4: optional delete / MCP confirmation execution per card kind
                                 if run.status == "completed":
-                                    pending_cfms = list(
-                                        (run.state or {}).get("pending_confirmations") or []
-                                    )
+                                    pending_cfms = list((run.state or {}).get("pending_confirmations") or [])
                                     for cfm in pending_cfms:
                                         if not (
                                             isinstance(cfm, dict)
@@ -2011,8 +1959,7 @@ async def execute_single_eval_trial(
                                         approve_cfm = (
                                             bool(raw_hook)
                                             if isinstance(raw_hook, bool)
-                                            else str(raw_hook).strip().lower()
-                                            in ("approve", "true", "yes")
+                                            else str(raw_hook).strip().lower() in ("approve", "true", "yes")
                                         )
                                         await execute_confirmed_delete(
                                             db=db,
@@ -2059,9 +2006,7 @@ async def execute_single_eval_trial(
                                         )
                                     continue
                                 if on_waiting_approval == "reject":
-                                    await reject_run_pending_generations(
-                                        db=db, run=run, requester_user_id=user_id
-                                    )
+                                    await reject_run_pending_generations(db=db, run=run, requester_user_id=user_id)
                                     await run_canvas_agent_session(
                                         db=db,
                                         run=run,
@@ -2246,9 +2191,7 @@ async def execute_single_eval_trial(
         if ":" in (candidate_model_spec or "")
         else ("", candidate_model_spec or "")
     )
-    cand_cost_cny, cand_unpriced = calculate_eval_cost_cny(
-        cand_prov, cand_mid, total_in, total_out, total_cache
-    )
+    cand_cost_cny, cand_unpriced = calculate_eval_cost_cny(cand_prov, cand_mid, total_in, total_out, total_cache)
     # If collector reported non-zero session cost (e.g. search tool fees), keep the higher accurate figure
     collector_cost = sum(float(t.get("cost_cny") or 0.0) for t in turns_recorded)
     if not cand_unpriced and collector_cost > cand_cost_cny:
@@ -2353,18 +2296,11 @@ async def execute_single_eval_trial(
     judge_cost_cny = 0.0
     judge_unpriced = False
 
-    if (
-        trial_status == "completed"
-        and enable_judge
-        and judge_rubric
-        and judge_rubric.get("enabled", True) is not False
-    ):
+    if trial_status == "completed" and enable_judge and judge_rubric and judge_rubric.get("enabled", True) is not False:
         eff_judge_spec = (judge_model_spec or "").strip() or base_settings.eval_default_judge_model
         # Build a clean judge registry for real judge calls (fresh loop-bound client)
         live_judge_registry = (
-            ModelRegistry(base_settings, allow_unrestricted_agent_models=True)
-            if override_judge_model is None
-            else None
+            ModelRegistry(base_settings, allow_unrestricted_agent_models=True) if override_judge_model is None else None
         )
         try:
             j_res = await evaluate_with_llm_judge(

@@ -145,6 +145,7 @@ def _is_non_llm_media_model_id(model_id: str) -> bool:
     low = (model_id or "").strip().lower().replace("_", "-")
     return bool(low) and low.startswith(_NON_LLM_MEDIA_MODEL_PREFIXES)
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -174,8 +175,7 @@ def parse_model_spec(spec: str) -> tuple[str, str]:
     """Split '<provider>:<model_id>' into (provider, model_id)."""
     if ":" not in spec:
         raise ValueError(
-            f"Invalid model spec {spec!r}. Expected '<provider>:<model_id>', "
-            "e.g. 'volcengine:doubao-1-5-pro-32k'."
+            f"Invalid model spec {spec!r}. Expected '<provider>:<model_id>', e.g. 'volcengine:doubao-1-5-pro-32k'."
         )
     provider, model_id = spec.split(":", 1)
     return provider.strip(), model_id.strip()
@@ -365,9 +365,7 @@ class ModelRegistry:
         provider_key = "dashscope" if provider_name.lower() == "bailian" else provider_name.lower()
         provider = self._image.get(provider_key)
         if provider is None:
-            raise ValueError(
-                f"Unknown Image provider {provider_name!r}. Registered: {list(self._image)}"
-            )
+            raise ValueError(f"Unknown Image provider {provider_name!r}. Registered: {list(self._image)}")
         return provider, model_id
 
     def resolve_video(self, spec: str | None = None) -> tuple[VideoGenProvider, str]:
@@ -396,9 +394,7 @@ class ModelRegistry:
             _, model_id = parse_model_spec(canon_lookup)
         provider = self._video.get(provider_key)
         if provider is None:
-            raise ValueError(
-                f"Unknown Video provider {provider_name!r}. Registered: {list(self._video)}"
-            )
+            raise ValueError(f"Unknown Video provider {provider_name!r}. Registered: {list(self._video)}")
         return provider, model_id
 
     def _ensure_dashscope_audio_provider(self) -> AudioProvider:
@@ -407,46 +403,30 @@ class ModelRegistry:
             provider = DashScopeAudioProvider(self.settings)
             self.register_audio("dashscope", provider)
         if provider is None:
-            raise RuntimeError(
-                "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中填写你的百炼 API Key"
-            )
+            raise RuntimeError("未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中填写你的百炼 API Key")
         return provider
 
     def resolve_audio(self, spec: str | None = None) -> tuple[AudioProvider, str]:
         raw = (spec or "").strip()
         raw_low = raw.lower()
-        if raw and (
-            raw_low.startswith("minimax:")
-            or raw_low.startswith(("speech-2", "speech-0", "music-"))
-        ):
+        if raw and (raw_low.startswith("minimax:") or raw_low.startswith(("speech-2", "speech-0", "music-"))):
             bare_mm = raw.split(":", 1)[1].strip() if ":" in raw else raw
-            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(
-                bare_mm.lower().replace("_", "-"), bare_mm
-            )
+            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(bare_mm.lower().replace("_", "-"), bare_mm)
             mm_provider = self._audio.get("minimax")
             if mm_provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}")
             return mm_provider, canon_mm
         if raw and is_seed_audio_1_5_model(raw):
             provider = self._audio.get("volcengine")
             if provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}")
             return provider, normalize_seed_audio_1_5_model_id(raw)
         if raw and is_seed_icl_2_0_model(raw):
             provider = self._audio.get("volcengine")
             if provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}")
             return provider, normalize_seed_icl_2_0_model_id(raw)
-        if raw and (
-            raw_low.startswith(("dashscope:", "bailian:"))
-            or is_dashscope_voice_clone_model(raw)
-        ):
+        if raw and (raw_low.startswith(("dashscope:", "bailian:")) or is_dashscope_voice_clone_model(raw)):
             return self._ensure_dashscope_audio_provider(), normalize_dashscope_audio_model_id(raw)
         if raw and raw_low not in ("deepseek", "deepseek-tts") and not raw_low.startswith("deepseek:"):
             from app.agents.ops.serializers import normalize_node_model_spec
@@ -457,14 +437,10 @@ class ModelRegistry:
         raw_low = raw.lower()
         if raw_low.startswith("minimax:"):
             _, bare_mm = parse_model_spec(raw)
-            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(
-                bare_mm.lower().replace("_", "-"), bare_mm
-            )
+            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(bare_mm.lower().replace("_", "-"), bare_mm)
             mm_provider = self._audio.get("minimax")
             if mm_provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}")
             return mm_provider, canon_mm
         if raw_low.startswith(("dashscope:", "bailian:")):
             return self._ensure_dashscope_audio_provider(), normalize_dashscope_audio_model_id(raw)
@@ -478,42 +454,29 @@ class ModelRegistry:
         if is_seed_audio_1_5_model(effective_spec):
             provider = self._audio.get("volcengine")
             if provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}")
             return provider, normalize_seed_audio_1_5_model_id(effective_spec)
         if is_seed_icl_2_0_model(effective_spec):
             provider = self._audio.get("volcengine")
             if provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'volcengine'. Registered: {list(self._audio)}")
             return provider, normalize_seed_icl_2_0_model_id(effective_spec)
 
         provider_name, model_id = parse_model_spec(effective_spec)
         provider_key = provider_name.lower()
         if provider_key in ("dashscope", "bailian"):
-            return self._ensure_dashscope_audio_provider(), normalize_dashscope_audio_model_id(
-                model_id
-            )
+            return self._ensure_dashscope_audio_provider(), normalize_dashscope_audio_model_id(model_id)
         if provider_key == "minimax":
-            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(
-                model_id.lower().replace("_", "-"), model_id
-            )
+            canon_mm = _CANONICAL_MINIMAX_AUDIO_IDS.get(model_id.lower().replace("_", "-"), model_id)
             mm_provider = self._audio.get("minimax")
             if mm_provider is None:
-                raise ValueError(
-                    f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}"
-                )
+                raise ValueError(f"Unknown Audio provider 'minimax'. Registered: {list(self._audio)}")
             return mm_provider, canon_mm
         is_ark_audio_15 = is_seed_audio_1_5_model(model_id)
         is_icl_20 = is_seed_icl_2_0_model(model_id)
         has_volc_speech = bool(
             self.settings.volcengine_speech_api_key
-            or (
-                self.settings.volcengine_speech_app_id
-                and self.settings.volcengine_speech_access_token
-            )
+            or (self.settings.volcengine_speech_app_id and self.settings.volcengine_speech_access_token)
         )
         if (
             provider_key == "volcengine"
@@ -526,9 +489,7 @@ class ModelRegistry:
 
         provider = self._audio.get(provider_key)
         if provider is None:
-            raise ValueError(
-                f"Unknown Audio provider {provider_name!r}. Registered: {list(self._audio)}"
-            )
+            raise ValueError(f"Unknown Audio provider {provider_name!r}. Registered: {list(self._audio)}")
         return provider, model_id
 
     async def aclose(self) -> None:
@@ -544,9 +505,8 @@ class ModelRegistry:
                     if cli is not None and id(cli) not in seen_ids:
                         seen_ids.add(id(cli))
                         clients_to_close.append(cli)
-                if (
-                    id(prov) not in seen_ids
-                    and (callable(getattr(prov, "aclose", None)) or callable(getattr(prov, "close", None)))
+                if id(prov) not in seen_ids and (
+                    callable(getattr(prov, "aclose", None)) or callable(getattr(prov, "close", None))
                 ):
                     seen_ids.add(id(prov))
                     clients_to_close.append(prov)
@@ -566,9 +526,7 @@ _CREDENTIAL_REGISTRY_CACHE: OrderedDict[
 ] = OrderedDict()
 _CREDENTIAL_REGISTRY_MAX = 64
 _RETIRED_REGISTRY_MAX = 256
-_RETIRED_REGISTRIES: deque[tuple[int | None, ModelRegistry]] = deque(
-    maxlen=_RETIRED_REGISTRY_MAX
-)
+_RETIRED_REGISTRIES: deque[tuple[int | None, ModelRegistry]] = deque(maxlen=_RETIRED_REGISTRY_MAX)
 _BG_CLOSE_TASKS: set[asyncio.Task[None]] = set()
 
 
@@ -674,9 +632,7 @@ def get_registry_for_credentials(
                 running_loop = asyncio.get_running_loop()
             except RuntimeError:
                 running_loop = None
-            if running_loop is not None and (
-                old_loop_id is None or old_loop_id == id(running_loop)
-            ):
+            if running_loop is not None and (old_loop_id is None or old_loop_id == id(running_loop)):
                 close_task = running_loop.create_task(oldest_registry.aclose())
                 _BG_CLOSE_TASKS.add(close_task)
                 close_task.add_done_callback(_BG_CLOSE_TASKS.discard)

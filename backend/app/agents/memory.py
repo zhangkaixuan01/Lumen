@@ -44,12 +44,8 @@ _CJK_NEGATION_TOKENS = (
     "改用",
     "换成",
 )
-_EN_NEGATION_PATTERNS = tuple(
-    re.compile(rf"\b{tok}\b", re.IGNORECASE) for tok in ("never", "no", "not", "without")
-)
-_CJK_SINGLE_NEGATION_RE = re.compile(
-    r"不(?!错|仅|断|俗|失|凡|赖)|勿|莫|(?<![景特分区级类告个性识鉴差])别"
-)
+_EN_NEGATION_PATTERNS = tuple(re.compile(rf"\b{tok}\b", re.IGNORECASE) for tok in ("never", "no", "not", "without"))
+_CJK_SINGLE_NEGATION_RE = re.compile(r"不(?!错|仅|断|俗|失|凡|赖)|勿|莫|(?<![景特分区级类告个性识鉴差])别")
 
 
 async def _can_edit_folder_memories(
@@ -144,9 +140,7 @@ def _is_near_duplicate(
     src_old = raw_old if raw_old is not None else norm_old
     if _has_negation_flip(src_new, src_old):
         return False
-    shorter, longer = (
-        (key_new, key_old) if len(key_new) <= len(key_old) else (key_old, key_new)
-    )
+    shorter, longer = (key_new, key_old) if len(key_new) <= len(key_old) else (key_old, key_new)
     if len(shorter) >= 6 and shorter in longer and (len(shorter) / len(longer)) >= 0.75:
         return True
     return False
@@ -165,9 +159,7 @@ def _has_enabled_duplicate(
             continue
         existing_txt = str(existing.get("text") or "").strip()
         norm_old = _normalize_mem_key(existing_txt)
-        if norm_old and _is_near_duplicate(
-            norm_new, norm_old, raw_new=raw_new, raw_old=existing_txt
-        ):
+        if norm_old and _is_near_duplicate(norm_new, norm_old, raw_new=raw_new, raw_old=existing_txt):
             return True
     return False
 
@@ -204,11 +196,7 @@ async def remove_memory_id_across_scopes(
     # Follow canonical PostgreSQL lock order: Canvas -> CanvasFolder -> User
     eff_folder_id: str | None = canvas.folder_id if canvas is not None else None
     if exclude_scope != "canvas" and canvas is not None:
-        c_stmt = (
-            select(Canvas)
-            .where(Canvas.id == canvas.id)
-            .execution_options(populate_existing=True)
-        )
+        c_stmt = select(Canvas).where(Canvas.id == canvas.id).execution_options(populate_existing=True)
         if is_pg:
             c_stmt = c_stmt.with_for_update()
             acquired_pg_lock = True
@@ -224,11 +212,7 @@ async def remove_memory_id_across_scopes(
                 cleaned_scopes.append("canvas")
 
     if exclude_scope != "project" and canvas is not None and eff_folder_id:
-        f_stmt = (
-            select(CanvasFolder)
-            .where(CanvasFolder.id == eff_folder_id)
-            .execution_options(populate_existing=True)
-        )
+        f_stmt = select(CanvasFolder).where(CanvasFolder.id == eff_folder_id).execution_options(populate_existing=True)
         if is_pg:
             f_stmt = f_stmt.with_for_update()
             acquired_pg_lock = True
@@ -243,11 +227,7 @@ async def remove_memory_id_across_scopes(
                 cleaned_scopes.append("project")
 
     if exclude_scope != "user" and requester_user_id:
-        u_stmt = (
-            select(User)
-            .where(User.id == requester_user_id)
-            .execution_options(populate_existing=True)
-        )
+        u_stmt = select(User).where(User.id == requester_user_id).execution_options(populate_existing=True)
         if is_pg:
             u_stmt = u_stmt.with_for_update()
             acquired_pg_lock = True
@@ -288,9 +268,7 @@ def _apply_memory_mutation(
         if existing.get("enabled") is False:
             existing_txt = str(existing.get("text") or "").strip()
             norm_old = _normalize_mem_key(existing_txt)
-            if norm_old and _is_near_duplicate(
-                norm_new, norm_old, raw_new=cleaned, raw_old=existing_txt
-            ):
+            if norm_old and _is_near_duplicate(norm_new, norm_old, raw_new=cleaned, raw_old=existing_txt):
                 disabled_indices.append(idx)
 
     now_iso = datetime.now(UTC).isoformat()
@@ -381,9 +359,7 @@ async def persist_scoped_memory(
                 "fallback_note": fallback_note,
                 "fallback_reason": fallback_reason,
                 "folder_id": folder_id_val,
-                "cleaned_scopes": (
-                    [effective_scope, *cross_cleaned] if replaced_in_target else cross_cleaned
-                ),
+                "cleaned_scopes": ([effective_scope, *cross_cleaned] if replaced_in_target else cross_cleaned),
                 "memory": None,
             }
         return None
@@ -393,11 +369,7 @@ async def persist_scoped_memory(
     if req_scope == "user":
         if not requester_user_id:
             raise ValueError("requester_user_id is required when scope='user'")
-        u_stmt = (
-            select(User)
-            .where(User.id == requester_user_id)
-            .execution_options(populate_existing=True)
-        )
+        u_stmt = select(User).where(User.id == requester_user_id).execution_options(populate_existing=True)
         if is_pg:
             u_stmt = u_stmt.with_for_update()
         user = await db.scalar(u_stmt)
@@ -442,11 +414,7 @@ async def persist_scoped_memory(
             return None
         # Lock `Canvas` BEFORE `CanvasFolder` so fallback to `canvas` scope never violates
         # canonical PostgreSQL lock order (`Canvas -> CanvasFolder -> User`).
-        c_pre_stmt = (
-            select(Canvas)
-            .where(Canvas.id == canvas.id)
-            .execution_options(populate_existing=True)
-        )
+        c_pre_stmt = select(Canvas).where(Canvas.id == canvas.id).execution_options(populate_existing=True)
         if is_pg:
             c_pre_stmt = c_pre_stmt.with_for_update()
         locked_canvas = (await db.scalar(c_pre_stmt)) or canvas
@@ -520,11 +488,7 @@ async def persist_scoped_memory(
         if locked_canvas is not None:
             fresh_canvas = locked_canvas
         else:
-            c_stmt = (
-                select(Canvas)
-                .where(Canvas.id == canvas.id)
-                .execution_options(populate_existing=True)
-            )
+            c_stmt = select(Canvas).where(Canvas.id == canvas.id).execution_options(populate_existing=True)
             if is_pg:
                 c_stmt = c_stmt.with_for_update()
             fresh_canvas = (await db.scalar(c_stmt)) or canvas

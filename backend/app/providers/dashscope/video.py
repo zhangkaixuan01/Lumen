@@ -226,10 +226,7 @@ def _payload_has_oss_url(payload: dict[str, Any]) -> bool:
     media = inp.get("media")
     if isinstance(media, list):
         for item in media:
-            if (
-                isinstance(item, dict)
-                and str(item.get("url") or "").strip().lower().startswith("oss://")
-            ):
+            if isinstance(item, dict) and str(item.get("url") or "").strip().lower().startswith("oss://"):
                 return True
     return False
 
@@ -316,9 +313,7 @@ def translate_dashscope_error(
     combined_low = f"{code_low} {msg_low}"
     bare_model = _bare_dashscope_model(model_id) or "happywan"
     detail_suffix = (
-        f"（{code}: {message}）"
-        if (code and message)
-        else (f"（{message or code}）" if (message or code) else "")
+        f"（{code}: {message}）" if (code and message) else (f"（{message or code}）" if (message or code) else "")
     )
 
     if _is_happywan_model(bare_model):
@@ -507,13 +502,9 @@ async def upload_data_uri_to_dashscope_oss(
     ext = mime_ext_map.get(mime_type, ext_clean)
 
     policy_host = (
-        base_url
-        if is_generic_dashscope_host(base_url)
-        else _resolve_regional_generic_dashscope_host(base_url)
+        base_url if is_generic_dashscope_host(base_url) else _resolve_regional_generic_dashscope_host(base_url)
     )
-    policy_url = (
-        f"{policy_host}{DASHSCOPE_UPLOADS_PATH}?action=getPolicy&model={quote(model, safe='-._~')}"
-    )
+    policy_url = f"{policy_host}{DASHSCOPE_UPLOADS_PATH}?action=getPolicy&model={quote(model, safe='-._~')}"
     try:
         policy_resp = await client.get(
             policy_url,
@@ -575,9 +566,7 @@ async def upload_data_uri_to_dashscope_oss(
         raise RuntimeError(f"上传媒体素材至阿里云百炼临时 OSS 失败：{exc}") from exc
 
     if up_resp.status_code not in (200, 201, 204):
-        raise RuntimeError(
-            f"上传媒体素材至阿里云百炼临时 OSS 失败（HTTP {up_resp.status_code}）：{up_resp.text[:240]}"
-        )
+        raise RuntimeError(f"上传媒体素材至阿里云百炼临时 OSS 失败（HTTP {up_resp.status_code}）：{up_resp.text[:240]}")
     return f"oss://{key}"
 
 
@@ -596,9 +585,7 @@ class DashScopeVideoProvider(VideoGenProvider):
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self) -> AsyncIterator[httpx.AsyncClient]:
         if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False
-            ) as temp_client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=20.0), trust_env=False) as temp_client:
                 yield temp_client
             return
         loop_id = _current_loop_id()
@@ -652,9 +639,7 @@ class DashScopeVideoProvider(VideoGenProvider):
             return self._resolve_credentials()
         api_key = (self.settings.dashscope_api_key or "").strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key"
-            )
+            raise RuntimeError("未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key")
         base_url = resolve_dashscope_flexible_base_url(self.settings.dashscope_base_url)
         return api_key, base_url
 
@@ -692,43 +677,18 @@ class DashScopeVideoProvider(VideoGenProvider):
     ) -> dict[str, Any]:
         """Build official Bailian `video-synthesis` JSON request body (`happywan*`, `wan3.0-video*`, `wan2.2-s2v`)."""
         bare_model = _bare_dashscope_model(req.model_id)
-        ref_imgs = (
-            list(resolved_ref_image_urls)
-            if resolved_ref_image_urls is not None
-            else _get_req_ref_images(req)
-        )
-        ref_vids = (
-            list(resolved_ref_video_urls)
-            if resolved_ref_video_urls is not None
-            else _get_req_ref_videos(req)
-        )
-        ref_auds = (
-            list(resolved_ref_audio_urls)
-            if resolved_ref_audio_urls is not None
-            else _get_req_ref_audios(req)
-        )
-        eff_first_frame = (
-            resolved_first_frame_url
-            if resolved_first_frame_url is not None
-            else req.first_frame_url
-        )
-        eff_last_frame = (
-            resolved_last_frame_url
-            if resolved_last_frame_url is not None
-            else req.last_frame_url
-        )
+        ref_imgs = list(resolved_ref_image_urls) if resolved_ref_image_urls is not None else _get_req_ref_images(req)
+        ref_vids = list(resolved_ref_video_urls) if resolved_ref_video_urls is not None else _get_req_ref_videos(req)
+        ref_auds = list(resolved_ref_audio_urls) if resolved_ref_audio_urls is not None else _get_req_ref_audios(req)
+        eff_first_frame = resolved_first_frame_url if resolved_first_frame_url is not None else req.first_frame_url
+        eff_last_frame = resolved_last_frame_url if resolved_last_frame_url is not None else req.last_frame_url
 
         # --- Dedicated Branch: Wan 2.2 S2V (Digital Human Lip-Sync) ---
         if _is_wan2_2_s2v_model(bare_model):
             img_u = str(
-                resolved_s2v_image_url
-                or req.first_frame_url
-                or (ref_imgs[0] if ref_imgs else "")
-                or ""
+                resolved_s2v_image_url or req.first_frame_url or (ref_imgs[0] if ref_imgs else "") or ""
             ).strip()
-            aud_u = str(
-                resolved_s2v_audio_url or (ref_auds[0] if ref_auds else "") or ""
-            ).strip()
+            aud_u = str(resolved_s2v_audio_url or (ref_auds[0] if ref_auds else "") or "").strip()
             if not img_u or not aud_u:
                 raise ValueError("万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频")
             raw_res = "480p" if req.draft else str(req.resolution or "720p").strip().lower()
@@ -777,9 +737,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                 if aud_url:
                     media.append({"type": "reference_audio", "url": aud_url})
 
-        has_any_refs = bool(
-            not has_frame_roles and (ref_imgs or ref_vids or ref_auds)
-        )
+        has_any_refs = bool(not has_frame_roles and (ref_imgs or ref_vids or ref_auds))
 
         # Normalize resolution to uppercase (`480P` / `720P` / `1080P`)
         if req.draft:
@@ -896,9 +854,7 @@ class DashScopeVideoProvider(VideoGenProvider):
             submit_request_id: str | None = None
             if clean_resume_id:
                 task_id = clean_resume_id
-                await _safe_progress(
-                    on_progress, 12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})..."
-                )
+                await _safe_progress(on_progress, 12, f"正在恢复轮询已有阿里云百炼视频任务 ({task_id})...")
                 try:
                     await notify_current_audit_vendor_ids(vendor_task_id=task_id)
                 except Exception as audit_exc:
@@ -918,16 +874,12 @@ class DashScopeVideoProvider(VideoGenProvider):
                 if is_s2v:
                     ref_imgs = _get_req_ref_images(req)
                     ref_auds = _get_req_ref_audios(req)
-                    raw_img_u = str(
-                        req.first_frame_url or (ref_imgs[0] if ref_imgs else "") or ""
-                    ).strip()
+                    raw_img_u = str(req.first_frame_url or (ref_imgs[0] if ref_imgs else "") or "").strip()
                     raw_aud_u = str((ref_auds[0] if ref_auds else "") or "").strip()
                     if not raw_img_u or not raw_aud_u:
                         raise ValueError("万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频")
                     if raw_img_u.startswith("data:"):
-                        await _safe_progress(
-                            on_progress, 5, "正在上传人像图片至阿里云百炼临时存储..."
-                        )
+                        await _safe_progress(on_progress, 5, "正在上传人像图片至阿里云百炼临时存储...")
                         resolved_s2v_img = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -939,9 +891,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                     else:
                         resolved_s2v_img = raw_img_u
                     if raw_aud_u.startswith("data:"):
-                        await _safe_progress(
-                            on_progress, 6, "正在上传驱动音频至阿里云百炼临时存储..."
-                        )
+                        await _safe_progress(on_progress, 6, "正在上传驱动音频至阿里云百炼临时存储...")
                         resolved_s2v_aud = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -960,9 +910,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         if is_wan3_ns
                         else (bare_non_s2v or "happywan")
                     )
-                    max_imgs_ns, max_vids_ns, max_auds_ns = (
-                        (10, 5, 5) if is_wan3_ns else (50, 10, 10)
-                    )
+                    max_imgs_ns, max_vids_ns, max_auds_ns = (10, 5, 5) if is_wan3_ns else (50, 10, 10)
                     uploaded_cache: dict[str, str] = {}
 
                     async def _maybe_upload_non_s2v(
@@ -979,18 +927,14 @@ class DashScopeVideoProvider(VideoGenProvider):
                         need_upload = (
                             always_if_data
                             or clean_u[:16].lower().startswith("data:video/")
-                            or _decoded_data_uri_exceeds(
-                                clean_u, _INLINE_DATA_URI_UPLOAD_THRESHOLD_BYTES
-                            )
+                            or _decoded_data_uri_exceeds(clean_u, _INLINE_DATA_URI_UPLOAD_THRESHOLD_BYTES)
                         )
                         if not need_upload:
                             return clean_u
                         cached_oss = uploaded_cache.get(clean_u)
                         if cached_oss is not None:
                             return cached_oss
-                        await _safe_progress(
-                            on_progress, 5, "正在上传本地参考媒体至阿里云百炼临时存储..."
-                        )
+                        await _safe_progress(on_progress, 5, "正在上传本地参考媒体至阿里云百炼临时存储...")
                         oss_u = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -1003,12 +947,8 @@ class DashScopeVideoProvider(VideoGenProvider):
                         return oss_u
 
                     if req.first_frame_url or req.last_frame_url:
-                        resolved_first_frame = await _maybe_upload_non_s2v(
-                            req.first_frame_url, default_ext=".png"
-                        )
-                        resolved_last_frame = await _maybe_upload_non_s2v(
-                            req.last_frame_url, default_ext=".png"
-                        )
+                        resolved_first_frame = await _maybe_upload_non_s2v(req.first_frame_url, default_ext=".png")
+                        resolved_last_frame = await _maybe_upload_non_s2v(req.last_frame_url, default_ext=".png")
                     else:
                         resolved_ref_imgs = []
                         for img_u in _get_req_ref_images(req)[:max_imgs_ns]:
@@ -1017,9 +957,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                                 resolved_ref_imgs.append(up_img)
                         resolved_ref_vids = []
                         for vid_u in _get_req_ref_videos(req)[:max_vids_ns]:
-                            up_vid = await _maybe_upload_non_s2v(
-                                vid_u, default_ext=".mp4", always_if_data=True
-                            )
+                            up_vid = await _maybe_upload_non_s2v(vid_u, default_ext=".mp4", always_if_data=True)
                             if up_vid:
                                 resolved_ref_vids.append(up_vid)
                         resolved_ref_auds = []
@@ -1040,15 +978,11 @@ class DashScopeVideoProvider(VideoGenProvider):
                 )
                 if _payload_has_oss_url(payload):
                     headers["X-DashScope-OssResourceResolve"] = "enable"
-                await _safe_progress(
-                    on_progress, 8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务..."
-                )
+                await _safe_progress(on_progress, 8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
                 try:
                     create_resp = await client.post(create_url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
-                    raise RuntimeError(
-                        f"连接阿里云百炼服务失败（{base_url}）：{exc}"
-                    ) from exc
+                    raise RuntimeError(f"连接阿里云百炼服务失败（{base_url}）：{exc}") from exc
 
                 try:
                     create_body: Any = create_resp.json()
@@ -1124,10 +1058,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         poll_resp = await client.get(poll_url, headers=poll_headers)
                     except httpx.HTTPError as poll_exc:
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                             _attach_vendor_ids(
                                 poll_exc,
                                 task_id=task_id,
@@ -1157,10 +1088,7 @@ class DashScopeVideoProvider(VideoGenProvider):
 
                     if poll_resp.status_code in _TRANSIENT_POLL_HTTP_STATUSES:
                         consecutive_poll_errors += 1
-                        if (
-                            consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS
-                            or time.monotonic() >= deadline
-                        ):
+                        if consecutive_poll_errors >= _MAX_CONSECUTIVE_POLL_ERRORS or time.monotonic() >= deadline:
                             err_trans = translate_dashscope_error(
                                 poll_resp.status_code,
                                 poll_body,
@@ -1217,16 +1145,10 @@ class DashScopeVideoProvider(VideoGenProvider):
 
                 if status == "SUCCEEDED":
                     results_obj = out.get("results") if isinstance(out.get("results"), dict) else {}
-                    video_url = str(
-                        out.get("video_url") or results_obj.get("video_url") or ""
-                    ).strip()
+                    video_url = str(out.get("video_url") or results_obj.get("video_url") or "").strip()
                     if not video_url:
-                        err_no_url = RuntimeError(
-                            f"阿里云百炼 {req.model_id} 任务 {task_id} 已成功但未返回 video_url"
-                        )
-                        raise _attach_vendor_ids(
-                            err_no_url, task_id=task_id, request_id=eff_poll_req_id
-                        )
+                        err_no_url = RuntimeError(f"阿里云百炼 {req.model_id} 任务 {task_id} 已成功但未返回 video_url")
+                        raise _attach_vendor_ids(err_no_url, task_id=task_id, request_id=eff_poll_req_id)
                     await _safe_progress(on_progress, 90, "视频生成完成，正在转存至对象存储...")
 
                     last_frame_url = str(out.get("last_frame_url") or "").strip() or None
@@ -1294,9 +1216,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         await _safe_progress(on_progress, est_progress, "百炼渲染中...")
                     else:
                         est_progress = min(25, 10 + attempt * 2)
-                        await _safe_progress(
-                            on_progress, est_progress, f"百炼处理中 ({status})..."
-                        )
+                        await _safe_progress(on_progress, est_progress, f"百炼处理中 ({status})...")
 
             timeout_err = VendorPollingTimeoutError(
                 f"阿里云百炼 {req.model_id} 任务 {task_id} 超时（>{int(timeout_seconds)}s）",

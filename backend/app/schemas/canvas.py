@@ -267,7 +267,6 @@ class CanvasUpdate(BaseModel):
             raise ValueError("画布名称不能为空")
         return cleaned
 
-
     @field_validator("viewport")
     @classmethod
     def validate_viewport(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:

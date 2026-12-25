@@ -251,9 +251,7 @@ def test_merge_node_output_preserves_server_only_timeline_snapshots() -> None:
         {
             "_replace_versions": True,
             "active_version": 2,
-            "versions": [
-                {"version": 2, "url": "http://testserver/v2.mp4", "has_timeline_spec": True}
-            ],
+            "versions": [{"version": 2, "url": "http://testserver/v2.mp4", "has_timeline_spec": True}],
         },
     )
     assert len(replaced["versions"]) == 1
@@ -360,9 +358,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             uid_owner, _, h_owner = await _register_user(client, "tldir01", "总剪辑")
             uid_viewer, _, h_viewer = await _register_user(client, "tlviewer01", "只读审片")
             _, _, h_outsider = await _register_user(client, "tloutsider01", "外部用户")
@@ -392,9 +388,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             s_c2 = await local_storage.put_bytes(
                 clip2_bytes, object_key=f"canvas/{cid}/c2.mp4", content_type="video/mp4"
             )
-            s_vo = await local_storage.put_bytes(
-                vo_bytes, object_key=f"canvas/{cid}/vo.wav", content_type="audio/wav"
-            )
+            s_vo = await local_storage.put_bytes(vo_bytes, object_key=f"canvas/{cid}/vo.wav", content_type="audio/wav")
             s_foreign = await local_storage.put_bytes(
                 clip1_bytes,
                 object_key="users/foreign_tenant_999/secret.mp4",
@@ -615,9 +609,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
 
             foreign_spec = {
                 **base_spec,
-                "video_clips": [
-                    {"clip_id": "v_steal", "node_id": vn_foreign.id, "in_sec": 0.0, "out_sec": 1.0}
-                ],
+                "video_clips": [{"clip_id": "v_steal", "node_id": vn_foreign.id, "in_sec": 0.0, "out_sec": 1.0}],
             }
             r_403_storage = await client.post(
                 f"/api/v1/canvases/{cid}/timeline-render",
@@ -814,9 +806,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             assert len(r_v2_tl.json()["timeline_spec"]["video_clips"]) == 2
 
             # --- 5) Bootstrap / node-read stripping + PATCH version-switch restore + merge preservation ---
-            boot_full = (
-                await client.get(f"/api/v1/canvases/{cid}/bootstrap", headers=h_owner)
-            ).json()
+            boot_full = (await client.get(f"/api/v1/canvases/{cid}/bootstrap", headers=h_owner)).json()
             boot_tl_nd = next(n for n in boot_full["canvas"]["nodes"] if n["id"] == tl_nid)
             assert len(boot_tl_nd["output"]["versions"]) == 2
             for ver_item in boot_tl_nd["output"]["versions"]:
@@ -842,7 +832,8 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             ).json()
             assert all("timeline_spec" not in v and v["has_timeline_spec"] is True for v in vers_resp["versions"])
 
-            # Switch active_version from 2 -> 1 via PATCH (passing stripped client versions!) -> restores v1's 2-clip snapshot & bumps rev 4 -> 5!
+            # Switch active_version from 2 -> 1 via PATCH (passing stripped client versions!) -> restores
+            # v1's 2-clip snapshot & bumps rev 4 -> 5!
             r_switch = await client.patch(
                 f"/api/v1/canvases/{cid}/nodes/{tl_nid}",
                 headers=h_owner,
@@ -997,7 +988,9 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             cloned_cid = cloned_cvs["id"]
             orig_source_ids = {vn1.id, vn2.id, an_vo.id, tn_sub.id}
             cloned_tl_node = next(
-                n for n in cloned_cvs["nodes"] if "timeline_spec" in (n.get("config") or {}) and n["title"] == "第1集精剪草稿"
+                n
+                for n in cloned_cvs["nodes"]
+                if "timeline_spec" in (n.get("config") or {}) and n["title"] == "第1集精剪草稿"
             )
             # Response stripped version snapshots
             assert all("timeline_spec" not in v for v in cloned_tl_node["output"]["versions"])
@@ -1232,15 +1225,11 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_owner = await _register_user(client, "regowner01", "主创")
             _, _, h_viewer = await _register_user(client, "regviewer01", "审片")
 
-            team_id = (
-                await client.post("/api/v1/teams", headers=h_owner, json={"name": "回归组"})
-            ).json()["id"]
+            team_id = (await client.post("/api/v1/teams", headers=h_owner, json={"name": "回归组"})).json()["id"]
             await client.post(
                 f"/api/v1/teams/{team_id}/members",
                 headers=h_owner,
@@ -1321,7 +1310,8 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                 for n in (vn_remote, vn_local, img_wrong_type, an_muted, txt_node):
                     await s.refresh(n)
 
-            # --- 1) P0-1 + P0-2: Bundle export with non-local URL (`dl/` creation) + offline video `<gap>` + offline audio skipped ---
+            # --- 1) P0-1 + P0-2: Bundle export with non-local URL (`dl/` creation) + offline video `<gap>` +
+            # offline audio skipped ---
             mixed_bundle_spec = {
                 "schema_version": 1,
                 "revision": 1,
@@ -1334,7 +1324,13 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                     {"clip_id": "v_wrong_type", "node_id": txt_node.id, "in_sec": 0.0, "out_sec": 1.0},
                 ],
                 "voice_clips": [
-                    {"clip_id": "vo_missing", "node_id": "nod_audio_deleted", "start_sec": 0.0, "in_sec": 0.0, "out_sec": 0.8},
+                    {
+                        "clip_id": "vo_missing",
+                        "node_id": "nod_audio_deleted",
+                        "start_sec": 0.0,
+                        "in_sec": 0.0,
+                        "out_sec": 0.8,
+                    },
                 ],
             }
             r_bundle = await client.post(
@@ -1519,7 +1515,8 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
             assert r_upd_draft.status_code == 200
             assert r_upd_draft.json()["node"]["title"] == "草稿改名V2"
 
-            # Render update_node WITH explicit title -> updates node title and returns revision & target_deleted_fallback
+            # Render update_node WITH explicit title -> updates node title and returns revision &
+            # target_deleted_fallback
             r_ren_title = await client.post(
                 f"/api/v1/canvases/{cid}/timeline-render",
                 headers=h_owner,
@@ -1546,7 +1543,8 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                 refreshed_d = await s.get(CanvasNode, d_nid)
                 assert refreshed_d is not None and refreshed_d.title == "最终定剪成片"
 
-            # --- 6) P2-4: `PATCH /nodes` & `POST /nodes` validate `config.timeline_spec` & strip orphan `has_timeline_spec` ---
+            # --- 6) P2-4: `PATCH /nodes` & `POST /nodes` validate `config.timeline_spec` & strip orphan
+            # `has_timeline_spec` ---
             # Invalid timeline_spec on PATCH -> 400
             r_bad_patch = await client.patch(
                 f"/api/v1/canvases/{cid}/nodes/{d_nid}",
@@ -1613,9 +1611,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                     "output": {
                         "url": s_vid.public_url,
                         "active_version": 1,
-                        "versions": [
-                            {"version": 1, "url": s_vid.public_url, "has_timeline_spec": True}
-                        ],
+                        "versions": [{"version": 1, "url": s_vid.public_url, "has_timeline_spec": True}],
                     },
                 },
             )
@@ -1697,12 +1693,8 @@ async def test_p1_2_delayed_progress_callback_cannot_overwrite_terminal_job_stat
     monkeypatch.setattr("app.services.timeline_jobs.get_storage_provider", lambda: local_storage)
 
     clip_bytes = _synth_mp4_bytes(tmp_path, "p1_2.mp4", duration=0.5, with_audio=False)
-    s_vid = await local_storage.put_bytes(
-        clip_bytes, object_key="canvas/cvs_p12/v.mp4", content_type="video/mp4"
-    )
-    spec_dict = {
-        "video_clips": [{"clip_id": "v_01", "node_id": "nod_1", "in_sec": 0.0, "out_sec": 0.5}]
-    }
+    s_vid = await local_storage.put_bytes(clip_bytes, object_key="canvas/cvs_p12/v.mp4", content_type="video/mp4")
+    spec_dict = {"video_clips": [{"clip_id": "v_01", "node_id": "nod_1", "in_sec": 0.0, "out_sec": 0.5}]}
     st = await tj.create_and_enqueue_timeline_job(
         canvas_id="cvs_p12",
         user_id="usr_1",
@@ -1764,9 +1756,7 @@ def test_p2_1_ass_escape_preserves_literal_backslash_n_and_converts_newlines() -
     assert "\\Nfoo" not in out
 
 
-def test_p2_2_probe_media_sync_swaps_rotated_video_dimensions(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_p2_2_probe_media_sync_swaps_rotated_video_dimensions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from types import SimpleNamespace
 
     from app.services import timeline_renderer as tr
@@ -1906,9 +1896,7 @@ def test_p2_2_image_clip_stage1_trim_end_frame_and_precrop_extreme_aspect(tmp_pa
         motion="ken_burns_in",
     )
     # 0-based `on` preserved in zoompan expression
-    zp = _build_image_zoompan_filter(
-        motion="ken_burns_in", n_frames=24, target_w=640, target_h=360, fps=24
-    )
+    zp = _build_image_zoompan_filter(motion="ken_burns_in", n_frames=24, target_w=640, target_h=360, fps=24)
     assert "on/23" in zp
     assert "(on-1)" not in zp
 
@@ -2044,9 +2032,7 @@ async def test_r2_p1_7_image_clip_omitted_media_type_reconciled_on_render_export
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             uid_owner, _, h_owner = await _register_user(client, "r2p17owner", "图片剪辑主")
             uid_outsider, _, _ = await _register_user(client, "r2p17out", "外部用户")
             cvs = (
@@ -2132,12 +2118,8 @@ async def test_r2_p1_7_image_clip_omitted_media_type_reconciled_on_render_export
             assert any(k.startswith(f"previews/timeline/{cid}/") for k in preview_keys)
             tl_preview_key = next(k for k in preview_keys if k.startswith(f"previews/timeline/{cid}/"))
             async with session_factory() as s:
-                assert await is_storage_object_key_authorized(
-                    tl_preview_key, db=s, requester_user_id=uid_owner
-                )
-                assert not await is_storage_object_key_authorized(
-                    tl_preview_key, db=s, requester_user_id=uid_outsider
-                )
+                assert await is_storage_object_key_authorized(tl_preview_key, db=s, requester_user_id=uid_owner)
+                assert not await is_storage_object_key_authorized(tl_preview_key, db=s, requester_user_id=uid_outsider)
 
             # 2) REST timeline-export-project reconciles media_type -> "image" and exports valid FCPXML
             r_export = await client.post(
@@ -2167,12 +2149,8 @@ async def test_r2_p1_7_image_clip_omitted_media_type_reconciled_on_render_export
                 if k.startswith(f"previews/timeline_bundles/{cid}/")
             )
             async with session_factory() as s:
-                assert await is_storage_object_key_authorized(
-                    bundle_key, db=s, requester_user_id=uid_owner
-                )
-                assert not await is_storage_object_key_authorized(
-                    bundle_key, db=s, requester_user_id=uid_outsider
-                )
+                assert await is_storage_object_key_authorized(bundle_key, db=s, requester_user_id=uid_owner)
+                assert not await is_storage_object_key_authorized(bundle_key, db=s, requester_user_id=uid_outsider)
             with zipfile.ZipFile(tmp_path / "storage" / bundle_key, "r") as zf:
                 fcpxml_root = ET.fromstring(zf.read("project.fcpxml").decode("utf-8"))
                 assets = fcpxml_root.findall(".//resources/asset")
@@ -2302,11 +2280,7 @@ def test_track_b1_video_crop_zoom_and_set_subtitle_forgiving_aliases() -> None:
         ),
     }
     ops_res = apply_timeline_ops(
-        TimelineSpec(
-            video_clips=[
-                TimelineVideoClip(clip_id="v_01", node_id="nod_v1", in_sec=0.0, out_sec=3.0)
-            ]
-        ),
+        TimelineSpec(video_clips=[TimelineVideoClip(clip_id="v_01", node_id="nod_v1", in_sec=0.0, out_sec=3.0)]),
         [
             {
                 "op": "add_clip",
@@ -2448,9 +2422,7 @@ def test_track_b1_physical_ffmpeg_video_motions_crop_zoom_and_highlighted_ass(
     vf_a = _build_video_clip_visual_filter(c_plain, 640, 360, 0.6)
     assert "crop=" not in vf_a
 
-    c_punch = TimelineVideoClip(
-        clip_id="v_b", node_id="n1", in_sec=0.0, out_sec=0.6, scale=1.22, pos_y=-0.12
-    )
+    c_punch = TimelineVideoClip(clip_id="v_b", node_id="n1", in_sec=0.0, out_sec=0.6, scale=1.22, pos_y=-0.12)
     vf_b = _build_video_clip_visual_filter(c_punch, 640, 360, 0.6)
     assert ",scale=780:438,crop=640:360:70:34" in vf_b
 

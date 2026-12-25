@@ -68,12 +68,8 @@ _CHAINED_QUOTE_GLUE_RE = re.compile(r"^[\s、，,和与及或/]+$")
 _CHAINED_DIALOGUE_GLUE_RE = re.compile(r"^[\s、，,。；;！？!?…—\-]+$")
 
 # Simile / naming context (`像“老朋友”一样`) that describes tone rather than spoken words
-_DESCRIPTIVE_QUOTE_PREFIX_RE = re.compile(
-    r"(?:像|如同?|仿佛|好似|类似|所谓|名为|叫做|称为)\s*$"
-)
-_DESCRIPTIVE_QUOTE_SUFFIX_RE = re.compile(
-    r"^\s*(?:一样|一般|似的|般|的?(?:风格|感觉|质感|腔调|口吻))"
-)
+_DESCRIPTIVE_QUOTE_PREFIX_RE = re.compile(r"(?:像|如同?|仿佛|好似|类似|所谓|名为|叫做|称为)\s*$")
+_DESCRIPTIVE_QUOTE_SUFFIX_RE = re.compile(r"^\s*(?:一样|一般|似的|般|的?(?:风格|感觉|质感|腔调|口吻))")
 
 # Preceding context indicating a quote is explicitly introduced as spoken dialogue (`说：“...”`)
 _SPEECH_VERB_PREFIX_RE = re.compile(
@@ -226,8 +222,7 @@ def extract_spoken_script_for_verbatim_tts(
         has_at_audio = bool(_AT_AUDIO_REF_RE.search(outside_text))
         has_director_timbre = bool(_DIRECTOR_TIMBRE_CUE_RE.search(outside_text))
         has_manner_and_meta = bool(
-            _SPEECH_MANNER_CUE_RE.search(outside_text)
-            and _RECORDING_META_CUE_RE.search(outside_text)
+            _SPEECH_MANNER_CUE_RE.search(outside_text) and _RECORDING_META_CUE_RE.search(outside_text)
         )
         is_director_prompt = has_at_audio or has_director_timbre or has_manner_and_meta
 
@@ -253,11 +248,7 @@ def extract_spoken_script_for_verbatim_tts(
                 # Strip paralinguistic tags from `prefix_window` solely for speech-verb / meta detection
                 prefix_for_detect = _PARALINGUISTIC_TAG_RE.sub("", prefix_window)
 
-                is_chained_meta = (
-                    prev_was_meta
-                    and prev_end >= 0
-                    and bool(_CHAINED_QUOTE_GLUE_RE.fullmatch(between))
-                )
+                is_chained_meta = prev_was_meta and prev_end >= 0 and bool(_CHAINED_QUOTE_GLUE_RE.fullmatch(between))
                 is_direct_meta = bool(_META_QUOTE_PREFIX_RE.search(prefix_for_detect))
 
                 if is_direct_meta or is_chained_meta:
@@ -268,12 +259,9 @@ def extract_spoken_script_for_verbatim_tts(
 
                 prev_was_meta = False
                 is_speech_intro = bool(_SPEECH_VERB_PREFIX_RE.search(prefix_for_detect))
-                is_descriptive = (
-                    not is_speech_intro
-                    and (
-                        bool(_DESCRIPTIVE_QUOTE_PREFIX_RE.search(prefix_for_detect))
-                        or bool(_DESCRIPTIVE_QUOTE_SUFFIX_RE.search(suffix_window))
-                    )
+                is_descriptive = not is_speech_intro and (
+                    bool(_DESCRIPTIVE_QUOTE_PREFIX_RE.search(prefix_for_detect))
+                    or bool(_DESCRIPTIVE_QUOTE_SUFFIX_RE.search(suffix_window))
                 )
                 if is_descriptive:
                     prev_was_speech = False
@@ -282,11 +270,7 @@ def extract_spoken_script_for_verbatim_tts(
 
                 is_followup_speech = saw_speech_intro and (
                     bool(_COLON_INTRO_PREFIX_RE.search(prefix_for_detect))
-                    or (
-                        prev_was_speech
-                        and prev_end >= 0
-                        and bool(glue_re.fullmatch(between))
-                    )
+                    or (prev_was_speech and prev_end >= 0 and bool(glue_re.fullmatch(between)))
                 )
 
                 piece = inner
@@ -297,18 +281,14 @@ def extract_spoken_script_for_verbatim_tts(
                     if not (prev_was_speech and prev_end >= 0):
                         m_lead = _LEADING_ATTACHED_TAGS_RE.search(lead_scan)
                         if m_lead:
-                            lead_tags = " ".join(
-                                t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_lead.group(1))
-                            )
+                            lead_tags = " ".join(t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_lead.group(1)))
                             if lead_tags:
                                 piece = f"{lead_tags} {piece}"
                     # Capture paralinguistic tags immediately following this quote (including tags between
                     # chained dialogue quotes so order `quote1 + tags + quote2` is preserved verbatim).
                     m_trail = _TRAILING_ATTACHED_TAGS_RE.match(after_until_next)
                     if m_trail:
-                        trail_tags = " ".join(
-                            t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_trail.group(1))
-                        )
+                        trail_tags = " ".join(t.strip() for t in _PARALINGUISTIC_TAG_RE.findall(m_trail.group(1)))
                         if trail_tags:
                             piece = f"{piece} {trail_tags}"
 

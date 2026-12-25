@@ -331,13 +331,10 @@ def _wrap_single_cjk_line(line: str, max_visual_units: float) -> list[str]:
 
         for k in range(1, max_fit_k + 1):
             # Never split inside a `**` delimiter token or right between `**` and its inner text
-            if hi_spans and any(
-                k in (ms + 1, ms + 2, me - 2, me - 1) for ms, me in hi_spans
-            ):
+            if hi_spans and any(k in (ms + 1, ms + 2, me - 2, me - 1) for ms, me in hi_spans):
                 continue
             if hi_spans and any(
-                ms + 2 < k < me - 2
-                and (not remaining[ms + 2 : k].strip() or not remaining[k : me - 2].strip())
+                ms + 2 < k < me - 2 and (not remaining[ms + 2 : k].strip() or not remaining[k : me - 2].strip())
                 for ms, me in hi_spans
             ):
                 continue
@@ -496,11 +493,7 @@ def _format_ass_text_with_highlights(
         raw_text = raw_text.replace("****", "")
     preset_key = str(style_preset or "cinema_clean").strip().lower()
     style = _ASS_PRESETS.get(preset_key, _ASS_PRESETS["cinema_clean"])  # type: ignore[arg-type]
-    base_primary = (
-        style.primary_colour
-        if style.primary_colour.endswith("&")
-        else f"{style.primary_colour}&"
-    )
+    base_primary = style.primary_colour if style.primary_colour.endswith("&") else f"{style.primary_colour}&"
     hi_color = "&H00FFFFFF&" if preset_key == "bold_short" else "&H004DE1FF&"
     parts: list[str] = []
     last_idx = 0
@@ -591,13 +584,8 @@ def _build_ass_subtitle_file(
         shrink_prefix = ""
         if "\n" not in raw_txt:
             raw_w = _text_visual_width(raw_txt)
-            has_inner_punct = any(
-                ch in _CLAUSE_MAJOR_PUNCT or ch in _CLAUSE_MINOR_PUNCT for ch in raw_txt[:-1]
-            )
-            if (
-                max_visual_units < raw_w <= max_visual_units * 1.15
-                and not has_inner_punct
-            ):
+            has_inner_punct = any(ch in _CLAUSE_MAJOR_PUNCT or ch in _CLAUSE_MINOR_PUNCT for ch in raw_txt[:-1])
+            if max_visual_units < raw_w <= max_visual_units * 1.15 and not has_inner_punct:
                 shrunk_px = max(12, int(round(font_size * (max_visual_units / raw_w))))
                 shrink_prefix = f"{{\\fs{shrunk_px}}}"
                 wrapped = raw_txt
@@ -771,22 +759,10 @@ def _build_image_zoompan_filter(
     """Build smooth FFmpeg `zoompan` filter string for still-image Ken Burns / pan / shake motions."""
     denom = max(1, int(n_frames) - 1)
     m = str(motion or "ken_burns_in").strip().lower()
-    raw_scale = (
-        float(scale)
-        if (scale is not None and math.isfinite(float(scale)))
-        else 1.0
-    )
+    raw_scale = float(scale) if (scale is not None and math.isfinite(float(scale))) else 1.0
     base_scale = max(1.0, min(2.5, float(raw_scale or 1.0)))
-    raw_px = (
-        float(pos_x)
-        if (pos_x is not None and math.isfinite(float(pos_x)))
-        else 0.0
-    )
-    raw_py = (
-        float(pos_y)
-        if (pos_y is not None and math.isfinite(float(pos_y)))
-        else 0.0
-    )
+    raw_px = float(pos_x) if (pos_x is not None and math.isfinite(float(pos_x))) else 0.0
+    raw_py = float(pos_y) if (pos_y is not None and math.isfinite(float(pos_y))) else 0.0
     fx = max(0.0, min(1.0, 0.5 * (1.0 + max(-1.0, min(1.0, raw_px)))))
     fy = max(0.0, min(1.0, 0.5 * (1.0 + max(-1.0, min(1.0, raw_py)))))
 
@@ -829,10 +805,7 @@ def _build_image_zoompan_filter(
         z_expr = f"{z_lo:.4f}+{dz:.4f}*on/{denom}"
         x_expr = f"(iw-iw/zoom)*{fx:.4f}"
         y_expr = f"(ih-ih/zoom)*{fy:.4f}"
-    return (
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}'"
-        f":d={max(1, int(n_frames))}:s={target_w}x{target_h}:fps={fps}"
-    )
+    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={max(1, int(n_frames))}:s={target_w}x{target_h}:fps={fps}"
 
 
 def _build_video_clip_visual_filter(
@@ -1019,9 +992,7 @@ def _build_stage1_normalize_cmd(
         vf_chain.append(f"tpad=stop_mode=clone:stop_duration={pad_hold:.4f}")
         vf_chain.append(_build_video_clip_visual_filter(vclip, target_w, target_h, target_d))
     else:
-        vf_chain.append(
-            _build_video_clip_visual_filter(vclip, target_w, target_h, max(0.2, play_dur))
-        )
+        vf_chain.append(_build_video_clip_visual_filter(vclip, target_w, target_h, max(0.2, play_dur)))
         if pad_hold > 0.005:
             vf_chain.append(f"tpad=stop_mode=clone:stop_duration={pad_hold:.4f}")
     vf_chain.extend(
@@ -1104,10 +1075,7 @@ def _build_stage1_normalize_cmd(
 
 
 def _write_concat_list(list_path: Path, files: list[Path]) -> None:
-    lines = [
-        f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
-        for p in files
-    ]
+    lines = [f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in files]
     list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1173,9 +1141,7 @@ def _xfade_group_sync(
     for i, sp in enumerate(seg_paths):
         inputs_cmd.extend(["-i", str(sp)])
         fc_parts.append(f"[{i}:v:0]settb=AVTB,fps={fps}[v_in_{i}]")
-        fc_parts.append(
-            f"[{i}:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a_in_{i}]"
-        )
+        fc_parts.append(f"[{i}:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a_in_{i}]")
 
     cum_dur = max(MIN_CLIP_SEC, seg_durs[0])
     v_prev = "[v_in_0]"
@@ -1190,9 +1156,7 @@ def _xfade_group_sync(
         offset = max(0.0, cum_dur - dt)
         v_out = f"[vx_{step}]"
         a_out = f"[ax_{step}]"
-        fc_parts.append(
-            f"{v_prev}[v_in_{step}]xfade=transition={ff_tr}:duration={dt:.4f}:offset={offset:.4f}{v_out}"
-        )
+        fc_parts.append(f"{v_prev}[v_in_{step}]xfade=transition={ff_tr}:duration={dt:.4f}:offset={offset:.4f}{v_out}")
         fc_parts.append(f"{a_prev}[a_in_{step}]acrossfade=d={dt:.4f}:c1=tri:c2=tri{a_out}")
         cum_dur = offset + next_dur
         v_prev = v_out
@@ -1501,11 +1465,7 @@ def render_timeline_media_sync(
             probed_by_key[skey] = pm
 
     if resolved_spec.bgm is not None and not resolved_spec.bgm.muted:
-        bkey = (
-            resolved_spec.bgm.sfx_id
-            if resolved_spec.bgm.source_type == "builtin_sfx"
-            else resolved_spec.bgm.node_id
-        )
+        bkey = resolved_spec.bgm.sfx_id if resolved_spec.bgm.source_type == "builtin_sfx" else resolved_spec.bgm.node_id
         bp = _require_path(bkey, "配乐")
         assert bkey is not None
         if bkey not in probed_by_key:
@@ -1615,10 +1575,7 @@ def render_timeline_media_sync(
         norm_path = work_dir / f"norm_{idx:03d}.mp4"
         is_image_clip = vclip.media_type == "image"
         use_clip_audio = (
-            (not is_image_clip)
-            and pm.has_audio
-            and (not vclip.muted)
-            and (resolved_spec.clip_audio_mode != "mute")
+            (not is_image_clip) and pm.has_audio and (not vclip.muted) and (resolved_spec.clip_audio_mode != "mute")
         )
 
         stage1_label = (
@@ -1697,9 +1654,7 @@ def render_timeline_media_sync(
                 )
                 if norm_probe2 is None or not norm_probe2.has_video:
                     raise RuntimeError(f"视频片段 {vclip.clip_id} 不包含可解码的视频帧")
-                warnings_acc.append(
-                    f"{vclip.clip_id} 裁剪区间落入尾部无画面音频段，已自动回退入点至 {retry_in_s:.2f}s"
-                )
+                warnings_acc.append(f"{vclip.clip_id} 裁剪区间落入尾部无画面音频段，已自动回退入点至 {retry_in_s:.2f}s")
                 if vclip.clip_id not in clamped_ids:
                     clamped_ids.append(vclip.clip_id)
             else:
@@ -1712,8 +1667,7 @@ def render_timeline_media_sync(
     # -----------------------------------------------------------------------
     _emit_progress(progress_cb, 52, "拼接镜头与合成转场")
     has_any_xfade = any(
-        cl.transition_type in XFADE_TRANSITIONS and cl.transition_sec >= MIN_XFADE_SEC
-        for cl in layout.clips[1:]
+        cl.transition_type in XFADE_TRANSITIONS and cl.transition_sec >= MIN_XFADE_SEC for cl in layout.clips[1:]
     )
 
     if not has_any_xfade:
@@ -1834,11 +1788,7 @@ def render_timeline_media_sync(
         for c in resolved_spec.video_clips
     )
 
-    active_voices = [
-        v
-        for v in resolved_spec.voice_clips
-        if (not v.muted) and float(v.start_sec) < timeline_dur - 0.01
-    ]
+    active_voices = [v for v in resolved_spec.voice_clips if (not v.muted) and float(v.start_sec) < timeline_dur - 0.01]
     voice_bus_wav: Path | None = None
     if active_voices:
         voice_bus_wav = _premix_positioned_audio_bus_sync(
@@ -1851,16 +1801,11 @@ def render_timeline_media_sync(
             cancel_token=cancel_token,
         )
 
-    active_sfx = [
-        s
-        for s in resolved_spec.sfx_clips
-        if (not s.muted) and float(s.start_sec) < timeline_dur - 0.01
-    ]
+    active_sfx = [s for s in resolved_spec.sfx_clips if (not s.muted) and float(s.start_sec) < timeline_dur - 0.01]
     sfx_bus_wav: Path | None = None
     if active_sfx:
         sfx_paths = [
-            Path(media_paths[(s.sfx_id if s.source_type == "builtin_sfx" else s.node_id) or ""])
-            for s in active_sfx
+            Path(media_paths[(s.sfx_id if s.source_type == "builtin_sfx" else s.node_id) or ""]) for s in active_sfx
         ]
         sfx_bus_wav = _premix_positioned_audio_bus_sync(
             ffmpeg_exe=ffmpeg_exe,
@@ -1924,12 +1869,7 @@ def render_timeline_media_sync(
         ]
         if resolved_spec.clip_audio_mode == "duck" and (voice_in_idx is not None or bgm_in_idx is not None):
             nat_chain.append("volume=-14dB")
-        need_nat_sc = (
-            has_active_bgm
-            and bgm is not None
-            and bgm.ducking
-            and voice_in_idx is None
-        )
+        need_nat_sc = has_active_bgm and bgm is not None and bgm.ducking and voice_in_idx is None
         if need_nat_sc:
             fc_mix.append(f"[0:a:0]{','.join(nat_chain)},asplit=2[bus_nat][sc_key]")
             sc_key_label = "[sc_key]"
@@ -2089,9 +2029,7 @@ def render_timeline_media_sync(
         and not active_sfx
         and not has_active_bgm
     )
-    unexpected_silences = (
-        [] if intentionally_silent else _parse_silences(stage3_proc.stderr or "", timeline_dur)
-    )
+    unexpected_silences = [] if intentionally_silent else _parse_silences(stage3_proc.stderr or "", timeline_dur)
 
     # -----------------------------------------------------------------------
     # Stage 4: Subtitles (`libass` proportionally scaled UTF-8 `subs.ass`)

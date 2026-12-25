@@ -40,10 +40,7 @@ def _to_json_safe(val: Any, *, max_str: int = MAX_TRACE_STR_CHARS, depth: int = 
     if isinstance(val, (bytes, bytearray)):
         return f"[binary:{len(val)}B]"
     if isinstance(val, dict):
-        return {
-            str(k): _to_json_safe(v, max_str=max_str, depth=depth + 1)
-            for k, v in val.items()
-        }
+        return {str(k): _to_json_safe(v, max_str=max_str, depth=depth + 1) for k, v in val.items()}
     if isinstance(val, (list, tuple, set)):
         return [_to_json_safe(item, max_str=max_str, depth=depth + 1) for item in val]
     raw_data = getattr(val, "data", None)
@@ -87,9 +84,7 @@ def serialize_pydantic_ai_messages(
         ThinkingPart = None  # type: ignore[assignment,misc]
         ToolCallPart = None  # type: ignore[assignment,misc]
         ToolReturnPart = None  # type: ignore[assignment,misc]
-    RetryFeedbackPart = (
-        getattr(_pai_messages, "RetryFeedbackPart", None) if _pai_messages is not None else None
-    )
+    RetryFeedbackPart = getattr(_pai_messages, "RetryFeedbackPart", None) if _pai_messages is not None else None
 
     serialized: list[dict[str, Any]] = []
     for msg in messages:
@@ -131,10 +126,7 @@ def serialize_pydantic_ai_messages(
                 )
             elif ToolReturnPart is not None and isinstance(part, ToolReturnPart):
                 outcome = getattr(part, "outcome", None)
-                is_error = bool(
-                    getattr(part, "is_error", False)
-                    or (outcome is not None and str(outcome) != "success")
-                )
+                is_error = bool(getattr(part, "is_error", False) or (outcome is not None and str(outcome) != "success"))
                 part_dict: dict[str, Any] = {
                     "type": "ToolReturnPart",
                     "part_kind": str(getattr(part, "part_kind", "tool-return")),
@@ -487,11 +479,7 @@ class FakeArqPool:
 
     async def enqueue_job(self, function: str, *args: Any, **kwargs: Any) -> FakeArqJob:
         raw_jid = kwargs.get("_job_id")
-        job_id = (
-            str(raw_jid).strip()
-            if raw_jid
-            else f"eval_job_{len(self.enqueued_jobs) + 1}_{uuid.uuid4().hex[:8]}"
-        )
+        job_id = str(raw_jid).strip() if raw_jid else f"eval_job_{len(self.enqueued_jobs) + 1}_{uuid.uuid4().hex[:8]}"
         self.enqueued_jobs.append(
             {
                 "function": str(function),
@@ -566,36 +554,18 @@ class EvalTraceCollector:
 
 
 # --- Per-trial ContextVar isolation choke points (all default None / False for zero prod overhead) ---
-eval_session_factory_override: ContextVar[Any | None] = ContextVar(
-    "lumen_eval_session_factory_override", default=None
-)
-eval_redis_sandbox: ContextVar[EvalRedisSandbox | None] = ContextVar(
-    "lumen_eval_redis_sandbox", default=None
-)
-eval_arq_sandbox: ContextVar[FakeArqPool | None] = ContextVar(
-    "lumen_eval_arq_sandbox", default=None
-)
+eval_session_factory_override: ContextVar[Any | None] = ContextVar("lumen_eval_session_factory_override", default=None)
+eval_redis_sandbox: ContextVar[EvalRedisSandbox | None] = ContextVar("lumen_eval_redis_sandbox", default=None)
+eval_arq_sandbox: ContextVar[FakeArqPool | None] = ContextVar("lumen_eval_arq_sandbox", default=None)
 eval_audit_session_factory_override: ContextVar[Any | None] = ContextVar(
     "lumen_eval_audit_session_factory_override", default=None
 )
-eval_storage_override: ContextVar[Any | None] = ContextVar(
-    "lumen_eval_storage_override", default=None
-)
-eval_search_stub: ContextVar[Any | None] = ContextVar(
-    "lumen_eval_search_stub", default=None
-)
-eval_mcp_stub: ContextVar[Any | None] = ContextVar(
-    "lumen_eval_mcp_stub", default=None
-)
-eval_suppress_bg_precompact: ContextVar[bool] = ContextVar(
-    "lumen_eval_suppress_bg_precompact", default=False
-)
-eval_suppress_spec_version_id: ContextVar[bool] = ContextVar(
-    "lumen_eval_suppress_spec_version_id", default=False
-)
-eval_trace_collector: ContextVar[EvalTraceCollector | None] = ContextVar(
-    "lumen_eval_trace_collector", default=None
-)
+eval_storage_override: ContextVar[Any | None] = ContextVar("lumen_eval_storage_override", default=None)
+eval_search_stub: ContextVar[Any | None] = ContextVar("lumen_eval_search_stub", default=None)
+eval_mcp_stub: ContextVar[Any | None] = ContextVar("lumen_eval_mcp_stub", default=None)
+eval_suppress_bg_precompact: ContextVar[bool] = ContextVar("lumen_eval_suppress_bg_precompact", default=False)
+eval_suppress_spec_version_id: ContextVar[bool] = ContextVar("lumen_eval_suppress_spec_version_id", default=False)
+eval_trace_collector: ContextVar[EvalTraceCollector | None] = ContextVar("lumen_eval_trace_collector", default=None)
 eval_pending_audit_tasks: ContextVar[set[asyncio.Task[Any]] | None] = ContextVar(
     "lumen_eval_pending_audit_tasks", default=None
 )

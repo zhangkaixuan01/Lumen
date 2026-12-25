@@ -65,9 +65,7 @@ from app.storage.auth import (
 from app.storage.base import cleanup_orphan_storage_keys
 
 ROUGH_CUT_MAX_BYTES = 150 * 1024 * 1024
-UNGENERATED_VIDEO_DETAIL = (
-    "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再导出粗剪成片"
-)
+UNGENERATED_VIDEO_DETAIL = "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再导出粗剪成片"
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_DIM_RE = re.compile(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b")
 
@@ -196,17 +194,13 @@ def resolve_rough_cut_canvas_size(
     if clean_ratio in SUPPORTED_ROUGH_CUT_RATIOS:
         chosen_ratio = clean_ratio
     else:
-        buckets: list[str] = [
-            _classify_aspect_ratio(w, h) for w, h in clip_dims if w > 0 and h > 0
-        ]
+        buckets: list[str] = [_classify_aspect_ratio(w, h) for w, h in clip_dims if w > 0 and h > 0]
         if buckets:
             counts = Counter(buckets)
             first_seen: dict[str, int] = {}
             for idx, b in enumerate(buckets):
                 first_seen.setdefault(b, idx)
-            chosen_ratio = max(
-                counts.keys(), key=lambda b: (counts[b], -first_seen[b])
-            )
+            chosen_ratio = max(counts.keys(), key=lambda b: (counts[b], -first_seen[b]))
         else:
             chosen_ratio = "16:9"
 
@@ -244,11 +238,7 @@ def _run_ffmpeg_pipeline_sync(
         eff_clip_dur = clip_dur if clip_dur > 0 else 4.0
         probed_clips.append((has_audio, eff_clip_dur))
 
-        c_vo_path = (
-            clip_voiceover_paths[idx]
-            if (clip_voiceover_paths and idx < len(clip_voiceover_paths))
-            else None
-        )
+        c_vo_path = clip_voiceover_paths[idx] if (clip_voiceover_paths and idx < len(clip_voiceover_paths)) else None
         c_vo_dur = 0.0
         if c_vo_path is not None and c_vo_path.is_file():
             c_vo_dur = probe_audio_duration_sync(ffmpeg_exe, c_vo_path)
@@ -457,8 +447,7 @@ def _run_ffmpeg_pipeline_sync(
 
     concat_list_path = work_dir / "concat_list.txt"
     concat_lines = [
-        f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
-        for p in norm_paths
+        f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in norm_paths
     ]
     concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
@@ -522,8 +511,7 @@ def _run_ffmpeg_pipeline_sync(
             assert audio_path is not None
             if clip_audio_mode == "mute":
                 vo_only_fc = (
-                    f"[1:a]apad=whole_dur={timeline_dur:.3f},"
-                    f"atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+                    f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS[aout]"
                 )
             elif clip_audio_mode == "duck":
                 vo_only_fc = (
@@ -531,9 +519,7 @@ def _run_ffmpeg_pipeline_sync(
                     "[ca][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
                 )
             else:
-                vo_only_fc = (
-                    "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
-                )
+                vo_only_fc = "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
             mix_cmd = [
                 ffmpeg_exe,
                 "-y",
@@ -699,9 +685,7 @@ def _run_ffmpeg_pipeline_sync(
                     f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
                     "asetpts=PTS-STARTPTS,asplit=2[vo_sc][fg];"
                 )
-                fallback_mix_expr = (
-                    "[1:a][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
-                )
+                fallback_mix_expr = "[1:a][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
             elif clip_audio_mode == "duck":
                 fg_stage = (
                     f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
@@ -879,9 +863,7 @@ def render_rough_cut_media_sync(
             counts = Counter(valid_hints)
             eff_ratio = max(counts.keys(), key=lambda r: counts[r])
 
-    dims_for_ratio = clip_dims or [
-        d for d in (node_dim_hints or []) if d[0] > 0 and d[1] > 0
-    ]
+    dims_for_ratio = clip_dims or [d for d in (node_dim_hints or []) if d[0] > 0 and d[1] > 0]
     target_w, target_h, resolved_ratio = resolve_rough_cut_canvas_size(
         ratio=eff_ratio,
         resolution=resolution,
@@ -987,9 +969,7 @@ def apply_timeline_render_version(
     snapshot_dict = spec_to_storage_dict(eff_spec)
 
     cur_out = dict(node.output or {})
-    existing_versions = [
-        dict(v) for v in list(cur_out.get("versions") or []) if isinstance(v, dict)
-    ]
+    existing_versions = [dict(v) for v in list(cur_out.get("versions") or []) if isinstance(v, dict)]
     max_ver = max(
         (
             int(v["version"])
@@ -1103,10 +1083,7 @@ async def persist_timeline_render_result(
     )
 
     clean_title = (title or "").strip()[:200] or "分镜粗剪成片"
-    eff_prompt_desc = (
-        prompt_desc
-        or f"分镜成片合成（共 {len(spec.video_clips)} 镜 · {ratio}）"
-    )
+    eff_prompt_desc = prompt_desc or f"分镜成片合成（共 {len(spec.video_clips)} 镜 · {ratio}）"
 
     uploaded_keys: list[str] = []
     db_persisted = False
@@ -1175,9 +1152,7 @@ async def persist_timeline_render_result(
                 if vn is not None:
                     v_out = vn.output or {}
                     cand_thumb = str(
-                        v_out.get("thumbnail_url")
-                        or (v_out.get("url") if vn.node_type == "image" else "")
-                        or ""
+                        v_out.get("thumbnail_url") or (v_out.get("url") if vn.node_type == "image" else "") or ""
                     ).strip()
                     if cand_thumb:
                         eff_thumb = cand_thumb
@@ -1362,11 +1337,7 @@ async def persist_timeline_render_result(
         except Exception:
             pass
 
-    live_rev = (
-        _extract_node_timeline_revision(persisted_node.config)
-        if persisted_node is not None
-        else None
-    )
+    live_rev = _extract_node_timeline_revision(persisted_node.config) if persisted_node is not None else None
     return {
         "url": stored.public_url,
         "object_key": stored.object_key,
@@ -1389,7 +1360,8 @@ async def export_storyboard_rough_cut(
     storage: StorageProvider | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Validate selected storyboard video/audio/BGM/subtitle nodes, stitch via FFmpeg, store MP4, and create/update node."""
+    """Validate selected storyboard video/audio/BGM/subtitle nodes, stitch via FFmpeg, store MP4, and
+    create/update node."""
     canvas_id = canvas.id
     store = storage or get_storage_provider()
     eff_save_mode = payload.effective_save_mode
@@ -1439,14 +1411,8 @@ async def export_storyboard_rough_cut(
             raise HTTPException(status_code=400, detail="所选音频节点尚未生成音频文件")
 
     bgm_node: CanvasNode | None = None
-    eff_bgm_node_id = (
-        payload.bgm_node_id
-        or (payload.bgm_clip.node_id if payload.bgm_clip is not None else None)
-    )
-    eff_bgm_url = (
-        payload.bgm_url
-        or (payload.bgm_clip.url if payload.bgm_clip is not None else None)
-    )
+    eff_bgm_node_id = payload.bgm_node_id or (payload.bgm_clip.node_id if payload.bgm_clip is not None else None)
+    eff_bgm_url = payload.bgm_url or (payload.bgm_clip.url if payload.bgm_clip is not None else None)
     eff_bgm_vol_db = (
         payload.bgm_clip.volume_db
         if (payload.bgm_clip is not None and payload.bgm_volume_db == -12.0)
@@ -1475,9 +1441,7 @@ async def export_storyboard_rough_cut(
             vn.node_type,
             vn.title or "",
             _extract_node_active_version(vn.output),
-            None
-            if vn.node_type == "image"
-            else (_safe_finite_float((vn.output or {}).get("duration"), 0.0) or None),
+            None if vn.node_type == "image" else (_safe_finite_float((vn.output or {}).get("duration"), 0.0) or None),
         )
         for vn in video_nodes
     ]
@@ -1526,9 +1490,7 @@ async def export_storyboard_rough_cut(
             node_dim_hints.append(dim_pair)
             dim_hints_map[vn.id] = dim_pair
 
-    bgm_url_clean = (
-        str(eff_bgm_url).strip() if (bgm_node is None and eff_bgm_url and str(eff_bgm_url).strip()) else ""
-    )
+    bgm_url_clean = str(eff_bgm_url).strip() if (bgm_node is None and eff_bgm_url and str(eff_bgm_url).strip()) else ""
     bgm_authorized_internal = False
     if bgm_url_clean and is_internal_storage_url(bgm_url_clean, storage=store):
         bgm_obj_key = extract_storage_object_key(bgm_url_clean, storage=store)
@@ -1538,9 +1500,7 @@ async def export_storyboard_rough_cut(
             requester_user_id=requester_user_id,
             canvas_id=canvas_id,
         ):
-            raise HTTPException(
-                status_code=403, detail="无权访问该内部存储 BGM 音频文件"
-            )
+            raise HTTPException(status_code=403, detail="无权访问该内部存储 BGM 音频文件")
         bgm_authorized_internal = True
 
     # Pre-authorize all clip/audio/bgm storage object keys BEFORE releasing DB tx (BE-P0-1)
@@ -1674,9 +1634,7 @@ async def export_storyboard_rough_cut(
                     ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
                     v_infos: list[MediaRefInfo] = []
                     has_image_clips = False
-                    for (vid, vtype, vtitle, vver, vdur_hint), cp in zip(
-                        video_meta_snapshots, clip_paths, strict=True
-                    ):
+                    for (vid, vtype, vtitle, vver, vdur_hint), cp in zip(video_meta_snapshots, clip_paths, strict=True):
                         if vtype == "image":
                             has_image_clips = True
                             v_infos.append(
@@ -1738,9 +1696,7 @@ async def export_storyboard_rough_cut(
                         from app.services.timeline_renderer import render_timeline_media_sync
 
                         media_paths_map: dict[str, Path] = {}
-                        for (vid, _vtype, _vt, _vv, _vd), cp in zip(
-                            video_meta_snapshots, clip_paths, strict=True
-                        ):
+                        for (vid, _vtype, _vt, _vv, _vd), cp in zip(video_meta_snapshots, clip_paths, strict=True):
                             media_paths_map[vid] = cp
                         if a_info is not None and audio_path is not None:
                             media_paths_map[a_info.node_id] = audio_path
@@ -1800,9 +1756,7 @@ async def export_storyboard_rough_cut(
                         legacy_spec,
                     ) = await asyncio.to_thread(_render_and_build_legacy_spec)
                 except subprocess.TimeoutExpired as exc:
-                    raise HTTPException(
-                        status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试"
-                    ) from exc
+                    raise HTTPException(status_code=504, detail="分镜粗剪合成超时，请减少片段数后重试") from exc
                 except (RuntimeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             finally:

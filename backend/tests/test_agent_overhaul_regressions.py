@@ -120,9 +120,7 @@ def test_context_split_alignment_and_tool_return_image_offload() -> None:
         ModelRequest(parts=[UserPromptPart(content="初始请求")]),
     ]
     for i in range(10):
-        history.append(
-            ModelResponse(parts=[ToolCallPart(tool_name="inspect", args={}, tool_call_id=f"tc_{i}")])
-        )
+        history.append(ModelResponse(parts=[ToolCallPart(tool_name="inspect", args={}, tool_call_id=f"tc_{i}")]))
         history.append(
             ModelRequest(
                 parts=[
@@ -152,9 +150,7 @@ def test_connection_validator_and_crop_pct_normalization() -> None:
     n_vid = SimpleNamespace(
         id="n_vid", node_type="video", title="镜头1", config={"params": {"video_mode": "first_last"}}
     )
-    n_txt = SimpleNamespace(
-        id="n_txt", node_type="text", title="分析", config={"model": "deepseek:deepseek-v4-pro"}
-    )
+    n_txt = SimpleNamespace(id="n_txt", node_type="text", title="分析", config={"model": "deepseek:deepseek-v4-pro"})
     all_nodes = [n_img1, n_img2, n_aud, n_vid, n_txt]
     e1 = SimpleNamespace(
         id="e1",
@@ -230,9 +226,7 @@ def test_idempotent_changeset_merge() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recovery_preserves_completed_fire_and_forget_and_heals_done_deadlock(
-    tmp_path, monkeypatch
-) -> None:
+async def test_recovery_preserves_completed_fire_and_forget_and_heals_done_deadlock(tmp_path, monkeypatch) -> None:
     """P0-1 & P0-2: Recovery heals done-node running TaskItem deadlock & preserves Rule-8 completed run ready tasks."""
     import app.orchestration.agent_runner as _ar
     import app.orchestration.recovery as _rec
@@ -280,9 +274,7 @@ async def test_recovery_preserves_completed_fire_and_forget_and_heals_done_deadl
                 created_at=old_ts,
                 updated_at=old_ts,
             )
-            nd_q = CanvasNode(
-                id="nd_q", canvas_id="c_rec", node_type="video", title="视频", status="queued"
-            )
+            nd_q = CanvasNode(id="nd_q", canvas_id="c_rec", node_type="video", title="视频", status="queued")
             tsk_q = TaskItem(
                 id="tsk_q",
                 run_id="run_rule8",
@@ -295,7 +287,8 @@ async def test_recovery_preserves_completed_fire_and_forget_and_heals_done_deadl
                 created_at=old_ts,
                 updated_at=old_ts,
             )
-            # Scenario B: waiting_generation run whose node finished ("done") before crash while TaskItem stuck "running"
+            # Scenario B: waiting_generation run whose node finished ("done") before crash while TaskItem
+            # stuck "running"
             run_wg = AgentRun(
                 id="run_wg",
                 canvas_id="c_rec",
@@ -341,7 +334,8 @@ async def test_recovery_preserves_completed_fire_and_forget_and_heals_done_deadl
 
 @pytest.mark.asyncio
 async def test_merge_production_bible_and_team_character_isolation(tmp_path: Any) -> None:
-    """Review P0 #1 & P2 #12: Project ProductionBible merges with canvas overrides; team cards never leak personal nodes."""
+    """Review P0 #1 & P2 #12: Project ProductionBible merges with canvas overrides; team cards never
+    leak personal nodes."""
     from app.agents.character_cards import (
         merge_production_bible,
         resolve_character_card_live_urls,
@@ -375,15 +369,9 @@ async def test_merge_production_bible_and_team_character_isolation(tmp_path: Any
         async with factory() as db:
             u = User(id="u_iso", username="u_iso", nickname="u_iso", password_hash="x")
             fld = CanvasFolder(id="fld_team", user_id="u_iso", name="TeamProject", space_type="team")
-            c_team_1 = Canvas(
-                id="c_team_1", user_id="u_iso", folder_id="fld_team", space_type="team", title="Ep1"
-            )
-            c_team_2 = Canvas(
-                id="c_team_2", user_id="u_iso", folder_id="fld_team", space_type="team", title="Ep2"
-            )
-            c_personal = Canvas(
-                id="c_priv", user_id="u_iso", folder_id=None, space_type="personal", title="Private"
-            )
+            c_team_1 = Canvas(id="c_team_1", user_id="u_iso", folder_id="fld_team", space_type="team", title="Ep1")
+            c_team_2 = Canvas(id="c_team_2", user_id="u_iso", folder_id="fld_team", space_type="team", title="Ep2")
+            c_personal = Canvas(id="c_priv", user_id="u_iso", folder_id=None, space_type="personal", title="Private")
             nd_team_sib = CanvasNode(
                 id="nd_team_sib",
                 canvas_id="c_team_2",
@@ -440,23 +428,17 @@ async def test_private_cloud_object_key_extraction_and_bounded_get_bytes(tmp_pat
 
     tos_store = _DummyCloudStorage("https://tos-cn-beijing.volces.com", "my-bucket")
     assert (
-        _extract_storage_object_key(
-            {}, "https://my-bucket.tos-cn-beijing.volces.com/canvas/a/img.png", tos_store
-        )
+        _extract_storage_object_key({}, "https://my-bucket.tos-cn-beijing.volces.com/canvas/a/img.png", tos_store)
         == "canvas/a/img.png"
     )
     s3_store = _DummyCloudStorage("https://s3.amazonaws.com", "my-bucket")
     assert (
-        _extract_storage_object_key(
-            {}, "https://my-bucket.s3.amazonaws.com/uploads/test.jpg?sig=1", s3_store
-        )
+        _extract_storage_object_key({}, "https://my-bucket.s3.amazonaws.com/uploads/test.jpg?sig=1", s3_store)
         == "uploads/test.jpg"
     )
     oss_store = _DummyCloudStorage("https://hangzhou.aliyuncs.com", "my-bucket")
     assert (
-        _extract_storage_object_key(
-            {}, "https://my-bucket.hangzhou.aliyuncs.com/dir/pic.webp", oss_store
-        )
+        _extract_storage_object_key({}, "https://my-bucket.hangzhou.aliyuncs.com/dir/pic.webp", oss_store)
         == "dir/pic.webp"
     )
 
@@ -481,7 +463,10 @@ async def test_private_cloud_object_key_extraction_and_bounded_get_bytes(tmp_pat
         canvas_id="c1",
         node_type="image",
         title="大图",
-        output={"url": "https://my-bucket.tos-cn-beijing.volces.com/canvas/c1/big.png", "object_key": "canvas/c1/big.png"},
+        output={
+            "url": "https://my-bucket.tos-cn-beijing.volces.com/canvas/c1/big.png",
+            "object_key": "canvas/c1/big.png",
+        },
     )
     loaded = await load_node_media(
         nd,
@@ -495,7 +480,8 @@ async def test_private_cloud_object_key_extraction_and_bounded_get_bytes(tmp_pat
 
 
 def test_image_studio_prompt_ratio_aliases_and_zero_relight() -> None:
-    """Review P0 #3, P1 #5, P2 #11: Top-level ratio without params, angle/lighting/region_norm aliases, 0.0 light coords."""
+    """Review P0 #3, P1 #5, P2 #11: Top-level ratio without params, angle/lighting/region_norm
+    aliases, 0.0 light coords."""
     from app.agents.ops.batch_executor import _build_image_studio_prompt_spec
     from app.services.image_studio import _apply_2d_relight_sync
 

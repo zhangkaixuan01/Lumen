@@ -106,9 +106,7 @@ def build_asset_meta_sql_filters(
     if exclude_deleted_library:
         del_lib_expr = json_text_field(Asset.meta, "deleted_from_library", is_pg=is_pg)
         if is_pg:
-            clauses.append(
-                or_(del_lib_expr.is_(None), del_lib_expr.notin_(("true", "1")))
-            )
+            clauses.append(or_(del_lib_expr.is_(None), del_lib_expr.notin_(("true", "1"))))
         else:
             clauses.append(
                 or_(
@@ -119,9 +117,7 @@ def build_asset_meta_sql_filters(
     if exclude_deleted_history:
         del_hist_expr = json_text_field(Asset.meta, "deleted_from_history", is_pg=is_pg)
         if is_pg:
-            clauses.append(
-                or_(del_hist_expr.is_(None), del_hist_expr.notin_(("true", "1")))
-            )
+            clauses.append(or_(del_hist_expr.is_(None), del_hist_expr.notin_(("true", "1"))))
         else:
             clauses.append(
                 or_(
@@ -159,16 +155,8 @@ async def get_user_team_ids(db: AsyncSession, user_id: str) -> set[str]:
     uid = str(user_id or "").strip()
     if not uid:
         return set()
-    owned_tids = set(
-        (await db.scalars(select(Team.id).where(Team.owner_id == uid))).all()
-    )
-    joined_tids = set(
-        (
-            await db.scalars(
-                select(TeamMember.team_id).where(TeamMember.user_id == uid)
-            )
-        ).all()
-    )
+    owned_tids = set((await db.scalars(select(Team.id).where(Team.owner_id == uid))).all())
+    joined_tids = set((await db.scalars(select(TeamMember.team_id).where(TeamMember.user_id == uid))).all())
     return owned_tids | joined_tids
 
 
@@ -204,13 +192,7 @@ async def preload_asset_canvases(
     canvas_cache: dict[str, Canvas | None],
 ) -> dict[str, Canvas | None]:
     """Batch-preload distinct referenced `Canvas` rows into `canvas_cache` in 1 query (no N+1)."""
-    missing_cids = list(
-        {
-            str(a.canvas_id)
-            for a in assets
-            if a.canvas_id and str(a.canvas_id) not in canvas_cache
-        }
-    )
+    missing_cids = list({str(a.canvas_id) for a in assets if a.canvas_id and str(a.canvas_id) not in canvas_cache})
     if not missing_cids:
         return canvas_cache
     for idx in range(0, len(missing_cids), 500):
@@ -266,9 +248,7 @@ async def is_asset_owner(
 
     if str(meta.get("space_type") or "") == "team":
         resolved_tid = str(meta.get("team_id") or "").strip() or (
-            str(cvs.team_id)
-            if (cvs is not None and cvs.space_type == "team" and cvs.team_id)
-            else None
+            str(cvs.team_id) if (cvs is not None and cvs.space_type == "team" and cvs.team_id) else None
         )
         if resolved_tid:
             if accessible_team_ids is not None:
@@ -349,10 +329,7 @@ async def resolve_team_id_for_asset_write(
         return next(iter(accessible_tids))
 
     default_team_id = await db.scalar(
-        select(Team.id)
-        .where(Team.owner_id == uid)
-        .order_by(Team.is_default.desc(), Team.created_at.asc())
-        .limit(1)
+        select(Team.id).where(Team.owner_id == uid).order_by(Team.is_default.desc(), Team.created_at.asc()).limit(1)
     )
     if default_team_id:
         return str(default_team_id)
@@ -370,15 +347,9 @@ async def is_team_asset_visible(
     canvas_cache: dict[str, Canvas | None] | None = None,
 ) -> bool:
     """Verify `asset` is a saved team library asset belonging to a team in `accessible_tids`."""
-    if (
-        meta.get("space_type") != "team"
-        or not bool(meta.get("saved"))
-        or meta.get("deleted_from_library")
-    ):
+    if meta.get("space_type") != "team" or not bool(meta.get("saved")) or meta.get("deleted_from_library"):
         return False
-    resolved_tid = await resolve_asset_team_id(
-        db, asset, meta, canvas_cache=canvas_cache
-    )
+    resolved_tid = await resolve_asset_team_id(db, asset, meta, canvas_cache=canvas_cache)
     return bool(resolved_tid and resolved_tid in accessible_tids)
 
 
@@ -413,11 +384,7 @@ async def ensure_user_asset_folder(
             raise ValueError("团队不存在或无权访问")
 
     pref_key = _asset_folder_pref_key(eff_space, clean_tid)
-    stmt = (
-        select(User)
-        .where(User.id == uid)
-        .execution_options(populate_existing=True)
-    )
+    stmt = select(User).where(User.id == uid).execution_options(populate_existing=True)
     if _is_postgres(db):
         stmt = stmt.with_for_update()
     user = await db.scalar(stmt)
@@ -472,11 +439,7 @@ async def delete_user_asset_folder(
     is_pg = _is_postgres(db)
 
     # Lock `User` row first to respect canonical PG lock order (`User -> Asset`).
-    user_stmt = (
-        select(User)
-        .where(User.id == uid)
-        .execution_options(populate_existing=True)
-    )
+    user_stmt = select(User).where(User.id == uid).execution_options(populate_existing=True)
     if is_pg:
         user_stmt = user_stmt.with_for_update()
     user = await db.scalar(user_stmt)
@@ -518,11 +481,7 @@ async def delete_user_asset_folder(
                     )
                 ).all()
             )
-        owned_canvas_ids = set(
-            (
-                await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))
-            ).all()
-        )
+        owned_canvas_ids = set((await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all())
         tenant_clauses: list[Any] = [meta_uid_expr == uid]
         all_cand_cids = team_canvas_ids | owned_canvas_ids
         if all_cand_cids:
@@ -531,15 +490,9 @@ async def delete_user_asset_folder(
             tenant_clauses.append(meta_tid_expr.in_(list(effective_tids)))
         base_stmt = base_stmt.where(or_(*tenant_clauses))
     else:
-        owned_canvas_ids = set(
-            (
-                await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))
-            ).all()
-        )
+        owned_canvas_ids = set((await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all())
         if owned_canvas_ids:
-            base_stmt = base_stmt.where(
-                or_(Asset.canvas_id.in_(owned_canvas_ids), meta_uid_expr == uid)
-            )
+            base_stmt = base_stmt.where(or_(Asset.canvas_id.in_(owned_canvas_ids), meta_uid_expr == uid))
         else:
             base_stmt = base_stmt.where(meta_uid_expr == uid)
 
@@ -573,9 +526,7 @@ async def delete_user_asset_folder(
             )
             if is_owner:
                 if eff_space == "team" and clean_tid:
-                    resolved_tid = await resolve_asset_team_id(
-                        db, r, meta, canvas_cache=canvas_cache
-                    )
+                    resolved_tid = await resolve_asset_team_id(db, r, meta, canvas_cache=canvas_cache)
                     if resolved_tid is not None and resolved_tid != clean_tid:
                         continue
                 owned_matching.append((r, meta))
@@ -635,8 +586,7 @@ async def delete_user_asset_folder(
 
     await db.flush()
     affected_after_updated_at = {
-        r.id: (r.updated_at.isoformat() if r.updated_at else now_dt.isoformat())
-        for r in affected_assets
+        r.id: (r.updated_at.isoformat() if r.updated_at else now_dt.isoformat()) for r in affected_assets
     }
     if commit:
         await db.commit()
@@ -703,9 +653,7 @@ async def list_user_asset_folder_names(
     clean_tid = str(team_id or "").strip() or None
     is_pg = _is_postgres(db)
 
-    user = await db.scalar(
-        select(User).where(User.id == uid).execution_options(populate_existing=True)
-    )
+    user = await db.scalar(select(User).where(User.id == uid).execution_options(populate_existing=True))
     prefs = dict(user.preferences or {}) if user is not None else {}
     by_space = _normalize_asset_folders_pref_map(prefs.get("asset_folders"))
     folders: list[str] = []
@@ -741,29 +689,24 @@ async def list_user_asset_folder_names(
             )
         ).all()
         team_canvas_ids = {str(cid) for cid, _ in team_canvas_rows if cid}
-        owned_canvas_ids = set(
-            (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
-        )
+        owned_canvas_ids = set((await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all())
         fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
         meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
         meta_tid_expr = json_text_field(Asset.meta, "team_id", is_pg=is_pg)
-        stmt = (
-            select(
-                fld_expr.label("folder"),
-                Asset.canvas_id,
-                meta_uid_expr.label("meta_uid"),
-                meta_tid_expr.label("meta_tid"),
-            )
-            .where(
-                *build_asset_meta_sql_filters(
-                    is_pg=is_pg,
-                    saved_only=True,
-                    exclude_deleted_library=True,
-                    space_type="team",
-                ),
-                fld_expr.is_not(None),
-                fld_expr != "",
-            )
+        stmt = select(
+            fld_expr.label("folder"),
+            Asset.canvas_id,
+            meta_uid_expr.label("meta_uid"),
+            meta_tid_expr.label("meta_tid"),
+        ).where(
+            *build_asset_meta_sql_filters(
+                is_pg=is_pg,
+                saved_only=True,
+                exclude_deleted_library=True,
+                space_type="team",
+            ),
+            fld_expr.is_not(None),
+            fld_expr != "",
         )
         tenant_clauses: list[Any] = [
             meta_uid_expr == uid,
@@ -791,9 +734,7 @@ async def list_user_asset_folder_names(
                 continue
             cvs = canvas_map.get(str(cid)) if cid else None
             resolved_tid = str(raw_mtid or "").strip() or (
-                str(cvs.team_id)
-                if (cvs is not None and cvs.space_type == "team" and cvs.team_id)
-                else None
+                str(cvs.team_id) if (cvs is not None and cvs.space_type == "team" and cvs.team_id) else None
             )
             if clean_tid and resolved_tid != clean_tid:
                 continue
@@ -816,37 +757,30 @@ async def list_user_asset_folder_names(
                     folders.append(fname)
     else:
         _add_pref_bucket("personal")
-        owned_canvas_ids = set(
-            (await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all()
-        )
+        owned_canvas_ids = set((await db.scalars(select(Canvas.id).where(Canvas.user_id == uid))).all())
         accessible_tids = await get_user_team_ids(db, uid)
         fld_expr = json_text_field(Asset.meta, "folder", is_pg=is_pg)
         meta_uid_expr = json_text_field(Asset.meta, "user_id", is_pg=is_pg)
-        stmt = (
-            select(
-                fld_expr.label("folder"),
-                Asset.canvas_id,
-                meta_uid_expr.label("meta_uid"),
-            )
-            .where(
-                *build_asset_meta_sql_filters(
-                    is_pg=is_pg,
-                    saved_only=True,
-                    exclude_deleted_library=True,
-                    space_type="personal",
-                ),
-                fld_expr.is_not(None),
-                fld_expr != "",
-            )
+        stmt = select(
+            fld_expr.label("folder"),
+            Asset.canvas_id,
+            meta_uid_expr.label("meta_uid"),
+        ).where(
+            *build_asset_meta_sql_filters(
+                is_pg=is_pg,
+                saved_only=True,
+                exclude_deleted_library=True,
+                space_type="personal",
+            ),
+            fld_expr.is_not(None),
+            fld_expr != "",
         )
         user_clause = meta_uid_expr == uid
         if owned_canvas_ids:
             stmt = stmt.where(or_(Asset.canvas_id.in_(owned_canvas_ids), user_clause))
         else:
             stmt = stmt.where(user_clause)
-        stmt = stmt.group_by(fld_expr, Asset.canvas_id, meta_uid_expr).order_by(
-            func.max(Asset.created_at).desc()
-        )
+        stmt = stmt.group_by(fld_expr, Asset.canvas_id, meta_uid_expr).order_by(func.max(Asset.created_at).desc())
         grouped_rows = (await db.execute(stmt)).all()
         ref_cids = list({str(cid) for _, cid, _ in grouped_rows if cid})
         canvas_map = {}

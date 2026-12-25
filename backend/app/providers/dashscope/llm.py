@@ -132,9 +132,7 @@ class DashScopeLLMProvider(LLMProvider):
         cache_key = (_current_loop_id(), api_key, compat_base)
         if self._openai is None or self._cached_client_key != cache_key:
             old_openai, old_http = self._openai, self._http_client
-            old_loop_id = (
-                self._cached_client_key[0] if self._cached_client_key is not None else None
-            )
+            old_loop_id = self._cached_client_key[0] if self._cached_client_key is not None else None
             self._http_client = _RealHttpxAsyncClient(
                 timeout=httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0),
                 trust_env=False,
@@ -206,9 +204,7 @@ class DashScopeLLMProvider(LLMProvider):
     async def generate_text(self, req: TextGenerationRequest) -> TextGenerationResult:
         api_key = (self.settings.dashscope_api_key or "").strip()
         if not api_key:
-            raise RuntimeError(
-                "未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key"
-            )
+            raise RuntimeError("未配置阿里云百炼 API Key，请先在「个人设置 → 模型服务」中配置你的百炼 API Key")
 
         bare_model = _bare_dashscope_model(req.model_id) or QWEN_3_8_OMNI_FLASH_MODEL_ID
         messages = self.build_messages(req)
@@ -257,23 +253,13 @@ class DashScopeLLMProvider(LLMProvider):
                         vendor_request_id = cid.strip()
 
                     choices = (
-                        chunk.get("choices")
-                        if isinstance(chunk, dict)
-                        else getattr(chunk, "choices", None)
+                        chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
                     ) or []
                     for choice in choices:
-                        delta = (
-                            choice.get("delta")
-                            if isinstance(choice, dict)
-                            else getattr(choice, "delta", None)
-                        )
+                        delta = choice.get("delta") if isinstance(choice, dict) else getattr(choice, "delta", None)
                         if delta is None:
                             continue
-                        d_content = (
-                            delta.get("content")
-                            if isinstance(delta, dict)
-                            else getattr(delta, "content", None)
-                        )
+                        d_content = delta.get("content") if isinstance(delta, dict) else getattr(delta, "content", None)
                         if isinstance(d_content, str) and d_content:
                             text_parts.append(d_content)
                         elif isinstance(d_content, list):
@@ -289,11 +275,7 @@ class DashScopeLLMProvider(LLMProvider):
                         if isinstance(d_reasoning, str) and d_reasoning:
                             reasoning_parts.append(d_reasoning)
 
-                    c_usage = (
-                        chunk.get("usage")
-                        if isinstance(chunk, dict)
-                        else getattr(chunk, "usage", None)
-                    )
+                    c_usage = chunk.get("usage") if isinstance(chunk, dict) else getattr(chunk, "usage", None)
                     if c_usage is not None:
                         parsed_u = _extract_usage_dict(c_usage)
                         if parsed_u:

@@ -150,10 +150,7 @@ def normalize_pin_colors(raw_colors: Any) -> tuple[list[str], list[str]]:
 def _is_derived_provenance_edge(ce: Any) -> bool:
     """Return True when `ce` is a non-input provenance edge (`edge_meta.relation == 'derived'`)."""
     edge_meta = getattr(ce, "edge_meta", None)
-    return (
-        isinstance(edge_meta, dict)
-        and str(edge_meta.get("relation") or "").strip().lower() == "derived"
-    )
+    return isinstance(edge_meta, dict) and str(edge_meta.get("relation") or "").strip().lower() == "derived"
 
 
 def normalize_edge_slot(raw_slot: Any) -> tuple[str | None, str | None]:
@@ -166,9 +163,7 @@ def normalize_edge_slot(raw_slot: Any) -> tuple[str | None, str | None]:
     mapped = EDGE_SLOT_SYNONYMS.get(s, s)
     if mapped in VALID_EDGE_SLOTS:
         return mapped, None
-    return None, (
-        f"不支持的连线槽位 '{raw_slot}'，可选值为: {', '.join(VALID_EDGE_SLOTS)}"
-    )
+    return None, (f"不支持的连线槽位 '{raw_slot}'，可选值为: {', '.join(VALID_EDGE_SLOTS)}")
 
 
 NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
@@ -220,9 +215,7 @@ NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
-DEFAULT_NODE_MODELS: dict[str, str] = {
-    mod: items[0][0] for mod, items in NODE_MODEL_CATALOG.items()
-}
+DEFAULT_NODE_MODELS: dict[str, str] = {mod: items[0][0] for mod, items in NODE_MODEL_CATALOG.items()}
 
 MEDIA_QUALITY_TIERS = ("auto", "economy", "quality")
 VALID_VIDEO_RESOLUTIONS = ("480p", "720p", "768p", "1080p", "2k", "4k")
@@ -688,9 +681,7 @@ def clamp_video_params_for_model(
         if raw_ratio and raw_ratio not in KLING_ALLOWED_VIDEO_RATIOS:
             params["ratio"] = _KLING_RATIO_CLAMP_MAP.get(raw_ratio, "16:9")
         if "kling-4.5" in m_low or "kling-4-5" in m_low:
-            is_draft_k45 = _coerce_param_bool(
-                params.get("is_draft") if "is_draft" in params else params.get("draft")
-            )
+            is_draft_k45 = _coerce_param_bool(params.get("is_draft") if "is_draft" in params else params.get("draft"))
             if is_draft_k45 and raw_res in ("", "480p", "720p"):
                 params["resolution"] = "480p"
             elif not raw_res:
@@ -804,9 +795,10 @@ def sync_video_mode_params(
             merged_params["video_mode"] = "reference" if omni_val == "auto" else omni_val
     elif "omni_reference_task_type" in incoming_patch:
         merged_params.pop("omni_reference_task_type", None)
-        if "video_mode" not in incoming_patch and str(
-            merged_params.get("video_mode") or ""
-        ).strip().lower() in ("edit", "extend"):
+        if "video_mode" not in incoming_patch and str(merged_params.get("video_mode") or "").strip().lower() in (
+            "edit",
+            "extend",
+        ):
             merged_params["video_mode"] = "reference"
 
     if "video_mode" in incoming_patch and not has_explicit_omni:
@@ -816,20 +808,14 @@ def sync_video_mode_params(
         elif vm in ("first_last", "reference"):
             merged_params.pop("omni_reference_task_type", None)
 
-    eff_vm = str(
-        merged_params.get("omni_reference_task_type") or merged_params.get("video_mode") or ""
-    ).strip().lower()
+    eff_vm = str(merged_params.get("omni_reference_task_type") or merged_params.get("video_mode") or "").strip().lower()
     if eff_vm in ("reference", "edit", "extend", "auto"):
         for fk in ("first_frame_url", "last_frame_url", "first_frame", "last_frame"):
             incoming_val = incoming_patch.get(fk)
             has_truthy_incoming = (
                 fk in incoming_patch
                 and incoming_val is not None
-                and (
-                    bool(str(incoming_val).strip())
-                    if isinstance(incoming_val, str)
-                    else bool(incoming_val)
-                )
+                and (bool(str(incoming_val).strip()) if isinstance(incoming_val, str) else bool(incoming_val))
             )
             if not has_truthy_incoming:
                 merged_params.pop(fk, None)
@@ -866,9 +852,7 @@ def can_downgrade_video_model(
     eff_img = max(int(ref_image_count or 0), len(p_imgs) if isinstance(p_imgs, list) else 0)
     eff_vid = max(int(ref_video_count or 0), len(p_vids) if isinstance(p_vids, list) else 0)
     eff_aud = max(int(ref_audio_count or 0), len(p_auds) if isinstance(p_auds, list) else 0)
-    raw_mode = str(
-        p.get("omni_reference_task_type") or p.get("video_mode") or ""
-    ).strip().lower()
+    raw_mode = str(p.get("omni_reference_task_type") or p.get("video_mode") or "").strip().lower()
     has_param_frames = raw_mode not in ("reference", "edit", "extend") and bool(
         str(p.get("first_frame_url") or "").strip()
         or str(p.get("last_frame_url") or "").strip()
@@ -1010,13 +994,10 @@ def can_downgrade_video_model(
             reasons_hl.append(f"{lbl_hl} 最长支持 10 秒视频（当前 {dur_val} 秒）")
         if eff_vid > 0 or eff_aud > 0:
             reasons_hl.append(
-                f"参考素材超出 {lbl_hl} 上限（不支持参考视频/音频，"
-                f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
+                f"参考素材超出 {lbl_hl} 上限（不支持参考视频/音频，当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
             )
         if eff_imgs_hl > 1 or has_last_frame_hl:
-            reasons_hl.append(
-                "海螺 Hailuo 2.3 系列仅支持单张首帧图生视频，首尾帧或多参考图请切换至 MiniMax-H3"
-            )
+            reasons_hl.append("海螺 Hailuo 2.3 系列仅支持单张首帧图生视频，首尾帧或多参考图请切换至 MiniMax-H3")
         elif "fast" in t_low and eff_imgs_hl == 0:
             reasons_hl.append(
                 "海螺 Hailuo 2.3 Fast 仅支持首帧图生视频，无参考图纯文生视频请使用 Hailuo 2.3 标准版或 MiniMax-H3"
@@ -1028,11 +1009,7 @@ def can_downgrade_video_model(
     if t_low.startswith("kling:") or "kling" in t_low:
         is_k45 = "4.5" in t_low or "4-5" in t_low or "kling45" in t_low
         is_komni = (not is_k45) and "omni" in t_low
-        lbl_kl = (
-            "可灵 Kling 4.5 Preview"
-            if is_k45
-            else ("可灵 Kling 3.0 Omni" if is_komni else "可灵 Kling 3.0")
-        )
+        lbl_kl = "可灵 Kling 4.5 Preview" if is_k45 else ("可灵 Kling 3.0 Omni" if is_komni else "可灵 Kling 3.0")
         max_k_dur = 45 if is_k45 else 15
         max_k_img = 7 if is_komni else 2
         max_k_vid = 1 if is_komni else 0
@@ -1074,12 +1051,7 @@ def can_downgrade_video_model(
             return False, "；".join(reasons_26)
         return True, None
 
-    is_2_0 = (
-        "seedance-2-0" in t_low
-        or "seedance-2.0" in t_low
-        or "seedance2.0" in t_low
-        or "seedance2-0" in t_low
-    )
+    is_2_0 = "seedance-2-0" in t_low or "seedance-2.0" in t_low or "seedance2.0" in t_low or "seedance2-0" in t_low
     if is_2_0:
         reasons: list[str] = []
         if draft_task_id:
@@ -1098,9 +1070,7 @@ def can_downgrade_video_model(
                 f"当前 {eff_img} 图 / {eff_vid} 视 / {eff_aud} 音）"
             )
         if eff_aud > 0 and eff_img == 0 and eff_vid == 0 and not has_param_frames:
-            reasons.append(
-                "Seedance 2.0 不支持纯音频参考（须至少包含 1 张参考图或 1 段参考视频），请保持 Seedance 2.5"
-            )
+            reasons.append("Seedance 2.0 不支持纯音频参考（须至少包含 1 张参考图或 1 段参考视频），请保持 Seedance 2.5")
         if reasons:
             return False, "；".join(reasons)
         return True, None
@@ -1178,11 +1148,7 @@ def can_downgrade_audio_model(
     )
     if raw_task in sep_tokens or raw_purpose in sep_tokens:
         reasons.append(f"{target_label} 不支持音频分轨（separate），请保持 Seed Audio 1.5")
-    if (
-        raw_task in dub_tokens
-        or raw_purpose in dub_tokens
-        or (has_non_empty_dub_cfg and raw_task != "generate")
-    ):
+    if raw_task in dub_tokens or raw_purpose in dub_tokens or (has_non_empty_dub_cfg and raw_task != "generate"):
         reasons.append(f"{target_label} 不支持视频翻配（dubbing），请保持 Seed Audio 1.5")
 
     p_vids = list(
@@ -1226,18 +1192,12 @@ def can_downgrade_audio_model(
         if raw_purpose in ("music", "bgm", "sfx", "sound_effect"):
             reasons.append(f"{target_label} 仅支持人声声音复刻（voice），不支持纯音乐/音效生成")
         if eff_aud > 1:
-            reasons.append(
-                f"{target_label} 每次仅支持 1 段参考音频（当前 {eff_aud} 段），请保留最清晰的 1 段人声"
-            )
+            reasons.append(f"{target_label} 每次仅支持 1 段参考音频（当前 {eff_aud} 段），请保留最清晰的 1 段人声")
         elif eff_aud == 0:
             raw_vcl_vc = str(p.get("voice_clone_id") or "").strip()
             raw_spk_vc = str(p.get("speaker_id") or "").strip()
             raw_vid_vc = str(p.get("voice_id") or "").strip()
-            any_vcl_vc = any(
-                tok.lower().startswith("vcl_")
-                for tok in (raw_vcl_vc, raw_vid_vc, raw_spk_vc)
-                if tok
-            )
+            any_vcl_vc = any(tok.lower().startswith("vcl_") for tok in (raw_vcl_vc, raw_vid_vc, raw_spk_vc) if tok)
             is_volc_icl_t = eff_t_low.startswith("volcengine:") or "icl" in eff_t_low
             if is_volc_icl_t:
                 if "_vcl_db_compatible" in p and any_vcl_vc:
@@ -1246,11 +1206,7 @@ def can_downgrade_audio_model(
                     vcl_ok_icl = any_vcl_vc
                 has_compat_vc_id = bool(
                     vcl_ok_icl
-                    or any(
-                        tok.startswith("S_")
-                        for tok in (raw_spk_vc, raw_vid_vc, raw_vcl_vc)
-                        if tok
-                    )
+                    or any(tok.startswith("S_") for tok in (raw_spk_vc, raw_vid_vc, raw_vcl_vc) if tok)
                     or bool(p.get("_has_default_volc_icl_slot"))
                 )
             else:
@@ -1271,9 +1227,7 @@ def can_downgrade_audio_model(
                         "cosyvoice-v3-plus-",
                     )
                 has_mismatch_ds = any(
-                    tok.lower().startswith(mismatch_ds_prefixes)
-                    for tok in (raw_vcl_vc, raw_vid_vc, raw_spk_vc)
-                    if tok
+                    tok.lower().startswith(mismatch_ds_prefixes) for tok in (raw_vcl_vc, raw_vid_vc, raw_spk_vc) if tok
                 )
                 if "_vcl_db_compatible" in p and any_vcl_vc and not bool(p.get("_vcl_db_compatible")):
                     has_compat_vc_id = not has_mismatch_ds and any(
@@ -1285,9 +1239,7 @@ def can_downgrade_audio_model(
                     has_compat_vc_id = not has_mismatch_ds and (
                         (bool(raw_vcl_vc) and not raw_vcl_vc.startswith("S_"))
                         or any(
-                            tok.lower().startswith(
-                                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-")
-                            )
+                            tok.lower().startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-"))
                             for tok in (raw_vid_vc, raw_spk_vc)
                             if tok
                         )
@@ -1302,18 +1254,14 @@ def can_downgrade_audio_model(
                         f"{target_label} 需接入 1 段参考人声音频或绑定兼容的百炼复刻音色 ID（当前 0 段参考音频）"
                     )
     elif eff_aud > 3:
-        reasons.append(
-            f"参考音频数量超出 {target_label} 上限（最多 3 段，当前 {eff_aud} 段），请保持 Seed Audio 1.5"
-        )
+        reasons.append(f"参考音频数量超出 {target_label} 上限（最多 3 段，当前 {eff_aud} 段），请保持 Seed Audio 1.5")
 
     uri_candidates: list[str] = [
         *(str(p.get(k) or "").strip() for k in ("voice_id", "voice_type", "speaker", "voice")),
         *p_auds,
     ]
     if any(u.lower().startswith(("speaker://", "file://")) for u in uri_candidates if u):
-        reasons.append(
-            f"{target_label} 不支持 speaker:// 或 file:// 专属音色/资产引用，请保持 Seed Audio 1.5"
-        )
+        reasons.append(f"{target_label} 不支持 speaker:// 或 file:// 专属音色/资产引用，请保持 Seed Audio 1.5")
 
     p_imgs = list(
         dict.fromkeys(
@@ -1473,10 +1421,7 @@ def can_downgrade_image_model(
             has_55_ld_opts = (
                 (
                     isinstance(ld_opts, dict)
-                    and (
-                        ld_opts.get("max_images") is not None
-                        or ld_opts.get("text_recognition") is not None
-                    )
+                    and (ld_opts.get("max_images") is not None or ld_opts.get("text_recognition") is not None)
                 )
                 or p.get("max_images") is not None
                 or p.get("text_recognition") is not None
@@ -1494,9 +1439,7 @@ def can_downgrade_image_model(
         else str(p.get("optimize_prompt_mode") or "").strip().lower()
     )
     if opt_mode == "fast" and not is_5_0_pro:
-        reasons.append(
-            f"{target_label} 不支持 optimize_prompt_options.mode='fast'（仅 Seedream 5.0 Pro 支持）"
-        )
+        reasons.append(f"{target_label} 不支持 optimize_prompt_options.mode='fast'（仅 Seedream 5.0 Pro 支持）")
 
     if reasons:
         return False, "；".join(reasons)
@@ -1590,10 +1533,7 @@ def enforce_economy_tier_model_guard(
             has_lf_p = bool(str(p.get("last_frame_url") or p.get("last_frame") or "").strip())
             p_ref_imgs = p.get("reference_images")
             inferred_has_imgs = bool(
-                ref_image_count > 0
-                or has_ff_p
-                or has_lf_p
-                or (isinstance(p_ref_imgs, list) and len(p_ref_imgs) > 0)
+                ref_image_count > 0 or has_ff_p or has_lf_p or (isinstance(p_ref_imgs, list) and len(p_ref_imgs) > 0)
             )
             if has_image_refs is False and not inferred_has_imgs:
                 if "hailuo-2.3" in eff_low or "hailuo-2-3" in eff_low:
@@ -1608,11 +1548,7 @@ def enforce_economy_tier_model_guard(
                 if not ok_mm_std:
                     return explicit_model, False
                 return "minimax:MiniMax-Hailuo-2.3", True
-            eff_mm_img_cnt = (
-                ref_image_count
-                if (ref_image_count > 0 or has_ff_p or has_lf_p)
-                else 1
-            )
+            eff_mm_img_cnt = ref_image_count if (ref_image_count > 0 or has_ff_p or has_lf_p) else 1
             ok_mm_down, _ = can_downgrade_video_model(
                 "minimax:MiniMax-Hailuo-2.3-Fast",
                 ref_image_count=eff_mm_img_cnt,
@@ -1804,19 +1740,20 @@ def resolve_smart_default_node_model(
             ),
             *ref_aud_items,
         ]
-        has_1_5_exclusive_uri = any(
-            u.lower().startswith(("speaker://", "file://")) for u in uri_candidates if u
-        )
+        has_1_5_exclusive_uri = any(u.lower().startswith(("speaker://", "file://")) for u in uri_candidates if u)
         dub_cfg = p.get("dubbing_config")
         has_non_empty_dub_cfg = (
             (isinstance(dub_cfg, dict) and len(dub_cfg) > 0)
             or (isinstance(dub_cfg, str) and bool(dub_cfg.strip()))
             or (bool(dub_cfg) and not isinstance(dub_cfg, (dict, str)))
         )
-        has_explicit_voice_purpose = (
-            purpose_a in ("voice", "tts", "speech", "narration", "dialogue")
-            or raw_purpose in ("voice", "tts", "speech", "narration", "dialogue")
-        )
+        has_explicit_voice_purpose = purpose_a in (
+            "voice",
+            "tts",
+            "speech",
+            "narration",
+            "dialogue",
+        ) or raw_purpose in ("voice", "tts", "speech", "narration", "dialogue")
 
         node_requires_1_5 = (
             purpose_a in ("separate", "split", "stem", "stems", "dubbing", "dub", "translate_dub")
@@ -1852,39 +1789,26 @@ def resolve_smart_default_node_model(
         has_vocal_song_cue = has_lyrics_param or (
             not is_explicit_instrumental
             and any(k in node_tp_low or k in u_low for k in _VOCAL_SONG_LYRICS_CUES)
-            and not any(
-                nk in node_tp_low
-                for nk in ("纯音乐", "无人声", "无歌词", "纯伴奏", "instrumental")
-            )
+            and not any(nk in node_tp_low for nk in ("纯音乐", "无人声", "无歌词", "纯伴奏", "instrumental"))
         )
-        is_pure_bgm_or_sfx_node = (
-            raw_purpose in ("music", "bgm", "sfx", "sound_effect")
-            or (
-                purpose_a in ("", "generate")
-                and not has_audio_ref
-                and not has_quoted_dialogue
-                and bool(node_tp_low)
-                and any(k in node_tp_low for k in _PURE_MUSIC_SFX_NODE_KEYWORDS)
-                and not any(k in node_tp_dialogue_clean for k in _SPOKEN_DIALOGUE_CUES)
-            )
+        is_pure_bgm_or_sfx_node = raw_purpose in ("music", "bgm", "sfx", "sound_effect") or (
+            purpose_a in ("", "generate")
+            and not has_audio_ref
+            and not has_quoted_dialogue
+            and bool(node_tp_low)
+            and any(k in node_tp_low for k in _PURE_MUSIC_SFX_NODE_KEYWORDS)
+            and not any(k in node_tp_dialogue_clean for k in _SPOKEN_DIALOGUE_CUES)
         )
 
         node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
-        dur_hint_a = (
-            node_dur_hint
-            if node_dur_hint > 0
-            else _extract_audio_duration_hint_sec(p, u_low)
-        )
+        dur_hint_a = node_dur_hint if node_dur_hint > 0 else _extract_audio_duration_hint_sec(p, u_low)
         if dur_hint_a > 120.0:
             if (
                 ark_enabled is False
                 and minimax_enabled
                 and raw_purpose not in ("sfx", "sound_effect")
                 and (
-                    raw_purpose in ("music", "bgm")
-                    or has_lyrics_param
-                    or has_vocal_song_cue
-                    or is_pure_bgm_or_sfx_node
+                    raw_purpose in ("music", "bgm") or has_lyrics_param or has_vocal_song_cue or is_pure_bgm_or_sfx_node
                 )
             ):
                 return "minimax:music-3.0"
@@ -1961,18 +1885,15 @@ def resolve_smart_default_node_model(
 
         raw_vid_tok = str(p.get("voice_id") or "").strip()
         raw_spk_tok = str(p.get("speaker_id") or "").strip()
-        s_slot_prefixed = (
-            str(p.get("speaker_id") or p.get("voice_id") or "").strip().startswith("S_")
-            or raw_vid_tok.startswith("S_")
-        )
+        s_slot_prefixed = str(p.get("speaker_id") or p.get("voice_id") or "").strip().startswith(
+            "S_"
+        ) or raw_vid_tok.startswith("S_")
         has_vc_binding = bool(
             str(p.get("voice_clone_id") or "").strip()
-            or str(p.get("voice_id") or p.get("speaker_id") or "").strip().startswith(
-                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_")
-            )
-            or raw_spk_tok.startswith(
-                ("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_")
-            )
+            or str(p.get("voice_id") or p.get("speaker_id") or "")
+            .strip()
+            .startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
+            or raw_spk_tok.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
         )
 
         _sep_dub_strict_kws = (
@@ -2015,20 +1936,14 @@ def resolve_smart_default_node_model(
                 or ("视频配音" in node_tp_low and not has_quoted_dialogue)
             )
             user_targets_sep_or_dub = (not node_tp_low or not has_quoted_dialogue) and (
-                (
-                    any(k in u_low for k in _sep_dub_strict_kws)
-                    and not (bool(node_tp_low) and _has_turn_vc_kw)
-                )
+                (any(k in u_low for k in _sep_dub_strict_kws) and not (bool(node_tp_low) and _has_turn_vc_kw))
                 or ("视频配音" in u_low and not _has_turn_vc_kw and eff_aud_ref_cnt == 0)
             )
             if node_targets_sep_or_dub or user_targets_sep_or_dub:
                 return "volcengine:doubao-seed-audio-1-5-261128"
 
         can_use_turn_vc_model = (
-            (not is_pure_bgm_or_sfx_node)
-            and eff_img_ref_cnt == 0
-            and eff_vid_ref_cnt == 0
-            and eff_aud_ref_cnt <= 1
+            (not is_pure_bgm_or_sfx_node) and eff_img_ref_cnt == 0 and eff_vid_ref_cnt == 0 and eff_aud_ref_cnt <= 1
         )
         if can_use_turn_vc_model:
             if "cosyvoice" in u_vc_clean:
@@ -2086,15 +2001,9 @@ def resolve_smart_default_node_model(
                     "别用百炼",
                 )
             )
-            if (
-                eff_ds_key
-                and not negated_bailian
-                and not s_slot_prefixed
-            ):
+            if eff_ds_key and not negated_bailian and not s_slot_prefixed:
                 return "dashscope:cosyvoice-v3-flash"
-            if volcengine_icl_enabled is True and (
-                s_slot_prefixed or (not eff_ds_key) or negated_bailian
-            ):
+            if volcengine_icl_enabled is True and (s_slot_prefixed or (not eff_ds_key) or negated_bailian):
                 return "volcengine:seed-icl-2.0"
 
         if ark_enabled is False and speech_enabled is False:
@@ -2182,9 +2091,7 @@ def resolve_smart_default_node_model(
     )
     if mod == "video":
         dur_val = _extract_duration_int(p.get("duration"))
-        vmode_for_route = str(
-            p.get("omni_reference_task_type") or p.get("video_mode") or ""
-        ).strip().lower()
+        vmode_for_route = str(p.get("omni_reference_task_type") or p.get("video_mode") or "").strip().lower()
         p_v_imgs = p.get("reference_images")
         p_v_vids = p.get("reference_videos")
         p_v_auds = p.get("reference_audios")
@@ -2283,39 +2190,24 @@ def resolve_smart_default_node_model(
                 return "dashscope:wan2.2-s2v"
             if dashscope_enabled is True and not negated_hw:
                 if vmode_for_route in ("edit", "extend") and dur_val <= 30:
-                    return (
-                        "dashscope:wan3.0-video-prime"
-                        if tier == "quality"
-                        else "dashscope:wan3.0-video"
-                    )
+                    return "dashscope:wan3.0-video-prime" if tier == "quality" else "dashscope:wan3.0-video"
                 return "dashscope:happywan-prime" if tier == "quality" else "dashscope:happywan"
             elif eff_ds_key and not negated_hw and dur_val <= 30:
-                return (
-                    "dashscope:wan3.0-video-prime"
-                    if tier == "quality"
-                    else "dashscope:wan3.0-video"
-                )
+                return "dashscope:wan3.0-video-prime" if tier == "quality" else "dashscope:wan3.0-video"
             if kling_enabled:
                 if (
                     dur_val > 15
                     and eff_v_vid_cnt == 0
                     and (
                         eff_v_img_cnt <= 1
-                        or (
-                            eff_v_img_cnt == 2
-                            and (vmode_for_route == "first_last" or has_ff_route or has_lf_route)
-                        )
+                        or (eff_v_img_cnt == 2 and (vmode_for_route == "first_last" or has_ff_route or has_lf_route))
                     )
                 ):
                     return "kling:kling-4.5-preview"
                 if (
                     eff_v_vid_cnt > 0
                     or eff_v_img_cnt > 2
-                    or (
-                        eff_v_img_cnt >= 2
-                        and vmode_for_route != "first_last"
-                        and not (has_ff_route or has_lf_route)
-                    )
+                    or (eff_v_img_cnt >= 2 and vmode_for_route != "first_last" and not (has_ff_route or has_lf_route))
                 ):
                     return "kling:kling-v3-omni"
                 return "kling:kling-v3"
@@ -2333,11 +2225,7 @@ def resolve_smart_default_node_model(
                     return "minimax:MiniMax-Hailuo-2.3-Fast"
                 return "minimax:MiniMax-Hailuo-2.3"
             if eff_ds_key and not negated_hw:
-                return (
-                    "dashscope:wan3.0-video-prime"
-                    if tier == "quality"
-                    else "dashscope:wan3.0-video"
-                )
+                return "dashscope:wan3.0-video-prime" if tier == "quality" else "dashscope:wan3.0-video"
 
     flash_allowed = True
     if mod == "image":
@@ -2355,11 +2243,7 @@ def resolve_smart_default_node_model(
             params=p,
         )
 
-    quality_target = (
-        AUTO_FLAGSHIP_VIDEO_MODEL
-        if (mod == "video" and is_video_draft_task)
-        else QUALITY_NODE_MODELS[mod]
-    )
+    quality_target = AUTO_FLAGSHIP_VIDEO_MODEL if (mod == "video" and is_video_draft_task) else QUALITY_NODE_MODELS[mod]
 
     # Explicit user prompt intent on the latest turn overrides ambient tier preference
     if u_low:
@@ -2447,11 +2331,7 @@ def resolve_smart_default_node_model(
                 chosen = ECONOMY_NODE_MODELS["video"]
 
     # Budget-aware graceful downshift in `auto` mode: if budget cannot afford Flagship but can afford Flash
-    if (
-        remaining_budget_cny is not None
-        and chosen == auto_flagship
-        and flash_allowed
-    ):
+    if remaining_budget_cny is not None and chosen == auto_flagship and flash_allowed:
         flagship_cost, _ = estimate_generation_cost_cny(mod, auto_flagship, p)
         flash_cost, _ = estimate_generation_cost_cny(mod, ECONOMY_NODE_MODELS[mod], p)
         if remaining_budget_cny + 1e-6 < flagship_cost and remaining_budget_cny + 1e-6 >= flash_cost:
@@ -2540,9 +2420,7 @@ def resolve_audio_smart_default_with_cards(
         )
     )
     param_aud_cnt = (
-        len(ref_aud_items)
-        if ref_aud_items
-        else (1 if str(p.get("voice_reference_audio_url") or "").strip() else 0)
+        len(ref_aud_items) if ref_aud_items else (1 if str(p.get("voice_reference_audio_url") or "").strip() else 0)
     )
     eff_aud_cnt = max(int(upstream_audio_ref_count or 0), param_aud_cnt)
 
@@ -2598,19 +2476,11 @@ def resolve_audio_smart_default_with_cards(
             c_vms = str(mc.get("voice_model_spec") or "").strip()
             c_vid = str(mc.get("voice_id") or "").strip()
             has_vc = bool(
-                c_vcl
-                or c_vref
-                or c_vid.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
+                c_vcl or c_vref or c_vid.startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
             )
-            norm_vms_chk, vms_chk_err = (
-                normalize_node_model_spec("audio", c_vms) if c_vms else (None, None)
-            )
+            norm_vms_chk, vms_chk_err = normalize_node_model_spec("audio", c_vms) if c_vms else (None, None)
             has_mm_preset = bool(
-                (
-                    norm_vms_chk
-                    and vms_chk_err is None
-                    and norm_vms_chk.startswith("minimax:speech-")
-                )
+                (norm_vms_chk and vms_chk_err is None and norm_vms_chk.startswith("minimax:speech-"))
                 or get_voice_preset_provider(c_vid) == "minimax"
             )
             has_any_v = bool(has_vc or has_mm_preset or (c_vid and c_vid.lower() != "auto"))
@@ -2683,15 +2553,9 @@ def resolve_audio_smart_default_with_cards(
             c_vms_raw = str(card.get("voice_model_spec") or "").strip()
             allowed_vids = {v for v in (c_vid, c_vcl) if v}
             if not has_param_vid or raw_param_vid in allowed_vids:
-                norm_c_vms, c_vms_err = (
-                    normalize_node_model_spec("audio", c_vms_raw) if c_vms_raw else (None, None)
-                )
+                norm_c_vms, c_vms_err = normalize_node_model_spec("audio", c_vms_raw) if c_vms_raw else (None, None)
                 node_dur_hint = _extract_audio_duration_hint_sec(p, f"{title or ''} {prompt or ''}")
-                dur_hint_a = (
-                    node_dur_hint
-                    if node_dur_hint > 0
-                    else _extract_audio_duration_hint_sec(p, u_low)
-                )
+                dur_hint_a = node_dur_hint if node_dur_hint > 0 else _extract_audio_duration_hint_sec(p, u_low)
                 negated_bailian = bool(_NEGATED_HAPPYWAN_RE.search(u_low)) or any(
                     k in u_low
                     for k in (
@@ -2707,24 +2571,14 @@ def resolve_audio_smart_default_with_cards(
                     c_vid.startswith("S_")
                     or c_vcl.startswith("S_")
                     or (
-                        c_vcl.lower().startswith("vcl_")
-                        and (not norm_c_vms or norm_c_vms == "volcengine:seed-icl-2.0")
+                        c_vcl.lower().startswith("vcl_") and (not norm_c_vms or norm_c_vms == "volcengine:seed-icl-2.0")
                     )
                 )
-                card_icl_ok = bool(
-                    volcengine_icl_enabled is True
-                    or (speech_enabled is True and card_has_s_slot)
-                )
+                card_icl_ok = bool(volcengine_icl_enabled is True or (speech_enabled is True and card_has_s_slot))
                 if norm_c_vms and c_vms_err is None:
-                    eff_ds_audio_ok = bool(
-                        dashscope_audio_enabled or dashscope_key_enabled or dashscope_enabled
-                    )
+                    eff_ds_audio_ok = bool(dashscope_audio_enabled or dashscope_key_enabled or dashscope_enabled)
                     vms_provider_ok = (
-                        (
-                            norm_c_vms.startswith("dashscope:")
-                            and eff_ds_audio_ok
-                            and not negated_bailian
-                        )
+                        (norm_c_vms.startswith("dashscope:") and eff_ds_audio_ok and not negated_bailian)
                         or (norm_c_vms == "volcengine:seed-icl-2.0" and card_icl_ok)
                         or (is_seed_audio_1_5_model(norm_c_vms) and ark_enabled is True)
                         or (norm_c_vms.startswith("minimax:speech-") and minimax_enabled)
@@ -2756,15 +2610,9 @@ def resolve_audio_smart_default_with_cards(
             card_p = voice_bound_cards[0]
             cp_vid = str(card_p.get("voice_id") or "").strip()
             cp_vms_raw = str(card_p.get("voice_model_spec") or "").strip()
-            norm_cp_vms, cp_vms_err = (
-                normalize_node_model_spec("audio", cp_vms_raw) if cp_vms_raw else (None, None)
-            )
+            norm_cp_vms, cp_vms_err = normalize_node_model_spec("audio", cp_vms_raw) if cp_vms_raw else (None, None)
             is_cp_minimax = bool(
-                (
-                    norm_cp_vms
-                    and cp_vms_err is None
-                    and norm_cp_vms.startswith("minimax:speech-")
-                )
+                (norm_cp_vms and cp_vms_err is None and norm_cp_vms.startswith("minimax:speech-"))
                 or get_voice_preset_provider(cp_vid) == "minimax"
             )
             if (
@@ -2813,11 +2661,8 @@ def resolve_audio_smart_default_with_cards(
         deepseek_enabled=deepseek_enabled,
     )
 
-_ALL_MODEL_LABELS: dict[str, str] = {
-    spec: label
-    for items in NODE_MODEL_CATALOG.values()
-    for spec, label in items
-}
+
+_ALL_MODEL_LABELS: dict[str, str] = {spec: label for items in NODE_MODEL_CATALOG.values() for spec, label in items}
 
 _MODALITY_MODEL_ALIASES: dict[str, dict[str, str]] = {
     "image": {
@@ -3108,11 +2953,7 @@ def is_voice_clone_audio_model(
     from app.providers.volcengine.audio import is_seed_icl_2_0_model
 
     if model_id is not None:
-        prov_name = (
-            str(getattr(model_spec_or_provider, "provider_name", model_spec_or_provider) or "")
-            .strip()
-            .lower()
-        )
+        prov_name = str(getattr(model_spec_or_provider, "provider_name", model_spec_or_provider) or "").strip().lower()
         mid = str(model_id or "").strip()
         if not mid:
             return False
@@ -3221,8 +3062,7 @@ def normalize_node_model_spec(modality: str, raw_model: Any) -> tuple[str | None
         if matched_other:
             opts_str = " | ".join(f"{s} ({lbl})" for s, lbl in catalog)
             return None, (
-                f"模型 '{raw_s}' 属于 {other_mod} 模态，不能用于 {mod} 节点；"
-                f"{mod} 节点可选模型为: {opts_str}"
+                f"模型 '{raw_s}' 属于 {other_mod} 模态，不能用于 {mod} 节点；{mod} 节点可选模型为: {opts_str}"
             )
 
     # 4. Allow custom Volcengine Ark Endpoint IDs (`volcengine:ep-...` or `ep-...`) & OpenAI-compat text specs
@@ -3505,11 +3345,7 @@ def _is_asset_authorized(
             return False
         eff_tid = str(meta.get("team_id") or "").strip() or (
             str(asset_canvas.team_id).strip()
-            if (
-                asset_canvas is not None
-                and asset_canvas.space_type == "team"
-                and asset_canvas.team_id
-            )
+            if (asset_canvas is not None and asset_canvas.space_type == "team" and asset_canvas.team_id)
             else ""
         )
         return bool(eff_tid) and str(eff_tid) == str(canvas.team_id)
@@ -3536,9 +3372,6 @@ def _is_template_authorized(
         if requester_user_id and tpl.user_id == requester_user_id:
             return True
         return bool(
-            canvas.space_type == "team"
-            and not canvas.team_id
-            and canvas.user_id
-            and tpl.user_id == canvas.user_id
+            canvas.space_type == "team" and not canvas.team_id and canvas.user_id and tpl.user_id == canvas.user_id
         )
     return bool(requester_user_id and tpl.user_id == requester_user_id)

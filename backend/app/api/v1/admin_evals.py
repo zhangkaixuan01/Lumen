@@ -103,9 +103,7 @@ def _escape_like(term: str) -> str:
 def _compute_overall_settings_source(
     resolved: ResolvedEvalSettings,
 ) -> Literal["admin_db", "env", "unconfigured"]:
-    cred_sources = (
-        list(resolved.secret_sources.values()) + list(resolved.endpoint_sources.values())
-    )
+    cred_sources = list(resolved.secret_sources.values()) + list(resolved.endpoint_sources.values())
     if any(src == "admin_db" for src in cred_sources):
         return "admin_db"
     if any(src == "env" for src in cred_sources):
@@ -133,12 +131,17 @@ def _flatten_settings_payload(raw: dict[str, Any] | None) -> dict[str, Any]:
                     flat[nk] = nv
         else:
             flat[k] = v
-    allowed = set(EVAL_SECRET_KEYS) | set(EVAL_ENDPOINT_KEYS) | set(EVAL_SCALAR_KEYS) | {
-        "candidate_model",
-        "candidate_model_spec",
-        "judge_model",
-        "judge_model_spec",
-    }
+    allowed = (
+        set(EVAL_SECRET_KEYS)
+        | set(EVAL_ENDPOINT_KEYS)
+        | set(EVAL_SCALAR_KEYS)
+        | {
+            "candidate_model",
+            "candidate_model_spec",
+            "judge_model",
+            "judge_model_spec",
+        }
+    )
     return {k: v for k, v in flat.items() if k in allowed}
 
 
@@ -155,12 +158,7 @@ def _canonicalize_eval_llm_spec(raw: str | None, *, field_name: str) -> str:
 
 def _model_has_credentials(model_spec: str | None, resolved: ResolvedEvalSettings) -> bool:
     provider, model_id = parse_eval_model_spec(model_spec)
-    if (
-        not provider
-        or not model_id
-        or provider not in _EVAL_LLM_PROVIDERS
-        or _is_non_llm_media_model_id(model_id)
-    ):
+    if not provider or not model_id or provider not in _EVAL_LLM_PROVIDERS or _is_non_llm_media_model_id(model_id):
         return False
     if provider == "deepseek":
         return bool(resolved.secrets.get("eval_deepseek_api_key"))
@@ -313,10 +311,7 @@ def _validate_case_model(payload: dict[str, Any]) -> EvalCaseYamlModel:
     try:
         return EvalCaseYamlModel.model_validate(payload)
     except ValidationError as exc:
-        msgs = [
-            f"{'.'.join(str(x) for x in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
-            for err in exc.errors()
-        ]
+        msgs = [f"{'.'.join(str(x) for x in err.get('loc', ()))}: {err.get('msg', 'invalid')}" for err in exc.errors()]
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="评测用例格式校验失败：" + "；".join(msgs[:5]),
@@ -469,10 +464,7 @@ async def _resolve_matching_active_cases(
 
 async def _get_active_eval_run_id(db: AsyncSession) -> str | None:
     return await db.scalar(
-        select(EvalRun.id)
-        .where(EvalRun.status.in_(_ACTIVE_RUN_STATUSES))
-        .order_by(EvalRun.created_at.desc())
-        .limit(1)
+        select(EvalRun.id).where(EvalRun.status.in_(_ACTIVE_RUN_STATUSES)).order_by(EvalRun.created_at.desc()).limit(1)
     )
 
 
@@ -485,9 +477,7 @@ async def _load_version_tags_map(
         return {}
     rows = (
         await db.execute(
-            select(AgentSpecVersion.id, AgentSpecVersion.version_tag).where(
-                AgentSpecVersion.id.in_(clean_ids)
-            )
+            select(AgentSpecVersion.id, AgentSpecVersion.version_tag).where(AgentSpecVersion.id.in_(clean_ids))
         )
     ).all()
     return {str(vid): str(tag) for vid, tag in rows if vid}
@@ -505,14 +495,10 @@ async def _load_prod_kpis_by_version(
         select(
             UsageAuditLog.agent_spec_version_id.label("ver_id"),
             func.count(UsageAuditLog.id).label("total_calls"),
-            func.coalesce(func.sum(case((status_low == "failed", 1), else_=0)), 0).label(
-                "failed_calls"
-            ),
+            func.coalesce(func.sum(case((status_low == "failed", 1), else_=0)), 0).label("failed_calls"),
             func.coalesce(func.sum(UsageAuditLog.cost_cny), zero_dec).label("total_cost_cny"),
             func.coalesce(func.sum(UsageAuditLog.input_tokens), 0).label("total_input_tokens"),
-            func.coalesce(func.sum(UsageAuditLog.cache_read_tokens), 0).label(
-                "total_cache_read_tokens"
-            ),
+            func.coalesce(func.sum(UsageAuditLog.cache_read_tokens), 0).label("total_cache_read_tokens"),
             func.avg(UsageAuditLog.latency_ms).label("avg_latency_ms"),
         )
         .where(UsageAuditLog.agent_spec_version_id.in_(version_ids))
@@ -537,9 +523,7 @@ async def _load_prod_kpis_by_version(
             "avg_cost_cny": round(total_cost / total_calls, 6) if total_calls > 0 else 0.0,
             "cache_hit_rate": round(min(1.0, cache_tok / in_tok), 4) if in_tok > 0 else 0.0,
             "avg_latency_ms": (
-                int(round(float(row.avg_latency_ms)))
-                if total_calls > 0 and row.avg_latency_ms is not None
-                else None
+                int(round(float(row.avg_latency_ms))) if total_calls > 0 and row.avg_latency_ms is not None else None
             ),
         }
     return out
@@ -654,13 +638,7 @@ async def list_spec_versions(
     live_snap = build_current_agent_spec_snapshot()
     live_spec_hash = str(live_snap["spec_hash"])
 
-    versions = list(
-        (
-            await db.scalars(
-                select(AgentSpecVersion).order_by(AgentSpecVersion.seq.desc())
-            )
-        ).all()
-    )
+    versions = list((await db.scalars(select(AgentSpecVersion).order_by(AgentSpecVersion.seq.desc()))).all())
     ver_ids = [v.id for v in versions]
 
     latest_runs_by_ver: dict[str, EvalRun] = {}
@@ -688,9 +666,7 @@ async def list_spec_versions(
         latest_runs = list(
             (
                 await db.scalars(
-                    select(EvalRun)
-                    .join(ranked_subq, EvalRun.id == ranked_subq.c.run_id)
-                    .where(ranked_subq.c.rn == 1)
+                    select(EvalRun).join(ranked_subq, EvalRun.id == ranked_subq.c.run_id).where(ranked_subq.c.rn == 1)
                 )
             ).all()
         )
@@ -773,9 +749,7 @@ async def diff_spec_versions(
     if clean_compare:
         from_ver = await db.get(AgentSpecVersion, clean_compare)
         if from_ver is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="对比基准 Agent Spec 版本不存在"
-            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="对比基准 Agent Spec 版本不存在")
     elif to_ver.parent_version_id:
         from_ver = await db.get(AgentSpecVersion, to_ver.parent_version_id)
 
@@ -877,13 +851,9 @@ async def list_eval_cases(
     if source and source.strip():
         conditions.append(EvalCase.source == source.strip())
     if is_active is not None:
-        conditions.append(
-            func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(is_active)
-        )
+        conditions.append(func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(is_active))
     elif active_only:
-        conditions.append(
-            func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(True)
-        )
+        conditions.append(func.coalesce(EvalCase.ui_active_override, EvalCase.is_active).is_(True))
     if q and q.strip():
         pattern = f"%{_escape_like(q.strip())}%"
         conditions.append(
@@ -898,9 +868,7 @@ async def list_eval_cases(
     rows = list(
         (
             await db.scalars(
-                select(EvalCase)
-                .where(*conditions)
-                .order_by(EvalCase.suite.asc(), EvalCase.case_key.asc())
+                select(EvalCase).where(*conditions).order_by(EvalCase.suite.asc(), EvalCase.case_key.asc())
             )
         ).all()
     )
@@ -950,9 +918,7 @@ async def list_eval_cases(
                 run_trials = trials_by_run.get(run.id) or []
                 if not run_trials:
                     continue
-                computed = compute_run_summary_metrics(
-                    run_trials, trials_per_case=run.trials_per_case
-                )
+                computed = compute_run_summary_metrics(run_trials, trials_per_case=run.trials_per_case)
                 per_case = computed.get("per_case") or {}
 
             for ck in list(remaining_keys):
@@ -1009,9 +975,7 @@ async def export_eval_cases_yaml(
     rows = list(
         (
             await db.scalars(
-                select(EvalCase)
-                .where(*conditions)
-                .order_by(EvalCase.suite.asc(), EvalCase.case_key.asc())
+                select(EvalCase).where(*conditions).order_by(EvalCase.suite.asc(), EvalCase.case_key.asc())
             )
         ).all()
     )
@@ -1056,9 +1020,7 @@ async def create_case_from_audit(
         overwrite_if_exists = overwrite_if_exists or nested_overwrite
         raw_payload["draft"] = draft_copy
 
-    existing_row = await db.scalar(
-        select(EvalCase).where(EvalCase.source_audit_id == audit_id).limit(1)
-    )
+    existing_row = await db.scalar(select(EvalCase).where(EvalCase.source_audit_id == audit_id).limit(1))
     if existing_row is not None and (not overwrite_if_exists or existing_row.source == "git_yaml"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1070,9 +1032,7 @@ async def create_case_from_audit(
 
     if existing_row is not None:
         dup_key = await db.scalar(
-            select(EvalCase.id)
-            .where(EvalCase.case_key == model.case_key, EvalCase.id != existing_row.id)
-            .limit(1)
+            select(EvalCase.id).where(EvalCase.case_key == model.case_key, EvalCase.id != existing_row.id).limit(1)
         )
         if dup_key is not None:
             raise HTTPException(
@@ -1097,9 +1057,7 @@ async def create_case_from_audit(
         await db.refresh(existing_row)
         return _serialize_eval_case(existing_row)
 
-    dup_key = await db.scalar(
-        select(EvalCase.id).where(EvalCase.case_key == model.case_key).limit(1)
-    )
+    dup_key = await db.scalar(select(EvalCase.id).where(EvalCase.case_key == model.case_key).limit(1))
     if dup_key is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1138,9 +1096,7 @@ async def create_manual_eval_case(
     normalized = _normalize_case_payload(payload)
     model = _validate_case_model(normalized)
 
-    dup = await db.scalar(
-        select(EvalCase.id).where(EvalCase.case_key == model.case_key).limit(1)
-    )
+    dup = await db.scalar(select(EvalCase.id).where(EvalCase.case_key == model.case_key).limit(1))
     if dup is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1225,9 +1181,7 @@ async def patch_eval_case(
 
     if model.case_key != row.case_key:
         dup = await db.scalar(
-            select(EvalCase.id)
-            .where(EvalCase.case_key == model.case_key, EvalCase.id != row.id)
-            .limit(1)
+            select(EvalCase.id).where(EvalCase.case_key == model.case_key, EvalCase.id != row.id).limit(1)
         )
         if dup is not None:
             raise HTTPException(
@@ -1281,15 +1235,9 @@ async def clone_eval_case(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="评测用例不存在")
 
-    req_key = (
-        (body.case_key or "").strip() if body is not None and body.case_key is not None else ""
-    )
-    req_title = (
-        (body.title or "").strip() if body is not None and body.title is not None else ""
-    )
-    req_suite = (
-        (body.suite or "").strip() if body is not None and body.suite is not None else ""
-    )
+    req_key = (body.case_key or "").strip() if body is not None and body.case_key is not None else ""
+    req_title = (body.title or "").strip() if body is not None and body.title is not None else ""
+    req_suite = (body.suite or "").strip() if body is not None and body.suite is not None else ""
 
     if req_key:
         new_key = req_key
@@ -1297,9 +1245,7 @@ async def clone_eval_case(
         base_prefix = row.case_key[:110].rstrip("._-") or "case"
         new_key = f"{base_prefix}_copy_{secrets.token_hex(3)}"
         for _ in range(5):
-            exists = await db.scalar(
-                select(EvalCase.id).where(EvalCase.case_key == new_key).limit(1)
-            )
+            exists = await db.scalar(select(EvalCase.id).where(EvalCase.case_key == new_key).limit(1))
             if exists is None:
                 break
             new_key = f"{base_prefix}_copy_{secrets.token_hex(4)}"
@@ -1389,10 +1335,7 @@ async def list_eval_runs(
     runs = list((await db.scalars(stmt)).all())
 
     active_run = await db.scalar(
-        select(EvalRun)
-        .where(EvalRun.status.in_(_ACTIVE_RUN_STATUSES))
-        .order_by(EvalRun.created_at.desc())
-        .limit(1)
+        select(EvalRun).where(EvalRun.status.in_(_ACTIVE_RUN_STATUSES)).order_by(EvalRun.created_at.desc()).limit(1)
     )
     version_ids = [r.spec_version_id for r in runs]
     if active_run is not None:
@@ -1400,10 +1343,7 @@ async def list_eval_runs(
     tags_map = await _load_version_tags_map(db, version_ids)
 
     return {
-        "items": [
-            _serialize_eval_run(r, spec_version_tag=tags_map.get(r.spec_version_id or ""))
-            for r in runs
-        ],
+        "items": [_serialize_eval_run(r, spec_version_tag=tags_map.get(r.spec_version_id or "")) for r in runs],
         "total": total,
         "active_run_id": active_run.id if active_run is not None else None,
         "active_run": (
@@ -1433,19 +1373,13 @@ async def estimate_eval_run(
     total_trials = active_case_count * trials_per_case
 
     raw_cand_spec = (
-        body.candidate_model_spec
-        if body.candidate_model_spec is not None
-        else resolved.default_candidate_model
+        body.candidate_model_spec if body.candidate_model_spec is not None else resolved.default_candidate_model
     )
     cand_spec = _canonicalize_eval_llm_spec(raw_cand_spec, field_name="candidate_model_spec")
     if body.judge_model_spec is not None:
-        judge_spec = _canonicalize_eval_llm_spec(
-            body.judge_model_spec, field_name="judge_model_spec"
-        )
+        judge_spec = _canonicalize_eval_llm_spec(body.judge_model_spec, field_name="judge_model_spec")
     elif body.enable_judge:
-        judge_spec = _canonicalize_eval_llm_spec(
-            resolved.default_judge_model, field_name="judge_model_spec"
-        )
+        judge_spec = _canonicalize_eval_llm_spec(resolved.default_judge_model, field_name="judge_model_spec")
     else:
         judge_spec = (resolved.default_judge_model or "").strip()
     agent_ready = _model_has_credentials(cand_spec, resolved)
@@ -1465,9 +1399,7 @@ async def estimate_eval_run(
     active_run_id = await _get_active_eval_run_id(db)
 
     live_hash = str(build_current_agent_spec_snapshot()["spec_hash"])
-    live_ver = await db.scalar(
-        select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == live_hash).limit(1)
-    )
+    live_ver = await db.scalar(select(AgentSpecVersion).where(AgentSpecVersion.spec_hash == live_hash).limit(1))
 
     return {
         "active_case_count": active_case_count,
@@ -1507,20 +1439,12 @@ async def create_eval_run(
 
     resolved = await resolve_effective_eval_settings(db)
     raw_cand_spec = (
-        body.candidate_model_spec
-        if body.candidate_model_spec is not None
-        else resolved.default_candidate_model
+        body.candidate_model_spec if body.candidate_model_spec is not None else resolved.default_candidate_model
     )
     cand_spec = _canonicalize_eval_llm_spec(raw_cand_spec, field_name="candidate_model_spec")
     if body.enable_judge:
-        raw_judge_spec = (
-            body.judge_model_spec
-            if body.judge_model_spec is not None
-            else resolved.default_judge_model
-        )
-        judge_spec: str | None = _canonicalize_eval_llm_spec(
-            raw_judge_spec, field_name="judge_model_spec"
-        )
+        raw_judge_spec = body.judge_model_spec if body.judge_model_spec is not None else resolved.default_judge_model
+        judge_spec: str | None = _canonicalize_eval_llm_spec(raw_judge_spec, field_name="judge_model_spec")
     else:
         judge_spec = None
 
@@ -1574,9 +1498,7 @@ async def create_eval_run(
 
     clean_suites = [s.strip() for s in body.suites if s and s.strip()]
     clean_keys = [k.strip() for k in body.case_keys if k and k.strip()]
-    default_name = (
-        f"Eval {spec_ver.version_tag} · {','.join(clean_suites) if clean_suites else 'selected'}"
-    )[:255]
+    default_name = (f"Eval {spec_ver.version_tag} · {','.join(clean_suites) if clean_suites else 'selected'}")[:255]
     run_name = (body.name or "").strip()[:255] or default_name
 
     run = EvalRun(
@@ -1670,18 +1592,10 @@ async def compare_runs(
         )
 
     # Gather metadata & human reviews for all involved case_keys
-    all_keys = sorted(
-        {
-            str(t.case_key_snapshot)
-            for t in (*cand_trials, *base_trials)
-            if t.case_key_snapshot
-        }
-    )
+    all_keys = sorted({str(t.case_key_snapshot) for t in (*cand_trials, *base_trials) if t.case_key_snapshot})
     cases_map: dict[str, EvalCase] = {}
     if all_keys:
-        case_rows = list(
-            (await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_keys)))).all()
-        )
+        case_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_keys)))).all())
         cases_map = {c.case_key: c for c in case_rows}
 
     reviews_by_key: dict[str, EvalHumanReview] = {}
@@ -1800,9 +1714,7 @@ async def compare_runs(
                 "cost_cny_delta": None,
                 "review_verdict": rev.verdict if rev is not None else None,
                 "review_human_score": (
-                    float(rev.human_score)
-                    if rev is not None and rev.human_score is not None
-                    else None
+                    float(rev.human_score) if rev is not None and rev.human_score is not None else None
                 ),
                 "review_notes": rev.notes if rev is not None else "",
             }
@@ -1812,9 +1724,7 @@ async def compare_runs(
         "baseline_run_id": None,
         "candidate_run_id": cand_run.id,
         "baseline_run": None,
-        "candidate_run": _serialize_eval_run(
-            cand_run, spec_version_tag=tags_map.get(cand_run.spec_version_id or "")
-        ),
+        "candidate_run": _serialize_eval_run(cand_run, spec_version_tag=tags_map.get(cand_run.spec_version_id or "")),
         "overlap_count": len(single_cases),
         "added_cases": [],
         "removed_cases": [],
@@ -1880,16 +1790,10 @@ async def cancel_eval_run(
         )
 
     await db.commit()
-    refreshed = await db.scalar(
-        select(EvalRun)
-        .where(EvalRun.id == run_id)
-        .execution_options(populate_existing=True)
-    )
+    refreshed = await db.scalar(select(EvalRun).where(EvalRun.id == run_id).execution_options(populate_existing=True))
     if refreshed is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="EvalRun 不存在")
-    return _serialize_eval_run(
-        refreshed, spec_version_tag=tags_map.get(refreshed.spec_version_id or "")
-    )
+    return _serialize_eval_run(refreshed, spec_version_tag=tags_map.get(refreshed.spec_version_id or ""))
 
 
 @router.post("/runs/{run_id}/retry-judge")
@@ -1952,9 +1856,7 @@ async def retry_eval_run_judge(
         )
     ).one()
     run_cost_dec = (
-        run.total_cost_cny
-        if isinstance(run.total_cost_cny, Decimal)
-        else Decimal(str(run.total_cost_cny or 0))
+        run.total_cost_cny if isinstance(run.total_cost_cny, Decimal) else Decimal(str(run.total_cost_cny or 0))
     )
     trials_cost_dec = (
         budget_agg.trials_cost_cny
@@ -1963,11 +1865,7 @@ async def retry_eval_run_judge(
     )
     existing_cost_cny = max(run_cost_dec, trials_cost_dec)
     existing_tokens = int(budget_agg.trials_tokens or 0)
-    max_cost_cny = (
-        run.max_cost_cny
-        if isinstance(run.max_cost_cny, Decimal)
-        else Decimal(str(run.max_cost_cny or 0))
-    )
+    max_cost_cny = run.max_cost_cny if isinstance(run.max_cost_cny, Decimal) else Decimal(str(run.max_cost_cny or 0))
     max_total_tokens = int(run.max_total_tokens or 0)
 
     if max_cost_cny > 0 and existing_cost_cny >= max_cost_cny:
@@ -2083,17 +1981,11 @@ async def retry_eval_run_judge(
             detail="评测任务队列暂不可用（Redis/ARQ 入队失败），已恢复批次原状态，请稍后重试。",
         ) from exc
 
-    refreshed = await db.scalar(
-        select(EvalRun)
-        .where(EvalRun.id == run.id)
-        .execution_options(populate_existing=True)
-    )
+    refreshed = await db.scalar(select(EvalRun).where(EvalRun.id == run.id).execution_options(populate_existing=True))
     if refreshed is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="EvalRun 不存在")
     tags_map = await _load_version_tags_map(db, [refreshed.spec_version_id])
-    return _serialize_eval_run(
-        refreshed, spec_version_tag=tags_map.get(refreshed.spec_version_id or "")
-    )
+    return _serialize_eval_run(refreshed, spec_version_tag=tags_map.get(refreshed.spec_version_id or ""))
 
 
 @router.get("/runs/{run_id}/cases/{case_key}/trials")

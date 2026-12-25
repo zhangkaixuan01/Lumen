@@ -35,24 +35,18 @@ class UsageAuditLog(TimestampMixin, Base):
         Index("ix_audit_run_id", "run_id"),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("aud")
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("aud"))
     # running | success | failed | cancelled
     status: Mapped[str] = mapped_column(String(24), default="running", nullable=False)
 
     # Actor & network origin
-    user_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
+    user_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     username_snapshot: Mapped[str | None] = mapped_column(String(100), nullable=True)
     client_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Workspace / project (folder) / canvas / node / run snapshots (survive cascade deletes)
     space_type: Mapped[str] = mapped_column(String(16), default="personal", nullable=False)
-    team_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("teams.id", ondelete="SET NULL"), nullable=True
-    )
+    team_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("teams.id", ondelete="SET NULL"), nullable=True)
     team_name_snapshot: Mapped[str | None] = mapped_column(String(200), nullable=True)
     folder_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("canvas_folders.id", ondelete="SET NULL"), nullable=True
@@ -106,9 +100,7 @@ class UsageAuditLog(TimestampMixin, Base):
     media_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     vendor_usage: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
-    cost_cny: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0.000000"), nullable=False
-    )
+    cost_cny: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0.000000"), nullable=False)
     # exact_usage | estimated | zero
     cost_basis: Mapped[str] = mapped_column(String(24), default="zero", nullable=False)
     pricing_detail: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)

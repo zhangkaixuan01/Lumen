@@ -60,16 +60,12 @@ class TeamMemberInviteRequest(BaseModel):
     identifier: str = Field(..., min_length=1, max_length=255)
 
 
-async def get_user_accessible_team_ids(
-    db: AsyncSession | None, user_id: str | None
-) -> set[str]:
+async def get_user_accessible_team_ids(db: AsyncSession | None, user_id: str | None) -> set[str]:
     """Return all `Team.id`s where `user_id` is owner or active member."""
     if db is None or not user_id:
         return set()
     owned = set((await db.scalars(select(Team.id).where(Team.owner_id == user_id))).all())
-    joined = set(
-        (await db.scalars(select(TeamMember.team_id).where(TeamMember.user_id == user_id))).all()
-    )
+    joined = set((await db.scalars(select(TeamMember.team_id).where(TeamMember.user_id == user_id))).all())
     return owned | joined
 
 
@@ -145,9 +141,7 @@ async def ensure_user_default_team(db: AsyncSession, user: User) -> Team:
     teams = list(
         (
             await db.scalars(
-                select(Team)
-                .where(Team.owner_id == user.id)
-                .order_by(Team.is_default.desc(), Team.created_at.asc())
+                select(Team).where(Team.owner_id == user.id).order_by(Team.is_default.desc(), Team.created_at.asc())
             )
         ).all()
     )
@@ -156,9 +150,7 @@ async def ensure_user_default_team(db: AsyncSession, user: User) -> Team:
         teams = list(
             (
                 await db.scalars(
-                    select(Team)
-                    .where(Team.owner_id == user.id)
-                    .order_by(Team.is_default.desc(), Team.created_at.asc())
+                    select(Team).where(Team.owner_id == user.id).order_by(Team.is_default.desc(), Team.created_at.asc())
                 )
             ).all()
         )
@@ -201,9 +193,7 @@ async def ensure_user_default_team(db: AsyncSession, user: User) -> Team:
     return default_team
 
 
-async def resolve_accessible_team(
-    db: AsyncSession, user: User, team_id: str | None
-) -> Team:
+async def resolve_accessible_team(db: AsyncSession, user: User, team_id: str | None) -> Team:
     """Return requested team if user is owner or member, or fallback to user's default team."""
     if team_id:
         team = await db.get(Team, team_id)
@@ -246,9 +236,7 @@ async def list_teams(
 
     teams.sort(
         key=lambda t: (
-            0
-            if (t.owner_id == current_user.id and t.is_default)
-            else (1 if t.is_default else 2),
+            0 if (t.owner_id == current_user.id and t.is_default) else (1 if t.is_default else 2),
             t.created_at,
         )
     )
@@ -515,9 +503,7 @@ async def remove_team_member(
         )
     )
 
-    fids = list(
-        (await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all()
-    )
+    fids = list((await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all())
     cid_clauses = [Canvas.team_id == team.id]
     if fids:
         cid_clauses.append(Canvas.folder_id.in_(fids))
@@ -592,9 +578,7 @@ async def remove_team_member(
         if str(meta.get("user_id") or "").strip() != member_user_id:
             continue
         ast_tid = str(meta.get("team_id") or "").strip()
-        is_this_team = ast_tid == team.id or (
-            ast.canvas_id in cids_set and (not ast_tid or ast_tid == team.id)
-        )
+        is_this_team = ast_tid == team.id or (ast.canvas_id in cids_set and (not ast_tid or ast_tid == team.id))
         if not is_this_team:
             continue
         if not str(meta.get("original_user_id") or "").strip():
@@ -768,15 +752,11 @@ async def delete_team(
     if team.is_default:
         raise HTTPException(status_code=400, detail="默认团队不可删除")
 
-    team_fids = list(
-        (await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all()
-    )
+    team_fids = list((await db.scalars(select(CanvasFolder.id).where(CanvasFolder.team_id == team.id))).all())
     cid_clauses = [Canvas.team_id == team.id]
     if team_fids:
         cid_clauses.append(Canvas.folder_id.in_(team_fids))
-    team_cids = list(
-        dict.fromkeys((await db.scalars(select(Canvas.id).where(or_(*cid_clauses)))).all())
-    )
+    team_cids = list(dict.fromkeys((await db.scalars(select(Canvas.id).where(or_(*cid_clauses)))).all()))
     member_uids = list(
         (
             await db.scalars(
@@ -787,9 +767,7 @@ async def delete_team(
             )
         ).all()
     )
-    cancel_events = await cancel_runs_for_revoked_access(
-        db, team_cids, keep_user_ids=None
-    )
+    cancel_events = await cancel_runs_for_revoked_access(db, team_cids, keep_user_ids=None)
     await cleanup_resource_permissions(
         db,
         canvas_ids=team_cids,
@@ -818,20 +796,12 @@ async def delete_team(
     orphan_asset_clauses: list[Any] = [meta_tid_expr == team.id]
     if team_cids:
         orphan_asset_clauses.append(Asset.canvas_id.in_(team_cids))
-    orphan_assets = list(
-        (
-            await db.scalars(
-                select(Asset).where(or_(*orphan_asset_clauses))
-            )
-        ).all()
-    )
+    orphan_assets = list((await db.scalars(select(Asset).where(or_(*orphan_asset_clauses)))).all())
     team_cids_set = set(team_cids)
     for ast in orphan_assets:
         meta = dict(ast.meta or {})
         ast_tid = str(meta.get("team_id") or "").strip()
-        is_team_match = ast_tid == team.id or (
-            ast.canvas_id in team_cids_set and (not ast_tid or ast_tid == team.id)
-        )
+        is_team_match = ast_tid == team.id or (ast.canvas_id in team_cids_set and (not ast_tid or ast_tid == team.id))
         if not is_team_match:
             continue
         soft_delete_asset_in_place(ast, scope="library")
@@ -842,13 +812,7 @@ async def delete_team(
         flag_modified(ast, "meta")
         ast.updated_at = now_utc
 
-    team_style_cards = list(
-        (
-            await db.scalars(
-                select(UserStyleCard).where(UserStyleCard.team_id == team.id)
-            )
-        ).all()
-    )
+    team_style_cards = list((await db.scalars(select(UserStyleCard).where(UserStyleCard.team_id == team.id))).all())
     orphan_style_previews: list[tuple[str, str]] = []
     for sc_row in team_style_cards:
         for raw_u in list(sc_row.preview_image_urls or []):

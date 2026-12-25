@@ -22,12 +22,8 @@ class AgentRun(TimestampMixin, Base):
         Index("ix_agent_runs_thread_status_created", "thread_id", "status", desc("created_at")),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("run")
-    )
-    canvas_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("canvases.id", ondelete="CASCADE"), nullable=False
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("run"))
+    canvas_id: Mapped[str] = mapped_column(String(64), ForeignKey("canvases.id", ondelete="CASCADE"), nullable=False)
     thread_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("threads.id", ondelete="SET NULL"), index=True, nullable=True
     )
@@ -73,12 +69,8 @@ class TaskItem(TimestampMixin, Base):
     __tablename__ = "task_items"
     __table_args__ = (Index("ix_task_items_run_created", "run_id", "created_at"),)
 
-    id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: generate_id("tsk")
-    )
-    run_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False
-    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("tsk"))
+    run_id: Mapped[str] = mapped_column(String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False)
     canvas_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("canvases.id", ondelete="CASCADE"), index=True, nullable=False
     )

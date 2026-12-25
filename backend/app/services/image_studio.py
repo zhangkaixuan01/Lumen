@@ -106,8 +106,8 @@ class SubprocessCancelToken:
                         pass
 
 
-_ACTIVE_CANCEL_TOKEN: contextvars.ContextVar[SubprocessCancelToken | None] = (
-    contextvars.ContextVar("studio_subprocess_cancel_token", default=None)
+_ACTIVE_CANCEL_TOKEN: contextvars.ContextVar[SubprocessCancelToken | None] = contextvars.ContextVar(
+    "studio_subprocess_cancel_token", default=None
 )
 
 
@@ -193,9 +193,7 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     )
 
 
-def _append_endpoint_storage_origins(
-    raw_values: list[str], raw_endpoint: str, bucket: str
-) -> None:
+def _append_endpoint_storage_origins(raw_values: list[str], raw_endpoint: str, bucket: str) -> None:
     clean_bucket = str(bucket or "").strip().strip("/")
     ep = str(raw_endpoint or "").strip().rstrip("/")
     if not clean_bucket or not ep:
@@ -230,9 +228,7 @@ def _configured_public_storage_origins(storage: StorageProvider | None = None) -
             val = str(getattr(storage, attr, "") or "").strip()
             if val:
                 raw_values.append(val)
-        inst_bucket = str(
-            getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or ""
-        ).strip()
+        inst_bucket = str(getattr(storage, "bucket", "") or getattr(storage, "bucket_name", "") or "").strip()
         for ep_attr in ("endpoint_url", "endpoint"):
             ep_val = str(getattr(storage, ep_attr, "") or "").strip()
             if ep_val and inst_bucket:
@@ -289,11 +285,7 @@ def _configured_public_storage_origins(storage: StorageProvider | None = None) -
             continue
         try:
             ip_obj = ipaddress.ip_address(host.split("%", 1)[0])
-            eff_ip = (
-                ip_obj.ipv4_mapped
-                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped
-                else ip_obj
-            )
+            eff_ip = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj
             if (
                 eff_ip.is_loopback
                 or eff_ip.is_link_local
@@ -355,9 +347,8 @@ def validate_safe_studio_url(
     if not hostname:
         raise ValueError("媒体 URL 缺少有效主机名")
 
-    if (
-        hostname in ("localhost", "localhost.localdomain", "metadata.google.internal", "0.0.0.0")
-        or hostname.endswith(".localhost")
+    if hostname in ("localhost", "localhost.localdomain", "metadata.google.internal", "0.0.0.0") or hostname.endswith(
+        ".localhost"
     ):
         raise ValueError("拒绝访问本地回环或元数据主机")
 
@@ -383,9 +374,7 @@ def validate_safe_studio_url(
         if _is_disallowed_ip(str(ip_lit)):
             # Never allow cloud metadata or loopback even if misconfigured
             check_ip = (
-                ip_lit.ipv4_mapped
-                if isinstance(ip_lit, ipaddress.IPv6Address) and ip_lit.ipv4_mapped
-                else ip_lit
+                ip_lit.ipv4_mapped if isinstance(ip_lit, ipaddress.IPv6Address) and ip_lit.ipv4_mapped else ip_lit
             )
             if (
                 check_ip.is_loopback
@@ -415,11 +404,7 @@ def validate_safe_studio_url(
         ip_str = str(sockaddr[0])
         if _is_disallowed_ip(ip_str):
             ip_obj = ipaddress.ip_address(ip_str)
-            eff_ip = (
-                ip_obj.ipv4_mapped
-                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped
-                else ip_obj
-            )
+            eff_ip = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj
             if (
                 eff_ip.is_loopback
                 or eff_ip.is_link_local
@@ -979,16 +964,8 @@ def process_image_studio_sync(
         raw_y = 0.0 if raw_y_in in (None, "") else _require_finite_float(raw_y_in, "crop_pct.y")
         raw_w_val = spec.get("w", spec.get("width"))
         raw_h_val = spec.get("h", spec.get("height"))
-        parsed_w = (
-            _require_finite_float(raw_w_val, "crop_pct.w")
-            if raw_w_val not in (None, "")
-            else None
-        )
-        parsed_h = (
-            _require_finite_float(raw_h_val, "crop_pct.h")
-            if raw_h_val not in (None, "")
-            else None
-        )
+        parsed_w = _require_finite_float(raw_w_val, "crop_pct.w") if raw_w_val not in (None, "") else None
+        parsed_h = _require_finite_float(raw_h_val, "crop_pct.h") if raw_h_val not in (None, "") else None
         present_vals = [raw_x, raw_y]
         if parsed_w is not None:
             present_vals.append(parsed_w)
@@ -998,11 +975,7 @@ def process_image_studio_sync(
         # requiring at least one strictly fractional `(0, 1)` coordinate so `{w:1, h:1}` means 1%, NOT 100%!
         scale = (
             100.0
-            if (
-                any(0.0 < v < 1.0 for v in present_vals)
-                and min(present_vals) >= 0.0
-                and max(present_vals) <= 1.0
-            )
+            if (any(0.0 < v < 1.0 for v in present_vals) and min(present_vals) >= 0.0 and max(present_vals) <= 1.0)
             else 1.0
         )
         px = max(0.0, min(99.0, raw_x * scale))

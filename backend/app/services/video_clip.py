@@ -49,9 +49,7 @@ from app.storage.base import cleanup_orphan_storage_keys
 
 VIDEO_CLIP_MAX_BYTES = 150 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = MAX_STUDIO_IMAGE_PIXELS
-UNGENERATED_CLIP_VIDEO_DETAIL = (
-    "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再执行剪辑或压制字幕"
-)
+UNGENERATED_CLIP_VIDEO_DETAIL = "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再执行剪辑或压制字幕"
 SUBTITLE_FORCE_STYLE = (
     "subtitles=subs.srt:charenc=UTF-8:force_style="
     "'Fontsize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,"
@@ -67,9 +65,7 @@ _HMS_DOT_RE = re.compile(r"(\d{2}:\d{2}:\d{2})[.,](\d{1,3})")
 _MS_ARROW_RE = re.compile(
     r"(?<![:\d])(\d{2}:\d{2})[.,](\d{1,3})(\s*-->\s*)(?:(\d{2}:\d{2}:\d{2})|(\d{2}:\d{2}))[.,](\d{1,3})"
 )
-_SRT_TIMELINE_RE = re.compile(
-    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
-)
+_SRT_TIMELINE_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 
 
 class VideoClipSegmentSpec(BaseModel):
@@ -105,9 +101,7 @@ def is_svg_video_output(out: dict[str, Any]) -> bool:
     return clean_path.endswith(".svg") or url.startswith("data:image/svg+xml")
 
 
-def _probe_video_details_sync(
-    ffmpeg_exe: str, clip_path: Path
-) -> tuple[bool, float, int | None, int | None]:
+def _probe_video_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float, int | None, int | None]:
     """Return `(has_audio_stream, duration_seconds, width, height)` (rotation-aware) via `ffmpeg -i`."""
     proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
@@ -256,11 +250,7 @@ def build_normalized_srt(
         normalized_blocks: list[str] = []
         has_window = clip_start_sec > 0.0 or clip_end_sec is not None
         win_st = max(0.0, float(clip_start_sec or 0.0))
-        win_ed = (
-            float(clip_end_sec)
-            if clip_end_sec is not None
-            else (win_st + max(0.2, float(total_duration or 0.0)))
-        )
+        win_ed = float(clip_end_sec) if clip_end_sec is not None else (win_st + max(0.2, float(total_duration or 0.0)))
         win_dur = max(0.2, win_ed - win_st)
         cue_idx = 1
         for blk in blocks:
@@ -279,18 +269,8 @@ def build_normalized_srt(
                 if tm is not None:
                     ms1 = tm.group(4).ljust(3, "0")[:3]
                     ms2 = tm.group(8).ljust(3, "0")[:3]
-                    c_start = (
-                        int(tm.group(1)) * 3600
-                        + int(tm.group(2)) * 60
-                        + int(tm.group(3))
-                        + int(ms1) / 1000.0
-                    )
-                    c_end = (
-                        int(tm.group(5)) * 3600
-                        + int(tm.group(6)) * 60
-                        + int(tm.group(7))
-                        + int(ms2) / 1000.0
-                    )
+                    c_start = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + int(tm.group(3)) + int(ms1) / 1000.0
+                    c_end = int(tm.group(5)) * 3600 + int(tm.group(6)) * 60 + int(tm.group(7)) + int(ms2) / 1000.0
                     if c_end <= win_st + 1e-3 or c_start >= win_ed - 1e-3:
                         continue
                     shifted_st = max(0.0, c_start - win_st)
@@ -308,9 +288,7 @@ def build_normalized_srt(
 
     # Plain prose / dialogue lines -> auto-segment across `total_duration`
     raw_clauses = [
-        ln.lstrip("#*- ").strip()
-        for ln in txt.splitlines()
-        if ln.strip() and not ln.strip().startswith("# ")
+        ln.lstrip("#*- ").strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("# ")
     ]
     if not raw_clauses:
         raw_clauses = [txt.lstrip("# ").strip()]
@@ -338,9 +316,7 @@ def build_normalized_srt(
         else:
             seg = dur_budget * (w / weight_sum)
             end_t = min(dur_budget, max(cursor + 0.15, cursor + seg))
-        cues.append(
-            f"{idx}\n{_format_srt_timestamp(cursor)} --> {_format_srt_timestamp(end_t)}\n{clause}"
-        )
+        cues.append(f"{idx}\n{_format_srt_timestamp(cursor)} --> {_format_srt_timestamp(end_t)}\n{clause}")
         cursor = end_t
     return "\n\n".join(cues) + "\n"
 
@@ -442,10 +418,7 @@ def _run_video_clips_pipeline_sync(
                     if st_sec > 0.001
                     else f"atrim=duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
                 )
-                fc_sub = (
-                    f"[0:v]{v_trim_prefix},{','.join(vf_parts)}[vout];"
-                    f"[0:a]{a_trim_expr}[aout]"
-                )
+                fc_sub = f"[0:v]{v_trim_prefix},{','.join(vf_parts)}[vout];[0:a]{a_trim_expr}[aout]"
                 cmd = [
                     ffmpeg_exe,
                     "-y",
@@ -675,15 +648,11 @@ async def execute_node_video_clip(
                             work_dir=tmpdir,
                         )
                     else:
-                        has_audio, probed_total_dur, probed_src_w, probed_src_h = (
-                            await asyncio.to_thread(
-                                _probe_video_details_sync, ffmpeg_exe, src_path
-                            )
+                        has_audio, probed_total_dur, probed_src_w, probed_src_h = await asyncio.to_thread(
+                            _probe_video_details_sync, ffmpeg_exe, src_path
                         )
                         total_dur = (
-                            probed_total_dur
-                            if probed_total_dur > 0
-                            else max(1.0, float(vout.get("duration") or 5.0))
+                            probed_total_dur if probed_total_dur > 0 else max(1.0, float(vout.get("duration") or 5.0))
                         )
 
                         clip_specs: list[tuple[float, float, str]] = []
@@ -711,10 +680,7 @@ async def execute_node_video_clip(
                                             status_code=400,
                                             detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
                                         )
-                                    seg_t = (
-                                        (seg.title or "").strip()[:200]
-                                        or f"{base_node_title} · 片段 {idx + 1}"
-                                    )
+                                    seg_t = (seg.title or "").strip()[:200] or f"{base_node_title} · 片段 {idx + 1}"
                                     clip_specs.append((st, ed, seg_t[:200]))
                             else:
                                 n_parts = int(payload.split_count)
@@ -726,12 +692,8 @@ async def execute_node_video_clip(
                                 step = total_dur / n_parts
                                 for idx in range(n_parts):
                                     st = round(idx * step, 3)
-                                    ed = round(
-                                        total_dur if idx == n_parts - 1 else (idx + 1) * step, 3
-                                    )
-                                    clip_specs.append(
-                                        (st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200])
-                                    )
+                                    ed = round(total_dur if idx == n_parts - 1 else (idx + 1) * step, 3)
+                                    clip_specs.append((st, ed, f"{base_node_title} · 片段 {idx + 1}"[:200]))
 
                         rendered_clips = await asyncio.to_thread(
                             _run_video_clips_pipeline_sync,
@@ -786,9 +748,7 @@ async def execute_node_video_clip(
                 filename=f"extracted_audio{out_ext}",
                 content_type=out_mime,
             )
-            stored_audio = await store.put_bytes(
-                extracted_audio_bytes, object_key=audio_key, content_type=out_mime
-            )
+            stored_audio = await store.put_bytes(extracted_audio_bytes, object_key=audio_key, content_type=out_mime)
             uploaded_keys.append(stored_audio.object_key)
 
             live_node = await db.get(CanvasNode, node_id)
@@ -822,11 +782,7 @@ async def execute_node_video_clip(
 
             if payload.save_to_canvas and new_audio_nid is not None:
                 all_cvs_nodes = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
-                        )
-                    ).all()
+                    (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
                 )
                 if live_node is not None:
                     aud_pos_x, aud_pos_y = _compute_semantic_position(
@@ -959,9 +915,7 @@ async def execute_node_video_clip(
         }
 
     clip_category = (
-        f"users/{requester_user_id}/exports/video_clips"
-        if is_personal_export
-        else f"canvas/{canvas_id}/video_clips"
+        f"users/{requester_user_id}/exports/video_clips" if is_personal_export else f"canvas/{canvas_id}/video_clips"
     )
     thumb_category = (
         f"users/{requester_user_id}/exports/video_clips/thumbs"
@@ -992,9 +946,7 @@ async def execute_node_video_clip(
                 filename=f"clip_{idx + 1}.mp4",
                 content_type="video/mp4",
             )
-            stored_mp4 = await store.put_bytes(
-                mp4_bytes, object_key=mp4_key, content_type="video/mp4"
-            )
+            stored_mp4 = await store.put_bytes(mp4_bytes, object_key=mp4_key, content_type="video/mp4")
             uploaded_keys.append(stored_mp4.object_key)
 
             thumb_url = fallback_thumb or stored_mp4.public_url
@@ -1004,9 +956,7 @@ async def execute_node_video_clip(
                     filename=f"clip_{idx + 1}.png",
                     content_type="image/png",
                 )
-                stored_thumb = await store.put_bytes(
-                    thumb_bytes, object_key=thumb_key, content_type="image/png"
-                )
+                stored_thumb = await store.put_bytes(thumb_bytes, object_key=thumb_key, content_type="image/png")
                 uploaded_keys.append(stored_thumb.object_key)
                 thumb_url = stored_thumb.public_url
 
@@ -1018,17 +968,9 @@ async def execute_node_video_clip(
             node_pos_y = float(live_node.position_y)
             node_width = float(live_node.width or 336.0)
             node_height = float(live_node.height or 189.0)
-        live_sub_node = (
-            await db.get(CanvasNode, sub_node_id) if sub_node_id is not None else None
-        )
+        live_sub_node = await db.get(CanvasNode, sub_node_id) if sub_node_id is not None else None
         all_cvs_nodes_clip: list[CanvasNode] = (
-            list(
-                (
-                    await db.scalars(
-                        select(CanvasNode).where(CanvasNode.canvas_id == canvas_id)
-                    )
-                ).all()
-            )
+            list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all())
             if payload.save_to_canvas
             else []
         )
@@ -1312,9 +1254,7 @@ def select_sharpest_frame_timestamp_sync(
         for idx in range(got):
             frame_mv = mv_all[idx * frame_bytes : (idx + 1) * frame_bytes]
             cand_ts = cands[idx]
-            score = _score_gray_thumbnail_sharpness(frame_mv, thumb_w, thumb_h) - (
-                0.02 * abs(cand_ts - safe_target)
-            )
+            score = _score_gray_thumbnail_sharpness(frame_mv, thumb_w, thumb_h) - (0.02 * abs(cand_ts - safe_target))
             if score > best_score:
                 best_score = score
                 best_ts = cand_ts

@@ -176,9 +176,7 @@ async def _sync_run_aggregates(
 ) -> None:
     async with session_factory() as db:
         run = await db.scalar(
-            select(EvalRun)
-            .where(EvalRun.id == eval_run_id)
-            .execution_options(populate_existing=True)
+            select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
         )
         if run is None:
             return
@@ -194,13 +192,9 @@ async def _sync_run_aggregates(
         )
         executed_trials = [t for t in trials if t.status != "skipped_budget"]
         completed_trials = len(executed_trials)
-        passed_trials = sum(
-            1 for t in executed_trials if t.status == "completed" and t.overall_passed is True
-        )
+        passed_trials = sum(1 for t in executed_trials if t.status == "completed" and t.overall_passed is True)
         failed_trials = completed_trials - passed_trials
-        judge_error_count = sum(
-            1 for t in executed_trials if t.judge_status in ("error", "unknown")
-        )
+        judge_error_count = sum(1 for t in executed_trials if t.judge_status in ("error", "unknown"))
         cand_cost = sum(float(t.candidate_cost_cny or 0.0) for t in executed_trials)
         judge_cost = sum(float(t.judge_cost_cny or 0.0) for t in executed_trials)
         has_unpriced = any(bool(t.has_unpriced_cost) for t in executed_trials)
@@ -250,10 +244,7 @@ async def execute_eval_run(
         or os.environ.get("EVAL_CONTROL_DATABASE_URL", "").strip()
         or settings.database_url
     )
-    eff_redis_url = (
-        (control_redis_url or "").strip()
-        or os.environ.get("EVAL_CONTROL_REDIS_URL", "").strip()
-    )
+    eff_redis_url = (control_redis_url or "").strip() or os.environ.get("EVAL_CONTROL_REDIS_URL", "").strip()
 
     if parent_pid is not None and parent_pid > 0:
         _install_linux_pdeathsig()
@@ -267,9 +258,7 @@ async def execute_eval_run(
         class_=AsyncSession,
         expire_on_commit=False,
     )
-    control_redis: Redis | None = (
-        Redis.from_url(eff_redis_url, decode_responses=True) if eff_redis_url else None
-    )
+    control_redis: Redis | None = Redis.from_url(eff_redis_url, decode_responses=True) if eff_redis_url else None
     lease_key = eval_run_lease_key(eval_run_id)
     cancel_key = eval_run_cancel_key(eval_run_id)
     lease_owner = f"pid:{os.getpid()}:{generate_id('evl')}"
@@ -310,9 +299,7 @@ async def execute_eval_run(
             if not triggered:
                 try:
                     async with control_session_factory() as db:
-                        st_val = await db.scalar(
-                            select(EvalRun.status).where(EvalRun.id == eval_run_id)
-                        )
+                        st_val = await db.scalar(select(EvalRun.status).where(EvalRun.id == eval_run_id))
                         if st_val in ("cancelling", "cancelled"):
                             triggered = True
                 except Exception:
@@ -348,9 +335,7 @@ async def execute_eval_run(
 
         async with control_session_factory() as db:
             run = await db.scalar(
-                select(EvalRun)
-                .where(EvalRun.id == eval_run_id)
-                .execution_options(populate_existing=True)
+                select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
             )
             if run is None:
                 logger.error("EvalRun %s not found in control database.", eval_run_id)
@@ -408,11 +393,7 @@ async def execute_eval_run(
                 run.total_trials = len(cases) * trials_per_case
                 await db.commit()
             else:
-                cases = list(
-                    (
-                        await db.scalars(select(EvalCase).execution_options(populate_existing=True))
-                    ).all()
-                )
+                cases = list((await db.scalars(select(EvalCase).execution_options(populate_existing=True))).all())
                 await db.commit()
 
         cases_by_key = {c.case_key: c for c in cases}
@@ -457,8 +438,7 @@ async def execute_eval_run(
                 )
             # Initialize running budget counters from existing run spend & pre-evaluate cap
             budget_state["cost_cny"] = sum(
-                float(t.candidate_cost_cny or 0.0) + float(t.judge_cost_cny or 0.0)
-                for t in existing_trials
+                float(t.candidate_cost_cny or 0.0) + float(t.judge_cost_cny or 0.0) for t in existing_trials
             )
             budget_state["tokens"] = sum(
                 int(t.input_tokens or 0)
@@ -469,18 +449,12 @@ async def execute_eval_run(
             )
             if budget_state["cost_cny"] >= max_cost_cny:
                 budget_state["exceeded"] = True
-                budget_state["reason"] = (
-                    f"Budget cap reached: ¥{budget_state['cost_cny']:.4f} >= ¥{max_cost_cny:.4f}"
-                )
+                budget_state["reason"] = f"Budget cap reached: ¥{budget_state['cost_cny']:.4f} >= ¥{max_cost_cny:.4f}"
             elif budget_state["tokens"] >= max_total_tokens:
                 budget_state["exceeded"] = True
-                budget_state["reason"] = (
-                    f"Token cap reached: {budget_state['tokens']} >= {max_total_tokens}"
-                )
+                budget_state["reason"] = f"Token cap reached: {budget_state['tokens']} >= {max_total_tokens}"
             retry_targets = [
-                t
-                for t in existing_trials
-                if t.status == "completed" and t.judge_status in ("error", "unknown")
+                t for t in existing_trials if t.status == "completed" and t.judge_status in ("error", "unknown")
             ]
 
             judge_registry = (
@@ -515,9 +489,7 @@ async def execute_eval_run(
                                     "final_run_status": t_row.final_run_status or "completed",
                                     "raw_reply": t_row.raw_reply or "",
                                     "final_reply": t_row.final_reply or "",
-                                    "outcome_canvas": copy.deepcopy(
-                                        dict(t_row.outcome_canvas_json or {})
-                                    ),
+                                    "outcome_canvas": copy.deepcopy(dict(t_row.outcome_canvas_json or {})),
                                 }
                                 case_meta = {
                                     "case_key": case_obj.case_key,
@@ -526,9 +498,7 @@ async def execute_eval_run(
                                     "description": case_obj.description,
                                     "turns": copy.deepcopy(list(case_obj.turns_json or [])),
                                 }
-                                judge_rubric = copy.deepcopy(
-                                    dict(case_obj.judge_rubric_json or {})
-                                )
+                                judge_rubric = copy.deepcopy(dict(case_obj.judge_rubric_json or {}))
 
                             # Phase 2: execute LLM Judge HTTP call with ZERO DB connection held
                             j_res = await evaluate_with_llm_judge(
@@ -558,12 +528,8 @@ async def execute_eval_run(
                                 flag_modified(t_row, "judge_detail_json")
 
                                 t_row.judge_input_tokens = int(t_row.judge_input_tokens or 0) + add_in
-                                t_row.judge_output_tokens = (
-                                    int(t_row.judge_output_tokens or 0) + add_out
-                                )
-                                t_row.judge_cost_cny = _to_decimal6(
-                                    float(t_row.judge_cost_cny or 0.0) + add_cost
-                                )
+                                t_row.judge_output_tokens = int(t_row.judge_output_tokens or 0) + add_out
+                                t_row.judge_cost_cny = _to_decimal6(float(t_row.judge_cost_cny or 0.0) + add_cost)
                                 if j_res.get("has_unpriced_cost"):
                                     t_row.has_unpriced_cost = True
 
@@ -613,26 +579,20 @@ async def execute_eval_run(
                                             "error": f"{type(exc).__name__}: {exc}"[:1500],
                                         }
                                         flag_modified(err_row, "judge_detail_json")
-                                        err_row.overall_passed = (
-                                            False if not err_row.code_passed else None
-                                        )
+                                        err_row.overall_passed = False if not err_row.code_passed else None
                                         await err_db.commit()
                             with contextlib.suppress(Exception):
                                 await _sync_run_aggregates(control_session_factory, eval_run_id)
 
                 for t_target in retry_targets:
-                    task = asyncio.create_task(
-                        _retry_one_judge(t_target.id, t_target.case_key_snapshot)
-                    )
+                    task = asyncio.create_task(_retry_one_judge(t_target.id, t_target.case_key_snapshot))
                     worker_tasks.add(task)
                     task.add_done_callback(worker_tasks.discard)
 
                 if worker_tasks:
                     retry_results = await asyncio.gather(*list(worker_tasks), return_exceptions=True)
                     for r_exc in retry_results:
-                        if isinstance(r_exc, BaseException) and not isinstance(
-                            r_exc, asyncio.CancelledError
-                        ):
+                        if isinstance(r_exc, BaseException) and not isinstance(r_exc, asyncio.CancelledError):
                             logger.error(
                                 "Unhandled exception in judge retry task for run=%s: %r",
                                 eval_run_id,
@@ -645,9 +605,7 @@ async def execute_eval_run(
                         await judge_registry.aclose()
         else:
             work_items: list[tuple[EvalCase, int]] = [
-                (case_obj, trial_idx)
-                for case_obj in cases
-                for trial_idx in range(1, trials_per_case + 1)
+                (case_obj, trial_idx) for case_obj in cases for trial_idx in range(1, trials_per_case + 1)
             ]
 
             async def _run_one_trial(case_obj: EvalCase, trial_idx: int) -> None:
@@ -739,9 +697,7 @@ async def execute_eval_run(
                             await db.commit()
                             persisted_trial = True
 
-                        trial_cost = float(res["candidate_cost_cny"] or 0.0) + float(
-                            res["judge_cost_cny"] or 0.0
-                        )
+                        trial_cost = float(res["candidate_cost_cny"] or 0.0) + float(res["judge_cost_cny"] or 0.0)
                         trial_tokens = (
                             int(res["input_tokens"] or 0)
                             + int(res["output_tokens"] or 0)
@@ -810,9 +766,7 @@ async def execute_eval_run(
             if worker_tasks:
                 trial_results = await asyncio.gather(*list(worker_tasks), return_exceptions=True)
                 for t_exc in trial_results:
-                    if isinstance(t_exc, BaseException) and not isinstance(
-                        t_exc, asyncio.CancelledError
-                    ):
+                    if isinstance(t_exc, BaseException) and not isinstance(t_exc, asyncio.CancelledError):
                         logger.error(
                             "Unhandled exception in eval trial task for run=%s: %r",
                             eval_run_id,
@@ -827,9 +781,7 @@ async def execute_eval_run(
         with contextlib.suppress(Exception):
             async with control_session_factory() as chk_db:
                 fresh_run = await chk_db.scalar(
-                    select(EvalRun)
-                    .where(EvalRun.id == eval_run_id)
-                    .execution_options(populate_existing=True)
+                    select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
                 )
                 if fresh_run is not None:
                     expected_total_trials = int(fresh_run.total_trials or 0)

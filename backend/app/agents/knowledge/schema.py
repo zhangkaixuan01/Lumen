@@ -146,9 +146,7 @@ VALID_RECOMMENDED_AUDIO_MODELS: frozenset[str] = frozenset(
 )
 
 ALL_VALID_RECOMMENDED_MODELS: frozenset[str] = (
-    VALID_RECOMMENDED_IMAGE_MODELS
-    | VALID_RECOMMENDED_VIDEO_MODELS
-    | VALID_RECOMMENDED_AUDIO_MODELS
+    VALID_RECOMMENDED_IMAGE_MODELS | VALID_RECOMMENDED_VIDEO_MODELS | VALID_RECOMMENDED_AUDIO_MODELS
 )
 
 BANNED_FLUFF_TERMS: tuple[str, ...] = (
@@ -351,33 +349,23 @@ class StyleArchetypeCard(BaseModel):
         if s in ("2.39:1", "2.35:1"):
             s = "21:9"
         if s not in ALLOWED_PRODUCTION_BIBLE_RATIOS:
-            raise ValueError(
-                f"Invalid default_ratio {s!r}; allowed: {sorted(ALLOWED_PRODUCTION_BIBLE_RATIOS)}"
-            )
+            raise ValueError(f"Invalid default_ratio {s!r}; allowed: {sorted(ALLOWED_PRODUCTION_BIBLE_RATIOS)}")
         return s
 
     @model_validator(mode="after")
     def _validate_card_invariants(self) -> StyleArchetypeCard:
         if self.space_type == "official":
             if not OFFICIAL_STYLE_ID_RE.match(self.style_id):
-                raise ValueError(
-                    f"Official style_id {self.style_id!r} must match ^(?!stl_)[a-z0-9_]{{3,48}}$"
-                )
+                raise ValueError(f"Official style_id {self.style_id!r} must match ^(?!stl_)[a-z0-9_]{{3,48}}$")
         elif not ANY_STYLE_ID_RE.match(self.style_id):
             raise ValueError(f"Invalid style_id format: {self.style_id!r}")
 
         if self.kind == "format" and self.category != "media_format":
-            raise ValueError(
-                f"Format card {self.style_id!r} must use category='media_format', got {self.category!r}"
-            )
+            raise ValueError(f"Format card {self.style_id!r} must use category='media_format', got {self.category!r}")
         if self.kind == "style" and self.category == "media_format":
-            raise ValueError(
-                f"Style card {self.style_id!r} cannot use category='media_format'"
-            )
+            raise ValueError(f"Style card {self.style_id!r} cannot use category='media_format'")
         if self.kind == "format" and len(self.safe_zones_and_specs) < 10:
-            raise ValueError(
-                f"Format card {self.style_id!r} must provide detailed safe_zones_and_specs"
-            )
+            raise ValueError(f"Format card {self.style_id!r} must provide detailed safe_zones_and_specs")
         return self
 
 
@@ -413,31 +401,23 @@ def validate_style_card_quality(
             low = val.lower()
             for term in BANNED_FLUFF_TERMS:
                 if term.lower() in low:
-                    errors.append(
-                        f"[{card.style_id}] field '{fname}' contains banned generic fluff term {term!r}"
-                    )
+                    errors.append(f"[{card.style_id}] field '{fname}' contains banned generic fluff term {term!r}")
 
     # Gate 2: Anti-UI-hallucination noun check on prompt-facing fields
     for fname, val in prompt_facing_fields.items():
         low = val.lower()
         for ui_term in BANNED_UI_HALLUCINATION_TERMS:
             if ui_term.lower() in low:
-                errors.append(
-                    f"[{card.style_id}] field '{fname}' contains diffusion UI-hallucination noun {ui_term!r}"
-                )
+                errors.append(f"[{card.style_id}] field '{fname}' contains diffusion UI-hallucination noun {ui_term!r}")
 
     # Gate 3: Cross-vendor dialect & prompt-injection boundary check
     for fname, val in all_text_fields.items():
         for pat in BANNED_DIALECT_PATTERNS:
             m = pat.search(val)
             if m is not None:
-                errors.append(
-                    f"[{card.style_id}] field '{fname}' contains cross-vendor dialect token {m.group(0)!r}"
-                )
+                errors.append(f"[{card.style_id}] field '{fname}' contains cross-vendor dialect token {m.group(0)!r}")
         if _PROMPT_INJECTION_SPOOF_RE.search(val):
-            errors.append(
-                f"[{card.style_id}] field '{fname}' contains boundary/system spoofing tag"
-            )
+            errors.append(f"[{card.style_id}] field '{fname}' contains boundary/system spoofing tag")
 
     # Gate 4: Length budgets
     if len(card.bible_medium_anchor) > MAX_BIBLE_MEDIUM_ANCHOR_CHARS:
@@ -448,9 +428,7 @@ def validate_style_card_quality(
 
     # Gate 5: Official cards must declare at least 1 recommended model
     if strict_official and not (
-        card.recommended_models.image
-        or card.recommended_models.video
-        or card.recommended_models.audio
+        card.recommended_models.image or card.recommended_models.video or card.recommended_models.audio
     ):
         errors.append(f"[{card.style_id}] official card must specify at least one recommended model")
 

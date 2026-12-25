@@ -156,9 +156,7 @@ async def probe_volcengine_models(
         }
 
     async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-        results = await asyncio.gather(
-            *(_probe_one(client, mid, lbl, cat) for mid, lbl, cat in ARK_PROBE_MODELS)
-        )
+        results = await asyncio.gather(*(_probe_one(client, mid, lbl, cat) for mid, lbl, cat in ARK_PROBE_MODELS))
 
     return {
         "checked_at": datetime.now(UTC).isoformat(),
@@ -175,9 +173,7 @@ def _attach_volcengine_error_meta(
         return translated
     resp = getattr(exc, "response", None)
     req_id = (
-        getattr(exc, "vendor_request_id", None)
-        or getattr(exc, "request_id", None)
-        or getattr(exc, "_request_id", None)
+        getattr(exc, "vendor_request_id", None) or getattr(exc, "request_id", None) or getattr(exc, "_request_id", None)
     )
     if not req_id and resp is not None:
         headers = getattr(resp, "headers", None)
@@ -212,9 +208,7 @@ def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> R
     return None
 
 
-def _translate_volcengine_error_inner(
-    exc: Exception | str, *, model_id: str = ""
-) -> RuntimeError | None:
+def _translate_volcengine_error_inner(exc: Exception | str, *, model_id: str = "") -> RuntimeError | None:
     raw = str(exc)
     resp = getattr(exc, "response", None) if not isinstance(exc, str) else None
     if resp is not None:
@@ -329,8 +323,7 @@ def _translate_volcengine_error_inner(
 
     if "sensitivecontentdetected" in low:
         return RuntimeError(
-            "请求内容触发火山方舟内容安全审核（SensitiveContentDetected），"
-            "请修改提示词去除敏感、违规或暴力表述后重试。"
+            "请求内容触发火山方舟内容安全审核（SensitiveContentDetected），请修改提示词去除敏感、违规或暴力表述后重试。"
         )
 
     # 4b. Transient security detection glitch vs hard input safety block
@@ -340,8 +333,7 @@ def _translate_volcengine_error_inner(
         )
     if "inputcontentblocked" in low:
         return RuntimeError(
-            "输入内容触发火山方舟内容安全拦截（400 InputContentBlocked），"
-            "请修改输入文案或更换敏感素材后重试。"
+            "输入内容触发火山方舟内容安全拦截（400 InputContentBlocked），请修改输入文案或更换敏感素材后重试。"
         )
 
     # 5. Seedance 2.5 task-type vs parameter/prompt trigger conflicts & draft_task expiry
@@ -381,23 +373,17 @@ def _translate_volcengine_error_inner(
         )
 
     # 6. Seed Audio 1.5 dialogue intent without explicit spoken lines & reference audio binding mismatch
-    if (
-        "speechcontentnotspecifiedbyprompt" in low
-        or "speech content to be synthesized is not fully specified" in low
-    ):
+    if "speechcontentnotspecifiedbyprompt" in low or "speech content to be synthesized is not fully specified" in low:
         return RuntimeError(
             "Seed Audio 1.5 模型识别到人声/对白意图但未在提示词中写明具体台词"
             "（SpeechContentNotSpecifiedByPrompt）："
             "如需配音请补全具体台词，如需纯音乐/纯音效请明确写「全程无人声」并描述乐器或环境声。"
         )
-    if (
-        "referenceaudiobindingmismatch" in low
-        or "does not refer to all of the uploaded reference audio" in low
-    ):
+    if "referenceaudiobindingmismatch" in low or "does not refer to all of the uploaded reference audio" in low:
         return RuntimeError(
             "Seed Audio 1.5 参考音频绑定不匹配（InvalidParameter.ReferenceAudioBindingMismatch）："
             "每段传入的参考音频都必须在提示词中与独立角色或声轨一一对应（不能把多段独立录音同时绑给同一个说话人）。"
-            "若需将同一个人的多段录音综合作为单一音色参考，请先调用 `audio_clip(mode=\"concat\", targets=[...])` "
+            '若需将同一个人的多段录音综合作为单一音色参考，请先调用 `audio_clip(mode="concat", targets=[...])` '
             "零成本拼成 1 段合并参考音频后再单线接入；或拆为多节点分别生成对照。"
         )
 
@@ -415,11 +401,7 @@ def _translate_volcengine_error_inner(
         )
 
     # 8. TOS URL / Ark authorization / uploaded file state & quota errors
-    if (
-        "invalidparameter.tosurlinvalid" in low
-        or "tosurlinvalid" in low
-        or "tos uri invalid" in low
-    ):
+    if "invalidparameter.tosurlinvalid" in low or "tosurlinvalid" in low or "tos uri invalid" in low:
         return RuntimeError(
             "传入的火山 TOS 地址格式不合法（InvalidParameter.TosURLInvalid）："
             "请确认格式为 `tos://<bucket>/<object_key>`，且仅用于支持 TOS URI 的字段"
@@ -456,18 +438,14 @@ def _translate_volcengine_error_inner(
 
     # 9b. Image URL / detail / pixel limit / payload size / context window validation errors
     if "invalidimageurl.emptyurl" in low:
-        return RuntimeError(
-            "传入的图片链接为空（400 InvalidImageURL.EmptyURL），请确认图片节点已生成有效图片后重试。"
-        )
+        return RuntimeError("传入的图片链接为空（400 InvalidImageURL.EmptyURL），请确认图片节点已生成有效图片后重试。")
     if "invalidimageurl.invalidformat" in low or "invalidimageurl" in low:
         return RuntimeError(
             "传入的图片格式或链接无效（400 InvalidImageURL.InvalidFormat），"
             "请使用公网可访问的标准 PNG/JPEG 图片链接或有效 Base64 Data URI。"
         )
     if "too_many_images" in low:
-        return RuntimeError(
-            "单次请求传入的图片数量超出模型上限（400 too_many_images），请减少参考图片数量后重试。"
-        )
+        return RuntimeError("单次请求传入的图片数量超出模型上限（400 too_many_images），请减少参考图片数量后重试。")
     if "invalidargumenterror.invalidimagedetail" in low or "invalidimagedetail" in low:
         return RuntimeError(
             "图片精细度参数（detail）取值无效（400 InvalidArgumentError.InvalidImageDetail），"
@@ -489,10 +467,7 @@ def _translate_volcengine_error_inner(
         )
 
     # 10. Concurrency, rate limit, queue, and transient backend availability protection
-    if (
-        "modelaccountconcurrentrequestslimitexceeded" in low
-        or "concurrent requests limit" in low
-    ):
+    if "modelaccountconcurrentrequestslimitexceeded" in low or "concurrent requests limit" in low:
         return RuntimeError(
             f"当前账号在模型{model_label}上的并发请求数已达上限（429 ModelAccountConcurrentRequestsLimitExceeded）："
             "注意 Seedance 4K 分辨率限并发 1 / 15 RPM，请等待在途任务完成后重试，或改用 720p/1080p。"
@@ -522,25 +497,17 @@ def _translate_volcengine_error_inner(
             "火山方舟上游服务触发限流（429 UpstreamRateLimitExceeded），系统将自动退避重试或请稍后再试。"
         )
     if "admissionqueuefull" in low:
-        return RuntimeError(
-            "火山方舟推理排队队列已满（429 AdmissionQueueFull），系统将自动退避重试或请稍后再试。"
-        )
+        return RuntimeError("火山方舟推理排队队列已满（429 AdmissionQueueFull），系统将自动退避重试或请稍后再试。")
     if "serveroverloaded" in low:
-        return RuntimeError(
-            "火山方舟推理服务当前过载（429 ServerOverloaded），系统将自动退避重试或请稍后再试。"
-        )
+        return RuntimeError("火山方舟推理服务当前过载（429 ServerOverloaded），系统将自动退避重试或请稍后再试。")
     if "modelloading" in low:
-        return RuntimeError(
-            f"模型{model_label}正在加载预热中（500 ModelLoading），系统将自动退避重试或请稍后再试。"
-        )
+        return RuntimeError(f"模型{model_label}正在加载预热中（500 ModelLoading），系统将自动退避重试或请稍后再试。")
     if "serviceconnectionrefused" in low:
         return RuntimeError(
             "火山方舟推理后端连接被拒绝（503 ServiceConnectionRefused），系统将自动退避重试或请稍后再试。"
         )
     if "noavailableservice" in low:
-        return RuntimeError(
-            "火山方舟当前暂无可用推理实例（503 NoAvailableService），系统将自动退避重试或请稍后再试。"
-        )
+        return RuntimeError("火山方舟当前暂无可用推理实例（503 NoAvailableService），系统将自动退避重试或请稍后再试。")
 
     # 11. Model activation / endpoint / authentication / web search / quota errors
     if "invalidendpoint.closedendpoint" in low or "closedendpoint" in low:
@@ -553,11 +520,7 @@ def _translate_volcengine_error_inner(
             f"模型推理接入点{model_label}当前未处于运行状态（412 EndpointNotRunning），"
             "请前往火山方舟控制台检查接入点状态后重试。"
         )
-    if (
-        "modelnotopen" in low
-        or "has not activated the model" in low
-        or "operationdenied.servicenotopen" in low
-    ):
+    if "modelnotopen" in low or "has not activated the model" in low or "operationdenied.servicenotopen" in low:
         return RuntimeError(
             f"当前火山方舟账号尚未开通模型{model_label}（404 ModelNotOpen）。"
             f"请前往火山方舟控制台「开通管理」（{ARK_OPEN_MANAGEMENT_URL}）启用该模型，或在节点中切换已开通模型后重试。"
@@ -595,17 +558,14 @@ def _translate_volcengine_error_inner(
             f"请前往火山方舟控制台「开通管理」（{ARK_OPEN_MANAGEMENT_URL}）开通按量计费后重试。"
         )
     if "accountquotaexceeded" in low or (
-        "quotaexceeded" in low
-        and any(k in low for k in ("5-hour", "weekly", "monthly", "reset at"))
+        "quotaexceeded" in low and any(k in low for k in ("5-hour", "weekly", "monthly", "reset at"))
     ):
         return RuntimeError(
             "当前火山方舟账号已达到周期配额上限（AccountQuotaExceeded），"
             "请等待配额周期重置或前往火山方舟控制台调整配额后重试。"
         )
     if "the request has exceeded the quota" in low:
-        return RuntimeError(
-            "方舟 429 排队中任务数已达上限（QuotaExceeded），系统将自动退避重试或请稍后再试。"
-        )
+        return RuntimeError("方舟 429 排队中任务数已达上限（QuotaExceeded），系统将自动退避重试或请稍后再试。")
     if any(
         k in low
         for k in (
@@ -636,11 +596,7 @@ def build_volcengine_http_client(
     timeout: float | httpx.Timeout | None = None,
 ) -> _RealHttpxAsyncClient:
     """Create an isolated httpx AsyncClient (`trust_env=False, follow_redirects=False`)."""
-    eff_timeout = (
-        timeout
-        if timeout is not None
-        else httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0)
-    )
+    eff_timeout = timeout if timeout is not None else httpx.Timeout(connect=20.0, read=180.0, write=60.0, pool=20.0)
     return _RealHttpxAsyncClient(
         timeout=eff_timeout,
         trust_env=False,

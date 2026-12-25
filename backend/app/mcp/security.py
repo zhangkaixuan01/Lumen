@@ -55,9 +55,7 @@ MCP_CALL_TIMEOUT_SEC = 20.0
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_|~-]{1,64}$")
-_RFC1123_HOST_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
-)
+_RFC1123_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _CLOSING_EXT_TAG_RE = re.compile(
     r"<\s*/?\s*(?:external_content|memory-guidance)\b[^>]*>?",
@@ -184,9 +182,7 @@ def mask_mcp_secret(raw: str | None) -> str:
 def validate_connector_slug(raw_slug: str) -> str:
     slug = (raw_slug or "").strip().lower()
     if not SLUG_RE.fullmatch(slug):
-        raise MCPConfigError(
-            "连接器标识（slug）须以小写字母开头，仅含小写字母、数字、下划线或连字符，长度 2~32 位"
-        )
+        raise MCPConfigError("连接器标识（slug）须以小写字母开头，仅含小写字母、数字、下划线或连字符，长度 2~32 位")
     return slug
 
 
@@ -289,12 +285,8 @@ def is_safe_mcp_ip(raw_ip: str, *, host: str = "") -> bool:
         # Only skip outer IPv6 public check for standard IPv4-mapped (`::ffff:0:0/96`) and
         # well-known NAT64 (`64:ff9b::/96`); all other IPv6 addresses (6to4, Teredo, ISATAP, etc.)
         # must BOTH be strictly public themselves AND have strictly public embedded IPv4s.
-        is_standard_v4_wrapper = (
-            ip_obj.ipv4_mapped is not None or ip_obj in _NAT64_WELL_KNOWN_NET
-        )
-        if not (is_standard_v4_wrapper and embedded_v4s) and not _is_single_ip_strictly_public(
-            ip_obj
-        ):
+        is_standard_v4_wrapper = ip_obj.ipv4_mapped is not None or ip_obj in _NAT64_WELL_KNOWN_NET
+        if not (is_standard_v4_wrapper and embedded_v4s) and not _is_single_ip_strictly_public(ip_obj):
             return False
 
     return True
@@ -322,9 +314,7 @@ def _validate_host_syntax_and_literal_ip(ascii_host: str) -> None:
         raise MCPConfigError("连接器地址缺少有效主机名")
     if "%" in clean:
         raise MCPSSRFBlockedError("禁止使用携带网卡作用域（Zone ID）的 IPv6 地址")
-    if clean in _BLOCKED_HOST_LITERALS or any(
-        clean.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES
-    ):
+    if clean in _BLOCKED_HOST_LITERALS or any(clean.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
         raise MCPSSRFBlockedError(f"禁止连接本地或内网保留主机：{clean}")
 
     # Direct IPv4 / IPv6 literal check
@@ -437,14 +427,7 @@ def canonicalize_httpx_url_origin(url: httpx.URL) -> tuple[str, str, int]:
     raw_host_bytes = getattr(url, "raw_host", None)
     host = ""
     if isinstance(raw_host_bytes, (bytes, bytearray)) and raw_host_bytes:
-        host = (
-            bytes(raw_host_bytes)
-            .decode("ascii", errors="ignore")
-            .strip()
-            .strip("[]")
-            .rstrip(".")
-            .lower()
-        )
+        host = bytes(raw_host_bytes).decode("ascii", errors="ignore").strip().strip("[]").rstrip(".").lower()
     if not host:
         fallback = (url.host or "").strip().strip("[]").rstrip(".")
         if fallback:
@@ -515,9 +498,7 @@ def validate_user_custom_headers(
             if k_low in _FORBIDDEN_USER_CUSTOM_HEADERS:
                 raise MCPConfigError(f"安全限制：不允许覆盖协议敏感请求头 {k}")
             if norm_auth == "bearer" and k_low == "authorization":
-                raise MCPConfigError(
-                    "已启用 Bearer 认证时，请勿在自定义请求头中重复配置 Authorization"
-                )
+                raise MCPConfigError("已启用 Bearer 认证时，请勿在自定义请求头中重复配置 Authorization")
             if clean_auth_hdr and k_low == clean_auth_hdr.lower():
                 raise MCPConfigError(f"请勿在自定义请求头中重复配置认证头 {clean_auth_hdr}")
             if k_low in seen_lower:
@@ -560,9 +541,7 @@ def resolve_and_validate_mcp_ips_sync(host: str, port: int) -> list[str]:
             continue
         raw_ip = str(sockaddr[0])
         if not is_safe_mcp_ip(raw_ip, host=clean_host):
-            raise MCPSSRFBlockedError(
-                f"安全拦截：域名 {clean_host} 解析到了禁止访问的内网或保留地址 ({raw_ip})"
-            )
+            raise MCPSSRFBlockedError(f"安全拦截：域名 {clean_host} 解析到了禁止访问的内网或保留地址 ({raw_ip})")
         pinned = raw_ip.split("%", 1)[0]
         if pinned not in seen:
             seen.add(pinned)
@@ -754,14 +733,9 @@ class MCPSSRFSafeAsyncTransport(httpx.AsyncHTTPTransport):
 
     def _assert_same_origin_url(self, url: httpx.URL) -> None:
         req_scheme, req_host, req_port = canonicalize_httpx_url_origin(url)
-        if (
-            req_scheme != self.pinned_scheme
-            or req_host != self.pinned_host
-            or req_port != self.pinned_port
-        ):
+        if req_scheme != self.pinned_scheme or req_host != self.pinned_host or req_port != self.pinned_port:
             err = MCPOriginViolationError(
-                f"安全拦截：外部 MCP 服务试图跨源跳转或下发异源回调地址 "
-                f"({req_scheme}://{req_host}:{req_port})"
+                f"安全拦截：外部 MCP 服务试图跨源跳转或下发异源回调地址 ({req_scheme}://{req_host}:{req_port})"
             )
             self.last_security_error = err
             raise err
@@ -781,9 +755,7 @@ class MCPSSRFSafeAsyncTransport(httpx.AsyncHTTPTransport):
 
         # Force `Accept-Encoding: identity` so compliant servers never send compressed streams
         filtered_raw_headers: list[tuple[bytes, bytes]] = [
-            (k, v)
-            for (k, v) in request.headers.raw
-            if k.lower() != b"accept-encoding"
+            (k, v) for (k, v) in request.headers.raw if k.lower() != b"accept-encoding"
         ]
         filtered_raw_headers.append((b"accept-encoding", b"identity"))
 
@@ -818,9 +790,7 @@ class MCPSSRFSafeAsyncTransport(httpx.AsyncHTTPTransport):
                         except Exception as exc:
                             with contextlib.suppress(Exception):
                                 await resp.aclose()
-                            err = MCPOriginViolationError(
-                                "安全拦截：外部 MCP 服务返回了非法的跳转地址"
-                            )
+                            err = MCPOriginViolationError("安全拦截：外部 MCP 服务返回了非法的跳转地址")
                             self.last_security_error = err
                             raise err from exc
                         try:

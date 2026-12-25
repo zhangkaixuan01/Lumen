@@ -29,9 +29,7 @@ async def fetch_deepseek_user_balance(
 
     url = f"{_deepseek_api_root(base_url)}/user/balance"
     try:
-        async with httpx.AsyncClient(
-            timeout=12.0, trust_env=False, follow_redirects=False
-        ) as client:
+        async with httpx.AsyncClient(timeout=12.0, trust_env=False, follow_redirects=False) as client:
             res = await client.get(
                 url,
                 headers={
@@ -45,9 +43,7 @@ async def fetch_deepseek_user_balance(
     if res.status_code in (401, 403):
         raise DeepSeekAPIError("DeepSeek API Key 无效或已失效，请检查后重试", status_code=400)
     if res.status_code >= 400:
-        raise DeepSeekAPIError(
-            f"查询 DeepSeek 余额失败（HTTP {res.status_code}）", status_code=502
-        )
+        raise DeepSeekAPIError(f"查询 DeepSeek 余额失败（HTTP {res.status_code}）", status_code=502)
 
     try:
         data = res.json()

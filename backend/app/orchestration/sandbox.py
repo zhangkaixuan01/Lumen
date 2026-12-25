@@ -66,11 +66,7 @@ def synthesize_sandbox_svg(
         else ""
     )
 
-    bg_rect = (
-        ""
-        if transparent_bg
-        else f'<rect width="{w}" height="{h}" fill="url(#bgGrad)" rx="0" />'
-    )
+    bg_rect = "" if transparent_bg else f'<rect width="{w}" height="{h}" fill="url(#bgGrad)" rx="0" />'
 
     play_glyph = (
         f'<g transform="translate({w // 2}, {h // 2 - 18})">'

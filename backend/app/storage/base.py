@@ -94,10 +94,7 @@ def _configured_storage_hosts() -> set[str]:
     tos_bucket = str(getattr(s, "tos_bucket", "") or "").strip()
     tos_ep_raw = str(getattr(s, "tos_endpoint", "") or "").strip()
     tos_ep_host = _strip_url_scheme_host(tos_ep_raw)
-    if tos_ep_host and (
-        tos_bucket
-        or (active_provider == "tos" and tos_ep_host != "tos-cn-beijing.volces.com")
-    ):
+    if tos_ep_host and (tos_bucket or (active_provider == "tos" and tos_ep_host != "tos-cn-beijing.volces.com")):
         raw_values.append(tos_ep_raw)
         if tos_bucket:
             raw_values.append(f"{tos_bucket}.{tos_ep_host}")
@@ -293,9 +290,7 @@ def _resolve_and_validate_ips_sync(
             host=lower_host,
             allow_configured_storage=allow_configured_storage,
         ):
-            raise ValueError(
-                f"Refusing to connect to unsafe resolved IP {raw_ip} for host {clean_host}"
-            )
+            raise ValueError(f"Refusing to connect to unsafe resolved IP {raw_ip} for host {clean_host}")
         pinned = raw_ip.split("%", 1)[0]
         if pinned not in seen:
             seen.add(pinned)
@@ -427,9 +422,7 @@ class _SSRFSafeAsyncHTTPTransport(httpx.AsyncHTTPTransport):
             local_address=local_address,
             retries=retries,
             socket_options=socket_options,
-            network_backend=SSRFSafeAsyncNetworkBackend(
-                allow_configured_storage=allow_configured_storage
-            ),
+            network_backend=SSRFSafeAsyncNetworkBackend(allow_configured_storage=allow_configured_storage),
         )
 
 
@@ -465,17 +458,15 @@ class _SSRFSafeSyncHTTPTransport(httpx.HTTPTransport):
             local_address=local_address,
             retries=retries,
             socket_options=socket_options,
-            network_backend=SSRFSafeSyncNetworkBackend(
-                allow_configured_storage=allow_configured_storage
-            ),
+            network_backend=SSRFSafeSyncNetworkBackend(allow_configured_storage=allow_configured_storage),
         )
 
 
 _FORBIDDEN_SSRF_CLIENT_KWARGS = ("proxy", "proxies", "mounts", "transport")
 _MIRROR_SPOOL_MEMORY_LIMIT = 8 * 1024 * 1024  # 8 MiB in-RAM threshold before spilling to disk
-_MIRROR_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, httpx.AsyncClient
-] = weakref.WeakKeyDictionary()
+_MIRROR_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 async def aclose_shared_mirror_http_client() -> None:
@@ -494,9 +485,7 @@ async def aclose_shared_mirror_http_client() -> None:
 async def _borrow_mirror_http_client(timeout_seconds: float) -> AsyncIterator[httpx.AsyncClient]:
     """Borrow a pooled SSRF-safe AsyncClient (falling back to ephemeral client when mocked in tests)."""
     if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
-        async with create_ssrf_safe_async_client(
-            timeout=timeout_seconds, follow_redirects=False
-        ) as temp_client:
+        async with create_ssrf_safe_async_client(timeout=timeout_seconds, follow_redirects=False) as temp_client:
             yield temp_client
         return
     loop = asyncio.get_running_loop()
@@ -528,9 +517,7 @@ def create_ssrf_safe_async_client(
     """
     for forbidden in _FORBIDDEN_SSRF_CLIENT_KWARGS:
         if forbidden in kwargs:
-            raise ValueError(
-                f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients"
-            )
+            raise ValueError(f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients")
     kwargs["trust_env"] = False
     if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
         return httpx.AsyncClient(
@@ -573,9 +560,7 @@ def create_ssrf_safe_sync_client(
     """
     for forbidden in _FORBIDDEN_SSRF_CLIENT_KWARGS:
         if forbidden in kwargs:
-            raise ValueError(
-                f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients"
-            )
+            raise ValueError(f"Overriding '{forbidden}' is forbidden on SSRF-safe HTTP clients")
     kwargs["trust_env"] = False
     if httpx.Client is not _ORIG_HTTPX_CLIENT:
         return httpx.Client(
@@ -622,11 +607,7 @@ def _is_public_http_url(url: str) -> bool:
     if port not in (None, 80, 443):
         return False
     host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if (
-        not host
-        or host in ("localhost", "0.0.0.0")
-        or host.endswith((".local", ".internal", ".localhost"))
-    ):
+    if not host or host in ("localhost", "0.0.0.0") or host.endswith((".local", ".internal", ".localhost")):
         return False
     if host.isdigit() or host.startswith("0x"):
         return False
@@ -763,10 +744,7 @@ class StorageProvider(ABC):
             ext = Path(clean_name).suffix.lower()
         if not ext and not has_filename_dot:
             clean_ct = (content_type or "application/octet-stream").split(";", 1)[0].strip()
-            ext = (
-                mimetypes.guess_extension(clean_ct)
-                or _MIME_EXT_FALLBACKS.get(clean_ct.lower(), "")
-            ).lower()
+            ext = (mimetypes.guess_extension(clean_ct) or _MIME_EXT_FALLBACKS.get(clean_ct.lower(), "")).lower()
         if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
             ext = ""
 
@@ -865,9 +843,7 @@ class StorageProvider(ABC):
         """
         return None
 
-    async def create_presigned_get(
-        self, object_key: str, *, expires_seconds: int = 900
-    ) -> str | None:
+    async def create_presigned_get(self, object_key: str, *, expires_seconds: int = 900) -> str | None:
         """Issue a short-lived presigned GET URL for private-read object storage, or `None` if unsupported."""
         return None
 
@@ -905,14 +881,10 @@ class StorageProvider(ABC):
         )
         try:
             async with _borrow_mirror_http_client(timeout_seconds) as client:
-                is_mocked_client = is_mocked_http or not isinstance(
-                    client, _ORIG_HTTPX_ASYNC_CLIENT
-                )
+                is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
                 completed = False
                 for _hop in range(5):
-                    if not await is_safe_remote_http_url(
-                        current_url, allow_unresolvable_mock=is_mocked_client
-                    ):
+                    if not await is_safe_remote_http_url(current_url, allow_unresolvable_mock=is_mocked_client):
                         raise ValueError(f"Refusing to mirror media from unsafe URL: {current_url}")
                     stream_ctx = (
                         client.stream("GET", current_url, timeout=timeout_seconds)
@@ -923,37 +895,25 @@ class StorageProvider(ABC):
                         if resp.status_code in (301, 302, 303, 307, 308):
                             loc = resp.headers.get("location", "").strip()
                             if not loc or _hop == 4:
-                                raise ValueError(
-                                    "Mirrored media exceeded maximum redirects or missed Location header."
-                                )
+                                raise ValueError("Mirrored media exceeded maximum redirects or missed Location header.")
                             current_url = urljoin(current_url, loc)
                             continue
                         resp.raise_for_status()
                         raw_ct = (
-                            resp.headers.get("content-type", "application/octet-stream")
-                            .split(";")[0]
-                            .strip()
-                            .lower()
+                            resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip().lower()
                         )
-                        if (
-                            (not raw_ct or raw_ct == "application/octet-stream")
-                            and fallback_content_type
-                        ):
+                        if (not raw_ct or raw_ct == "application/octet-stream") and fallback_content_type:
                             content_type = fallback_content_type.split(";")[0].strip().lower()
                         else:
                             content_type = raw_ct or "application/octet-stream"
                         clen_raw = resp.headers.get("content-length")
                         if clen_raw and clen_raw.isdigit() and int(clen_raw) > max_bytes:
-                            raise ValueError(
-                                f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
-                            )
+                            raise ValueError(f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit.")
                         total = 0
                         async for chunk in resp.aiter_bytes(chunk_size=65536):
                             total += len(chunk)
                             if total > max_bytes:
-                                raise ValueError(
-                                    f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit."
-                                )
+                                raise ValueError(f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit.")
                             if total > _MIRROR_SPOOL_MEMORY_LIMIT or getattr(spool, "_rolled", False):
                                 await asyncio.to_thread(spool.write, chunk)
                             else:
@@ -964,6 +924,7 @@ class StorageProvider(ABC):
                     raise ValueError("Mirrored media failed to resolve after redirects.")
 
             if local_copy_path is not None:
+
                 def _copy_spool_to_local() -> None:
                     local_copy_path.parent.mkdir(parents=True, exist_ok=True)
                     spool.seek(0)

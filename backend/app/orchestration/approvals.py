@@ -114,9 +114,7 @@ _MINIMAX_ONLY_VOICE_EXACT = frozenset(
 )
 _BAILIAN_ONLY_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
 
-_APPROVAL_WHITELISTED_PARAM_KEYS: frozenset[str] = frozenset(
-    {"size", "resolution", "ratio", "duration"}
-)
+_APPROVAL_WHITELISTED_PARAM_KEYS: frozenset[str] = frozenset({"size", "resolution", "ratio", "duration"})
 _EXPLICIT_4K_DIM_RE = re.compile(r"^\s*(\d+)\s*[xX*×]\s*(\d+)\s*$")
 
 
@@ -138,11 +136,7 @@ def sanitize_approval_task_params(
                 continue
             if k == "duration":
                 try:
-                    d_str = (
-                        str(raw_v).strip().rstrip("sS")
-                        if isinstance(raw_v, str)
-                        else raw_v
-                    )
+                    d_str = str(raw_v).strip().rstrip("sS") if isinstance(raw_v, str) else raw_v
                     d_val = float(d_str)
                 except (TypeError, ValueError):
                     continue
@@ -196,11 +190,7 @@ def should_clamp_image_4k_to_2k_for_override(
         or "qwenimage" in t_low
     ):
         return True
-    if has_reference_images and (
-        "wan2.7-image" in t_low
-        or "wan-2.7-image" in t_low
-        or "wan2-7-image" in t_low
-    ):
+    if has_reference_images and ("wan2.7-image" in t_low or "wan-2.7-image" in t_low or "wan2-7-image" in t_low):
         return True
     return False
 
@@ -274,9 +264,7 @@ def allows_empty_generation_prompt(
         if resolve_seed_audio_1_5_task(model_spec, p) in ("dubbing", "separate"):
             return True
         if "music-3" in m_low or m_low.startswith("minimax:music-"):
-            return _coerce_param_bool(p.get("is_instrumental")) or bool(
-                str(p.get("lyrics") or "").strip()
-            )
+            return _coerce_param_bool(p.get("is_instrumental")) or bool(str(p.get("lyrics") or "").strip())
         return False
     if mod == "image":
         return _coerce_param_bool(p.get("layer_decomposition"))
@@ -290,9 +278,7 @@ def _is_cross_provider_incompatible_voice_id(raw_voice_id: Any, target_model: st
         return False
     vlow = vid.lower()
     if tm.startswith("minimax:"):
-        return vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES) or vlow.startswith(
-            _BAILIAN_ONLY_VOICE_PREFIXES
-        )
+        return vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES) or vlow.startswith(_BAILIAN_ONLY_VOICE_PREFIXES)
     if tm.startswith("volcengine:"):
         return (
             vlow.startswith(_MINIMAX_ONLY_VOICE_PREFIXES)
@@ -313,9 +299,7 @@ def _extract_spoken_script_for_target(
     norm_model: str | None,
 ) -> tuple[str, bool]:
     """Extract spoken TTS script while preserving or stripping MiniMax paralinguistic tags per engine."""
-    is_minimax_speech = bool(
-        norm_model and str(norm_model).strip().lower().startswith("minimax:speech-")
-    )
+    is_minimax_speech = bool(norm_model and str(norm_model).strip().lower().startswith("minimax:speech-"))
     sig = inspect.signature(extract_spoken_script_for_verbatim_tts)
     if "preserve_paralinguistic_tags" in sig.parameters:
         cleaned, was_ext = extract_spoken_script_for_verbatim_tts(
@@ -352,8 +336,7 @@ def _is_verbatim_tts_audio_target(
         raw_purp = str(mp.get("purpose") or "").strip().lower()
         eff_p = raw_purp if raw_task in ("", "generate") else (raw_task or raw_purp)
         return (
-            eff_p not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
-            and raw_purp not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
+            eff_p not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES and raw_purp not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
         )
     return False
 
@@ -423,9 +406,7 @@ async def _rollback_rejected_auto_edges(
             kept_cs.append(cs)
             continue
         cs_tid = str(cs.get("task_id") or "").strip()
-        is_rejected_auto = bool(
-            eid in explicit_edge_ids or (cs_tid and cs_tid in cancelled_task_ids)
-        )
+        is_rejected_auto = bool(eid in explicit_edge_ids or (cs_tid and cs_tid in cancelled_task_ids))
         ed: CanvasEdge | None = None
         if not is_rejected_auto and cancelled_node_ids:
             ed = await db.get(CanvasEdge, eid)
@@ -433,10 +414,7 @@ async def _rollback_rejected_auto_edges(
                 ed is not None
                 and ed.canvas_id == canvas_id
                 and ed.target_node_id in cancelled_node_ids
-                and (
-                    bool((ed.edge_meta or {}).get("auto_dependency"))
-                    or bool(cs.get("auto_dependency"))
-                )
+                and (bool((ed.edge_meta or {}).get("auto_dependency")) or bool(cs.get("auto_dependency")))
             ):
                 is_rejected_auto = True
         if is_rejected_auto:
@@ -497,9 +475,7 @@ async def approve_run_pending_generations(
     all_pending = [t for t in all_run_tasks if t.status in ("pending", "ready")]
     upstream_terminal_bad_ids = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
     approval_tasks = [
-        pt
-        for pt in all_pending
-        if pt.status == "pending" and bool((pt.result_payload or {}).get("awaiting_approval"))
+        pt for pt in all_pending if pt.status == "pending" and bool((pt.result_payload or {}).get("awaiting_approval"))
     ]
 
     if not approval_tasks:
@@ -562,19 +538,13 @@ async def approve_run_pending_generations(
             pass
         return []
 
-    pending_target_nids = list(
-        dict.fromkeys(str(pt.target_node_id) for pt in all_pending if pt.target_node_id)
-    )
+    pending_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in all_pending if pt.target_node_id))
     nodes_by_id: dict[str, CanvasNode] = {}
     if pending_target_nids:
-        nd_rows = (
-            await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(pending_target_nids)))
-        ).all()
+        nd_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(pending_target_nids)))).all()
         nodes_by_id = {n.id: n for n in nd_rows}
 
-    explicit_skip_set = {
-        str(tid).strip() for tid in (skipped_task_ids or []) if str(tid or "").strip()
-    }
+    explicit_skip_set = {str(tid).strip() for tid in (skipped_task_ids or []) if str(tid or "").strip()}
     explicit_approve_set = (
         {str(tid).strip() for tid in approved_task_ids if str(tid or "").strip()}
         if approved_task_ids is not None
@@ -608,9 +578,7 @@ async def approve_run_pending_generations(
     while changed:
         changed = False
         for pt in all_pending:
-            if pt.id not in skipped_set and any(
-                dep in bad_dep_ids for dep in list(pt.depends_on or [])
-            ):
+            if pt.id not in skipped_set and any(dep in bad_dep_ids for dep in list(pt.depends_on or [])):
                 skipped_set.add(pt.id)
                 bad_dep_ids.add(pt.id)
                 nd_c = nodes_by_id.get(pt.target_node_id or "")
@@ -662,8 +630,7 @@ async def approve_run_pending_generations(
         src_ids_img = [
             e.source_node_id
             for e in in_edges_img
-            if e.source_node_id
-            and str((e.edge_meta or {}).get("relation") or "").strip().lower() != "derived"
+            if e.source_node_id and str((e.edge_meta or {}).get("relation") or "").strip().lower() != "derived"
         ]
         if src_ids_img:
             src_img_ids = set(
@@ -679,56 +646,31 @@ async def approve_run_pending_generations(
             for e in in_edges_img:
                 if (
                     e.source_node_id in src_img_ids
-                    and str((e.edge_meta or {}).get("relation") or "").strip().lower()
-                    != "derived"
+                    and str((e.edge_meta or {}).get("relation") or "").strip().lower() != "derived"
                 ):
                     nodes_with_incoming_img_edge.add(e.target_node_id)
 
     for pt in to_approve:
         nd_ov = nodes_by_id.get(pt.target_node_id or "")
-        eff_mod = (
-            nd_ov.node_type
-            if nd_ov is not None
-            else str((pt.result_payload or {}).get("modality") or "image")
-        )
+        eff_mod = nd_ov.node_type if nd_ov is not None else str((pt.result_payload or {}).get("modality") or "image")
         override_raw = clean_task_models.get(pt.id)
-        param_patch_ov = normalize_modality_approval_param_patch(
-            eff_mod, clean_task_params.get(pt.id)
-        )
+        param_patch_ov = normalize_modality_approval_param_patch(eff_mod, clean_task_params.get(pt.id))
         if override_raw:
             prev_m_raw = (
                 str((pt.result_payload or {}).get("model_spec") or "").strip()
                 or str(((nd_ov.config or {}) if nd_ov is not None else {}).get("model") or "").strip()
             )
-            prev_m = (
-                (normalize_node_model_spec(eff_mod, prev_m_raw)[0] or prev_m_raw)
-                if prev_m_raw
-                else ""
-            )
+            prev_m = (normalize_node_model_spec(eff_mod, prev_m_raw)[0] or prev_m_raw) if prev_m_raw else ""
             norm_m, m_err = normalize_node_model_spec(eff_mod, override_raw)
             if m_err is not None or not norm_m:
                 raise ValueError(m_err or f"无效的模型规格: {override_raw}")
         else:
-            raw_node_m = (
-                str((nd_ov.config or {}).get("model") or "").strip()
-                if nd_ov is not None
-                else ""
-            )
-            norm_node_m, node_m_err = (
-                normalize_node_model_spec(eff_mod, raw_node_m)
-                if raw_node_m
-                else (None, None)
-            )
+            raw_node_m = str((nd_ov.config or {}).get("model") or "").strip() if nd_ov is not None else ""
+            norm_node_m, node_m_err = normalize_node_model_spec(eff_mod, raw_node_m) if raw_node_m else (None, None)
             raw_pl_m = str((pt.result_payload or {}).get("model_spec") or "").strip()
-            norm_pl_m = (
-                (normalize_node_model_spec(eff_mod, raw_pl_m)[0] or raw_pl_m)
-                if raw_pl_m
-                else ""
-            )
+            norm_pl_m = (normalize_node_model_spec(eff_mod, raw_pl_m)[0] or raw_pl_m) if raw_pl_m else ""
             if param_patch_ov:
-                eff_existing_m = (
-                    norm_node_m if (norm_node_m and node_m_err is None) else norm_pl_m
-                )
+                eff_existing_m = norm_node_m if (norm_node_m and node_m_err is None) else norm_pl_m
                 prev_m = norm_pl_m or eff_existing_m
                 norm_m = eff_existing_m
             else:
@@ -761,9 +703,7 @@ async def approve_run_pending_generations(
                 pl_p_ov.pop("voice_id", None)
                 pl_ov["params"] = pl_p_ov
 
-        nd_existing_params = dict(
-            ((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {}
-        )
+        nd_existing_params = dict(((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {})
         if param_patch_ov:
             nd_existing_params.update(param_patch_ov)
         pre_combined_p_ov = {
@@ -787,14 +727,9 @@ async def approve_run_pending_generations(
                     isinstance(pre_combined_p_ov.get("_ephemeral_inpaint"), dict)
                     and pre_combined_p_ov["_ephemeral_inpaint"].get("mask_url")
                 )
-                or (
-                    isinstance(pl_ov.get("ephemeral_inpaint"), dict)
-                    and pl_ov["ephemeral_inpaint"].get("mask_url")
-                )
+                or (isinstance(pl_ov.get("ephemeral_inpaint"), dict) and pl_ov["ephemeral_inpaint"].get("mask_url"))
             )
-            if should_clamp_image_4k_to_2k_for_override(
-                norm_m, has_reference_images=has_img_refs_pt
-            ):
+            if should_clamp_image_4k_to_2k_for_override(norm_m, has_reference_images=has_img_refs_pt):
                 if clamp_image_4k_params_in_place(pre_combined_p_ov):
                     did_clamp_img_4k = True
                 pl_p_img = dict(pl_ov.get("params") or {})
@@ -810,9 +745,7 @@ async def approve_run_pending_generations(
             if (eff_mod == "video" and norm_m)
             else pre_combined_p_ov
         )
-        if eff_mod == "video" and (
-            isinstance(pl_ov.get("params"), dict) or clamped_combined_p_ov != pre_combined_p_ov
-        ):
+        if eff_mod == "video" and (isinstance(pl_ov.get("params"), dict) or clamped_combined_p_ov != pre_combined_p_ov):
             pl_p_vid = dict(pl_ov.get("params") or {})
             for rk in set(pre_combined_p_ov) - set(clamped_combined_p_ov):
                 pl_p_vid.pop(rk, None)
@@ -823,38 +756,22 @@ async def approve_run_pending_generations(
 
         merged_p_ov = dict(clamped_combined_p_ov)
         if eff_mod in ("video", "audio") and (bool(override_raw) or norm_m != prev_m):
-            nd_prompt_ov = (
-                str((nd_ov.config or {}).get("prompt") or "").strip()
-                if nd_ov is not None
-                else ""
-            )
-            eff_prompt_ov = str(
-                nd_prompt_ov or pt.instruction or pl_ov.get("prompt") or ""
-            ).strip()
-            if not eff_prompt_ov and not allows_empty_generation_prompt(
-                eff_mod, norm_m, merged_p_ov
-            ):
-                nd_lbl_ov = (
-                    (nd_ov.title if nd_ov is not None else "") or pt.title or pt.id
-                ).strip()
-                raise ValueError(
-                    f"节点「{nd_lbl_ov}」当前提示词为空，切换至 {norm_m} 前请先填写生成提示词"
-                )
+            nd_prompt_ov = str((nd_ov.config or {}).get("prompt") or "").strip() if nd_ov is not None else ""
+            eff_prompt_ov = str(nd_prompt_ov or pt.instruction or pl_ov.get("prompt") or "").strip()
+            if not eff_prompt_ov and not allows_empty_generation_prompt(eff_mod, norm_m, merged_p_ov):
+                nd_lbl_ov = ((nd_ov.title if nd_ov is not None else "") or pt.title or pt.id).strip()
+                raise ValueError(f"节点「{nd_lbl_ov}」当前提示词为空，切换至 {norm_m} 前请先填写生成提示词")
 
         is_verbatim_audio_target = _is_verbatim_tts_audio_target(eff_mod, norm_m, merged_p_ov)
         pl_extracted_prompt: str | None = None
         if is_verbatim_audio_target:
             if "prompt" in pl_ov and isinstance(pl_ov.get("prompt"), str):
-                cleaned_pl_p, pl_was_ext = _extract_spoken_script_for_target(
-                    pl_ov.get("prompt"), norm_m
-                )
+                cleaned_pl_p, pl_was_ext = _extract_spoken_script_for_target(pl_ov.get("prompt"), norm_m)
                 if pl_was_ext and cleaned_pl_p:
                     pl_ov["prompt"] = cleaned_pl_p
                     pl_extracted_prompt = cleaned_pl_p
             if pt.instruction:
-                cleaned_inst, inst_was_ext = _extract_spoken_script_for_target(
-                    pt.instruction, norm_m
-                )
+                cleaned_inst, inst_was_ext = _extract_spoken_script_for_target(pt.instruction, norm_m)
                 if inst_was_ext and cleaned_inst:
                     pt.instruction = cleaned_inst
                     if pl_extracted_prompt is None:
@@ -894,8 +811,7 @@ async def approve_run_pending_generations(
                     cfg_changed = True
 
             if eff_mod == "video" and (
-                isinstance(ncfg_ov.get("params"), dict)
-                or clamped_combined_p_ov != pre_combined_p_ov
+                isinstance(ncfg_ov.get("params"), dict) or clamped_combined_p_ov != pre_combined_p_ov
             ):
                 nd_p_vid = dict(ncfg_ov.get("params") or {})
                 before_nd_p_vid = dict(nd_p_vid)
@@ -918,9 +834,7 @@ async def approve_run_pending_generations(
             if is_verbatim_audio_target:
                 raw_nd_p = ncfg_ov.get("prompt")
                 if isinstance(raw_nd_p, str) and raw_nd_p.strip():
-                    cleaned_nd_p, nd_was_ext = _extract_spoken_script_for_target(
-                        raw_nd_p, norm_m
-                    )
+                    cleaned_nd_p, nd_was_ext = _extract_spoken_script_for_target(raw_nd_p, norm_m)
                     if nd_was_ext and cleaned_nd_p:
                         if ncfg_ov.get("prompt") != cleaned_nd_p:
                             ncfg_ov["prompt"] = cleaned_nd_p
@@ -942,8 +856,7 @@ async def approve_run_pending_generations(
     # Validate user credentials ONLY on the remaining approved tasks (single Fernet decrypt pass)!
     if current_user is not None and to_approve:
         is_mocked_cred_check = (
-            require_user_credentials_for_generation
-            is not _ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION
+            require_user_credentials_for_generation is not _ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION
         )
         hoisted_user_reg = None
         if not is_mocked_cred_check:
@@ -971,11 +884,11 @@ async def approve_run_pending_generations(
                     eff_mod_cred = str(nd.node_type or "").strip().lower()
                     eff_m = (nd.config or {}).get("model") or pl.get("model_spec")
                 else:
-                    eff_mod_cred = str(
-                        pl.get("modality")
-                        or (pt.assigned_agent or "").removesuffix("_agent")
-                        or ""
-                    ).strip().lower()
+                    eff_mod_cred = (
+                        str(pl.get("modality") or (pt.assigned_agent or "").removesuffix("_agent") or "")
+                        .strip()
+                        .lower()
+                    )
                     eff_m = pl.get("model_spec") if eff_mod_cred else None
                 if eff_mod_cred:
                     pair_key = (eff_mod_cred, str(eff_m or "").strip())
@@ -1035,9 +948,7 @@ async def approve_run_pending_generations(
                     if eff_mod_none == "audio" and "prompt" not in merged_p_none
                     else merged_p_none
                 )
-                est, _ = estimate_generation_cost_cny(
-                    eff_mod_none, pl.get("model_spec"), pricing_p_none
-                )
+                est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), pricing_p_none)
             else:
                 est = float(pl.get("estimated_cny") or 0.0)
                 if eff_mod_none and pt.id in clean_task_params:
@@ -1050,9 +961,7 @@ async def approve_run_pending_generations(
                         if eff_mod_none == "audio" and "prompt" not in merged_p_none
                         else merged_p_none
                     )
-                    est, _ = estimate_generation_cost_cny(
-                        eff_mod_none, pl.get("model_spec"), pricing_p_none
-                    )
+                    est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), pricing_p_none)
         recomputed_ests.append(est)
         est_approved += est
 
@@ -1098,9 +1007,7 @@ async def approve_run_pending_generations(
         _refresh_changeset_node_timestamps(state, (nd for nd, _ in reset_nodes))
         if state.get("active_generation_task_ids"):
             state["active_generation_task_ids"] = [
-                tid
-                for tid in list(state.get("active_generation_task_ids") or [])
-                if tid not in cancelled_ids_set
+                tid for tid in list(state.get("active_generation_task_ids") or []) if tid not in cancelled_ids_set
             ]
         if state.get("changeset"):
             state["changeset"] = [
@@ -1156,9 +1063,7 @@ async def approve_run_pending_generations(
         if locked_skipped_titles:
             detail_bits.append("节点已锁定跳过：" + "、".join(f"「{t}」" for t in locked_skipped_titles))
         if cascaded_skipped_titles:
-            detail_bits.append(
-                "因前置依赖跳过而级联取消：" + "、".join(f"「{t}」" for t in cascaded_skipped_titles)
-            )
+            detail_bits.append("因前置依赖跳过而级联取消：" + "、".join(f"「{t}」" for t in cascaded_skipped_titles))
         detail_str = "（" + "；".join(detail_bits) + "）" if detail_bits else ""
         b1_note = (
             f"（注意：前序批次仍有 {len(live_b1_titles)} 项生成任务正在后台执行："
@@ -1245,9 +1150,7 @@ async def approve_run_pending_generations(
             ),
         )
         req_uid = (
-            current_user.id
-            if current_user is not None
-            else (state.get("run_config") or {}).get("requester_user_id")
+            current_user.id if current_user is not None else (state.get("run_config") or {}).get("requester_user_id")
         )
         await _safe_publish(
             locked_run.canvas_id,
@@ -1275,9 +1178,7 @@ async def approve_run_pending_generations(
     done_ids = set(
         (
             await db.scalars(
-                select(TaskItem.id).where(
-                    TaskItem.run_id == locked_run.id, TaskItem.status == "completed"
-                )
+                select(TaskItem.id).where(TaskItem.run_id == locked_run.id, TaskItem.status == "completed")
             )
         ).all()
     )
@@ -1302,9 +1203,7 @@ async def approve_run_pending_generations(
             }
             if latest_prompt:
                 pt.instruction = latest_prompt
-            elif has_explicit_cfg_prompt and allows_empty_generation_prompt(
-                nd.node_type, eff_fin_m, eff_fin_p
-            ):
+            elif has_explicit_cfg_prompt and allows_empty_generation_prompt(nd.node_type, eff_fin_m, eff_fin_p):
                 pt.instruction = ""
                 if "prompt" in pl:
                     pl["prompt"] = ""
@@ -1501,8 +1400,7 @@ def select_approval_scoped_tasks(tasks: list[TaskItem]) -> list[TaskItem]:
     cancel_ids: set[str] = {
         pt.id
         for pt in tasks
-        if pt.status in ("pending", "ready")
-        and bool((pt.result_payload or {}).get("awaiting_approval"))
+        if pt.status in ("pending", "ready") and bool((pt.result_payload or {}).get("awaiting_approval"))
     }
     if not cancel_ids:
         return []
@@ -1544,14 +1442,10 @@ async def reject_run_pending_generations(
         ).all()
     )
     scoped_tasks = select_approval_scoped_tasks(pending_tasks)
-    scoped_target_nids = list(
-        dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id)
-    )
+    scoped_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id))
     scoped_nodes_by_id: dict[str, CanvasNode] = {}
     if scoped_target_nids:
-        sn_rows = (
-            await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids)))
-        ).all()
+        sn_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(scoped_target_nids)))).all()
         scoped_nodes_by_id = {n.id: n for n in sn_rows}
     rejected_ids: list[str] = []
     reset_nodes: list[CanvasNode] = []
@@ -1598,9 +1492,7 @@ async def reject_run_pending_generations(
             if not (
                 cs.get("kind") == "generate"
                 and (
-                    cs.get("task_id") in rejected_set
-                    if cs.get("task_id")
-                    else cs.get("node_id") in cancelled_node_ids
+                    cs.get("task_id") in rejected_set if cs.get("task_id") else cs.get("node_id") in cancelled_node_ids
                 )
             )
         ]
@@ -1640,9 +1532,7 @@ async def reject_run_pending_generations(
         if live_b1_rows
         else ""
     )
-    st["resume_prompt"] = (
-        f"用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。{b1_suffix}"
-    )
+    st["resume_prompt"] = f"用户选择跳过本批生图/生视频，请直接基于现有画布总结交付或询问下一步需求。{b1_suffix}"
     st["approval_plan_note"] = ""
     st["pending_wake_reason"] = "approval_rejected"
     st["heartbeat_at"] = datetime.now(UTC).isoformat()

@@ -91,9 +91,7 @@ ARK_VIDEO_INLINE_BASE64_MAX_BYTES = 18 * 1024 * 1024
 DASHSCOPE_INLINE_RAW_MAX_BYTES = 7 * 1024 * 1024
 _ARK_VIDEO_SUPPORTED_EXTS = frozenset({".mp4", ".mov", ".avi"})
 _ARK_VIDEO_UNSUPPORTED_EXTS = frozenset({".webm", ".mkv", ".flv", ".ogv", ".3gp", ".ts", ".wmv"})
-_ARK_VIDEO_SUPPORTED_MIMES = frozenset(
-    {"video/mp4", "video/quicktime", "video/x-msvideo", "video/avi"}
-)
+_ARK_VIDEO_SUPPORTED_MIMES = frozenset({"video/mp4", "video/quicktime", "video/x-msvideo", "video/avi"})
 
 
 def _should_retry_without_json_schema(exc: Exception) -> bool:
@@ -161,6 +159,7 @@ def _should_retry_without_json_schema(exc: Exception) -> bool:
     )
     return any(k in low for k in schema_hints)
 
+
 _VIDEO_BREAKDOWN_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -217,9 +216,7 @@ _VIDEO_BREAKDOWN_JSON_SCHEMA: dict[str, Any] = {
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_DIM_RE = re.compile(r"Stream\s+#\d+:\d+.*Video:.*?\b(\d{2,5})x(\d{2,5})\b")
-_SCDET_RE = re.compile(
-    r"lavfi\.scd\.score:\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)"
-)
+_SCDET_RE = re.compile(r"lavfi\.scd\.score:\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)")
 
 CANONICAL_RATIOS: tuple[tuple[str, float, tuple[float, float], tuple[float, float]], ...] = (
     # (ratio_str, numeric_aspect, image_card_wh, video_card_wh)
@@ -457,9 +454,7 @@ def _extract_single_frame_jpeg_bytes_sync(
     max_edge: int = 1280,
 ) -> tuple[bytes | None, float]:
     """Extract 1 frame at `timestamp_sec`, returning `(jpeg_bytes, mean_luminance)`."""
-    scale_expr = (
-        f"scale='if(gt(iw,ih),min({max_edge},iw),-2)':'if(gt(iw,ih),-2,min({max_edge},ih))'"
-    )
+    scale_expr = f"scale='if(gt(iw,ih),min({max_edge},iw),-2)':'if(gt(iw,ih),-2,min({max_edge},ih))'"
     proc = run_ffmpeg_killable(
         [
             ffmpeg_exe,
@@ -525,9 +520,7 @@ def _extract_clean_shot_keyframes_sync(
 
         if raw_bytes is None:
             # Final fallback at 0.0s
-            raw_bytes, _ = _extract_single_frame_jpeg_bytes_sync(
-                ffmpeg_exe, video_path, 0.0, out_full, max_edge=1280
-            )
+            raw_bytes, _ = _extract_single_frame_jpeg_bytes_sync(ffmpeg_exe, video_path, 0.0, out_full, max_edge=1280)
         if raw_bytes is None:
             # Synthesize 1x1 neutral placeholder only if video stream completely unreadable
             buf = io.BytesIO()
@@ -635,8 +628,8 @@ def _normalize_and_snap_model_shots(
         if min_b <= eff_b <= max_b:
             prev["end_sec"] = eff_b
             cur["start_sec"] = eff_b
-            cur["cut_type"] = "hard" if snapped else (
-                "soft" if str(cur.get("cut_type") or "").lower() == "soft" else "hard"
+            cur["cut_type"] = (
+                "hard" if snapped else ("soft" if str(cur.get("cut_type") or "").lower() == "soft" else "hard")
             )
         else:
             fallback_b = round(max(min_b, min(max_b, float(prev["end_sec"]))), 2)
@@ -695,9 +688,9 @@ def _build_director_breakdown_prompt(
             "切镜决策规则（由你掌握最终语义决定权）：\n"
             "1. 过滤伪切点：若某候选点仅因弹出花字字幕、闪白卡点特效或主体短暂遮挡产生，"
             "仍属同一机位镜头，请忽略不切！\n"
-            "2. 采纳真硬切：若候选点确为机位/场景切换，请直接采纳该精确秒数，并将 `cut_type` 设为 `\"hard\"`。\n"
+            '2. 采纳真硬切：若候选点确为机位/场景切换，请直接采纳该精确秒数，并将 `cut_type` 设为 `"hard"`。\n'
             "3. 补齐软转场与长镜头节拍：若存在渐变叠化转场或一镜到底中明显的景别推进/叙事转折，"
-            "请自主补充切点并将 `cut_type` 设为 `\"soft\"`。\n"
+            '请自主补充切点并将 `cut_type` 设为 `"soft"`。\n'
             f"4. 全片镜头总数控制在 1 ~ {max_shots} 镜之间，所有镜头首尾相连覆盖 `0.0` ~ `{total_duration:.2f}` 秒。"
         )
     )
@@ -728,8 +721,8 @@ def _build_director_breakdown_prompt(
         '      "image_prompt": "用于 Seedream 生成该镜复刻首帧的高质量生图提示词'
         '（写清主体外观、景别构图、光影色温与材质细节，不含任何花字水印，80~160字）",\n'
         '      "video_prompt": "用于 Seedance 生成该镜动态画面的导演运镜提示词'
-        '（写清起幅构图、主体连贯动作轨迹、2~4处可观察微表情与肢体细节、单一主导运镜、光影声效，以及清晰的落幅结束状态以便衔接下一镜；'
-        '小众专业摄影术语请转译为可感知的物理运动与焦段光影描述；有对白须按「语种/口音+说话人+{台词}」或「角色台词（情绪）：“内容”」'
+        "（写清起幅构图、主体连贯动作轨迹、2~4处可观察微表情与肢体细节、单一主导运镜、光影声效，以及清晰的落幅结束状态以便衔接下一镜；"
+        "小众专业摄影术语请转译为可感知的物理运动与焦段光影描述；有对白须按「语种/口音+说话人+{台词}」或「角色台词（情绪）：“内容”」"
         '或旁白「角色（V.O.）说：“内容”，人物嘴唇闭合」，正文严禁使用【】避免画面字幕泄露，80~240字）"\n'
         "    }\n"
         "  ]\n"
@@ -819,9 +812,7 @@ def _transcode_video_to_ark_mp4_sync(ffmpeg_exe: str, src_path: Path, work_dir: 
     return out_mp4
 
 
-def _transcode_video_to_dashscope_compact_mp4_sync(
-    ffmpeg_exe: str, src_path: Path, work_dir: Path
-) -> Path:
+def _transcode_video_to_dashscope_compact_mp4_sync(ffmpeg_exe: str, src_path: Path, work_dir: Path) -> Path:
     out_mp4 = work_dir / "ds_omni_breakdown_compact.mp4"
     proc = run_ffmpeg_killable(
         [
@@ -890,11 +881,7 @@ async def _audited_breakdown_generate_text(
     try:
         with audit.bind():
             coro = prov.generate_text(req)
-            res = (
-                await asyncio.wait_for(coro, timeout=timeout_sec)
-                if timeout_sec is not None
-                else await coro
-            )
+            res = await asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec is not None else await coro
     except BaseException as exc:
         st = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
         with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -981,18 +968,11 @@ async def run_video_breakdown_pipeline_lockfree(
 
                 clean_mime = (src_mime_type or "").split(";", 1)[0].strip().lower()
                 src_ext = src_video_path.suffix.lower()
-                url_ext = (
-                    Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
-                    if raw_url
-                    else ""
-                )
+                url_ext = Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if raw_url else ""
                 has_explicit_unsupported_container = (
                     src_ext in _ARK_VIDEO_UNSUPPORTED_EXTS
                     or url_ext in _ARK_VIDEO_UNSUPPORTED_EXTS
-                    or (
-                        clean_mime.startswith("video/")
-                        and clean_mime not in _ARK_VIDEO_SUPPORTED_MIMES
-                    )
+                    or (clean_mime.startswith("video/") and clean_mime not in _ARK_VIDEO_SUPPORTED_MIMES)
                 )
                 if has_explicit_unsupported_container:
                     is_ark_supported_fmt = False
@@ -1030,9 +1010,7 @@ async def run_video_breakdown_pipeline_lockfree(
                     eff_size = eff_vid_path.stat().st_size
                     if eff_size <= ARK_VIDEO_INLINE_BASE64_MAX_BYTES:
                         raw_vbytes = (
-                            eff_vbytes
-                            if eff_vbytes is not None
-                            else await asyncio.to_thread(eff_vid_path.read_bytes)
+                            eff_vbytes if eff_vbytes is not None else await asyncio.to_thread(eff_vid_path.read_bytes)
                         )
                         b64_v = base64.b64encode(raw_vbytes).decode("ascii")
                         video_urls_arg = [f"data:{eff_mime};base64,{b64_v}"]
@@ -1054,9 +1032,7 @@ async def run_video_breakdown_pipeline_lockfree(
                     adaptation_hint=payload.adaptation_hint,
                     from_frames_only=False,
                 )
-                max_out_tokens = (
-                    8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
-                )
+                max_out_tokens = 8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
                 base_params: dict[str, Any] = {
                     "temperature": 0.2,
                     "max_output_tokens": max_out_tokens,
@@ -1108,9 +1084,7 @@ async def run_video_breakdown_pipeline_lockfree(
                     )
                     rem_ark = ark_deadline - time.monotonic()
                     if rem_ark < 5.0:
-                        raise TimeoutError(
-                            "Remaining Ark video breakdown budget too low"
-                        ) from schema_exc
+                        raise TimeoutError("Remaining Ark video breakdown budget too low") from schema_exc
                     return await _audited_breakdown_generate_text(
                         vlm_prov,
                         TextGenerationRequest(
@@ -1170,23 +1144,15 @@ async def run_video_breakdown_pipeline_lockfree(
             omni_prov, omni_mid = models.resolve_llm("dashscope:qwen3.8-omni-flash")
             clean_mime_o = (src_mime_type or "").split(";", 1)[0].strip().lower()
             src_ext_o = src_video_path.suffix.lower()
-            url_ext_o = (
-                Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if raw_url else ""
-            )
-            is_omni_supported_fmt = (
-                not (
-                    src_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
-                    or url_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
-                    or (
-                        clean_mime_o.startswith("video/")
-                        and clean_mime_o not in _ARK_VIDEO_SUPPORTED_MIMES
-                    )
-                )
-                and (
-                    clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES
-                    or src_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
-                    or url_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
-                )
+            url_ext_o = Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if raw_url else ""
+            is_omni_supported_fmt = not (
+                src_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
+                or url_ext_o in _ARK_VIDEO_UNSUPPORTED_EXTS
+                or (clean_mime_o.startswith("video/") and clean_mime_o not in _ARK_VIDEO_SUPPORTED_MIMES)
+            ) and (
+                clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES
+                or src_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
+                or url_ext_o in _ARK_VIDEO_SUPPORTED_EXTS
             )
             file_size_o = src_video_path.stat().st_size
             is_protected_o = bool(
@@ -1205,14 +1171,9 @@ async def run_video_breakdown_pipeline_lockfree(
                 omni_video_urls = [raw_url]
             else:
                 eff_vpath_o = src_video_path
-                eff_mime_o = (
-                    clean_mime_o if clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES else "video/mp4"
-                )
+                eff_mime_o = clean_mime_o if clean_mime_o in _ARK_VIDEO_SUPPORTED_MIMES else "video/mp4"
                 eff_vbytes_o = src_video_bytes
-                if (
-                    not is_omni_supported_fmt
-                    or eff_vpath_o.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES
-                ):
+                if not is_omni_supported_fmt or eff_vpath_o.stat().st_size > DASHSCOPE_INLINE_RAW_MAX_BYTES:
                     eff_vpath_o = await asyncio.to_thread(
                         _transcode_video_to_ark_mp4_sync, ffmpeg_exe, src_video_path, work_dir
                     )
@@ -1228,10 +1189,7 @@ async def run_video_breakdown_pipeline_lockfree(
                 if eff_vpath_o.stat().st_size <= DASHSCOPE_INLINE_RAW_MAX_BYTES:
                     raw_vb_o = (
                         eff_vbytes_o
-                        if (
-                            eff_vbytes_o is not None
-                            and len(eff_vbytes_o) <= DASHSCOPE_INLINE_RAW_MAX_BYTES
-                        )
+                        if (eff_vbytes_o is not None and len(eff_vbytes_o) <= DASHSCOPE_INLINE_RAW_MAX_BYTES)
                         else await asyncio.to_thread(eff_vpath_o.read_bytes)
                     )
                     b64_vo = base64.b64encode(raw_vb_o).decode("ascii")
@@ -1246,9 +1204,7 @@ async def run_video_breakdown_pipeline_lockfree(
                     adaptation_hint=payload.adaptation_hint,
                     from_frames_only=False,
                 )
-                max_tok_o = (
-                    8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
-                )
+                max_tok_o = 8192 if payload.max_shots >= 12 else (7168 if payload.max_shots >= 8 else 6144)
                 omni_res = await _audited_breakdown_generate_text(
                     omni_prov,
                     TextGenerationRequest(
@@ -1313,16 +1269,13 @@ async def run_video_breakdown_pipeline_lockfree(
                         "thinking_effort": "none",
                         "max_output_tokens": 3600,
                     }
-                    kf_engine_tag: Literal["deepseek_vision_hybrid", "qwen_omni_hybrid"] = (
-                        "deepseek_vision_hybrid"
-                    )
+                    kf_engine_tag: Literal["deepseek_vision_hybrid", "qwen_omni_hybrid"] = "deepseek_vision_hybrid"
                 else:
                     ds_prov, ds_mid = models.resolve_llm("dashscope:qwen3.8-omni-flash")
                     kf_req_params = {"temperature": 0.2, "max_tokens": 3600}
                     kf_engine_tag = "qwen_omni_hybrid"
                 inline_uris = [
-                    f"data:image/jpeg;base64,{base64.b64encode(tb).decode('ascii')}"
-                    for _, tb in keyframe_binaries[:16]
+                    f"data:image/jpeg;base64,{base64.b64encode(tb).decode('ascii')}" for _, tb in keyframe_binaries[:16]
                 ]
                 shot_windows_desc = "\n".join(
                     f"- 镜头 {i + 1}: {st:.2f}s ~ {ed:.2f}s (时长 {ed - st:.1f}s)"
@@ -1380,11 +1333,7 @@ async def run_video_breakdown_pipeline_lockfree(
                             "image_prompt": f"电影级画质，延续参考首帧构图与光影色调，{aspect_ratio} 画幅",
                             "video_prompt": "承接首帧构图，主体动作自然流畅，电影感平稳推进运镜",
                         }
-                        m_item = (
-                            ds_shots[idx]
-                            if idx < len(ds_shots) and isinstance(ds_shots[idx], dict)
-                            else {}
-                        )
+                        m_item = ds_shots[idx] if idx < len(ds_shots) and isinstance(ds_shots[idx], dict) else {}
                         finalized_shots_meta.append(
                             {
                                 **fallback_row,
@@ -1439,9 +1388,7 @@ async def run_video_breakdown_pipeline_lockfree(
         ed_sec = round(float(s_meta.get("end_sec", st_sec + 2.0)), 2)
         dur_sec = round(max(0.3, ed_sec - st_sec), 2)
         raw_title = str(s_meta.get("title") or f"镜头 {idx:02d}").strip()[:48] or f"镜头 {idx:02d}"
-        cut_t: Literal["hard", "soft"] = (
-            "soft" if str(s_meta.get("cut_type") or "").lower() == "soft" else "hard"
-        )
+        cut_t: Literal["hard", "soft"] = "soft" if str(s_meta.get("cut_type") or "").lower() == "soft" else "hard"
 
         img_key = store.build_object_key(
             category=f"canvas/{canvas_id}/video_breakdown",
@@ -1457,9 +1404,7 @@ async def run_video_breakdown_pipeline_lockfree(
             filename=f"shot_{idx:02d}_thumb.jpg",
             content_type="image/jpeg",
         )
-        stored_thumb = await store.put_bytes(
-            thumb_jpg, object_key=thumb_key, content_type="image/jpeg"
-        )
+        stored_thumb = await store.put_bytes(thumb_jpg, object_key=thumb_key, content_type="image/jpeg")
         if uploaded_keys_out is not None:
             uploaded_keys_out.append(stored_thumb.object_key)
 
@@ -1479,8 +1424,7 @@ async def run_video_breakdown_pipeline_lockfree(
                 "stored_thumb": stored_thumb,
                 "shot_scale": str(s_meta.get("shot_scale") or "中景").strip()[:32] or "中景",
                 "camera_angle": str(s_meta.get("camera_angle") or "平视").strip()[:32] or "平视",
-                "camera_movement": str(s_meta.get("camera_movement") or "固定机位").strip()[:40]
-                or "固定机位",
+                "camera_movement": str(s_meta.get("camera_movement") or "固定机位").strip()[:40] or "固定机位",
                 "action_desc": act_desc,
                 "audio_dialogue": str(s_meta.get("audio_dialogue") or "").strip()[:320],
                 "image_prompt": img_p,
@@ -1532,9 +1476,7 @@ async def analyze_node_video_breakdown(
     node_id = node.id
     canvas_id = node.canvas_id
     source_title = (node.title or "参考视频").strip()
-    fallback_ratio = str(
-        vout.get("ratio") or ((node.config or {}).get("params") or {}).get("ratio") or "16:9"
-    )
+    fallback_ratio = str(vout.get("ratio") or ((node.config or {}).get("params") or {}).get("ratio") or "16:9")
 
     preauth_keys: set[str] = set()
     if not raw_url.startswith("data:"):
@@ -1576,11 +1518,7 @@ async def analyze_node_video_breakdown(
             try:
                 work_dir = Path(tmp_dir_str)
                 loaded_mime_clean = (loaded.mime_type or "").split(";", 1)[0].strip().lower()
-                raw_url_ext = (
-                    Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
-                    if raw_url
-                    else ""
-                )
+                raw_url_ext = Path(raw_url.split("?", 1)[0].split("#", 1)[0]).suffix.lower() if raw_url else ""
                 guessed_ext = (
                     (mimetypes.guess_extension(loaded_mime_clean) or "")
                     if loaded_mime_clean and loaded_mime_clean != "application/octet-stream"
@@ -1694,8 +1632,7 @@ def _find_clean_group_origin(
         (
             g
             for g in existing_nodes
-            if is_group_node(g)
-            and anchor_node.id in list((g.config or {}).get("member_node_ids") or [])
+            if is_group_node(g) and anchor_node.id in list((g.config or {}).get("member_node_ids") or [])
         ),
         None,
     )
@@ -1772,9 +1709,7 @@ async def _probe_case2_shot_frame(norm_key: str, store: StorageProvider) -> int:
     return file_sz
 
 
-async def _validate_case3_shot_frame_urls(
-    shot: VideoBreakdownShotApplyItem, store: StorageProvider
-) -> tuple[str, str]:
+async def _validate_case3_shot_frame_urls(shot: VideoBreakdownShotApplyItem, store: StorageProvider) -> tuple[str, str]:
     """Validate pure external HTTP/HTTPS shot frame URLs (blocking internal TOS/S3/OSS & unsafe IPs)."""
     raw_u = str(shot.first_frame_url or "").strip()
     if (
@@ -1930,16 +1865,11 @@ async def apply_video_breakdown_to_canvas(
                 vb_mm_ok = bool(getattr(m_set_vb, "minimax_api_key", ""))
                 vb_kl_ok = bool(
                     getattr(m_set_vb, "kling_api_key", "")
-                    or (
-                        getattr(m_set_vb, "kling_access_key", "")
-                        and getattr(m_set_vb, "kling_secret_key", "")
-                    )
+                    or (getattr(m_set_vb, "kling_access_key", "") and getattr(m_set_vb, "kling_secret_key", ""))
                 )
                 vb_deepseek_ok = bool(getattr(m_set_vb, "deepseek_api_key", ""))
         except Exception as exc:
-            logger.warning(
-                "Failed to resolve user registry in apply_video_breakdown_to_canvas: %s", exc
-            )
+            logger.warning("Failed to resolve user registry in apply_video_breakdown_to_canvas: %s", exc)
 
     vendor_route_kw: dict[str, Any] = {
         "ark_enabled": vb_ark_ok,
@@ -2057,9 +1987,7 @@ async def apply_video_breakdown_to_canvas(
                                         filename=f"shot_{c_idx:02d}_clip.mp4",
                                         content_type="video/mp4",
                                     )
-                                    st_mp4 = await store.put_bytes(
-                                        mp4_b, object_key=ck, content_type="video/mp4"
-                                    )
+                                    st_mp4 = await store.put_bytes(mp4_b, object_key=ck, content_type="video/mp4")
                                     clip_uploaded_keys.append(st_mp4.object_key)
                                     sliced_clips.append(
                                         (
@@ -2072,9 +2000,7 @@ async def apply_video_breakdown_to_canvas(
                                     )
                             finally:
                                 if clip_cancel_token.has_active_procs():
-                                    await asyncio.to_thread(
-                                        clip_cancel_token.cancel_and_kill_all, 3.0
-                                    )
+                                    await asyncio.to_thread(clip_cancel_token.cancel_and_kill_all, 3.0)
                                 else:
                                     clip_cancel_token.cancel_and_kill_all(0.2)
                     except subprocess.TimeoutExpired as exc:
@@ -2082,9 +2008,7 @@ async def apply_video_breakdown_to_canvas(
                             status_code=504, detail="切分原片视频片段超时，请关闭切片开关后重试"
                         ) from exc
                     except RuntimeError as exc:
-                        raise HTTPException(
-                            status_code=400, detail=f"切分原片视频片段失败：{exc}"
-                        ) from exc
+                        raise HTTPException(status_code=400, detail=f"切分原片视频片段失败：{exc}") from exc
                     finally:
                         reset_subprocess_cancel_token(clip_ctx_tok)
 
@@ -2097,26 +2021,18 @@ async def apply_video_breakdown_to_canvas(
         for pre_idx, pre_shot in enumerate(payload.shots):
             if pre_shot.first_frame_asset_id and str(pre_shot.first_frame_asset_id).strip():
                 continue
-            pre_norm_key = _normalize_canvas_breakdown_key(
-                pre_shot.first_frame_object_key, canvas_id
-            )
+            pre_norm_key = _normalize_canvas_breakdown_key(pre_shot.first_frame_object_key, canvas_id)
             if pre_norm_key is not None:
                 if pre_norm_key not in prevalidated_case2_sizes:
-                    prevalidated_case2_sizes[pre_norm_key] = await _probe_case2_shot_frame(
-                        pre_norm_key, store
-                    )
+                    prevalidated_case2_sizes[pre_norm_key] = await _probe_case2_shot_frame(pre_norm_key, store)
             else:
-                prevalidated_case3_map[pre_idx] = await _validate_case3_shot_frame_urls(
-                    pre_shot, store
-                )
+                prevalidated_case3_map[pre_idx] = await _validate_case3_shot_frame_urls(pre_shot, store)
 
         # Re-fetch live nodes in fresh transaction to compute clean non-overlapping placement
         existing_nodes = (
             list(existing_nodes_override)
             if existing_nodes_override is not None
-            else list(
-                (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
-            )
+            else list((await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all())
         )
         live_anchor = next((n for n in existing_nodes if n.id == node.id), node)
 
@@ -2147,11 +2063,7 @@ async def apply_video_breakdown_to_canvas(
         gx, gy = _find_clean_group_origin(live_anchor, existing_nodes, group_w, group_h)
 
         canvas_row = await db.get(Canvas, canvas_id)
-        accessible_tids = (
-            await get_user_accessible_team_ids(db, requester_user_id)
-            if requester_user_id
-            else None
-        )
+        accessible_tids = await get_user_accessible_team_ids(db, requester_user_id) if requester_user_id else None
         exec_mode = "agent" if return_orm else "manual"
 
         def _agent_badge_fields(mod: str) -> dict[str, Any]:
@@ -2418,9 +2330,7 @@ async def apply_video_breakdown_to_canvas(
             if payload.include_replication_skeleton:
                 rep_img_id = generate_id("nod")
                 rep_img_prompt = (
-                    shot.image_prompt.strip()
-                    or shot.action_desc.strip()
-                    or f"{shot.shot_scale}，{shot.title}"
+                    shot.image_prompt.strip() or shot.action_desc.strip() or f"{shot.shot_scale}，{shot.title}"
                 )
                 rep_img_node = CanvasNode(
                     id=rep_img_id,
@@ -2477,12 +2387,10 @@ async def apply_video_breakdown_to_canvas(
                     )
                 )
                 rep_vid_prompt = (
-                    shot.video_prompt.strip()
-                    or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
+                    shot.video_prompt.strip() or f"{shot.camera_movement}，{shot.action_desc.strip() or shot.title}"
                 )
                 is_seedance_25_rep = rep_vid_model_low.startswith("volcengine:") and (
-                    "seedance-2-0" not in rep_vid_model_low
-                    and "seedance-2.0" not in rep_vid_model_low
+                    "seedance-2-0" not in rep_vid_model_low and "seedance-2.0" not in rep_vid_model_low
                 )
                 rep_vid_params: dict[str, Any] = {
                     "ratio": "adaptive" if is_seedance_25_rep else ratio,
@@ -2532,9 +2440,8 @@ async def apply_video_breakdown_to_canvas(
         # 3. Group Container enclosing the entire breakdown & replication pipeline
         grp_id = generate_id("nod_grp")
         grp_title = (
-            (payload.group_title or "").strip()
-            or f"分镜拉片 · {source_title[:24]} (共 {len(payload.shots)} 镜)"
-        )
+            payload.group_title or ""
+        ).strip() or f"分镜拉片 · {source_title[:24]} (共 {len(payload.shots)} 镜)"
         grp_node = CanvasNode(
             id=grp_id,
             canvas_id=canvas_id,

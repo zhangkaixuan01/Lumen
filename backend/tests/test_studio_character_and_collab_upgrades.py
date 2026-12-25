@@ -214,9 +214,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
     monkeypatch.setattr("app.providers.volcengine.client.httpx.AsyncClient", _MockProbeAsyncClient)
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_user = await _register_user(client, "volcuser01", "方舟用户")
 
             # Empty / unconfigured key -> 400
@@ -258,9 +256,7 @@ async def test_volcengine_check_models_classification_and_masked_fallback(
             assert r_ok.status_code == 200
             payload = r_ok.json()
             assert "openManagement" in payload["open_management_url"]
-            assert seen_auth_headers and all(
-                h == "Bearer ark-real-saved-secret-key" for h in seen_auth_headers
-            )
+            assert seen_auth_headers and all(h == "Bearer ark-real-saved-secret-key" for h in seen_auth_headers)
 
             by_mid = {m["model_id"]: m for m in payload["models"]}
             assert len(by_mid) == 11
@@ -383,15 +379,9 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
-            owner_id, _, h_owner = await _register_user(
-                client, "charowner01", "总导演", "dir@example.com"
-            )
-            viewer_id, _, h_viewer = await _register_user(
-                client, "charviewer01", "实习生", "intern@example.com"
-            )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            owner_id, _, h_owner = await _register_user(client, "charowner01", "总导演", "dir@example.com")
+            viewer_id, _, h_viewer = await _register_user(client, "charviewer01", "实习生", "intern@example.com")
 
             teams = (await client.get("/api/v1/teams", headers=h_owner)).json()
             team_id = teams[0]["id"]
@@ -469,9 +459,7 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
             assert f_items[0]["avatar_url"] == ref_stored.public_url
 
             # Read-only viewer can GET (can_edit=False), but PUT gets 403 on both folder and canvas!
-            v_fget = await client.get(
-                f"/api/v1/folders/{folder_id}/character-cards", headers=h_viewer
-            )
+            v_fget = await client.get(f"/api/v1/folders/{folder_id}/character-cards", headers=h_viewer)
             assert v_fget.status_code == 200
             assert v_fget.json()["can_edit"] is False
             assert len(v_fget.json()["items"]) == 2
@@ -510,16 +498,10 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
                 },
             )
             assert r_cput.status_code == 200
-            assert any(
-                ev["type"] == "canvas.character_cards.updated" for _, ev in published_events
-            )
+            assert any(ev["type"] == "canvas.character_cards.updated" for _, ev in published_events)
 
             # Runtime snapshot includes both folder & canvas character cards
-            snap = (
-                await client.get(
-                    f"/api/v1/canvases/{canvas_id}/runtime-snapshot", headers=h_owner
-                )
-            ).json()
+            snap = (await client.get(f"/api/v1/canvases/{canvas_id}/runtime-snapshot", headers=h_owner)).json()
             assert len(snap["folder_character_cards"]) == 2
             assert len(snap["canvas_character_cards"]) == 1
 
@@ -528,9 +510,7 @@ async def test_character_cards_crud_rbac_inpaint_direct_runner_and_blackboard(
                 cvs_obj = await s.get(Canvas, canvas_id)
                 from app.agents.character_cards import merge_character_cards
 
-                merged = merge_character_cards(
-                    snap["folder_character_cards"], snap["canvas_character_cards"]
-                )
+                merged = merge_character_cards(snap["folder_character_cards"], snap["canvas_character_cards"])
                 assert len(merged) == 2
                 bb_str, _, _ = await build_canvas_blackboard_and_diff(
                     db=s,
@@ -719,13 +699,9 @@ async def test_node_one_click_polish_prompt_endpoint(
     monkeypatch.setattr("app.core.user_credentials.get_registry_for_credentials", _fake_get_reg)
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_user = await _register_user(client, "polish01", "润色师")
-            cvs = (
-                await client.post("/api/v1/canvases", headers=h_user, json={"title": "润色测试"})
-            ).json()
+            cvs = (await client.post("/api/v1/canvases", headers=h_user, json={"title": "润色测试"})).json()
             canvas_id = cvs["id"]
 
             await client.put(
@@ -872,13 +848,9 @@ async def test_storyboard_rough_cut_ffmpeg_stitch_silent_and_voiced_clips(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_owner = await _register_user(client, "cutdir01", "剪辑导演")
-            cvs = (
-                await client.post("/api/v1/canvases", headers=h_owner, json={"title": "粗剪画布"})
-            ).json()
+            cvs = (await client.post("/api/v1/canvases", headers=h_owner, json={"title": "粗剪画布"})).json()
             canvas_id = cvs["id"]
 
             s_clip1 = await local_storage.put_bytes(
@@ -1016,13 +988,7 @@ async def test_storyboard_rough_cut_ffmpeg_stitch_silent_and_voiced_clips(
                 assert new_nd.status == "done"
                 assert new_nd.title == "第1集粗剪成片"
                 assert new_nd.position_x == 500.0 + 336.0 + 120.0
-                edges = list(
-                    (
-                        await s.scalars(
-                            select(CanvasEdge).where(CanvasEdge.target_node_id == new_nd.id)
-                        )
-                    ).all()
-                )
+                edges = list((await s.scalars(select(CanvasEdge).where(CanvasEdge.target_node_id == new_nd.id))).all())
                 assert {e.source_node_id for e in edges} == {vn1.id, vn2.id, an_bgm.id}
 
             assert any(
@@ -1071,15 +1037,9 @@ async def test_presence_editing_node_occupancy_rbac_and_notification_stream(
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
-            owner_id, owner_tok, h_owner = await _register_user(
-                client, "occowner01", "制片人", "prod@example.com"
-            )
-            bob_id, bob_tok, h_bob = await _register_user(
-                client, "occbob01", "分镜师小博", "bob@example.com"
-            )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            owner_id, owner_tok, h_owner = await _register_user(client, "occowner01", "制片人", "prod@example.com")
+            bob_id, bob_tok, h_bob = await _register_user(client, "occbob01", "分镜师小博", "bob@example.com")
             assert owner_tok
 
             teams = (await client.get("/api/v1/teams", headers=h_owner)).json()
@@ -1132,9 +1092,7 @@ async def test_presence_editing_node_occupancy_rbac_and_notification_stream(
                 },
             )
 
-            pres = (
-                await client.get(f"/api/v1/canvases/{canvas_id}/presence", headers=h_owner)
-            ).json()
+            pres = (await client.get(f"/api/v1/canvases/{canvas_id}/presence", headers=h_owner)).json()
             by_uid = {p["user_id"]: p for p in pres}
             assert by_uid[owner_id]["editing_node_id"] == "nod_shot_01"
             assert by_uid[owner_id]["editing_node_title"] == "第一镜：雨夜开场"
@@ -1194,9 +1152,7 @@ async def test_presence_editing_node_occupancy_rbac_and_notification_stream(
             sse_resp = await client.get(f"/api/v1/notifications/stream?token={bob_tok}")
             assert sse_resp.status_code == 200
             sse_lines = [ln for ln in sse_resp.text.splitlines() if ln.strip()]
-            data_frames = [
-                json.loads(ln[6:]) for ln in sse_lines if ln.startswith("data: ")
-            ]
+            data_frames = [json.loads(ln[6:]) for ln in sse_lines if ln.startswith("data: ")]
             assert data_frames[0] == {"type": "notification.sync", "unread_count": 2}
             assert data_frames[1]["type"] == "notification.updated"
             assert data_frames[1]["reason"] == "edit_request_approved"
@@ -1216,9 +1172,7 @@ async def test_presence_editing_node_occupancy_rbac_and_notification_stream(
                     "editing_node_title": "第二镜：追逐",
                 },
             )
-            pres_after = (
-                await client.get(f"/api/v1/canvases/{canvas_id}/presence", headers=h_owner)
-            ).json()
+            pres_after = (await client.get(f"/api/v1/canvases/{canvas_id}/presence", headers=h_owner)).json()
             by_uid_after = {p["user_id"]: p for p in pres_after}
             assert by_uid_after[bob_id]["editing_node_id"] == "nod_shot_02"
             assert by_uid_after[bob_id]["editing_node_title"] == "第二镜：追逐"

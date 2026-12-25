@@ -78,9 +78,7 @@ from app.storage import get_storage_provider
 
 router = APIRouter(prefix="/nodes", tags=["node-execution"])
 
-_HEAVY_FFMPEG_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
-    WeakKeyDictionary()
-)
+_HEAVY_FFMPEG_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 
 
 def _get_heavy_ffmpeg_semaphore() -> asyncio.Semaphore:
@@ -105,9 +103,7 @@ _SA15_QUOTED_SPEECH_CUE_RE = re.compile(
     r"|[“\"「『][^”\"」』]{2,}[”\"」』][^。\n]{0,12}"
     r"(?<!无)(?<!不)(?<!没)(?:说|道|喊|唱|念|读|旁白|独白|配音|台词|口播|问道|答道|低语|轻声|高喊))"
 )
-_GENERIC_REF_TITLES = frozenset(
-    {"图片", "视频", "音频", "文本", "image", "video", "audio", "text"}
-)
+_GENERIC_REF_TITLES = frozenset({"图片", "视频", "音频", "文本", "image", "video", "audio", "text"})
 
 
 def _classify_video_polish_dialect(model_spec: str | None) -> str:
@@ -175,14 +171,9 @@ def _count_matched_card_visual_refs(
         c_urls = [
             str(u or "").strip()
             for u in list(mc.get("reference_image_urls") or [])
-            if str(u or "").strip()
-            and (ark_enabled or not str(u or "").strip().startswith(("asset://", "asset-")))
+            if str(u or "").strip() and (ark_enabled or not str(u or "").strip().startswith(("asset://", "asset-")))
         ]
-        c_sids = [
-            str(sid or "").strip()
-            for sid in list(mc.get("source_node_ids") or [])
-            if str(sid or "").strip()
-        ]
+        c_sids = [str(sid or "").strip() for sid in list(mc.get("source_node_ids") or []) if str(sid or "").strip()]
         c_ark = str(mc.get("ark_asset_id") or "").strip() if ark_enabled else ""
         has_new_url = any(u not in seen_urls for u in c_urls)
         has_new_sid = any(sid not in seen_nids for sid in c_sids)
@@ -294,11 +285,7 @@ def _detect_unused_video_refs(
         is_hit = (
             bool(re.search(rf"{re.escape(at_tok)}(?!\d)", draft))
             or bool(re.search(rf"{re.escape(bare_tok)}(?!\d)", draft))
-            or (
-                len(clean_lbl) >= 2
-                and clean_lbl.lower() not in _GENERIC_REF_TITLES
-                and clean_lbl.lower() in draft_low
-            )
+            or (len(clean_lbl) >= 2 and clean_lbl.lower() not in _GENERIC_REF_TITLES and clean_lbl.lower() in draft_low)
         )
         if is_hit:
             mentioned_count += 1
@@ -328,9 +315,8 @@ def _detect_video_compat_gate(
     for vn in upstream_vid_nodes[:2]:
         vout = dict(vn.output or {})
         vcfg_p = dict((vn.config or {}).get("params") or {})
-        up_ratio = (
-            str(vout.get("ratio") or vcfg_p.get("ratio") or "").strip().lower()
-            or _infer_ratio_bucket_simple(vout.get("width"), vout.get("height"))
+        up_ratio = str(vout.get("ratio") or vcfg_p.get("ratio") or "").strip().lower() or _infer_ratio_bucket_simple(
+            vout.get("width"), vout.get("height")
         )
         if (
             target_ratio
@@ -382,14 +368,8 @@ def _build_polish_system_prompt(
         elif dialect == "s20":
             engine_label = "Seedance 2.0"
         else:
-            engine_label = (
-                "Seedance 2.6"
-                if ("2-6" in low_m or "2.6" in low_m)
-                else "Seedance 2.5"
-            )
-        vmode = str(
-            params.get("omni_reference_task_type") or params.get("video_mode") or ""
-        ).strip().lower()
+            engine_label = "Seedance 2.6" if ("2-6" in low_m or "2.6" in low_m) else "Seedance 2.5"
+        vmode = str(params.get("omni_reference_task_type") or params.get("video_mode") or "").strip().lower()
         dur_sec = _parse_polish_duration_seconds(params.get("duration"))
         is_long_or_multishot = bool(
             has_multi_assets
@@ -424,8 +404,7 @@ def _build_polish_system_prompt(
                 "聚焦大动态物理爆发动作、连贯运动轨迹、镜头推拉跟移与景深光影层次"
                 if dialect == "kling"
                 else (
-                    "聚焦细腻人物微表情（眼神流转、呼吸起伏、嘴角细微牵动）、"
-                    "自然肢体表演、平稳电影感运镜与真实光影色调"
+                    "聚焦细腻人物微表情（眼神流转、呼吸起伏、嘴角细微牵动）、自然肢体表演、平稳电影感运镜与真实光影色调"
                 )
             )
             return (
@@ -607,9 +586,7 @@ def _build_polish_system_prompt(
             if "flash" in low_im
             else "Seedream 5.5"
         )
-        is_ld = _coerce_param_bool(params.get("layer_decomposition")) and not (
-            is_qwen_img or is_wan_img
-        )
+        is_ld = _coerce_param_bool(params.get("layer_decomposition")) and not (is_qwen_img or is_wan_img)
         is_trans = (
             _coerce_param_bool(params.get("transparent_bg"))
             or str(params.get("background") or "").strip().lower() == "transparent"
@@ -651,9 +628,7 @@ def _build_polish_system_prompt(
         )
     if modality == "audio":
         low_am = (model_spec or "").strip().lower()
-        is_minimax_speech = "speech-2.8" in low_am or (
-            low_am.startswith("minimax:") and "music" not in low_am
-        )
+        is_minimax_speech = "speech-2.8" in low_am or (low_am.startswith("minimax:") and "music" not in low_am)
         is_minimax_music = "music-3.0" in low_am or "minimax:music" in low_am
         purpose = str(params.get("purpose") or "music").strip().lower()
         audio_task_type = str(params.get("audio_task_type") or "").strip().lower()
@@ -661,9 +636,8 @@ def _build_polish_system_prompt(
             audio_task_type not in ("generate", "dubbing", "dub", "translate_dub")
             and purpose in ("separate", "split", "stem", "stems")
         )
-        is_sa15 = (
-            not _is_non_sa15_explicit_audio_model(model_spec)
-            and (is_seed_audio_1_5_model(model_spec) or is_sep or has_audio_video_ref)
+        is_sa15 = not _is_non_sa15_explicit_audio_model(model_spec) and (
+            is_seed_audio_1_5_model(model_spec) or is_sep or has_audio_video_ref
         )
         if is_minimax_speech:
             return (
@@ -753,7 +727,7 @@ def _build_polish_system_prompt(
             return (
                 "你是火山方舟 Seed Audio 1.5 专业声音导演与提示词扩写师。\n"
                 "硬性规则（严格遵循官方 `seed-audio-1-5-pe` 四大铁律）：\n"
-                "1. **台词 100% 逐字保真**：双引号（“...” 或 \"...\"）清晰包裹原台词，"
+                '1. **台词 100% 逐字保真**：双引号（“...” 或 "..."）清晰包裹原台词，'
                 "**零增删改字、零改动数字或叠词**（仅可微调句间标点）；"
                 "重音与语气强调写在引号外（如 `重音轻落在“...”`）；"
                 "严禁朗读屏幕字幕或招牌；原样保留所有 `@音频N` / `@引用` 标记。\n"
@@ -800,12 +774,7 @@ def _clean_polished_output(
     txt = re.sub(r"\s*```$", "", txt).strip()
     if not preserve_dialogue_quotes:
         for q_open, q_close in (('"', '"'), ("'", "'"), ("“", "”"), ("“", "“"), ("”", "”")):
-            if (
-                len(txt) >= 2
-                and txt[0] == q_open
-                and txt[-1] == q_close
-                and q_close not in txt[1:-1]
-            ):
+            if len(txt) >= 2 and txt[0] == q_open and txt[-1] == q_close and q_close not in txt[1:-1]:
                 txt = txt[1:-1].strip()
     return txt or fallback
 
@@ -888,8 +857,7 @@ async def polish_node_prompt_endpoint(
         eff_params["audio_task_type"] = audio_task_type
         if (
             audio_task_type == "generate"
-            and caller_purpose
-            not in ("dubbing", "dub", "translate_dub", "separate", "split", "stem", "stems")
+            and caller_purpose not in ("dubbing", "dub", "translate_dub", "separate", "split", "stem", "stems")
             and str(eff_params.get("purpose") or "").strip().lower()
             in ("dubbing", "dub", "translate_dub", "separate", "split", "stem", "stems")
         ):
@@ -897,8 +865,7 @@ async def polish_node_prompt_endpoint(
         elif (
             audio_task_type in ("separate", "split", "stem", "stems")
             and caller_purpose not in ("dubbing", "dub", "translate_dub")
-            and str(eff_params.get("purpose") or "").strip().lower()
-            in ("dubbing", "dub", "translate_dub")
+            and str(eff_params.get("purpose") or "").strip().lower() in ("dubbing", "dub", "translate_dub")
         ):
             eff_params["purpose"] = "separate"
     elif caller_purpose:
@@ -913,11 +880,7 @@ async def polish_node_prompt_endpoint(
         audio_task_type = str(eff_params.get("audio_task_type") or "").strip().lower()
     purpose = str(eff_params.get("purpose") or "music").strip().lower()
 
-    if (
-        eff_modality == "audio"
-        and bool((payload.model or "").strip())
-        and not is_seed_audio_1_5_model(payload.model)
-    ):
+    if eff_modality == "audio" and bool((payload.model or "").strip()) and not is_seed_audio_1_5_model(payload.model):
         eff_params.pop("audio_task_type", None)
         audio_task_type = ""
         if purpose in (
@@ -1018,11 +981,7 @@ async def polish_node_prompt_endpoint(
 
     # Hoist Canvas/CanvasFolder reads BEFORE releasing the read-only DB transaction for VLM/LLM I/O
     canvas = await db.get(Canvas, node.canvas_id)
-    folder = (
-        await db.get(CanvasFolder, canvas.folder_id)
-        if (canvas is not None and canvas.folder_id)
-        else None
-    )
+    folder = await db.get(CanvasFolder, canvas.folder_id) if (canvas is not None and canvas.folder_id) else None
     canvas_media_by_id: dict[str, CanvasNode] = dict(src_by_id)
     if eff_modality in ("video", "image"):
         canvas_media_rows = (
@@ -1058,11 +1017,7 @@ async def polish_node_prompt_endpoint(
     await release_readonly_tx(db)
 
     client_ip = get_current_client_ip()
-    user_creds = (
-        current_user.provider_credentials
-        if isinstance(current_user.provider_credentials, dict)
-        else None
-    )
+    user_creds = current_user.provider_credentials if isinstance(current_user.provider_credentials, dict) else None
 
     async def _run_quick_vlm(sn_ref: CanvasNode, enc_u: str | None) -> str:
         if not enc_u or not primary_supports_vlm:
@@ -1147,9 +1102,7 @@ async def polish_node_prompt_endpoint(
         uncaptioned_img_notes.append(f"[{sn.title or '参考图'}]: {fallback_hint[:200]}")
 
     if uncaptioned_img_notes:
-        upstream_text = "\n".join(
-            [p for p in (upstream_text, *uncaptioned_img_notes) if p and p.strip()]
-        )
+        upstream_text = "\n".join([p for p in (upstream_text, *uncaptioned_img_notes) if p and p.strip()])
 
     all_cards = merge_character_cards(
         list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
@@ -1161,12 +1114,8 @@ async def polish_node_prompt_endpoint(
     )
     memory_lines = _extract_enabled_memory_lines(
         user_memories=list((current_user.preferences or {}).get("memories") or []),
-        folder_memories=(
-            list((folder.settings or {}).get("memories") or []) if folder is not None else []
-        ),
-        canvas_memories=(
-            list((canvas.settings or {}).get("memories") or []) if canvas is not None else []
-        ),
+        folder_memories=(list((folder.settings or {}).get("memories") or []) if folder is not None else []),
+        canvas_memories=(list((canvas.settings or {}).get("memories") or []) if canvas is not None else []),
     )
 
     raw_cids_list = list(
@@ -1190,9 +1139,7 @@ async def polish_node_prompt_endpoint(
         .lower()
     )
     _pol_inpaint_meta = (
-        eff_params.get("_ephemeral_inpaint")
-        if isinstance(eff_params.get("_ephemeral_inpaint"), dict)
-        else {}
+        eff_params.get("_ephemeral_inpaint") if isinstance(eff_params.get("_ephemeral_inpaint"), dict) else {}
     )
     if eff_modality == "image":
         _pol_skip_char_cards, _pol_require_at_char = classify_image_studio_char_card_policy(
@@ -1231,33 +1178,20 @@ async def polish_node_prompt_endpoint(
                 and getattr(_p_set, "volcengine_speech_access_token", "")
             )
         )
-        _pol_icl_ok = bool(
-            _pol_sp_ok and getattr(_p_set, "volcengine_icl_speaker_id", "")
-        )
+        _pol_icl_ok = bool(_pol_sp_ok and getattr(_p_set, "volcengine_icl_speaker_id", ""))
         _pol_ds_key_ok = bool(getattr(_p_set, "dashscope_api_key", ""))
-        _pol_ds_full_ok = bool(
-            _pol_ds_key_ok and getattr(_p_set, "dashscope_base_url", "")
-        )
+        _pol_ds_full_ok = bool(_pol_ds_key_ok and getattr(_p_set, "dashscope_base_url", ""))
         _pol_mm_ok = bool(getattr(_p_set, "minimax_api_key", ""))
         _pol_kl_ok = bool(
             getattr(_p_set, "kling_api_key", "")
-            or (
-                getattr(_p_set, "kling_access_key", "")
-                and getattr(_p_set, "kling_secret_key", "")
-            )
+            or (getattr(_p_set, "kling_access_key", "") and getattr(_p_set, "kling_secret_key", ""))
         )
         _pol_dsk_ok = bool(getattr(_p_set, "deepseek_api_key", ""))
         _pol_dur_f = float(_parse_polish_duration_seconds(eff_params.get("duration")) or 0.0)
         if eff_modality == "audio":
-            _has_any_media_audio_key = bool(
-                _pol_sp_ok or _pol_ark_ok or _pol_ds_key_ok or _pol_mm_ok
-            )
-            _has_voice_bound_cards = any(
-                _card_has_voice_binding(mc) for mc in (matched_cards or ())
-            )
-            _should_infer_pol_audio = bool(
-                _has_any_media_audio_key or _has_voice_bound_cards
-            )
+            _has_any_media_audio_key = bool(_pol_sp_ok or _pol_ark_ok or _pol_ds_key_ok or _pol_mm_ok)
+            _has_voice_bound_cards = any(_card_has_voice_binding(mc) for mc in (matched_cards or ()))
+            _should_infer_pol_audio = bool(_has_any_media_audio_key or _has_voice_bound_cards)
             if _should_infer_pol_audio:
                 inferred_aud_spec = resolve_audio_smart_default_with_cards(
                     title=node.title or "",
@@ -1287,16 +1221,13 @@ async def polish_node_prompt_endpoint(
             if eff_modality == "image":
                 _should_infer_pol_model = not _pol_ark_ok and _pol_ds_key_ok
             elif eff_modality == "video":
-                _should_infer_pol_model = (
-                    not _pol_ark_ok and (_pol_ds_key_ok or _pol_mm_ok or _pol_kl_ok)
-                ) or (_pol_ds_full_ok and _pol_dur_f > 30.0)
+                _should_infer_pol_model = (not _pol_ark_ok and (_pol_ds_key_ok or _pol_mm_ok or _pol_kl_ok)) or (
+                    _pol_ds_full_ok and _pol_dur_f > 30.0
+                )
             if _should_infer_pol_model:
                 _pol_char_img_cnt = (
                     0
-                    if (
-                        eff_modality == "image"
-                        and _coerce_param_bool(eff_params.get("layer_decomposition"))
-                    )
+                    if (eff_modality == "image" and _coerce_param_bool(eff_params.get("layer_decomposition")))
                     else _count_matched_card_visual_refs(
                         matched_cards,
                         upstream_img_nodes=upstream_img_nodes,
@@ -1312,8 +1243,7 @@ async def polish_node_prompt_endpoint(
                     upstream_video_ref_count=len(upstream_vid_nodes),
                     upstream_audio_ref_count=len(upstream_aud_nodes),
                     has_multimodal_video_ref=(
-                        eff_modality == "video"
-                        and bool(upstream_vid_nodes or upstream_aud_nodes)
+                        eff_modality == "video" and bool(upstream_vid_nodes or upstream_aud_nodes)
                     ),
                     ark_enabled=_pol_ark_ok,
                     speech_enabled=_pol_sp_ok,
@@ -1346,11 +1276,7 @@ async def polish_node_prompt_endpoint(
 
     mapping_model_spec = (
         SEED_AUDIO_1_5_MODEL_ID
-        if (
-            node.node_type == "audio"
-            and is_sa15
-            and not is_seed_audio_1_5_model(node_model_spec)
-        )
+        if (node.node_type == "audio" and is_sa15 and not is_seed_audio_1_5_model(node_model_spec))
         else node_model_spec
     )
     ref_mapping = (
@@ -1365,11 +1291,11 @@ async def polish_node_prompt_endpoint(
         if eff_modality in ("image", "video") or (eff_modality == "audio" and is_sa15)
         else None
     )
-    ref_map_str = (
-        format_node_input_ref_mapping(ref_mapping, node_type=eff_modality) if ref_mapping else ""
-    )
-    if eff_modality == "image" and not ref_map_str and (
-        upstream_img_nodes or eff_params.get("reference_images") or matched_cards
+    ref_map_str = format_node_input_ref_mapping(ref_mapping, node_type=eff_modality) if ref_mapping else ""
+    if (
+        eff_modality == "image"
+        and not ref_map_str
+        and (upstream_img_nodes or eff_params.get("reference_images") or matched_cards)
     ):
         img_fb: list[str] = []
         seen_ifb: set[str] = set()
@@ -1378,11 +1304,7 @@ async def polish_node_prompt_endpoint(
             if sk not in seen_ifb:
                 seen_ifb.add(sk)
                 img_fb.append((sn_i.title or "参考图").strip()[:32])
-        for rtok in (
-            eff_params.get("reference_images")
-            if isinstance(eff_params.get("reference_images"), list)
-            else []
-        ):
+        for rtok in eff_params.get("reference_images") if isinstance(eff_params.get("reference_images"), list) else []:
             rs = str(rtok or "").strip()
             if rs and rs not in seen_ifb:
                 seen_ifb.add(rs)
@@ -1395,9 +1317,7 @@ async def polish_node_prompt_endpoint(
         if img_fb:
             ref_map_str = ", ".join(f"图{i}={lbl}" for i, lbl in enumerate(img_fb[:14], start=1))
 
-    eff_vmode = str(
-        eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
-    ).strip().lower()
+    eff_vmode = str(eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or "").strip().lower()
     vid_dialect = _classify_video_polish_dialect(node_model_spec) if eff_modality == "video" else "s25"
     if eff_modality == "video":
         if vid_dialect == "kling_omni":
@@ -1407,13 +1327,9 @@ async def polish_node_prompt_endpoint(
         elif vid_dialect in ("kling", "minimax"):
             ref_map_str = ""
     is_seedance_2_5 = (eff_modality == "video") and (vid_dialect == "s25")
-    unused_video_refs = (
-        _detect_unused_video_refs(ref_mapping, clean_prompt) if is_seedance_2_5 else []
-    )
+    unused_video_refs = _detect_unused_video_refs(ref_mapping, clean_prompt) if is_seedance_2_5 else []
     video_compat_gate_reason = (
-        _detect_video_compat_gate(eff_vmode, eff_params, upstream_vid_nodes, clean_prompt)
-        if is_seedance_2_5
-        else None
+        _detect_video_compat_gate(eff_vmode, eff_params, upstream_vid_nodes, clean_prompt) if is_seedance_2_5 else None
     )
     total_video_refs = (
         len(list((ref_mapping or {}).get("images") or []))
@@ -1421,8 +1337,7 @@ async def polish_node_prompt_endpoint(
         + len(list((ref_mapping or {}).get("audios") or []))
     )
     has_image_refs = bool(
-        eff_modality == "image"
-        and (upstream_img_nodes or eff_params.get("reference_images") or matched_cards)
+        eff_modality == "image" and (upstream_img_nodes or eff_params.get("reference_images") or matched_cards)
     )
     clean_prompt_no_quotes = _SA15_QUOTED_DIALOGUE_RE.sub("", clean_prompt or "")
     prompt_has_visual_cue = bool(_VISUAL_TO_AUDIO_SIGNAL_RE.search(clean_prompt_no_quotes))
@@ -1432,9 +1347,7 @@ async def polish_node_prompt_endpoint(
         and is_sa15
         and not is_sep_audio
         and (
-            has_audio_video_ref
-            or prompt_has_visual_cue
-            or bool(_VISUAL_TO_AUDIO_SIGNAL_RE.search(upstream_no_quotes))
+            has_audio_video_ref or prompt_has_visual_cue or bool(_VISUAL_TO_AUDIO_SIGNAL_RE.search(upstream_no_quotes))
         )
     )
 
@@ -1455,13 +1368,10 @@ async def polish_node_prompt_endpoint(
 
     low_im_polish = (node_model_spec or "").strip().lower()
     is_qwen_or_wan_im = "qwen-image" in low_im_polish or (
-        "wan2.7-image" in low_im_polish
-        or ("wan2.7" in low_im_polish and "image" in low_im_polish)
+        "wan2.7-image" in low_im_polish or ("wan2.7" in low_im_polish and "image" in low_im_polish)
     )
     is_ld = (
-        eff_modality == "image"
-        and _coerce_param_bool(eff_params.get("layer_decomposition"))
-        and not is_qwen_or_wan_im
+        eff_modality == "image" and _coerce_param_bool(eff_params.get("layer_decomposition")) and not is_qwen_or_wan_im
     )
     is_trans = (
         eff_modality == "image"
@@ -1497,9 +1407,7 @@ async def polish_node_prompt_endpoint(
         elif is_trans:
             i_ctx_bits.append("- 背景：透明底 (transparent)")
         if ref_map_str:
-            i_ctx_bits.append(
-                f"- 当前图像节点确定性参考图映射（润色时请按 `图1/图2` 精准指代）：{ref_map_str}"
-            )
+            i_ctx_bits.append(f"- 当前图像节点确定性参考图映射（润色时请按 `图1/图2` 精准指代）：{ref_map_str}")
         if i_ctx_bits:
             prompt_parts.append("当前图像节点参数与参考绑定：\n" + "\n".join(i_ctx_bits))
 
@@ -1507,15 +1415,12 @@ async def polish_node_prompt_endpoint(
         v_ctx_bits: list[str] = []
         if node_model_spec:
             v_ctx_bits.append(f"- 目标模型：{node_model_spec}")
-        vmode_val = str(
-            eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or ""
-        ).strip()
+        vmode_val = str(eff_params.get("omni_reference_task_type") or eff_params.get("video_mode") or "").strip()
         if vmode_val:
             v_ctx_bits.append(f"- 生成模式：{vmode_val}")
         if eff_params.get("duration") not in (None, ""):
             v_ctx_bits.append(
-                f"- 目标时长：{eff_params['duration']}s"
-                "（仅供规划叙事密度，严禁写进正文，严禁据此反造 0-3s 数字时间段）"
+                f"- 目标时长：{eff_params['duration']}s（仅供规划叙事密度，严禁写进正文，严禁据此反造 0-3s 数字时间段）"
             )
         if eff_params.get("ratio"):
             v_ctx_bits.append(f"- 目标画幅：{eff_params['ratio']}（仅供规划构图，严禁写进正文）")
@@ -1525,8 +1430,7 @@ async def polish_node_prompt_endpoint(
             )
         if unused_video_refs:
             v_ctx_bits.append(
-                f"- 草稿未提及的已连入素材：{'、'.join(unused_video_refs)}"
-                "（若本镜不采用请单列【未采用素材】明确屏蔽）"
+                f"- 草稿未提及的已连入素材：{'、'.join(unused_video_refs)}（若本镜不采用请单列【未采用素材】明确屏蔽）"
             )
         if is_seedance_2_5 and video_compat_gate_reason:
             v_ctx_bits.append(
@@ -1568,9 +1472,7 @@ async def polish_node_prompt_endpoint(
                         if vd_f > 3600.0:
                             vd_f /= 1000.0
                         if vd_f > 0:
-                            dur_tag_a = (
-                                f"（实测/输出时长 {vd_f:.1f}s，仅供容量参考，严禁据此编造数字时间轴）"
-                            )
+                            dur_tag_a = f"（实测/输出时长 {vd_f:.1f}s，仅供容量参考，严禁据此编造数字时间轴）"
                     except (TypeError, ValueError):
                         pass
                 if v_prompt_a:
@@ -1590,9 +1492,7 @@ async def polish_node_prompt_endpoint(
                     "（TI2A 模式，声音氛围与情绪须贴合画面场景，勿额外绑定参考音色）"
                 )
             else:
-                a_ctx_bits.append(
-                    f"- 已连接上游参考图片：「{i_names}」（看图配乐模式，音乐曲风与氛围须贴合画面场景）"
-                )
+                a_ctx_bits.append(f"- 已连接上游参考图片：「{i_names}」（看图配乐模式，音乐曲风与氛围须贴合画面场景）")
         if is_sep_audio and upstream_aud_nodes:
             for an in upstream_aud_nodes[:2]:
                 a_out = dict(an.output or {})
@@ -1648,14 +1548,13 @@ async def polish_node_prompt_endpoint(
         )
     )
     if production_bible and not skip_polish_bible:
+
         def _esc_pb(val: Any) -> str:
             return _escape_memory_guidance_tags(str(val or "").strip())
 
         pol_vid_has_master_visual_lock = False
         if eff_modality == "video":
-            non_derived_in_edges = [
-                e for e in incoming_edges if not _is_derived_provenance_edge(e)
-            ]
+            non_derived_in_edges = [e for e in incoming_edges if not _is_derived_provenance_edge(e)]
             pol_param_ref_imgs = list(
                 dict.fromkeys(
                     [
@@ -1673,8 +1572,7 @@ async def polish_node_prompt_endpoint(
                     for fk in ("first_frame_url", "first_frame", "last_frame_url", "last_frame")
                 )
                 or any(
-                    normalize_edge_slot((e.edge_meta or {}).get("slot"))[0]
-                    in ("first_frame", "last_frame")
+                    normalize_edge_slot((e.edge_meta or {}).get("slot"))[0] in ("first_frame", "last_frame")
                     for e in non_derived_in_edges
                 )
             )
@@ -1741,9 +1639,7 @@ async def polish_node_prompt_endpoint(
                     if not isinstance(mc_p, dict):
                         continue
                     mc_sids = [
-                        str(s or "").strip()
-                        for s in list(mc_p.get("source_node_ids") or [])
-                        if str(s or "").strip()
+                        str(s or "").strip() for s in list(mc_p.get("source_node_ids") or []) if str(s or "").strip()
                     ]
                     mc_rurls = [
                         str(u or "").strip()
@@ -1766,9 +1662,7 @@ async def polish_node_prompt_endpoint(
                     if not card_up_pol:
                         has_non_uploaded_visual_card_pol = True
                     card_ref_key = (
-                        mc_ark
-                        if mc_ark
-                        else (mc_rurls[0] if mc_rurls else (f"sid:{mc_sids[0]}" if mc_sids else ""))
+                        mc_ark if mc_ark else (mc_rurls[0] if mc_rurls else (f"sid:{mc_sids[0]}" if mc_sids else ""))
                     )
                     if card_ref_key and card_ref_key not in seen_pol_ref_keys:
                         seen_pol_ref_keys.add(card_ref_key)
@@ -1777,16 +1671,12 @@ async def polish_node_prompt_endpoint(
                 pol_uploaded_img_lock = bool(
                     any(active_pol_ref_flags)
                     and (
-                        all(active_pol_ref_flags)
-                        or (active_pol_ref_flags[0] and not has_non_uploaded_visual_card_pol)
+                        all(active_pol_ref_flags) or (active_pol_ref_flags[0] and not has_non_uploaded_visual_card_pol)
                     )
                 )
 
             pol_vid_has_master_visual_lock = bool(
-                pol_has_frame_lock
-                or pol_has_vid_lock
-                or pol_has_aud_drive_img_lock
-                or pol_uploaded_img_lock
+                pol_has_frame_lock or pol_has_vid_lock or pol_has_aud_drive_img_lock or pol_uploaded_img_lock
             )
 
         bible_bits: list[str] = []
@@ -1801,11 +1691,7 @@ async def polish_node_prompt_endpoint(
 
         if pb_ratio and eff_modality in ("image", "video") and not pol_vid_has_master_visual_lock:
             bible_bits.append(f"- 默认画幅：{pb_ratio}")
-        if (
-            pb_visual
-            and eff_modality in ("image", "video", "text")
-            and not pol_vid_has_master_visual_lock
-        ):
+        if pb_visual and eff_modality in ("image", "video", "text") and not pol_vid_has_master_visual_lock:
             bible_bits.append(f"- 全片视觉介质基调：{pb_visual}")
         if pb_color and eff_modality in ("image", "video") and not pol_vid_has_master_visual_lock:
             bible_bits.append(f"- 参考色板与光影：{pb_color}")
@@ -1817,10 +1703,7 @@ async def polish_node_prompt_endpoint(
         ):
             bible_bits.append(f"- 参考布光基调：{pb_light}")
         if pb_cam and eff_modality in ("image", "video"):
-            bible_bits.append(
-                "- 参考镜头语言（请按本镜具体景别灵活取舍，切勿违背单镜单一主导运镜）："
-                f"{pb_cam}"
-            )
+            bible_bits.append(f"- 参考镜头语言（请按本镜具体景别灵活取舍，切勿违背单镜单一主导运镜）：{pb_cam}")
         if pb_safe and eff_modality in ("image", "video"):
             bible_bits.append(
                 "- 参考版式负空间规范（仅终端海报/成片适用，请用纯构图几何与虚化留白表达，"
@@ -1838,9 +1721,7 @@ async def polish_node_prompt_endpoint(
             )
 
     if memory_lines:
-        prompt_parts.append(
-            "用户/项目/画布长期创作记忆（润色风格与用词须一致遵守）：\n" + "\n".join(memory_lines)
-        )
+        prompt_parts.append("用户/项目/画布长期创作记忆（润色风格与用词须一致遵守）：\n" + "\n".join(memory_lines))
 
     if upstream_text:
         if eff_modality == "audio" and purpose == "voice" and not is_sa15:
@@ -1856,17 +1737,13 @@ async def polish_node_prompt_endpoint(
                 f"上游连接画面/剧情参考（请紧扣画面氛围与情节节奏扩写配乐/音效提示词）：\n{upstream_text[:800]}"
             )
         else:
-            prompt_parts.append(
-                f"上游连接节点参考信息（供保持剧情/视觉衔接）：\n{upstream_text[:800]}"
-            )
+            prompt_parts.append(f"上游连接节点参考信息（供保持剧情/视觉衔接）：\n{upstream_text[:800]}")
 
     if matched_cards and eff_modality in ("image", "video", "text", "audio"):
         card_lines: list[str] = []
         for c in matched_cards:
             v_hint = (
-                f" · 绑定音色:{c['voice_id']}"
-                if c.get("voice_id") and str(c["voice_id"]).lower() != "auto"
-                else ""
+                f" · 绑定音色:{c['voice_id']}" if c.get("voice_id") and str(c["voice_id"]).lower() != "auto" else ""
             )
             neg_hint = f" · 禁忌:{str(c['negative_prompt'])[:100]}" if c.get("negative_prompt") else ""
             card_lines.append(
@@ -1889,11 +1766,7 @@ async def polish_node_prompt_endpoint(
                 + "\n".join(card_lines)
             )
 
-    max_tok_override = (
-        max(4096, min(16384, len(clean_prompt) * 2))
-        if (is_sa15 or len(clean_prompt) > 2000)
-        else None
-    )
+    max_tok_override = max(4096, min(16384, len(clean_prompt) * 2)) if (is_sa15 or len(clean_prompt) > 2000) else None
 
     await release_readonly_tx(db)
 
@@ -1970,9 +1843,7 @@ async def polish_node_prompt_endpoint(
             break
 
     if res is None:
-        raise HTTPException(
-            status_code=502, detail=f"提示词润色调用失败：{last_exc}"
-        ) from last_exc
+        raise HTTPException(status_code=502, detail=f"提示词润色调用失败：{last_exc}") from last_exc
     return NodePolishPromptResponse(
         polished_prompt=cleaned_text,
         provider=llm_prov.provider_name,
@@ -2009,10 +1880,7 @@ async def execute_node_direct_endpoint(
         ark_ok = bool(creds.get("volcengine_ark_api_key"))
         sp_ok = bool(
             creds.get("volcengine_speech_api_key")
-            or (
-                creds.get("volcengine_speech_app_id")
-                and creds.get("volcengine_speech_access_token")
-            )
+            or (creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token"))
         )
         icl_ok = bool(sp_ok and creds.get("volcengine_icl_speaker_id"))
         ds_key_ok = bool(creds.get("dashscope_api_key"))
@@ -2024,9 +1892,7 @@ async def execute_node_direct_endpoint(
             **dict((node.config or {}).get("params") or {}),
             **dict(payload.params or {}),
         }
-        effective_direct_prompt = (payload.prompt or "").strip() or str(
-            (node.config or {}).get("prompt") or ""
-        )
+        effective_direct_prompt = (payload.prompt or "").strip() or str((node.config or {}).get("prompt") or "")
 
         in_edges = [
             e
@@ -2045,9 +1911,7 @@ async def execute_node_direct_endpoint(
         up_aud_cnt = 0
         up_img_nodes_direct: list[CanvasNode] = []
         if in_edges:
-            src_ids = list(
-                dict.fromkeys(e.source_node_id for e in in_edges if e.source_node_id)
-            )
+            src_ids = list(dict.fromkeys(e.source_node_id for e in in_edges if e.source_node_id))
             if src_ids:
                 src_rows = (
                     await db.scalars(
@@ -2089,12 +1953,8 @@ async def execute_node_direct_endpoint(
                 else None
             )
             all_cards_direct = merge_character_cards(
-                list((folder_direct.settings or {}).get("character_cards") or [])
-                if folder_direct is not None
-                else [],
-                list((canvas_direct.settings or {}).get("character_cards") or [])
-                if canvas_direct is not None
-                else [],
+                list((folder_direct.settings or {}).get("character_cards") or []) if folder_direct is not None else [],
+                list((canvas_direct.settings or {}).get("character_cards") or []) if canvas_direct is not None else [],
             )
             explicit_cids = list(
                 dict.fromkeys(
@@ -2156,9 +2016,7 @@ async def execute_node_direct_endpoint(
                 upstream_image_ref_count=up_img_cnt + matched_char_img_cnt,
                 upstream_video_ref_count=up_vid_cnt,
                 upstream_audio_ref_count=up_aud_cnt,
-                has_multimodal_video_ref=(
-                    node.node_type == "video" and (up_vid_cnt > 0 or up_aud_cnt > 0)
-                ),
+                has_multimodal_video_ref=(node.node_type == "video" and (up_vid_cnt > 0 or up_aud_cnt > 0)),
                 ark_enabled=ark_ok,
                 speech_enabled=sp_ok,
                 volcengine_icl_enabled=icl_ok,
@@ -2203,9 +2061,7 @@ async def execute_node_direct_endpoint(
             eff_model_for_cred = smart_m
             enqueue_model = smart_m
 
-    require_user_credentials_for_generation(
-        current_user, modality=node.node_type, model_spec=eff_model_for_cred
-    )
+    require_user_credentials_for_generation(current_user, modality=node.node_type, model_spec=eff_model_for_cred)
 
     if await is_node_locked(node.id, default_on_error=False):
         raise HTTPException(
@@ -2288,11 +2144,7 @@ async def clip_audio_node_endpoint(
         if is_group_node(node):
             raise HTTPException(status_code=400, detail="分组容器不支持音频处理")
 
-    user_creds = (
-        current_user.provider_credentials
-        if isinstance(current_user.provider_credentials, dict)
-        else None
-    )
+    user_creds = current_user.provider_credentials if isinstance(current_user.provider_credentials, dict) else None
     await release_readonly_tx(db)
     async with _get_heavy_ffmpeg_semaphore():
         with audit_scope(
@@ -2324,11 +2176,7 @@ async def analyze_video_breakdown_endpoint(
     node = await get_editable_node(db, node_id, current_user.id)
     if is_group_node(node) or node.node_type != "video":
         raise HTTPException(status_code=400, detail="仅视频节点支持分镜拉片拆解")
-    user_creds = (
-        current_user.provider_credentials
-        if isinstance(current_user.provider_credentials, dict)
-        else None
-    )
+    user_creds = current_user.provider_credentials if isinstance(current_user.provider_credentials, dict) else None
     await release_readonly_tx(db)
     async with _get_heavy_ffmpeg_semaphore():
         with audit_scope(

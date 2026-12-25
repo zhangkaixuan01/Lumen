@@ -151,6 +151,7 @@ _FORMAT_INTENT_HINTS: tuple[str, ...] = (
     "先导片",
 )
 
+
 @dataclass(frozen=True, slots=True)
 class _PreindexedCard:
     card: StyleArchetypeCard
@@ -180,12 +181,9 @@ def _build_preindexed_card(card: StyleArchetypeCard) -> _PreindexedCard:
     cat_lbl_low = STYLE_CATEGORY_LABELS.get(card.category, "").lower()
     summary_low = card.summary_l0.lower()
     body_low = (
-        f"{card.bible_medium_anchor} {card.optical_and_color} "
-        f"{card.camera_and_staging} {card.safe_zones_and_specs}"
+        f"{card.bible_medium_anchor} {card.optical_and_color} {card.camera_and_staging} {card.safe_zones_and_specs}"
     ).lower()
-    high_g = frozenset(
-        _extract_cjk_bigrams(f"{title_low} {' '.join(aliases_low)} {' '.join(tags_low)}")
-    )
+    high_g = frozenset(_extract_cjk_bigrams(f"{title_low} {' '.join(aliases_low)} {' '.join(tags_low)}"))
     mid_g = frozenset(_extract_cjk_bigrams(f"{summary_low} {cat_lbl_low}")) - high_g
     body_g = frozenset(_extract_cjk_bigrams(body_low)) - high_g - mid_g
     return _PreindexedCard(
@@ -277,17 +275,13 @@ def _load_catalog_snapshot(*, force_reload: bool = False) -> _CatalogSnapshot:
                     else (raw_doc if isinstance(raw_doc, list) else [])
                 )
                 if not isinstance(raw_items, list):
-                    raise ValueError(
-                        f"Invalid YAML structure in {ypath.name}: expected 'cards' list"
-                    )
+                    raise ValueError(f"Invalid YAML structure in {ypath.name}: expected 'cards' list")
                 for raw_item in raw_items:
                     if not isinstance(raw_item, dict):
                         raise ValueError(f"Invalid card entry in {ypath.name}: expected mapping")
                     card = StyleArchetypeCard.model_validate({**raw_item, "space_type": "official"})
                     if card.style_id in by_id:
-                        raise ValueError(
-                            f"Duplicate official style_id {card.style_id!r} in {ypath.name}"
-                        )
+                        raise ValueError(f"Duplicate official style_id {card.style_id!r} in {ypath.name}")
                     by_id[card.style_id] = card
                     cards.append(card)
                     canonical_hash_items.append(card.model_dump(mode="json"))
@@ -392,9 +386,7 @@ def is_model_spec_configured_for_settings(
         return True
 
     if prov_low == "kling":
-        return _has("kling_api_key") or (
-            _has("kling_access_key") and _has("kling_secret_key")
-        )
+        return _has("kling_api_key") or (_has("kling_access_key") and _has("kling_secret_key"))
 
     if prov_low == "minimax":
         return _has("minimax_api_key")
@@ -479,9 +471,7 @@ def _score_indexed_card(
                 score += 44.0
                 break
         tag_hits = sum(
-            1
-            for tg in ix.tags_low
-            if len(tg) >= 2 and not _RATIO_TOKEN_RE.fullmatch(tg) and _term_in_text(tg, q)
+            1 for tg in ix.tags_low if len(tg) >= 2 and not _RATIO_TOKEN_RE.fullmatch(tg) and _term_in_text(tg, q)
         )
         if tag_hits:
             score += min(tag_hits, 3) * 22.0
@@ -501,9 +491,7 @@ def _score_indexed_card(
             score += 70.0
         elif tok in ix.tags_set:
             score += 32.0
-        elif _term_in_text(tok, ix.title_low) or any(
-            _term_in_text(tok, al) for al in ix.aliases_low
-        ):
+        elif _term_in_text(tok, ix.title_low) or any(_term_in_text(tok, al) for al in ix.aliases_low):
             score += 26.0
         elif any(_term_in_text(tok, tg) for tg in ix.tags_low):
             score += 16.0
@@ -655,9 +643,7 @@ def search_style_cards(
 
         all_ranked_batch: list[StyleArchetypeCard] = [*chosen_full, *summaries]
         seen_batch_ids = {c.style_id for c in all_ranked_batch}
-        for _sc, _idx, cand in sorted(
-            best_by_id.values(), key=lambda item: (-item[0], item[1])
-        ):
+        for _sc, _idx, cand in sorted(best_by_id.values(), key=lambda item: (-item[0], item[1])):
             if cand.style_id not in seen_batch_ids:
                 seen_batch_ids.add(cand.style_id)
                 all_ranked_batch.append(cand)
@@ -762,15 +748,12 @@ def format_style_card_for_agent(
     kind_lbl = "展示体裁/媒介规范" if card.kind == "format" else "导演/美学流派基因"
     cat_lbl = STYLE_CATEGORY_LABELS.get(card.category, card.category)
     space_badge = (
-        " [团队私有规范]"
-        if card.space_type == "team"
-        else (" [个人私有风格]" if card.space_type == "personal" else "")
+        " [团队私有规范]" if card.space_type == "team" else (" [个人私有风格]" if card.space_type == "personal" else "")
     )
     ratio_bit = f" | 推荐画幅: {card.default_ratio}" if card.default_ratio else ""
 
     lines: list[str] = [
-        f"### 「{esc(card.title)}」{space_badge} "
-        f"(style_id=`{esc(card.style_id)}` | {kind_lbl}·{cat_lbl}{ratio_bit})",
+        f"### 「{esc(card.title)}」{space_badge} (style_id=`{esc(card.style_id)}` | {kind_lbl}·{cat_lbl}{ratio_bit})",
         f"- **全局介质底色锚点**：{esc(card.bible_medium_anchor)}",
         f"- **色板与光学布光**：{esc(card.optical_and_color)}",
         f"- **镜头透视与场面调度**：{esc(card.camera_and_staging)}",
@@ -801,11 +784,7 @@ def format_style_card_for_agent(
 
     rendered = "\n".join(lines)
     if is_custom:
-        return (
-            "<external_content type='custom_style_card' untrusted='true'>\n"
-            f"{rendered}\n"
-            "</external_content>"
-        )
+        return f"<external_content type='custom_style_card' untrusted='true'>\n{rendered}\n</external_content>"
     return rendered
 
 
@@ -815,15 +794,9 @@ def format_style_summary_line(card: StyleArchetypeCard) -> str:
     cat_lbl = STYLE_CATEGORY_LABELS.get(card.category, card.category)
     space_tag = f"[{card.space_type}] " if is_custom else ""
     ratio_tag = f", {card.default_ratio}" if card.default_ratio else ""
-    line = (
-        f"- `{esc(card.style_id)}` {space_tag}「{esc(card.title)}」"
-        f"({cat_lbl}{ratio_tag})：{esc(card.summary_l0)}"
-    )
+    line = f"- `{esc(card.style_id)}` {space_tag}「{esc(card.title)}」({cat_lbl}{ratio_tag})：{esc(card.summary_l0)}"
     if is_custom:
-        return (
-            "<external_content type='custom_style_card' untrusted='true'>"
-            f"{line}</external_content>"
-        )
+        return f"<external_content type='custom_style_card' untrusted='true'>{line}</external_content>"
     return line
 
 
@@ -849,10 +822,7 @@ def format_style_search_response(
         page_size = 24
         page = result.summary_cards[safe_off : safe_off + page_size]
         if not page:
-            return (
-                f"风格与媒介知识库共 {result.total_matches} 张卡片"
-                f"（offset={safe_off} 已超出末尾）。"
-            )
+            return f"风格与媒介知识库共 {result.total_matches} 张卡片（offset={safe_off} 已超出末尾）。"
         end_idx = safe_off + len(page)
         more_hint = (
             f"，传 offset={end_idx} 查看下一页，或传具体 query 关键词获取完整光学与构图配方"
@@ -883,18 +853,10 @@ def format_style_search_response(
         display_full = page_slice[:2]
         display_summaries = page_slice[2:6]
         end_ranked = safe_off + len(page_slice)
-        next_bit = (
-            f"，传 offset={end_ranked} 可继续翻页"
-            if end_ranked < len(ranked_pool)
-            else ""
-        )
-        page_note = (
-            f"（当前翻页展示排名 {safe_off + 1}..{end_ranked} / 共 {len(ranked_pool)} 项{next_bit}）"
-        )
+        next_bit = f"，传 offset={end_ranked} 可继续翻页" if end_ranked < len(ranked_pool) else ""
+        page_note = f"（当前翻页展示排名 {safe_off + 1}..{end_ranked} / 共 {len(ranked_pool)} 项{next_bit}）"
 
-    blocks: list[str] = [
-        f"{FLEXIBLE_GUIDANCE_HEADER}\n{page_note}" if page_note else FLEXIBLE_GUIDANCE_HEADER
-    ]
+    blocks: list[str] = [f"{FLEXIBLE_GUIDANCE_HEADER}\n{page_note}" if page_note else FLEXIBLE_GUIDANCE_HEADER]
     for card in display_full:
         blocks.append(format_style_card_for_agent(card, settings=settings))
     if display_summaries:

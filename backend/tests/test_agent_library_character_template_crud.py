@@ -63,7 +63,9 @@ async def test_blackboard_scope_aliases_cross_canvas_character_search_and_doc_li
     assert len(canvas_ops.__doc__ or "") <= 2350
 
     # `merge_character_cards` defaults `include_scope=False` (no `_scope` leak into templates/DB)
-    folder_c = [{"id": "chr_f1", "name": "林小雨", "aliases": ["小雨", "Rain"], "source_node_ids": ["nod_local", "nod_other"]}]
+    folder_c = [
+        {"id": "chr_f1", "name": "林小雨", "aliases": ["小雨", "Rain"], "source_node_ids": ["nod_local", "nod_other"]}
+    ]
     canvas_c = [{"id": "chr_c1", "name": "沈墨", "role_tag": "男主"}]
     clean_merged = merge_character_cards(folder_c, canvas_c)
     assert all("_scope" not in c for c in clean_merged)
@@ -125,20 +127,14 @@ async def test_blackboard_scope_aliases_cross_canvas_character_search_and_doc_li
                 user_id=u1.id,
                 space_type="personal",
                 title="另一分镜画布",
-                settings={
-                    "character_cards": [
-                        {"id": "chr_other_u1", "name": "苏离", "description": "赛博黑客少女"}
-                    ]
-                },
+                settings={"character_cards": [{"id": "chr_other_u1", "name": "苏离", "description": "赛博黑客少女"}]},
             )
             cvs_u2_secret = Canvas(
                 user_id=u2.id,
                 space_type="personal",
                 title="他人私密画布",
                 settings={
-                    "character_cards": [
-                        {"id": "chr_victim", "name": "机密角色", "description": "不可跨租户泄露"}
-                    ]
+                    "character_cards": [{"id": "chr_victim", "name": "机密角色", "description": "不可跨租户泄露"}]
                 },
             )
             db.add_all([fld_u1, cvs_u1_a, cvs_u1_b, cvs_u2_secret])
@@ -203,9 +199,7 @@ async def test_assets_promote_in_place_cross_space_auth_update_folder_hitl_delet
             db.add(TeamMember(team_id=team.id, user_id=u2.id, role="member"))
 
             cvs_personal = Canvas(user_id=u1.id, space_type="personal", title="Alice Personal")
-            cvs_team = Canvas(
-                user_id=u1.id, space_type="team", team_id=team.id, title="Team Canvas"
-            )
+            cvs_team = Canvas(user_id=u1.id, space_type="team", team_id=team.id, title="Team Canvas")
             db.add_all([cvs_personal, cvs_team])
             await db.flush()
 
@@ -327,9 +321,7 @@ async def test_assets_promote_in_place_cross_space_auth_update_folder_hitl_delet
                 ],
             )
             assert res_promote["ok"] is True and res_promote["succeeded_count"] == 1
-            all_matching = list(
-                (await db.scalars(select(Asset).where(Asset.object_key == stored_up.object_key))).all()
-            )
+            all_matching = list((await db.scalars(select(Asset).where(Asset.object_key == stored_up.object_key))).all())
             assert len(all_matching) == 1
             assert all_matching[0].id == existing_upload.id
             assert all_matching[0].meta["folder"] == "女主参考"
@@ -355,7 +347,8 @@ async def test_assets_promote_in_place_cross_space_auth_update_folder_hitl_delet
             assert cfm["kind"] == "delete_assets"
             assert cfm["requester_user_id"] == u1.id
 
-            # Persist run state & verify privacy isolation in `runtime_snapshot` (Bob CANNOT see Alice's delete_assets card!)
+            # Persist run state & verify privacy isolation in `runtime_snapshot` (Bob CANNOT see Alice's
+            # delete_assets card!)
             run.status = "completed"
             run.state = {
                 **dict(run.state or {}),
@@ -404,9 +397,7 @@ async def test_assets_promote_in_place_cross_space_auth_update_folder_hitl_delet
 
 
 @pytest.mark.asyncio
-async def test_character_card_full_crud_and_template_patch_overwrite_delete_revert(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_character_card_full_crud_and_template_patch_overwrite_delete_revert(tmp_path: Path, monkeypatch) -> None:
     """3. Character card rename/aliases/incremental add+remove/cross-canvas copy(strip ark_asset_id)/HITL delete+revert,
     plus Template PATCH REST, update_template, save_template(overwrite), delete_templates HITL+revert, zombie cancel."""
     published: list[tuple[str, str, dict[str, Any]]] = []
@@ -498,12 +489,8 @@ async def test_character_card_full_crud_and_template_patch_overwrite_delete_reve
             db.add(run)
             await db.flush()
 
-            img1 = await storage.put_bytes(
-                TINY_PNG, object_key=f"users/{u1.id}/ref1.png", content_type="image/png"
-            )
-            img2 = await storage.put_bytes(
-                TINY_PNG, object_key=f"users/{u1.id}/ref2.png", content_type="image/png"
-            )
+            img1 = await storage.put_bytes(TINY_PNG, object_key=f"users/{u1.id}/ref1.png", content_type="image/png")
+            img2 = await storage.put_bytes(TINY_PNG, object_key=f"users/{u1.id}/ref2.png", content_type="image/png")
             nd_text = CanvasNode(
                 canvas_id=cvs_main.id,
                 node_type="text",
@@ -536,7 +523,8 @@ async def test_character_card_full_crud_and_template_patch_overwrite_delete_reve
                 ],
             )
 
-            # 3a. Create character card via `attachment_index=0` + `aliases`, then incremental add/remove & `card_id` rename!
+            # 3a. Create character card via `attachment_index=0` + `aliases`, then incremental add/remove &
+            # `card_id` rename!
             r1 = await execute_canvas_ops_batch(
                 deps=deps,
                 ops=[
@@ -621,7 +609,8 @@ async def test_character_card_full_crud_and_template_patch_overwrite_delete_reve
             assert (fld.settings or {}).get("character_cards") == []
             assert any(cid == cvs_sib.id and ev_t == "canvas.character_cards.updated" for cid, ev_t, _ in published)
 
-            # 3c. Template CRUD: save -> overwrite (reverts to original, doesn't delete!) -> update -> HITL delete -> revert
+            # 3c. Template CRUD: save -> overwrite (reverts to original, doesn't delete!) -> update -> HITL
+            # delete -> revert
             run_tpl = AgentRun(
                 canvas_id=cvs_main.id,
                 thread_id=thd.id,
@@ -668,12 +657,11 @@ async def test_character_card_full_crud_and_template_patch_overwrite_delete_reve
                 )
                 assert r_pub_patch.status_code == 403
 
-                r_pub_del = await client.delete(
-                    f"/api/v1/library/templates/{pub_tpl.id}", headers=h_u1
-                )
+                r_pub_del = await client.delete(f"/api/v1/library/templates/{pub_tpl.id}", headers=h_u1)
                 assert r_pub_del.status_code == 403
 
-            # Overwrite template + update_template + delete_templates HITL on a fresh run -> revert keeps original template!
+            # Overwrite template + update_template + delete_templates HITL on a fresh run -> revert keeps
+            # original template!
             run_tpl2 = AgentRun(
                 canvas_id=cvs_main.id,
                 thread_id=thd.id,
@@ -758,10 +746,7 @@ async def test_character_card_full_crud_and_template_patch_overwrite_delete_reve
             await revert_run_changeset(db=db, run=zombie_run)
             await db.refresh(zombie_run)
             assert zombie_run.state["pending_confirmations"][0]["status"] == "cancelled"
-            assert any(
-                ev_t == "agent.confirm.resolved" and d.get("cancelled") is True
-                for _, ev_t, d in published
-            )
+            assert any(ev_t == "agent.confirm.resolved" and d.get("cancelled") is True for _, ev_t, d in published)
     finally:
         app.dependency_overrides.pop(get_db, None)
         await engine.dispose()
@@ -853,10 +838,12 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             team = Team(name="审校团队", owner_id=u2.id)
             db.add(team)
             await db.flush()
-            db.add_all([
-                TeamMember(team_id=team.id, user_id=u2.id, role="owner"),
-                TeamMember(team_id=team.id, user_id=u1.id, role="member"),
-            ])
+            db.add_all(
+                [
+                    TeamMember(team_id=team.id, user_id=u2.id, role="owner"),
+                    TeamMember(team_id=team.id, user_id=u1.id, role="member"),
+                ]
+            )
 
             fld = CanvasFolder(
                 name="长篇剧集",
@@ -897,9 +884,7 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             await db.flush()
 
             # P0-1: Blackboard emits card_id:chr_rain
-            merged = merge_character_cards(
-                fld.settings["character_cards"], [], include_scope=True
-            )
+            merged = merge_character_cards(fld.settings["character_cards"], [], include_scope=True)
             bb = render_character_cards_blackboard(merged)
             assert "card_id:chr_rain" in bb
 
@@ -968,9 +953,7 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             assert not (cvs_proj.settings or {}).get("character_cards")
 
             # P1 #12: generic query="角色" returns all characters (not empty!)
-            out_chars = await search_workspace(
-                _DummyCtx(deps_chr), scope="characters", query="角色"
-            )
+            out_chars = await search_workspace(_DummyCtx(deps_chr), scope="characters", query="角色")
             assert "@林雨" in out_chars
 
             # P0-4: Move asset off `cvs_temp`, delete `cvs_temp`, then revert -> no FK crash!
@@ -1046,9 +1029,7 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             db.add(msg_cfm)
             await db.flush()
 
-            run_del = AgentRun(
-                canvas_id=cvs_proj.id, thread_id=thd.id, goal="删角色", status="running", state={}
-            )
+            run_del = AgentRun(canvas_id=cvs_proj.id, thread_id=thd.id, goal="删角色", status="running", state={})
             db.add(run_del)
             await db.flush()
             msg_cfm.metadata_json = {
@@ -1116,10 +1097,8 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             )
             assert r_tag["ok"] is True
             tpl_row = (
-                await db.execute(
-                    select(WorkflowTemplate).where(WorkflowTemplate.user_id == u1.id)
-                )
-            ).scalars().first()
+                (await db.execute(select(WorkflowTemplate).where(WorkflowTemplate.user_id == u1.id))).scalars().first()
+            )
             assert tpl_row is not None
             assert tpl_row.graph_data.get("tags") == ["分镜", "雨夜"]
 
@@ -1150,9 +1129,7 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             await db.refresh(tpl_row)
             assert tpl_row.graph_data.get("tags") == ["悬疑", "短片"]
 
-            tpl_search = await search_workspace(
-                _DummyCtx(deps_tag2), scope="templates", query="悬疑"
-            )
+            tpl_search = await search_workspace(_DummyCtx(deps_tag2), scope="templates", query="悬疑")
             assert "分镜模板A" in tpl_search
             assert "悬疑" in tpl_search
 
@@ -1193,9 +1170,7 @@ async def test_deep_review_p0_p1_p2_hardening_and_alias_tags(
             await db.commit()
 
             token_u1 = create_access_token(u1.id)
-            async with AsyncClient(
-                transport=ASGITransport(app=app), base_url="http://testserver"
-            ) as client:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
                 resp_saved = await client.get(
                     "/api/v1/assets",
                     params={"saved_only": "true", "space_type": "personal", "limit": 80},

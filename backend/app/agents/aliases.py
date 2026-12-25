@@ -153,9 +153,7 @@ class AliasRegistry:
         if node.id not in self.node_order:
             self.node_order.append(node.id)
         old_title = self.id_to_title.get(node.id)
-        new_title = (
-            node.title or ("新建组" if is_group_node(node) else node.node_type)
-        ).strip()
+        new_title = (node.title or ("新建组" if is_group_node(node) else node.node_type)).strip()
         self.id_to_title[node.id] = new_title
         if old_title and old_title != new_title and old_title in self.title_to_ids:
             rem = [nid for nid in self.title_to_ids[old_title] if nid != node.id]
@@ -229,12 +227,7 @@ class AliasRegistry:
         if not token:
             return None
         raw_clean = token.strip()
-        clean = (
-            raw_clean.strip("[]「」【】\"'“”‘’")
-            .lstrip("@")
-            .strip("[]「」【】\"'“”‘’")
-            .strip()
-        )
+        clean = raw_clean.strip("[]「」【】\"'“”‘’").lstrip("@").strip("[]「」【】\"'“”‘’").strip()
         if not clean:
             return None
         for cand in (clean, raw_clean) if raw_clean != clean else (clean,):
@@ -249,16 +242,12 @@ class AliasRegistry:
             matches = [nid for nid, title in self.id_to_title.items() if title == raw_clean]
         if not matches:
             clean_low = clean.lower()
-            matches = [
-                nid for nid, title in self.id_to_title.items() if title.lower() == clean_low
-            ]
+            matches = [nid for nid, title in self.id_to_title.items() if title.lower() == clean_low]
         if not matches:
             norm_clean = normalize_title_match_key(clean)
             if norm_clean:
                 matches = [
-                    nid
-                    for nid, title in self.id_to_title.items()
-                    if normalize_title_match_key(title) == norm_clean
+                    nid for nid, title in self.id_to_title.items() if normalize_title_match_key(title) == norm_clean
                 ]
         if len(matches) == 1:
             return matches[0]
@@ -278,13 +267,9 @@ class AliasRegistry:
 
 
 _RAW_ALIAS_RE = re.compile(r"(?<![A-Za-z0-9_/-])([ng][0-9][0-9a-z]{3,7})(?![A-Za-z0-9_])")
-_RAW_NOD_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_/-])((?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])"
-)
+_RAW_NOD_ID_RE = re.compile(r"(?<![A-Za-z0-9_/-])((?:nod|edg)_[A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-])")
 _BRACKETED_EDG_RE = re.compile(r"\[edg_[A-Za-z0-9_-]{4,64}\]")
-_STL_ID_BODY_PAT = (
-    r"(?:xxx|(?=[A-Za-z0-9_-]{4,56}(?![A-Za-z0-9_-]))[A-Za-z_-]{0,55}[0-9][A-Za-z0-9_-]{0,55})"
-)
+_STL_ID_BODY_PAT = r"(?:xxx|(?=[A-Za-z0-9_-]{4,56}(?![A-Za-z0-9_-]))[A-Za-z_-]{0,55}[0-9][A-Za-z0-9_-]{0,55})"
 _PAREN_STL_ID_RE = re.compile(
     r"[ \t]*[（(](?:"
     rf"\s*(?:style_id\s*[:=]\s*)?`stl_{_STL_ID_BODY_PAT}(?!\.[A-Za-z0-9]{{2,5}}\b)`\s*"
@@ -383,9 +368,7 @@ def _build_tolerant_at_title_pattern(titles: list[str]) -> re.Pattern[str] | Non
     return re.compile(r"(?<![A-Za-z0-9._%+-])@(" + "|".join(parts) + r")", re.IGNORECASE)
 
 
-def sanitize_reply_aliases_with_links(
-    text: str, registry: AliasRegistry
-) -> tuple[str, list[dict[str, Any]]]:
+def sanitize_reply_aliases_with_links(text: str, registry: AliasRegistry) -> tuple[str, list[dict[str, Any]]]:
     """Sanitize internal aliases / raw IDs into `[Title]` and emit ordered 0-based `entity_links`."""
     if not text:
         return text, []
@@ -417,12 +400,7 @@ def sanitize_reply_aliases_with_links(
             title = registry.id_to_title.get(nid)
             if not title:
                 wrap_s, wrap_e = s, e
-                while (
-                    wrap_s > last_end
-                    and src[wrap_s - 1] == "["
-                    and wrap_e < len(src)
-                    and src[wrap_e] == "]"
-                ):
+                while wrap_s > last_end and src[wrap_s - 1] == "[" and wrap_e < len(src) and src[wrap_e] == "]":
                     wrap_s -= 1
                     wrap_e += 1
                 seg = src[last_end:wrap_s]
@@ -441,20 +419,10 @@ def sanitize_reply_aliases_with_links(
                 retired_title = getattr(registry, "_retired_alias_to_title", {}).get(tok)
                 if retired_title:
                     wrap_s, wrap_e = s, e
-                    while (
-                        wrap_s > last_end
-                        and src[wrap_s - 1] == "["
-                        and wrap_e < len(src)
-                        and src[wrap_e] == "]"
-                    ):
+                    while wrap_s > last_end and src[wrap_s - 1] == "[" and wrap_e < len(src) and src[wrap_e] == "]":
                         wrap_s -= 1
                         wrap_e += 1
-                    if (
-                        wrap_s > last_end
-                        and src[wrap_s - 1] == "「"
-                        and wrap_e < len(src)
-                        and src[wrap_e] == "」"
-                    ):
+                    if wrap_s > last_end and src[wrap_s - 1] == "「" and wrap_e < len(src) and src[wrap_e] == "」":
                         wrap_s -= 1
                         wrap_e += 1
                     seg = src[last_end:wrap_s]
@@ -473,12 +441,7 @@ def sanitize_reply_aliases_with_links(
 
         wrap_s, wrap_e = s, e
         matched_brackets = False
-        while (
-            wrap_s > last_end
-            and src[wrap_s - 1] == "["
-            and wrap_e < len(src)
-            and src[wrap_e] == "]"
-        ):
+        while wrap_s > last_end and src[wrap_s - 1] == "[" and wrap_e < len(src) and src[wrap_e] == "]":
             wrap_s -= 1
             wrap_e += 1
             matched_brackets = True
@@ -486,12 +449,7 @@ def sanitize_reply_aliases_with_links(
         seg = src[last_end:wrap_s]
         out_parts.append(seg)
         cur_len += len(seg)
-        if (
-            not matched_brackets
-            and wrap_s == 0
-            and wrap_e < len(src)
-            and src[wrap_e] == "]"
-        ):
+        if not matched_brackets and wrap_s == 0 and wrap_e < len(src) and src[wrap_e] == "]":
             # Streaming boundary case: prior chunk already flushed `[` and held back the alias/ID,
             # leaving `n1a2]` at index 0 of this chunk — emit `Title]` so stream stays `[Title]`.
             wrap_e += 1
@@ -499,12 +457,7 @@ def sanitize_reply_aliases_with_links(
             out_parts.append(emitted)
             cur_len += len(emitted)
         else:
-            if (
-                not matched_brackets
-                and wrap_s > last_end
-                and src[wrap_s - 1] == "["
-                and wrap_e == len(src)
-            ):
+            if not matched_brackets and wrap_s > last_end and src[wrap_s - 1] == "[" and wrap_e == len(src):
                 # Trailing `[n1a2` without closing `]` — absorb leading `[` to avoid `[[Title]`.
                 out_parts[-1] = seg[:-1]
                 cur_len -= 1

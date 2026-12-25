@@ -45,9 +45,7 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
 
             async def _reg(
                 username: str,
@@ -309,9 +307,7 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             assert req_c1_dup.status_code == 200
             assert req_c1_dup.json()["id"] == req_c1_id
 
-            owner_unread = (
-                await client.get("/api/v1/notifications/unread-count", headers=h_owner)
-            ).json()
+            owner_unread = (await client.get("/api/v1/notifications/unread-count", headers=h_owner)).json()
             assert owner_unread["unread_count"] == 1
 
             # Collaborators endpoint hides `pending_requests` from non-owners, shows to owner
@@ -344,9 +340,7 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             carol_grant_id = approve_carol.json()["grant_id"]
 
             # Owner's `edit_request` notification auto-marked read & approved; Carol got `edit_request_approved`
-            assert (
-                await client.get("/api/v1/notifications/unread-count", headers=h_owner)
-            ).json()["unread_count"] == 0
+            assert (await client.get("/api/v1/notifications/unread-count", headers=h_owner)).json()["unread_count"] == 0
             carol_notifs = (await client.get("/api/v1/notifications", headers=h_carol)).json()
             assert carol_notifs["unread_count"] == 1
             assert carol_notifs["items"][0]["kind"] == "edit_request_approved"
@@ -381,9 +375,7 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             req_bob_id = req_bob.json()["id"]
 
             # Snapshot on `ep1_id` surfaces `pending_request_id` while pending
-            snap_pending = (
-                await client.get(f"/api/v1/canvases/{ep1_id}/runtime-snapshot", headers=h_bob)
-            ).json()
+            snap_pending = (await client.get(f"/api/v1/canvases/{ep1_id}/runtime-snapshot", headers=h_bob)).json()
             assert snap_pending["pending_request_id"] == req_bob_id
 
             approve_bob_folder = await client.post(
@@ -445,9 +437,7 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
                 headers=h_owner,
             )
             assert revoke_carol.status_code == 200
-            carol_after_revoke = (
-                await client.get(f"/api/v1/canvases/{root_id}", headers=h_carol)
-            ).json()
+            carol_after_revoke = (await client.get(f"/api/v1/canvases/{root_id}", headers=h_carol)).json()
             assert carol_after_revoke["can_edit"] is False
             assert carol_after_revoke["access_role"] == "viewer"
             assert (
@@ -570,26 +560,18 @@ async def test_sqlite_init_db_tables_backfills_legacy_teams_invite_code_column(
             )
         )
         await conn.execute(
-            text(
-                "INSERT INTO teams (id, owner_id, name, is_default) "
-                "VALUES ('tm_legacy1', 'usr_legacy1', '老团队', 1)"
-            )
+            text("INSERT INTO teams (id, owner_id, name, is_default) VALUES ('tm_legacy1', 'usr_legacy1', '老团队', 1)")
         )
 
     monkeypatch.setattr("app.core.database.get_engine", lambda: engine)
     await init_db_tables()
 
     async with engine.begin() as conn:
-        cols = {
-            str(r[1])
-            for r in (await conn.execute(text("PRAGMA table_info(teams)"))).fetchall()
-        }
+        cols = {str(r[1]) for r in (await conn.execute(text("PRAGMA table_info(teams)"))).fetchall()}
         assert "invite_code" in cols
         tables = {
             str(r[0])
-            for r in (
-                await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
-            ).fetchall()
+            for r in (await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))).fetchall()
         }
         assert {
             "team_members",
@@ -630,9 +612,7 @@ async def test_reject_flow_folder_pending_inheritance_dual_grant_revocation_and_
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             r_a = await client.post(
                 "/api/v1/auth/register",
                 json={"username": "leadauthor1", "nickname": "主创A", "password": "password123"},
@@ -686,9 +666,7 @@ async def test_reject_flow_folder_pending_inheritance_dual_grant_revocation_and_
                 )
             ).json()
             assert cvs_list_b[0]["pending_request_id"] == f_req["id"]
-            snap_b = (
-                await client.get(f"/api/v1/canvases/{cvs['id']}/runtime-snapshot", headers=h_b)
-            ).json()
+            snap_b = (await client.get(f"/api/v1/canvases/{cvs['id']}/runtime-snapshot", headers=h_b)).json()
             assert snap_b["pending_request_id"] == f_req["id"]
 
             # 2. Rejecting the folder request clears `pending_request_id` and notifies B
@@ -699,9 +677,7 @@ async def test_reject_flow_folder_pending_inheritance_dual_grant_revocation_and_
             )
             assert rej.status_code == 200
             assert rej.json()["status"] == "rejected"
-            cvs_after_rej = (
-                await client.get(f"/api/v1/canvases/{cvs['id']}", headers=h_b)
-            ).json()
+            cvs_after_rej = (await client.get(f"/api/v1/canvases/{cvs['id']}", headers=h_b)).json()
             assert cvs_after_rej["can_edit"] is False
             assert cvs_after_rej["pending_request_id"] is None
             b_notifs = (await client.get("/api/v1/notifications", headers=h_b)).json()
@@ -727,14 +703,10 @@ async def test_reject_flow_folder_pending_inheritance_dual_grant_revocation_and_
             published_events.clear()
             await client.delete(f"/api/v1/permissions/grants/{g_canvas['grant_id']}", headers=h_a)
             # Because folder grant still exists, re-evaluated SSE event reports `can_edit=True, access_role="editor"`!
-            upd_ev = next(
-                ev for _cid, ev in published_events if ev["type"] == "canvas.permission.updated"
-            )
+            upd_ev = next(ev for _cid, ev in published_events if ev["type"] == "canvas.permission.updated")
             assert upd_ev["data"]["can_edit"] is True
             assert upd_ev["data"]["access_role"] == "editor"
-            assert (
-                await client.get(f"/api/v1/canvases/{cvs['id']}", headers=h_b)
-            ).json()["can_edit"] is True
+            assert (await client.get(f"/api/v1/canvases/{cvs['id']}", headers=h_b)).json()["can_edit"] is True
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
@@ -795,9 +767,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
 
             async def _reg(username: str, nickname: str) -> tuple[str, dict[str, str]]:
                 res = await client.post(
@@ -818,12 +788,8 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             assert fld_owner_id and get_settings is not None
 
             # Stripped non-empty name validation on FolderCreate, CanvasCreate, CanvasUpdate
-            assert (
-                await client.post("/api/v1/folders", headers=h_owner, json={"name": "   "})
-            ).status_code == 422
-            assert (
-                await client.post("/api/v1/canvases", headers=h_owner, json={"title": "   "})
-            ).status_code == 422
+            assert (await client.post("/api/v1/folders", headers=h_owner, json={"name": "   "})).status_code == 422
+            assert (await client.post("/api/v1/canvases", headers=h_owner, json={"title": "   "})).status_code == 422
 
             owner_team = (await client.get("/api/v1/teams", headers=h_owner)).json()[0]
             team_a_id = owner_team["id"]
@@ -861,9 +827,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             fld_f_id = fld_f["id"]
 
             # Team Owner (`owner`) sees `can_edit=True, access_role="owner"` on `fld_f` and can grant Bob folder edit!
-            fld_as_team_owner = (
-                await client.get(f"/api/v1/folders/{fld_f_id}", headers=h_owner)
-            ).json()
+            fld_as_team_owner = (await client.get(f"/api/v1/folders/{fld_f_id}", headers=h_owner)).json()
             assert fld_as_team_owner["can_edit"] is True
             assert fld_as_team_owner["access_role"] == "owner"
 
@@ -902,9 +866,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
 
             # BOTH Team Owner and Folder Owner get `(can_edit=True, access_role="owner")` on `cvs_sib`!
             for mgr_hdr in (h_owner, h_fld_owner):
-                mgr_view = (
-                    await client.get(f"/api/v1/canvases/{cvs_sib_id}", headers=mgr_hdr)
-                ).json()
+                mgr_view = (await client.get(f"/api/v1/canvases/{cvs_sib_id}", headers=mgr_hdr)).json()
                 assert mgr_view["can_edit"] is True
                 assert mgr_view["access_role"] == "owner"
                 # Neither can move Bob's canvas to `personal` space (restricted to creator)
@@ -951,9 +913,9 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
                     )
                 ).json()
                 assert any(r["request_id"] == req_carol_id for r in collabs["pending_requests"])
-                unread = (
-                    await client.get("/api/v1/notifications/unread-count", headers=mgr_hdr)
-                ).json()["unread_count"]
+                unread = (await client.get("/api/v1/notifications/unread-count", headers=mgr_hdr)).json()[
+                    "unread_count"
+                ]
                 assert unread >= 1
 
             # Folder Owner approves Carol's request -> marks ALL managers' request notifications read!
@@ -968,10 +930,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             for mgr_hdr in (h_bob, h_fld_owner, h_owner):
                 notifs = (await client.get("/api/v1/notifications", headers=mgr_hdr)).json()["items"]
                 matching = [
-                    n
-                    for n in notifs
-                    if n["kind"] == "edit_request"
-                    and n["payload"].get("request_id") == req_carol_id
+                    n for n in notifs if n["kind"] == "edit_request" and n["payload"].get("request_id") == req_carol_id
                 ]
                 assert len(matching) == 1
                 assert matching[0]["is_read"] is True
@@ -1092,9 +1051,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
 
             # Bob gets 404 on BOTH `cvs_sib` and `cvs_bob_root` that Bob himself created while in `team_a`!
             assert (await client.get(f"/api/v1/canvases/{cvs_sib_id}", headers=h_bob)).status_code == 404
-            assert (
-                await client.get(f"/api/v1/canvases/{cvs_bob_root_id}", headers=h_bob)
-            ).status_code == 404
+            assert (await client.get(f"/api/v1/canvases/{cvs_bob_root_id}", headers=h_bob)).status_code == 404
             assert (
                 await client.patch(
                     f"/api/v1/canvases/{cvs_bob_root_id}",
@@ -1103,23 +1060,17 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
                 )
             ).status_code == 404
             bob_all_canvases = (await client.get("/api/v1/canvases", headers=h_bob)).json()
-            assert all(
-                c["id"] not in (cvs_sib_id, cvs_bob_root_id) for c in bob_all_canvases
-            )
+            assert all(c["id"] not in (cvs_sib_id, cvs_bob_root_id) for c in bob_all_canvases)
 
             # Both canvases were reassigned to `owner_id` (`team_a` owner)
-            reassigned_view = (
-                await client.get(f"/api/v1/canvases/{cvs_bob_root_id}", headers=h_owner)
-            ).json()
+            reassigned_view = (await client.get(f"/api/v1/canvases/{cvs_bob_root_id}", headers=h_owner)).json()
             assert reassigned_view["owner_id"] == owner_id
             assert reassigned_view["can_edit"] is True
             assert reassigned_view["access_role"] == "owner"
 
             # Verify `canvas.access.revoked` SSE event published & stream generator breaks ONLY for target user
             assert any(
-                cid == cvs_bob_root_id
-                and ev["type"] == "canvas.access.revoked"
-                and ev["data"].get("user_id") == bob_id
+                cid == cvs_bob_root_id and ev["type"] == "canvas.access.revoked" and ev["data"].get("user_id") == bob_id
                 for cid, ev in published_events
             )
 
@@ -1146,9 +1097,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             monkeypatch.setattr("app.api.v1.events.stream_canvas_events", _fake_revoke_sse)
             # While Carol still has live DB membership (e.g., re-invited after an old stream
             # revocation event), P2-11 ignores the stale revocation frame instead of booting her.
-            carol_reinvited_sse = await client.get(
-                f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol
-            )
+            carol_reinvited_sse = await client.get(f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol)
             assert "canvas.access.revoked" not in carol_reinvited_sse.text
             assert "撤权后绝密重命名" in carol_reinvited_sse.text
 
@@ -1161,20 +1110,14 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             async def _revoked_for_carol(db_dep, canvas_id, user_id, *, token_payload=None):
                 if user_id == carol_id and canvas_id == owner_root_cid:
                     return False
-                return await orig_live_access(
-                    db_dep, canvas_id, user_id, token_payload=token_payload
-                )
+                return await orig_live_access(db_dep, canvas_id, user_id, token_payload=token_payload)
 
             monkeypatch.setattr(events_mod, "_has_live_canvas_access", _revoked_for_carol)
-            carol_sse = await client.get(
-                f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol
-            )
+            carol_sse = await client.get(f"/api/v1/canvases/{owner_root_cid}/events", headers=h_carol)
             assert "canvas.access.revoked" in carol_sse.text
             assert "撤权后绝密重命名" not in carol_sse.text
 
-            owner_sse = await client.get(
-                f"/api/v1/canvases/{owner_root_cid}/events", headers=h_owner
-            )
+            owner_sse = await client.get(f"/api/v1/canvases/{owner_root_cid}/events", headers=h_owner)
             assert "canvas.access.revoked" not in owner_sse.text
             assert "撤权后绝密重命名" in owner_sse.text
             monkeypatch.setattr(events_mod, "_has_live_canvas_access", orig_live_access)
@@ -1207,12 +1150,8 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
 
             # Outsider (has their own default team, NOT in `team_a`) gets empty list, 404 duplicate, and 400 batch-zip!
             await client.get("/api/v1/teams", headers=h_outsider)
-            assert (
-                await client.get("/api/v1/assets?space_type=team", headers=h_outsider)
-            ).json() == []
-            assert (
-                await client.get("/api/v1/assets/folders?space_type=team", headers=h_outsider)
-            ).json() == []
+            assert (await client.get("/api/v1/assets?space_type=team", headers=h_outsider)).json() == []
+            assert (await client.get("/api/v1/assets/folders?space_type=team", headers=h_outsider)).json() == []
             assert (
                 await client.post(
                     f"/api/v1/assets/{team_a_asset_id}/duplicate",
@@ -1287,14 +1226,10 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             assert null_tid_patch.json()["team_id"] == team_a_id
 
             # Carol currently has an active canvas edit grant on `owner_root_cid` in `team_a`
-            assert (
-                await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)
-            ).json()["can_edit"] is True
+            assert (await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)).json()["can_edit"] is True
 
             # Owner creates `team_b` and invites Carol to `team_b` as a read-only member
-            team_b = (
-                await client.post("/api/v1/teams", headers=h_owner, json={"name": "第二动画组"})
-            ).json()
+            team_b = (await client.post("/api/v1/teams", headers=h_owner, json={"name": "第二动画组"})).json()
             team_b_id = team_b["id"]
             await client.post(
                 f"/api/v1/teams/{team_b_id}/members",
@@ -1311,9 +1246,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             assert to_personal.status_code == 200
             assert to_personal.json()["space_type"] == "personal"
             assert to_personal.json()["team_id"] is None
-            assert (
-                await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)
-            ).status_code == 404
+            assert (await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)).status_code == 404
 
             # Move `personal -> team_b` -> Carol's old edit grant was wiped, so she is a read-only viewer!
             to_team_b = await client.patch(
@@ -1324,9 +1257,7 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
             assert to_team_b.status_code == 200
             assert to_team_b.json()["team_id"] == team_b_id
 
-            carol_in_b = (
-                await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)
-            ).json()
+            carol_in_b = (await client.get(f"/api/v1/canvases/{owner_root_cid}", headers=h_carol)).json()
             assert carol_in_b["can_edit"] is False
             assert carol_in_b["access_role"] == "viewer"
             assert (
@@ -1339,5 +1270,3 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
-
-

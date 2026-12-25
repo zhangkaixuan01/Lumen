@@ -13,9 +13,7 @@ from app.providers import ModelRegistry
 from app.storage import StorageProvider
 
 
-def normalize_generation_mode(
-    raw: Any, *, default: str = "smart"
-) -> Literal["manual", "smart", "auto"]:
+def normalize_generation_mode(raw: Any, *, default: str = "smart") -> Literal["manual", "smart", "auto"]:
     """Fail-closed generation_mode normalizer (`manual` | `smart` | `auto`, defaulting to `smart`)."""
     if isinstance(raw, str):
         s = raw.strip().lower()
@@ -76,9 +74,7 @@ class RunCostTracker:
         bd = dict(d.get("breakdown") or {})
         budget = d.get("budget_cny") if "budget_cny" in d else fallback_budget
         raw_llm = bd.get("llm") if bd.get("llm") is not None else d.get("llm_cny")
-        raw_gen = (
-            bd.get("generation") if bd.get("generation") is not None else d.get("generation_cny")
-        )
+        raw_gen = bd.get("generation") if bd.get("generation") is not None else d.get("generation_cny")
         raw_tools = bd.get("tools") if bd.get("tools") is not None else d.get("tools_cny")
         return cls(
             budget_cny=float(budget) if budget is not None else None,

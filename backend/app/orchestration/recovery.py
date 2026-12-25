@@ -172,9 +172,7 @@ def _cancel_unresolved_confirmations_in_state(
         if not isinstance(cfm, dict):
             continue
         st_val = str(cfm.get("status") or "").strip().lower()
-        if st_val == "pending" or (
-            st_val == "executing" and is_mcp_confirm_executing_stale(cfm, now=now)
-        ):
+        if st_val == "pending" or (st_val == "executing" and is_mcp_confirm_executing_stale(cfm, now=now)):
             cfm["status"] = "cancelled"
             cfm.pop("executing_started_at", None)
             cancelled.append(
@@ -182,8 +180,7 @@ def _cancel_unresolved_confirmations_in_state(
                     "request_id": str(cfm.get("request_id") or ""),
                     "kind": str(cfm.get("kind") or "delete_nodes").strip() or "delete_nodes",
                     "requester_user_id": (
-                        str(cfm.get("requester_user_id") or "").strip()
-                        or fallback_requester_user_id
+                        str(cfm.get("requester_user_id") or "").strip() or fallback_requester_user_id
                     ),
                     "titles": list(cfm.get("titles") or []),
                 }
@@ -216,9 +213,7 @@ async def recover_orphaned_work() -> dict[str, int]:
         running_tasks = list(
             (
                 await db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.status == "running")
-                    .execution_options(populate_existing=True)
+                    select(TaskItem).where(TaskItem.status == "running").execution_options(populate_existing=True)
                 )
             ).all()
         )
@@ -373,9 +368,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     try:
                         pool = await get_arq_pool()
                         for fid in fanout_ids:
-                            await pool.enqueue_job(
-                                "job_execute_generation_task", fid, _job_id=f"gen_{fid}"
-                            )
+                            await pool.enqueue_job("job_execute_generation_task", fid, _job_id=f"gen_{fid}")
                     except Exception:
                         pass
                 else:
@@ -406,9 +399,7 @@ async def recover_orphaned_work() -> dict[str, int]:
             orphaned_by_run.setdefault((rid, cid), set()).add(tid)
             if target_nid:
                 nd_fail = await db.scalar(
-                    select(CanvasNode)
-                    .where(CanvasNode.id == target_nid)
-                    .execution_options(populate_existing=True)
+                    select(CanvasNode).where(CanvasNode.id == target_nid).execution_options(populate_existing=True)
                 )
                 if nd_fail is not None and nd_fail.status in ("generating", "queued"):
                     nd_fail.status = "failed"
@@ -470,9 +461,7 @@ async def recover_orphaned_work() -> dict[str, int]:
         ready_tasks = list(
             (
                 await db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.status == "ready")
-                    .execution_options(populate_existing=True)
+                    select(TaskItem).where(TaskItem.status == "ready").execution_options(populate_existing=True)
                 )
             ).all()
         )
@@ -482,18 +471,12 @@ async def recover_orphaned_work() -> dict[str, int]:
             if ts is not None and _as_utc(ts) >= ready_cutoff:
                 continue
             stale_ready_tasks.append(rt)
-        ready_parent_run_ids = list(
-            dict.fromkeys(str(rt.run_id) for rt in stale_ready_tasks if rt.run_id)
-        )
+        ready_parent_run_ids = list(dict.fromkeys(str(rt.run_id) for rt in stale_ready_tasks if rt.run_id))
         # Lightweight tuple projection (id, status) — never pull multi-MB `AgentRun.state` JSONB!
         ready_parent_statuses: dict[str, str] = {}
         if ready_parent_run_ids:
             pr_rows = (
-                await db.execute(
-                    select(AgentRun.id, AgentRun.status).where(
-                        AgentRun.id.in_(ready_parent_run_ids)
-                    )
-                )
+                await db.execute(select(AgentRun.id, AgentRun.status).where(AgentRun.id.in_(ready_parent_run_ids)))
             ).all()
             ready_parent_statuses = {str(r_id): str(r_st) for r_id, r_st in pr_rows}
         cancelled_ready_tasks: list[TaskItem] = []
@@ -536,9 +519,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 pass
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job(
-                    "job_execute_generation_task", rt.id, _job_id=f"gen_{rt.id}"
-                )
+                await pool.enqueue_job("job_execute_generation_task", rt.id, _job_id=f"gen_{rt.id}")
             except Exception:
                 pass
         if cancelled_ready_tasks:
@@ -612,8 +593,7 @@ async def recover_orphaned_work() -> dict[str, int]:
             )
             bad_ids = {t.id for t in wr_tasks if t.status in ("failed", "cancelled")}
             if bad_ids and any(
-                t.status in ("pending", "ready")
-                and any(dep in bad_ids for dep in list(t.depends_on or []))
+                t.status in ("pending", "ready") and any(dep in bad_ids for dep in list(t.depends_on or []))
                 for t in wr_tasks
             ):
                 await _cascade_cancel_dependents_and_sync_cost(
@@ -643,9 +623,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     and all(dep in done_ids for dep in list(t.depends_on or []))
                 ):
                     prom_res = await db.execute(
-                        update(TaskItem)
-                        .where(TaskItem.id == t.id, TaskItem.status == "pending")
-                        .values(status="ready")
+                        update(TaskItem).where(TaskItem.id == t.id, TaskItem.status == "pending").values(status="ready")
                     )
                     if (prom_res.rowcount or 0) == 1:
                         promoted_ids.append(t.id)
@@ -655,9 +633,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 try:
                     pool = await get_arq_pool()
                     for tid in promoted_ids:
-                        await pool.enqueue_job(
-                            "job_execute_generation_task", tid, _job_id=f"gen_{tid}"
-                        )
+                        await pool.enqueue_job("job_execute_generation_task", tid, _job_id=f"gen_{tid}")
                 except Exception:
                     pass
             elif db.in_transaction():
@@ -671,11 +647,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 and not await _check_run_lease_fail_closed(wr_id)
             ):
                 # Recover queued steers left behind on a `waiting_generation` Run (e.g., after a Redis blip)
-                wr_stmt = (
-                    select(AgentRun)
-                    .where(AgentRun.id == wr_id)
-                    .execution_options(populate_existing=True)
-                )
+                wr_stmt = select(AgentRun).where(AgentRun.id == wr_id).execution_options(populate_existing=True)
                 if is_pg_sweep:
                     wr_stmt = wr_stmt.with_for_update()
                 wr_locked = await db.scalar(wr_stmt)
@@ -713,8 +685,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     select(CanvasNode)
                     .where(
                         CanvasNode.status == "generating",
-                        func.coalesce(CanvasNode.updated_at, CanvasNode.created_at)
-                        < orphan_node_cutoff,
+                        func.coalesce(CanvasNode.updated_at, CanvasNode.created_at) < orphan_node_cutoff,
                     )
                     .execution_options(populate_existing=True)
                 )
@@ -788,8 +759,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 await db.scalars(
                     select(AgentRun.id).where(
                         AgentRun.status == "waiting_approval",
-                        func.coalesce(AgentRun.updated_at, AgentRun.created_at)
-                        < approval_expiry_cutoff,
+                        func.coalesce(AgentRun.updated_at, AgentRun.created_at) < approval_expiry_cutoff,
                     )
                 )
             ).all()
@@ -798,14 +768,8 @@ async def recover_orphaned_work() -> dict[str, int]:
             await db.rollback()
         for ar_id in stale_approval_run_ids:
             try:
-                is_pg_ar = (
-                    db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-                )
-                ar_stmt = (
-                    select(AgentRun)
-                    .where(AgentRun.id == ar_id)
-                    .execution_options(populate_existing=True)
-                )
+                is_pg_ar = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+                ar_stmt = select(AgentRun).where(AgentRun.id == ar_id).execution_options(populate_existing=True)
                 if is_pg_ar:
                     ar_stmt = ar_stmt.with_for_update()
                 ar = await db.scalar(ar_stmt)
@@ -817,9 +781,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 ar_hb_raw = str(ar_st.get("heartbeat_at") or "").strip()
                 if ar_hb_raw:
                     try:
-                        ar_ts_candidates.append(
-                            _as_utc(datetime.fromisoformat(ar_hb_raw.replace("Z", "+00:00")))
-                        )
+                        ar_ts_candidates.append(_as_utc(datetime.fromisoformat(ar_hb_raw.replace("Z", "+00:00"))))
                     except ValueError:
                         pass
                 ar_row_ts = ar.updated_at or ar.created_at
@@ -879,10 +841,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         cancelled_node_ids=exp_node_ids,
                     )
                 exp_cp_targets = pop_run_messages_checkpoint_meta(ar_st)
-                ar_req_uid = (
-                    str((ar_st.get("run_config") or {}).get("requester_user_id") or "").strip()
-                    or None
-                )
+                ar_req_uid = str((ar_st.get("run_config") or {}).get("requester_user_id") or "").strip() or None
                 exp_cancelled_cfms = _cancel_unresolved_confirmations_in_state(
                     ar_st,
                     now=now,
@@ -998,9 +957,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         data={
                             "status": "cancelled",
                             "run_id": ar.id,
-                            "requester_user_id": (ar_st.get("run_config") or {}).get(
-                                "requester_user_id"
-                            ),
+                            "requester_user_id": (ar_st.get("run_config") or {}).get("requester_user_id"),
                             "reason": "waiting_approval_expired",
                         },
                     ),
@@ -1019,9 +976,7 @@ async def recover_orphaned_work() -> dict[str, int]:
         active_run_ids = [
             str(rid)
             for rid in (
-                await db.scalars(
-                    select(AgentRun.id).where(AgentRun.status.in_(("running", "planning", "queued")))
-                )
+                await db.scalars(select(AgentRun.id).where(AgentRun.status.in_(("running", "planning", "queued"))))
             ).all()
         ]
         if db.in_transaction():
@@ -1030,11 +985,7 @@ async def recover_orphaned_work() -> dict[str, int]:
         for cand_rid in candidate_recovery_rids:
             if await _ar.is_run_cancelled(cand_rid) or await _check_run_lease_fail_closed(cand_rid):
                 continue
-            r_stmt = (
-                select(AgentRun)
-                .where(AgentRun.id == cand_rid)
-                .execution_options(populate_existing=True)
-            )
+            r_stmt = select(AgentRun).where(AgentRun.id == cand_rid).execution_options(populate_existing=True)
             if is_pg_rec:
                 r_stmt = r_stmt.with_for_update()
             r = await db.scalar(r_stmt)
@@ -1052,9 +1003,7 @@ async def recover_orphaned_work() -> dict[str, int]:
             hb_invalid = False
             if hb_raw:
                 try:
-                    ts_candidates.append(
-                        _as_utc(datetime.fromisoformat(hb_raw.replace("Z", "+00:00")))
-                    )
+                    ts_candidates.append(_as_utc(datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))))
                 except ValueError:
                     hb_invalid = True
             row_ts = r.updated_at or r.created_at
@@ -1111,13 +1060,15 @@ async def recover_orphaned_work() -> dict[str, int]:
                 r.summary = cap_err
                 flag_modified(r, "state")
 
-                can_insert_msg = bool(r.thread_id) and (
-                    await db.scalar(
-                        select(Thread.id)
-                        .where(Thread.id == r.thread_id)
-                        .execution_options(populate_existing=True)
+                can_insert_msg = (
+                    bool(r.thread_id)
+                    and (
+                        await db.scalar(
+                            select(Thread.id).where(Thread.id == r.thread_id).execution_options(populate_existing=True)
+                        )
                     )
-                ) is not None
+                    is not None
+                )
                 cap_msg_id: str | None = None
                 if can_insert_msg and r.thread_id:
                     err_msg_row = Message(
@@ -1257,11 +1208,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 for rid in (
                     await db.scalars(
                         select(AgentRun.id)
-                        .where(
-                            cast(AgentRun.state["pending_confirmations"], String).like(
-                                '%"executing"%'
-                            )
-                        )
+                        .where(cast(AgentRun.state["pending_confirmations"], String).like('%"executing"%'))
                         .order_by(AgentRun.updated_at.desc())
                         .limit(50)
                     )
@@ -1271,11 +1218,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 await db.rollback()
             for ec_rid in exec_cfm_rids:
                 try:
-                    ec_stmt = (
-                        select(AgentRun)
-                        .where(AgentRun.id == ec_rid)
-                        .execution_options(populate_existing=True)
-                    )
+                    ec_stmt = select(AgentRun).where(AgentRun.id == ec_rid).execution_options(populate_existing=True)
                     if is_pg_rec:
                         ec_stmt = ec_stmt.with_for_update()
                     ec_run = await db.scalar(ec_stmt)
@@ -1283,10 +1226,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         await db.rollback()
                         continue
                     ec_st = dict(ec_run.state or {})
-                    ec_req_uid = (
-                        str((ec_st.get("run_config") or {}).get("requester_user_id") or "").strip()
-                        or None
-                    )
+                    ec_req_uid = str((ec_st.get("run_config") or {}).get("requester_user_id") or "").strip() or None
                     if ec_run.status == "cancelled" or ec_st.get("reverted"):
                         ec_cancelled = _cancel_unresolved_confirmations_in_state(
                             ec_st,
@@ -1372,11 +1312,7 @@ async def recover_orphaned_work() -> dict[str, int]:
         # Sweep stale `running` UsageAuditLog rows left orphaned by worker crashes/OOM kills
         healed_audits = 0
         raw_job_timeout = getattr(get_settings(), "arq_job_timeout_seconds", 2100)
-        if (
-            isinstance(raw_job_timeout, (int, float))
-            and not isinstance(raw_job_timeout, bool)
-            and raw_job_timeout > 0
-        ):
+        if isinstance(raw_job_timeout, (int, float)) and not isinstance(raw_job_timeout, bool) and raw_job_timeout > 0:
             job_timeout = int(raw_job_timeout)
         else:
             job_timeout = 2100
@@ -1390,8 +1326,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                         select(UsageAuditLog.id, UsageAuditLog.node_id, UsageAuditLog.run_id)
                         .where(
                             UsageAuditLog.status == "running",
-                            func.coalesce(UsageAuditLog.updated_at, UsageAuditLog.started_at)
-                            < audit_orphan_cutoff,
+                            func.coalesce(UsageAuditLog.updated_at, UsageAuditLog.started_at) < audit_orphan_cutoff,
                         )
                         .order_by(UsageAuditLog.started_at.asc())
                         .limit(200)
@@ -1441,9 +1376,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     await db.execute(
                         select(EvalRun.id, EvalRun.status).where(
                             EvalRun.status.in_(("running", "cancelling")),
-                            func.coalesce(
-                                EvalRun.heartbeat_at, EvalRun.updated_at, EvalRun.created_at
-                            )
+                            func.coalesce(EvalRun.heartbeat_at, EvalRun.updated_at, EvalRun.created_at)
                             < eval_running_cutoff,
                         )
                     )
@@ -1455,8 +1388,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     await db.scalars(
                         select(EvalRun.id).where(
                             EvalRun.status == "queued",
-                            func.coalesce(EvalRun.updated_at, EvalRun.created_at)
-                            < eval_queued_cutoff,
+                            func.coalesce(EvalRun.updated_at, EvalRun.created_at) < eval_queued_cutoff,
                         )
                     )
                 ).all()
