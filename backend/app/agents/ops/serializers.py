@@ -3172,13 +3172,14 @@ def _parse_iso_utc_ts(raw: str | datetime | None) -> float:
         return 0.0
 
 
-async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
+async def _safe_publish(canvas_id: str, event: CanvasEvent) -> bool:
     import app.agents.canvas_ops as _ops_facade
 
     try:
         await _ops_facade.publish_canvas_event(canvas_id, event)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _safe_opt_float(val: Any) -> float | None:

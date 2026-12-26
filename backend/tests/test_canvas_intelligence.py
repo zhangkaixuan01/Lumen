@@ -31,7 +31,7 @@ from app.core.config import Settings
 from app.core.database import get_db
 from app.main import app
 from app.models import Base
-from app.models.canvas import Canvas, CanvasEdge, CanvasNode
+from app.models.canvas import Canvas, CanvasEdge, CanvasNode, CanvasSyncRequest
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.orchestration.agent_runner import (
@@ -176,7 +176,13 @@ async def test_sandbox_direct_runner_preserves_versions(tmp_path: Path, monkeypa
     async def _fake_unlock(*_a, **_kw):
         return True
 
-    async def _fake_pub(*_a, **_kw):
+    published = []
+
+    async def _fake_pub(_canvas_id, event):
+        if event.type == "node.output":
+            published.append(event)
+            if len(published) == 2:
+                raise ConnectionError("stream offline")
         return "1-0"
 
     monkeypatch.setattr("app.orchestration.direct_runner.acquire_node_lock", _fake_lock)
@@ -213,7 +219,17 @@ async def test_sandbox_direct_runner_preserves_versions(tmp_path: Path, monkeypa
         assert out_v1["active_version"] == 1
         assert out_v1["url"].endswith(".svg")
 
+        assert await db.scalar(select(CanvasSyncRequest.id)) is None
+
+        async def rename_during_generation(progress, message):
+            if progress == 15:
+                async with maker() as other:
+                    current = await other.get(CanvasNode, img_node.id)
+                    current.config = {**current.config, "prompt": "edited during generation"}
+                    await other.commit()
+
         out_v2 = await execute_node_directly(
+            on_progress=rename_during_generation,
             db=db,
             node=img_node,
             prompt="雨夜纸船 v2",
@@ -222,6 +238,9 @@ async def test_sandbox_direct_runner_preserves_versions(tmp_path: Path, monkeypa
             params={"ratio": "4:5"},
             allow_sandbox=True,
         )
+        assert published[-1].data["prompt"] == "edited during generation"
+        assert img_node.config["prompt"] == "edited during generation"
+        assert await db.scalar(select(CanvasSyncRequest.id).where(CanvasSyncRequest.canvas_id == cvs.id))
         assert out_v2["active_version"] == 2
         assert len(out_v2["versions"]) == 2
 

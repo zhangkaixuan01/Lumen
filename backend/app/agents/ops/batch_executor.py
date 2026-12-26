@@ -125,6 +125,7 @@ from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
 from app.models.task import TaskItem
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
+from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 from app.services.usage_audit import audit_scope
 from app.storage.auth import (
     extract_storage_object_key,
@@ -133,6 +134,7 @@ from app.storage.auth import (
     normalize_storage_object_key,
 )
 from app.storage.base import is_safe_remote_http_url
+from app.storage.media import upload_media_file
 
 MAX_CANVAS_OPS_PER_BATCH = 100
 STAGE_B_OP_TIMEOUT_SEC = 90.0
@@ -5833,7 +5835,7 @@ async def _stage_a_and_b_prepare_media(
                             rc_dim_hints: list[tuple[int, int]] = rc_dim_hints,
                             rc_dim_hints_by_nid: dict[str, tuple[int, int]] = rc_dim_hints_by_nid,
                             cancel_token: Any = cancel_token,
-                        ) -> tuple[bytes, float, int, int, str, dict[str, Any] | None, dict[str, Any]]:
+                        ) -> tuple[Path, float, int, int, str, dict[str, Any] | None, dict[str, Any]]:
                             ffmpeg_exe_rc = imageio_ffmpeg.get_ffmpeg_exe()
                             c_paths: list[Path] = []
                             clip_infos_b: list[Any] = []
@@ -6147,7 +6149,7 @@ async def _stage_a_and_b_prepare_media(
                                     node_dim_hints=rc_dim_hints_by_nid or None,
                                 )
                                 return (
-                                    tl_res.path.read_bytes(),
+                                    tl_res.path,
                                     float(tl_res.duration_sec),
                                     int(tl_res.width),
                                     int(tl_res.height),
@@ -6157,6 +6159,7 @@ async def _stage_a_and_b_prepare_media(
                                 )
 
                             out_b, out_dur, out_w, out_h, out_ratio = render_rough_cut_media_sync(
+                                return_path=True,
                                 clip_paths=c_paths,
                                 audio_path=a_path,
                                 bgm_path=b_path,
@@ -6174,7 +6177,7 @@ async def _stage_a_and_b_prepare_media(
                             return out_b, out_dur, out_w, out_h, out_ratio, None, built_spec_dict
 
                         (
-                            rc_bytes,
+                            rc_path,
                             rc_dur,
                             rc_w,
                             rc_h,
@@ -6190,7 +6193,9 @@ async def _stage_a_and_b_prepare_media(
                             filename="rough_cut.mp4",
                             content_type="video/mp4",
                         )
-                        stored_rc = await deps.storage.put_bytes(rc_bytes, object_key=rc_key, content_type="video/mp4")
+                        stored_rc = await upload_media_file(
+                            deps.storage, rc_path, object_key=rc_key, content_type="video/mp4"
+                        )
                         op_uploaded_keys.append(stored_rc.object_key)
                         all_uploaded_keys.append(stored_rc.object_key)
 
@@ -6527,7 +6532,7 @@ async def _stage_a_and_b_prepare_media(
                                 quality_val: Literal["final", "proxy"] = job["quality"],
                                 cancel_token: Any = cancel_token,
                                 dim_hints_tl: dict[str, tuple[int, int]] = dim_hints_tl,
-                            ) -> tuple[bytes, Any]:
+                            ) -> tuple[Path, Any]:
                                 r_res = render_timeline_media_sync(
                                     spec=eff_spec_b,
                                     media_paths=media_paths_tl,
@@ -6536,9 +6541,9 @@ async def _stage_a_and_b_prepare_media(
                                     cancel_token=cancel_token,
                                     node_dim_hints=dim_hints_tl or None,
                                 )
-                                return r_res.path.read_bytes(), r_res
+                                return r_res.path, r_res
 
-                            tl_mp4_bytes, tl_render_res = await asyncio.wait_for(
+                            tl_mp4_path, tl_render_res = await asyncio.wait_for(
                                 asyncio.to_thread(_do_render_timeline),
                                 timeout=STAGE_B_OP_TIMEOUT_SEC,
                             )
@@ -6552,8 +6557,8 @@ async def _stage_a_and_b_prepare_media(
                                 filename="timeline_render.mp4",
                                 content_type="video/mp4",
                             )
-                            stored_tl = await deps.storage.put_bytes(
-                                tl_mp4_bytes, object_key=tl_obj_key, content_type="video/mp4"
+                            stored_tl = await upload_media_file(
+                                deps.storage, tl_mp4_path, object_key=tl_obj_key, content_type="video/mp4"
                             )
                             op_uploaded_keys.append(stored_tl.object_key)
                             all_uploaded_keys.append(stored_tl.object_key)
@@ -15098,6 +15103,17 @@ async def execute_canvas_ops_batch(
                 refreshed_cards = None
 
         canvas.updated_at = datetime.now(UTC)
+        pending = (
+            reserve_sync(db, deps.canvas_id)
+            if (
+                upserted_nodes
+                or upserted_edges
+                or renamed_canvas_title is not None
+                or removed_node_ids
+                or removed_edge_ids
+            )
+            else None
+        )
         await db.commit()
     except asyncio.CancelledError:
         deps.aliases.restore(alias_snap)
@@ -15192,6 +15208,7 @@ async def execute_canvas_ops_batch(
             lease_epoch=_coerce_lease_epoch(deps),
         )
 
+    delivered = True
     if upserted_nodes or upserted_edges or renamed_canvas_title is not None:
         patch_data: dict[str, Any] = {
             "actor": "agent",
@@ -15201,34 +15218,42 @@ async def execute_canvas_ops_batch(
         }
         if renamed_canvas_title is not None:
             patch_data["canvas_title"] = renamed_canvas_title
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="canvas.patch",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data=patch_data,
-            ),
+        delivered = (
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="canvas.patch",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data=patch_data,
+                ),
+            )
+            and delivered
         )
 
     if removed_node_ids or removed_edge_ids:
-        await _safe_publish(
-            deps.canvas_id,
-            CanvasEvent(
-                type="canvas.remove",
-                canvas_id=deps.canvas_id,
-                run_id=deps.run_id or None,
-                thread_id=deps.thread_id,
-                data={
-                    "actor": "agent",
-                    "run_id": deps.run_id,
-                    "node_ids": list(removed_node_ids),
-                    "edge_ids": list(removed_edge_ids),
-                },
-            ),
+        delivered = (
+            await _safe_publish(
+                deps.canvas_id,
+                CanvasEvent(
+                    type="canvas.remove",
+                    canvas_id=deps.canvas_id,
+                    run_id=deps.run_id or None,
+                    thread_id=deps.thread_id,
+                    data={
+                        "actor": "agent",
+                        "run_id": deps.run_id,
+                        "node_ids": list(removed_node_ids),
+                        "edge_ids": list(removed_edge_ids),
+                    },
+                ),
+            )
+            and delivered
         )
 
+    if delivered and pending is not None:
+        await acknowledge_sync(db, pending)
     for cfm in new_confirmations:
         await _safe_publish(
             deps.canvas_id,

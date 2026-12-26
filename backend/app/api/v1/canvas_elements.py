@@ -38,6 +38,7 @@ from app.schemas.canvas import (
     BatchNodeDeleteResponse,
     BatchNodePatchRequest,
     BatchNodePatchResponse,
+    ConnectionChanges,
     EdgeCreate,
     EdgeRead,
     EdgeUpdate,
@@ -407,6 +408,21 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
 
 _NULLABLE_NODE_PATCH_FIELDS = frozenset({"width", "height"})
 _VERSION_MEDIA_SYNC_KEYS = (
+    "text",
+    "prompt",
+    "model_id",
+    "is_draft",
+    "vendor_task_id",
+    "track_type",
+    "track_description",
+    "dubbed_video_url",
+    "output_format",
+    "seed",
+    "last_frame_url",
+    "transcript",
+    "subtitle_srt",
+    "subtitle_source_srt",
+    "subtitle_text",
     "url",
     "thumbnail_url",
     "object_key",
@@ -482,6 +498,26 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
             prev_active_ver = _coerce_int_version(prev_out.get("active_version"))
             prev_active_vid = str(prev_out.get("active_version_id") or "").strip() or None
 
+            # A selection must name one existing version. Never fall back to the
+            # previous active number if a stale ID has disappeared from history.
+            if raw_out and raw_out.keys() <= {"active_version", "active_version_id"}:
+                selected_id = str(raw_out.get("active_version_id") or "").strip()
+                selected_num = _coerce_int_version(raw_out.get("active_version"))
+                if selected_id or selected_num is not None:
+                    candidates = [
+                        v
+                        for v in prev_out.get("versions") or []
+                        if isinstance(v, dict)
+                        and (not selected_id or str(v.get("id") or "").strip() == selected_id)
+                        and (selected_num is None or _coerce_int_version(v.get("version")) == selected_num)
+                    ]
+                    if not candidates:
+                        raise HTTPException(409, "目标版本已不可用，请同步后重试")
+                    raw_out = dict(raw_out)
+                    if selected_num is None:
+                        selected_num = _coerce_int_version(candidates[-1].get("version"))
+                        if selected_num is not None:
+                            raw_out["active_version"] = selected_num
             merged_out = _merge_node_output(node.output, raw_out)
             next_active_ver = _coerce_int_version(merged_out.get("active_version"))
             next_active_vid = str(merged_out.get("active_version_id") or "").strip() or None
@@ -511,8 +547,10 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         (v for v in reversed(final_versions) if str(v.get("id") or "").strip() == next_active_vid),
                         None,
                     )
+                if matched_ver is None and "versions" not in raw_out:
+                    raise HTTPException(409, "目标版本已不可用，请同步后重试")
                 if matched_ver is not None:
-                    if next_active_ver is None:
+                    if next_active_ver is None or "active_version" not in raw_out:
                         mv_num = _coerce_int_version(matched_ver.get("version"))
                         if mv_num is not None:
                             merged_out["active_version"] = mv_num
@@ -1148,6 +1186,40 @@ async def restore_nodes(
     return await restore_deletions(db, canvas, current_user.id, payload.operation_ids)
 
 
+async def _commit_connection(
+    db: AsyncSession, canvas_id: str, edge: CanvasEdge, payload: ConnectionChanges, old_target: str | None = None
+) -> None:
+    """Commit a reconnect, frame swap and related target settings as a single edit."""
+    nodes = []
+    edges = [edge]
+    for change in sorted(payload.node_changes, key=lambda c: c.id):
+        if change.id not in {edge.target_node_id, old_target} or change.config.keys() - {"model", "params"}:
+            raise HTTPException(400, "无效的连线节点设置")
+        node = await db.get(CanvasNode, change.id, with_for_update=True)
+        if not node or node.canvas_id != canvas_id:
+            raise HTTPException(409, "目标节点已变更")
+        if not change.config.keys() <= change.expected.keys():
+            raise HTTPException(400, "缺少原始节点设置")
+        _apply_node_patch_updates(node, {"config": change.config, "expected": {"config": change.expected}})
+        nodes.append(node)
+    for item in sorted(payload.slot_changes, key=lambda c: c.id):
+        other = await db.get(CanvasEdge, item.id, with_for_update=True)
+        if (
+            not other
+            or other.canvas_id != canvas_id
+            or other.id == edge.id
+            or other.target_node_id != edge.target_node_id
+            or (other.edge_meta or {}).get("slot") != item.expected_slot
+        ):
+            raise HTTPException(409, "关联连线已变更，请同步后重试")
+        slot, error = normalize_edge_slot(item.slot)
+        if error or not slot:
+            raise HTTPException(400, "无效的连线槽位")
+        other.edge_meta = {**(other.edge_meta or {}), "slot": slot}
+        edges.append(other)
+    await commit_edit(db, canvas_id, nodes=nodes, edges=edges)
+
+
 @router.post("/{canvas_id}/edges", response_model=EdgeRead, status_code=status.HTTP_201_CREATED)
 async def create_edge(
     canvas_id: str,
@@ -1193,7 +1265,7 @@ async def create_edge(
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(edge)
-    await commit_edit(db, canvas_id, edges=[edge])
+    await _commit_connection(db, canvas_id, edge, payload)
     await db.refresh(edge)
     return EdgeRead.model_validate(edge)
 
@@ -1213,7 +1285,35 @@ async def update_edge(
     if edge is None or edge.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Edge not found")
 
-    updates = payload.model_dump(exclude_unset=True)
+    old_target = edge.target_node_id
+    updates = payload.model_dump(exclude_unset=True, exclude={"node_changes", "slot_changes"})
+    for key, old in (updates.pop("expected", None) or {}).items():
+        if key == "edge_meta" and isinstance(old, dict):
+            if all((edge.edge_meta or {}).get(k) == v for k, v in old.items()):
+                continue
+        elif (
+            key in {"source_node_id", "target_node_id", "source_handle", "target_handle"} and getattr(edge, key) == old
+        ):
+            continue
+        raise HTTPException(409, "连线已被其他编辑修改，请同步后重试")
+    if {"source_node_id", "target_node_id"} & updates.keys():
+        endpoints = {
+            updates.get("source_node_id", edge.source_node_id),
+            updates.get("target_node_id", edge.target_node_id),
+        }
+        if (
+            len(endpoints) != 2
+            or None in endpoints
+            or len(
+                (
+                    await db.scalars(
+                        select(CanvasNode.id).where(CanvasNode.canvas_id == canvas_id, CanvasNode.id.in_(endpoints))
+                    )
+                ).all()
+            )
+            != 2
+        ):
+            raise HTTPException(400, "请选择当前画布的两个不同节点")
     if "edge_meta" in updates:
         raw_meta = updates.pop("edge_meta")
         if raw_meta is not None:
@@ -1233,7 +1333,7 @@ async def update_edge(
     for field_name, value in updates.items():
         setattr(edge, field_name, value)
     canvas.updated_at = datetime.now(UTC)
-    await commit_edit(db, canvas_id, edges=[edge])
+    await _commit_connection(db, canvas_id, edge, payload, old_target)
     await db.refresh(edge)
     return EdgeRead.model_validate(edge)
 

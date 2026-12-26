@@ -23,11 +23,12 @@ import time
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
-from functools import lru_cache, wraps
+from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
 
 import imageio_ffmpeg
+from arq import Retry
 
 from app.core.config import get_settings
 from app.core.database import get_session_factory
@@ -55,14 +56,16 @@ from app.services.timeline_spec import (
     resolve_timeline_anchors,
     serialize_cues_to_srt,
 )
+from app.services.timeline_state import JOB_DEADLINES
 from app.storage import StorageProvider, get_storage_provider
 from app.storage.auth import normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
+from app.storage.media import upload_media_file
 
 logger = logging.getLogger(__name__)
 
 JOB_TTL_SEC = 24 * 3600
-JOB_DEADLINES = "timeline:job_deadlines"
+ACTIVE_MEDIA = "timeline:active_media"
 HEARTBEAT_SEC = 20
 USER_SLOT_TTL_SEC = 2400
 PREVIEW_MAX_AGE_SEC = 24 * 3600
@@ -72,12 +75,6 @@ BUNDLE_MAX_MEDIA_BYTES = 1024 * 1024 * 1024  # 1 GB cap before degrading to XML 
 
 TERMINAL_JOB_STATUSES = frozenset({"done", "failed", "cancelled"})
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_\-]+")
-
-
-@lru_cache(maxsize=1)
-def _media_capacity(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
-    # asyncio semaphores are bound to a loop after the first contended acquire.
-    return asyncio.Semaphore(max(1, get_settings().timeline_max_concurrent_jobs))
 
 
 def _get_redis() -> Any:
@@ -189,14 +186,16 @@ async def save_timeline_job_state(
             redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2])
             if ARGV[3] == '1' then
                 redis.call('ZREM',KEYS[2],ARGV[4])
+                redis.call('ZREM',KEYS[3],ARGV[4])
             elseif ARGV[6] ~= '' then
                 redis.call('ZADD',KEYS[2],ARGV[6],ARGV[4])
             end
             return 1
         """,
-            2,
+            3,
             job_state_key(job_id),
             JOB_DEADLINES,
+            ACTIVE_MEDIA,
             payload_json,
             JOB_TTL_SEC,
             int(terminal),
@@ -375,10 +374,7 @@ async def register_preview_object_key(object_key: str, *, created_ts: float | No
     if not object_key:
         return
     ts = float(created_ts if created_ts is not None else time.time())
-    try:
-        await _get_redis().zadd(PREVIEW_ZSET_KEY, {object_key: ts})
-    except Exception as exc:
-        logger.warning("timeline_jobs: failed to register preview key %s: %s", object_key, exc)
+    await _get_redis().zadd(PREVIEW_ZSET_KEY, {object_key: ts})
 
 
 async def cleanup_expired_timeline_previews(
@@ -661,8 +657,48 @@ async def recover_stale_timeline_jobs() -> int:
     return count
 
 
+async def _claim_job(state: dict[str, Any]) -> bool:
+    """Grant the first delivery a cluster-wide media slot. Busy jobs yield ARQ threads."""
+    redis = _get_redis()
+    if state.get("status") != "queued":
+        return False
+    running = {**state, "status": "running"}
+    if not hasattr(redis, "eval"):
+        await save_timeline_job_state(running, publish=False)
+        return True
+    now = time.time()
+    job_id = state["job_id"]
+    claimed = await redis.eval(
+        """
+        local old=redis.call('GET',KEYS[1])
+        if not old or cjson.decode(old).status ~= 'queued' then return 0 end
+        local due=redis.call('ZSCORE',KEYS[2],ARGV[1])
+        if not due or tonumber(due) <= tonumber(ARGV[2]) then return 0 end
+        redis.call('ZREMRANGEBYSCORE',KEYS[3],'-inf',ARGV[2])
+        if redis.call('ZCARD',KEYS[3]) >= tonumber(ARGV[3]) then return -1 end
+        redis.call('ZADD',KEYS[3],ARGV[4],ARGV[1])
+        redis.call('ZADD',KEYS[2],ARGV[4],ARGV[1])
+        redis.call('SET',KEYS[1],ARGV[5],'EX',ARGV[6])
+        return 1
+        """,
+        3,
+        job_state_key(job_id),
+        JOB_DEADLINES,
+        ACTIVE_MEDIA,
+        job_id,
+        now,
+        max(1, get_settings().timeline_max_concurrent_jobs),
+        now + HEARTBEAT_SEC * 5,
+        json.dumps(running, ensure_ascii=False),
+        JOB_TTL_SEC,
+    )
+    if claimed == -1:
+        raise Retry(defer=5)
+    return claimed == 1
+
+
 async def _renew_job(state: dict[str, Any]) -> bool:
-    """Renew only a live job and its own user slot, including when queued behind other renders."""
+    """Extend only the holder of a live render lease and its own user slot."""
     redis = _get_redis()
     job_id = state["job_id"]
     deadline = time.time() + HEARTBEAT_SEC * 5
@@ -679,20 +715,24 @@ async def _renew_job(state: dict[str, Any]) -> bool:
         local old = redis.call('GET', KEYS[1])
         if not old then return 0 end
         local status = cjson.decode(old).status
-        if status ~= 'running' and status ~= 'queued' then return 0 end
+        local lease=redis.call('ZSCORE',KEYS[4],ARGV[1])
+        if status ~= 'running' or not lease or tonumber(lease)<=tonumber(ARGV[4]) then return 0 end
+        redis.call('ZADD',KEYS[4],ARGV[2],ARGV[1])
         redis.call('ZADD',KEYS[2],ARGV[2],ARGV[1])
         if redis.call('GET',KEYS[3]) == ARGV[1] then
             redis.call('EXPIRE',KEYS[3],ARGV[3])
         end
         return 1
         """,
-            3,
+            4,
             job_state_key(job_id),
             JOB_DEADLINES,
             user_slot_key(state["user_id"], slot),
+            ACTIVE_MEDIA,
             job_id,
             deadline,
             USER_SLOT_TTL_SEC,
+            time.time(),
         )
     )
 
@@ -715,14 +755,14 @@ async def _heartbeat(state: dict[str, Any]) -> None:
 def _supervise_media_job(fn):
     @wraps(fn)
     async def run(ctx, job_id, **kwargs):
-        heartbeat = None
+        state = await get_timeline_job_state(job_id)
+        if not state or not await _claim_job(state):
+            return await get_timeline_job_state(job_id) or {"status": "not_found", "job_id": job_id}
+        heartbeat = asyncio.create_task(_heartbeat(state))
         try:
-            state = await get_timeline_job_state(job_id)
-            if not state or not await _renew_job(state):
-                return await get_timeline_job_state(job_id) or {"status": "not_found", "job_id": job_id}
-            heartbeat = asyncio.create_task(_heartbeat(state))
-            async with _media_capacity(asyncio.get_running_loop()):
-                return await fn(ctx, job_id, **kwargs)
+            if not await _renew_job(state):
+                return await get_timeline_job_state(job_id) or state
+            return await fn(ctx, job_id, **kwargs)
         except asyncio.CancelledError:
             try:
                 await asyncio.shield(_finish_interrupted(job_id, "渲染或导出超时，或执行进程已停止，请重试"))
@@ -730,10 +770,9 @@ def _supervise_media_job(fn):
                 logger.exception("Failed to mark interrupted timeline job %s", job_id)
             raise
         finally:
-            if heartbeat:
-                heartbeat.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await heartbeat
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
 
     return run
 
@@ -763,6 +802,7 @@ async def render_timeline_job(
     slot = slot_for_job("render", quality)
     store = storage or get_storage_provider()
     uploaded_keys: list[str] = []
+    temp_files = contextlib.ExitStack()
 
     try:
         if await is_job_cancel_requested(job_id):
@@ -858,47 +898,46 @@ async def render_timeline_job(
             poll_interval_sec=WATCHDOG_POLL_INTERVAL_SEC,
         )
         try:
-            with tempfile.TemporaryDirectory(prefix="lumen_tl_render_") as tmpdir_str:
-                tmpdir = Path(tmpdir_str)
+            tmpdir_str = temp_files.enter_context(tempfile.TemporaryDirectory(prefix="lumen_tl_render_"))
+            tmpdir = Path(tmpdir_str)
+            try:
+                media_paths, dim_hints, _ = await _load_authorized_media_map(
+                    authorized_media=authorized_media,
+                    spec=spec,
+                    tmpdir=tmpdir,
+                    storage=store,
+                    job_id=job_id,
+                )
                 try:
-                    media_paths, dim_hints, _ = await _load_authorized_media_map(
-                        authorized_media=authorized_media,
+                    render_res = await asyncio.to_thread(
+                        render_timeline_media_sync,
                         spec=spec,
-                        tmpdir=tmpdir,
-                        storage=store,
-                        job_id=job_id,
+                        media_paths=media_paths,
+                        work_dir=tmpdir / "work",
+                        quality=quality,
+                        progress_cb=_on_progress,
+                        cancel_token=cancel_token,
+                        node_dim_hints=dim_hints,
                     )
-                    try:
-                        render_res = await asyncio.to_thread(
-                            render_timeline_media_sync,
-                            spec=spec,
-                            media_paths=media_paths,
-                            work_dir=tmpdir / "work",
-                            quality=quality,
-                            progress_cb=_on_progress,
-                            cancel_token=cancel_token,
-                            node_dim_hints=dim_hints,
-                        )
-                    finally:
-                        progress_closed = True
-                        if last_progress_fut is not None:
-                            with contextlib.suppress(Exception):
-                                await asyncio.wrap_future(last_progress_fut)
-                        state = {
-                            **state,
-                            "progress": max(int(state.get("progress") or 0), last_reported_pct),
-                        }
-                    if cancel_token.cancelled or await is_job_cancel_requested(job_id):
-                        raise TimelineRenderCancelled("时间轴渲染已取消")
-                    mp4_bytes = await asyncio.to_thread(render_res.path.read_bytes)
                 finally:
                     progress_closed = True
                     if last_progress_fut is not None:
                         with contextlib.suppress(Exception):
                             await asyncio.wrap_future(last_progress_fut)
-                    stop_ev.set()
-                    if cancel_token.has_active_procs():
-                        await asyncio.to_thread(cancel_token.cancel_and_kill_all, 2.0)
+                    state = {
+                        **state,
+                        "progress": max(int(state.get("progress") or 0), last_reported_pct),
+                    }
+                if cancel_token.cancelled or await is_job_cancel_requested(job_id):
+                    raise TimelineRenderCancelled("时间轴渲染已取消")
+            finally:
+                progress_closed = True
+                if last_progress_fut is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wrap_future(last_progress_fut)
+                stop_ev.set()
+                if cancel_token.has_active_procs():
+                    await asyncio.to_thread(cancel_token.cancel_and_kill_all, 2.0)
         finally:
             stop_ev.set()
             await asyncio.to_thread(watchdog.join, 1.5)
@@ -921,8 +960,10 @@ async def render_timeline_job(
                 filename="preview_480p.mp4",
                 content_type="video/mp4",
             )
-            stored_prev = await store.put_bytes(
-                mp4_bytes,
+            await register_preview_object_key(preview_key)
+            stored_prev = await upload_media_file(
+                store,
+                render_res.path,
                 object_key=preview_key,
                 content_type="video/mp4",
             )
@@ -932,7 +973,7 @@ async def render_timeline_job(
                 uploaded_keys.clear()
                 raise TimelineRenderCancelled("时间轴渲染已取消")
 
-            await register_preview_object_key(stored_prev.object_key)
+            await _require_live_job(state)
             result_obj: dict[str, Any] = {
                 "url": stored_prev.public_url,
                 "node_id": None,
@@ -956,7 +997,7 @@ async def render_timeline_job(
                     db=db,
                     canvas_id=canvas_id,
                     requester_user_id=user_id,
-                    mp4_bytes=mp4_bytes,
+                    mp4_bytes=render_res.path,
                     duration_sec=render_res.duration_sec,
                     width=render_res.width,
                     height=render_res.height,
@@ -973,6 +1014,7 @@ async def render_timeline_job(
                     filename="timeline.mp4",
                     summary_prefix="成片",
                     update_existing_title=bool(explicit_title),
+                    expected_title=payload.get("expected_title"),
                     storage=store,
                     commit=True,
                     publish_sse=True,
@@ -1041,7 +1083,10 @@ async def render_timeline_job(
         }
         return await save_timeline_job_state(state, publish=True)
     finally:
-        await release_user_job_slot(user_id, slot, job_id)
+        try:
+            temp_files.close()
+        finally:
+            await release_user_job_slot(user_id, slot, job_id)
 
 
 def _build_bundle_readme(*, project_name: str, degraded_no_media: bool) -> str:
@@ -1258,10 +1303,8 @@ async def export_timeline_bundle_job(
                     filename="timeline_project.zip",
                     content_type="application/zip",
                 )
-                with archive.open("rb") as file:
-                    stored_zip = await store.put_file(
-                        file, object_key=zip_key, content_type="application/zip", size=archive.stat().st_size
-                    )
+                await register_preview_object_key(zip_key)
+                stored_zip = await upload_media_file(store, archive, object_key=zip_key, content_type="application/zip")
                 uploaded_keys.append(stored_zip.object_key)
         finally:
             stop_ev.set()
@@ -1272,7 +1315,7 @@ async def export_timeline_bundle_job(
             uploaded_keys.clear()
             raise TimelineRenderCancelled("导出任务已取消")
 
-        await register_preview_object_key(stored_zip.object_key)
+        await _require_live_job(state)
 
         state = {
             **state,

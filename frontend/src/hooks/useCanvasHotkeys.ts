@@ -1,4 +1,4 @@
-import { prepareHistoryStep, changedConfig } from '@/store/canvasHistory';
+import { prepareHistoryStep, changedConfig, versionBaseline } from '@/store/canvasHistory';
 import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import { buildUploadedNodeOutput } from '@/api/library';
@@ -24,7 +24,7 @@ import {
 } from '@/store/useCanvasStore';
 import { useRequestEditModalStore } from '@/store/useRequestEditModalStore';
 import { type NodeRuntimeInfo, useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenNode, NodeModality } from '@/types/canvas';
+import type { LumenNode, MediaNodeData, NodeModality } from '@/types/canvas';
 
 const temporalGraphSyncChains = getOrCreateDevSingleton(
   'useCanvasHotkeys:temporalGraphSyncChains',
@@ -69,6 +69,7 @@ type PersistedNodeSnapshot =
       executionMode: 'manual' | 'agent';
       configJson: string;
       outputJson: string;
+      data: MediaNodeData;
     };
 
 function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
@@ -112,6 +113,7 @@ function snapshotPersistedNode(n: LumenNode): PersistedNodeSnapshot {
         : {}),
     }),
     outputJson: JSON.stringify(d.output ?? null),
+    data: d,
   };
 }
 
@@ -336,6 +338,12 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
               outputChanged
             ) {
               const d = n.data;
+              const priorData = prev.data;
+              const selected = d.output?.active_version;
+              const switching =
+                selected != null &&
+                selected !== priorData.output?.active_version &&
+                priorData.output?.versions?.some((v) => v.version === selected);
               const hasOutput = Boolean(
                 d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
               );
@@ -352,15 +360,18 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                   expected: {
                     ...(titleChanged ? { title: prev.title } : {}),
                     ...(modeChanged ? { execution_mode: prev.executionMode } : {}),
-                    ...(outputChanged
-                      ? { active_version: JSON.parse(prev.outputJson)?.active_version ?? null }
-                      : {}),
+                    ...(outputChanged ? versionBaseline(priorData) : {}),
                     ...(cfgChanged ? { config: delta.expected } : {}),
                   },
                   ...(outputChanged
                     ? {
                         status: hasOutput ? 'done' : 'idle',
-                        output: (d.output as Record<string, unknown> | undefined) ?? {},
+                        output: switching
+                          ? {
+                              active_version: selected,
+                              active_version_id: d.output?.active_version_id ?? null,
+                            }
+                          : ((d.output as Record<string, unknown> | undefined) ?? {}),
                       }
                     : {}),
                 },
@@ -559,39 +570,26 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                   return;
                 }
               } else {
-                const endpointDiff =
-                  item.prevEd.source !== item.source || item.prevEd.target !== item.target;
-                if (endpointDiff) {
-                  if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, item.id)))) return;
-                  if (
-                    !(await runSyncStep(() =>
-                      createCanvasEdgeApi(cid, {
-                        id: item.id,
-                        source_node_id: item.source,
-                        target_node_id: item.target,
-                        source_handle: item.sourceHandle,
-                        target_handle: item.targetHandle,
-                        ...(Object.keys(item.curMeta).length > 0
-                          ? { edge_meta: item.curMeta }
-                          : {}),
-                      }),
-                    ))
-                  ) {
-                    return;
-                  }
-                } else {
-                  if (
-                    !(await runSyncStep(() =>
-                      updateCanvasEdgeApi(cid, item.id, {
-                        source_handle: item.sourceHandle,
-                        target_handle: item.targetHandle,
-                        edge_meta: { ...item.curMeta, slot: item.slot },
-                      }),
-                    ))
-                  ) {
-                    return;
-                  }
-                }
+                const prev = item.prevEd;
+                if (
+                  !(await runSyncStep(() =>
+                    updateCanvasEdgeApi(cid, item.id, {
+                      source_node_id: item.source,
+                      target_node_id: item.target,
+                      source_handle: item.sourceHandle,
+                      target_handle: item.targetHandle,
+                      edge_meta: { ...item.curMeta, slot: item.slot },
+                      expected: {
+                        source_node_id: prev.source,
+                        target_node_id: prev.target,
+                        source_handle: prev.sourceHandle,
+                        target_handle: prev.targetHandle,
+                        edge_meta: { slot: JSON.parse(prev.metaJson).slot ?? null },
+                      },
+                    }),
+                  ))
+                )
+                  return;
               }
             }
           },

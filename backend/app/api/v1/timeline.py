@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.canvas_ops import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.canvas_ops import serialize_node_for_sse
 from app.agents.ops.spatial import _estimate_node_dimensions
 from app.agents.perception import (
     _extract_storage_object_key,
@@ -36,11 +36,11 @@ from app.api.deps import (
     resolve_canvas_access,
 )
 from app.core.database import get_db, release_readonly_tx
-from app.core.events import CanvasEvent
 from app.core.security import get_current_user
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.user import User
+from app.services.canvas_edits import commit_edit
 from app.services.image_studio import load_studio_media_to_path
 from app.services.media_anchors import (
     get_cached_media_anchors,
@@ -73,6 +73,7 @@ from app.services.timeline_spec import (
     spec_to_storage_dict,
     validate_media_refs,
 )
+from app.services.timeline_state import is_personal_timeline_job
 from app.storage import StorageProvider, get_storage_provider
 from app.storage.auth import (
     is_internal_storage_url,
@@ -88,6 +89,7 @@ class TimelineRenderRequest(BaseModel):
 
     timeline_spec: dict[str, Any]
     expected_revision: int | None = None
+    expected_title: str | None = Field(default=None, max_length=200)
     target_node_id: str | None = Field(default=None, max_length=128)
     save_mode: Literal["update_node", "new_node", "export_only"] = "new_node"
     quality: Literal["final", "proxy"] = "final"
@@ -99,6 +101,7 @@ class TimelineDraftUpdateRequest(BaseModel):
 
     timeline_spec: dict[str, Any]
     expected_revision: int | None = None
+    expected_title: str | None = Field(default=None, max_length=200)
     title: str | None = Field(default=None, max_length=200)
 
 
@@ -124,6 +127,22 @@ def _parse_and_resolve_spec(raw_spec: dict[str, Any]) -> TimelineSpec:
         return spec
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _title_conflict(
+    payload: TimelineRenderRequest | TimelineDraftUpdateRequest, current: str, revision: int
+) -> JSONResponse | None:
+    desired = (payload.title or "").strip()
+    if desired and desired != current.strip() and payload.expected_title != current.strip():
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "标题已被修改，请同步最新标题后重试",
+                "current_revision": revision,
+                "current_title": current,
+            },
+        )
+    return None
 
 
 def _revision_conflict_response(current_revision: int, expected_revision: int) -> JSONResponse:
@@ -347,10 +366,19 @@ async def enqueue_canvas_timeline_render(
         if target_node.node_type != "video":
             raise HTTPException(status_code=400, detail="目标节点不是视频节点")
         cur_rev = _extract_node_timeline_revision(target_node.config) or 0
-        if payload.expected_revision is not None and int(payload.expected_revision) != cur_rev:
-            return _revision_conflict_response(cur_rev, int(payload.expected_revision))
+        expected = payload.expected_revision
+        if expected is None and needs_edit and payload.save_mode == "update_node":
+            expected = spec.revision
+        if expected is not None and expected != cur_rev:
+            return _revision_conflict_response(cur_rev, expected)
         base_revision = cur_rev
         existing_title = target_node.title or ""
+        if (
+            needs_edit
+            and payload.save_mode == "update_node"
+            and (conflict := _title_conflict(payload, existing_title, cur_rev))
+        ):
+            return conflict
 
     store = get_storage_provider()
     authorized_media, first_thumb, fallback_pos, spec = await _validate_and_preauthorize_timeline_media(
@@ -373,6 +401,7 @@ async def enqueue_canvas_timeline_render(
         "base_revision": base_revision,
         "title": clean_title,
         "explicit_title": bool(raw_explicit_title),
+        "expected_title": existing_title,
         "thumbnail_url_hint": first_thumb,
         "fallback_pos": list(fallback_pos) if fallback_pos is not None else None,
     }
@@ -400,10 +429,6 @@ async def enqueue_canvas_timeline_render(
     )
 
 
-def _is_personal_timeline_job(state: dict[str, Any]) -> bool:
-    return state.get("kind") == "bundle" or state.get("quality") == "proxy" or state.get("save_mode") == "export_only"
-
-
 @router.get("/{canvas_id}/render-jobs/{job_id}")
 async def get_canvas_timeline_render_job(
     canvas_id: str,
@@ -416,7 +441,7 @@ async def get_canvas_timeline_render_job(
     state = await get_timeline_job_state(job_id)
     if state is None or state.get("canvas_id") != canvas_id:
         raise HTTPException(status_code=404, detail="渲染任务不存在或已过期")
-    if _is_personal_timeline_job(state) and state.get("user_id") != current_user.id:
+    if is_personal_timeline_job(state) and state.get("user_id") != current_user.id:
         raise HTTPException(status_code=403, detail="无权查看他人的个人导出或预览任务")
     return state
 
@@ -435,7 +460,7 @@ async def cancel_canvas_timeline_render_job(
 
     is_job_owner = state.get("user_id") == current_user.id
     if not is_job_owner:
-        if _is_personal_timeline_job(state):
+        if is_personal_timeline_job(state):
             raise HTTPException(status_code=403, detail="无权取消他人的个人导出或预览任务")
         can_edit, _ = await resolve_canvas_access(db, canvas, current_user.id)
         if not can_edit:
@@ -473,10 +498,13 @@ async def save_node_timeline_draft(
 
     cur_cfg = dict(node.config or {})
     cur_rev = _extract_node_timeline_revision(cur_cfg) or 0
-    if payload.expected_revision is not None and int(payload.expected_revision) != cur_rev:
+    expected = payload.expected_revision if payload.expected_revision is not None else spec.revision
+    if expected != cur_rev:
         await release_readonly_tx(db)
-        return _revision_conflict_response(cur_rev, int(payload.expected_revision))
+        return _revision_conflict_response(cur_rev, expected)
 
+    if conflict := _title_conflict(payload, node.title or "", cur_rev):
+        return conflict
     new_rev = cur_rev + 1
     saved_spec = spec.model_copy(update={"revision": new_rev}, deep=True)
     cur_cfg["timeline_spec"] = spec_to_storage_dict(saved_spec)
@@ -487,24 +515,8 @@ async def save_node_timeline_draft(
     now_utc = datetime.now(UTC)
     node.updated_at = now_utc
     canvas.updated_at = now_utc
-    await db.commit()
-    await db.refresh(node)
-
+    await commit_edit(db, canvas_id, nodes=[node])
     serialized = serialize_node_for_sse(node)
-    try:
-        import app.api.v1.canvases as _canvases_api
-
-        await _canvases_api.publish_canvas_event(
-            canvas_id,
-            CanvasEvent(
-                type="canvas.patch",
-                canvas_id=canvas_id,
-                data={"actor": "user", "nodes": [serialized], "edges": []},
-            ),
-        )
-    except Exception:
-        pass
-
     return {"node": serialized, "revision": new_rev}
 
 
@@ -515,7 +527,7 @@ async def create_canvas_timeline_draft_node(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    canvas = await get_editable_canvas(db, canvas_id, current_user.id)
+    canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
     spec = _parse_and_resolve_spec(payload.timeline_spec)
     saved_spec = (
         bump_revision(spec)
@@ -606,28 +618,8 @@ async def create_canvas_timeline_draft_node(
         created_edges.append(edge)
 
     canvas.updated_at = datetime.now(UTC)
-    await db.commit()
-    await db.refresh(node)
-
+    await commit_edit(db, canvas_id, nodes=[node], edges=created_edges)
     serialized = serialize_node_for_sse(node)
-    try:
-        import app.api.v1.canvases as _canvases_api
-
-        await _canvases_api.publish_canvas_event(
-            canvas_id,
-            CanvasEvent(
-                type="canvas.patch",
-                canvas_id=canvas_id,
-                data={
-                    "actor": "user",
-                    "nodes": [serialized],
-                    "edges": [serialize_edge_for_sse(e) for e in created_edges],
-                },
-            ),
-        )
-    except Exception:
-        pass
-
     return {"node": serialized, "revision": int(saved_spec.revision)}
 
 
@@ -739,7 +731,7 @@ async def get_canvas_node_timeline_snapshot(
     if version is None:
         cfg_spec = ncfg.get("timeline_spec")
         if isinstance(cfg_spec, dict):
-            return {"timeline_spec": cfg_spec, "version": active_ver}
+            return {"title": node.title, "timeline_spec": cfg_spec, "version": active_ver}
         if active_ver is not None:
             matched = next(
                 (
@@ -752,7 +744,7 @@ async def get_canvas_node_timeline_snapshot(
                 None,
             )
             if matched is not None and isinstance(matched.get("timeline_spec"), dict):
-                return {"timeline_spec": matched["timeline_spec"], "version": active_ver}
+                return {"title": node.title, "timeline_spec": matched["timeline_spec"], "version": active_ver}
         raise HTTPException(status_code=404, detail="该节点尚未包含时间轴工程数据")
 
     matched_ver = next(

@@ -8,13 +8,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ops.serializers import serialize_edge_for_sse, serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.redis import publish_canvas_event
 from app.models.canvas import Canvas, CanvasDeletion, CanvasEdge, CanvasNode, CanvasSyncRequest
+from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 
 logger = logging.getLogger(__name__)
 UNDO_WINDOW = timedelta(hours=24)
@@ -34,6 +35,8 @@ def assert_expected_fields(node: CanvasNode, expected: dict[str, Any]) -> None:
     for key, old in expected.items():
         if key == "config" and isinstance(old, dict):
             config = node.config or {}
+            if "pin_colors" in old and not config.get("pin_colors") and config.get("pin_color"):
+                config = {**config, "pin_colors": [config["pin_color"]]}
             if all((config.get(k) if config.get(k) is not None else defaults.get(k)) == v for k, v in old.items()):
                 continue
         elif key == "title" and not node.title:
@@ -45,7 +48,11 @@ def assert_expected_fields(node: CanvasNode, expected: dict[str, Any]) -> None:
         elif key in {"title", "execution_mode", "width", "height", "position_x", "position_y", "summary"}:
             if getattr(node, key) == old:
                 continue
-        elif key == "active_version":
+        elif key == "timeline_revision":
+            spec = (node.config or {}).get("timeline_spec")
+            if (spec.get("revision", 0) if isinstance(spec, dict) else 0) == old:
+                continue
+        elif key in {"active_version", "active_version_id"}:
             if (node.output or {}).get(key) == old:
                 continue
         raise HTTPException(409, "节点已被其他编辑修改，请同步最新内容后重试")
@@ -113,8 +120,7 @@ async def commit_edit(
     db: AsyncSession, canvas_id: str, *, nodes=(), edges=(), removed_nodes=(), removed_edges=()
 ) -> None:
     # A crash between SQL commit and Stream delivery leaves a small, retryable invalidation.
-    pending = CanvasSyncRequest(canvas_id=canvas_id)
-    db.add(pending)
+    pending = reserve_sync(db, canvas_id)
     await db.flush()
     removing = bool(removed_nodes or removed_edges)
     data = {"actor": "user", "origin": db.info.get("canvas_origin"), "operation_id": pending.id}
@@ -126,8 +132,7 @@ async def commit_edit(
     await db.commit()
     try:
         await publish_canvas_event(canvas_id, event)
-        await db.delete(pending)
-        await db.commit()
+        await acknowledge_sync(db, pending)
     except Exception:
         await db.rollback()
         logger.exception("Manual edit committed, scheduling canvas resync %s", canvas_id)
@@ -136,24 +141,39 @@ async def commit_edit(
 async def sweep_canvas_edits(db: AsyncSession) -> None:
     now = datetime.now(UTC)
     await db.execute(delete(CanvasDeletion).where(CanvasDeletion.created_at < now - UNDO_WINDOW))
-    pending = (
+    cutoff = now - timedelta(seconds=30)
+    canvas_ids = (
         await db.scalars(
-            select(CanvasSyncRequest)
-            .where(CanvasSyncRequest.created_at < now - timedelta(seconds=30))
-            .order_by(CanvasSyncRequest.created_at)
+            select(CanvasSyncRequest.canvas_id)
+            .where(CanvasSyncRequest.created_at < cutoff)
+            .group_by(CanvasSyncRequest.canvas_id)
+            .order_by(func.min(CanvasSyncRequest.created_at))
             .limit(500)
         )
     ).all()
     await db.commit()
-    # A stale node body could overwrite a newer change. Signal clients to fetch current data instead.
-    for canvas_id in {item.canvas_id for item in pending}:
-        await publish_canvas_event(
-            canvas_id,
-            CanvasEvent(type="canvas.patch", canvas_id=canvas_id, data={"resync": True, "nodes": [], "edges": []}),
-        )
-        ids = [item.id for item in pending if item.canvas_id == canvas_id]
-        await db.execute(delete(CanvasSyncRequest).where(CanvasSyncRequest.id.in_(ids)))
-        await db.commit()
+    # Snapshot IDs before sending. A later commit must retain its own receipt.
+    for canvas_id in canvas_ids:
+        try:
+            ids = (
+                await db.scalars(
+                    select(CanvasSyncRequest.id)
+                    .where(CanvasSyncRequest.canvas_id == canvas_id, CanvasSyncRequest.created_at < cutoff)
+                    .limit(500)
+                )
+            ).all()
+            await db.commit()
+            if not ids:
+                continue
+            await publish_canvas_event(
+                canvas_id,
+                CanvasEvent(type="canvas.patch", canvas_id=canvas_id, data={"resync": True, "nodes": [], "edges": []}),
+            )
+            await db.execute(delete(CanvasSyncRequest).where(CanvasSyncRequest.id.in_(ids)))
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.exception("Failed to resync canvas %s", canvas_id)
 
 
 def _snapshot(row: CanvasNode | CanvasEdge) -> dict[str, Any]:

@@ -47,7 +47,16 @@ jobs:
         run: |
           uv run --frozen alembic upgrade head
           uv run --frozen alembic check
-          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py
+          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py tests/test_media_stability.py
+      - name: Restore PostgreSQL backup into scratch database
+        working-directory: backend
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/local-media"
+          echo fixture > "$RUNNER_TEMP/local-media/probe.txt"
+          uv run --frozen python -m scripts.lumen_backup create --database lumen_ci --container "$PG_CONTAINER" --root "$RUNNER_TEMP/sets" --storage "$RUNNER_TEMP/local-media"
+          uv run --frozen python -m scripts.lumen_backup verify --container "$PG_CONTAINER" --root "$RUNNER_TEMP/sets"
       - name: Backend regression
         working-directory: backend
         env:
@@ -55,8 +64,8 @@ jobs:
           DATABASE_URL: sqlite+aiosqlite:///./data/ci.db
         run: |
           mkdir -p data
-          uv run --frozen ruff check app tests
-          uv run --frozen ruff format --check app tests
+          uv run --frozen ruff check app tests scripts/lumen_*.py
+          uv run --frozen ruff format --check app tests scripts/lumen_*.py
           uv run --frozen alembic upgrade head
           uv run --frozen alembic check
           uv run --frozen python -m app.cli eval validate

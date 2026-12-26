@@ -1,0 +1,9 @@
+[Unit]
+Description=Lumen readiness, queue, collaboration and backup checks
+After=lumen-api.service lumen-worker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lumen/app/backend
+TimeoutStartSec=30
+ExecStart=/opt/lumen/app/backend/.venv/bin/python -m scripts.lumen_monitor

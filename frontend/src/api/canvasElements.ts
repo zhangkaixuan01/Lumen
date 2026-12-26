@@ -1,3 +1,4 @@
+import { guardNode, observeNode } from './editBaselines';
 import type {
   ApiEdgeRecord,
   ApiNodeRecord,
@@ -80,7 +81,9 @@ export async function createCanvasNodeApi(
     body: JSON.stringify(payload),
   });
   if (!res.ok) await throwHttpStatusError(res, '创建节点失败');
-  return res.json();
+  const result: ApiNodeRecord = await res.json();
+  observeNode(canvasId, result);
+  return result;
 }
 
 export async function updateCanvasNodeApi(
@@ -103,10 +106,12 @@ export async function updateCanvasNodeApi(
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes/${nodeId}`, {
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload),
+    body: JSON.stringify(guardNode(canvasId, nodeId, payload)),
   });
   if (!res.ok) await throwHttpStatusError(res, '更新节点失败');
-  return res.json();
+  const result: ApiNodeRecord = await res.json();
+  observeNode(canvasId, result, payload);
+  return result;
 }
 
 export async function deleteCanvasNodeApi(
@@ -157,11 +162,13 @@ export async function batchUpdateCanvasNodesApi(
     const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/batch`, {
       method: 'PATCH',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ nodes: chunk }),
+      body: JSON.stringify({ nodes: chunk.map((item) => guardNode(canvasId, item.id, item)) }),
     });
     if (!res.ok) await throwHttpStatusError(res, '批量更新节点失败');
     const data = (await res.json()) as BatchNodeUpdateResponse;
     if (Array.isArray(data.updated)) {
+      const written = new Map(chunk.map((item) => [item.id, item]));
+      for (const node of data.updated) observeNode(canvasId, node, written.get(node.id));
       allUpdated.push(...data.updated);
     }
   }
@@ -278,9 +285,26 @@ function sanitizeEdgeMetaForApi(
   return next;
 }
 
+interface ConnectionChanges {
+  slot_changes?: { id: string; slot: string; expected_slot: string | null }[];
+  node_changes?: {
+    id: string;
+    config: Record<string, unknown>;
+    expected: Record<string, unknown>;
+  }[];
+}
+
+function guardConnection(canvasId: string, changes: ConnectionChanges) {
+  return changes.node_changes?.map(({ id, config, expected }) => ({
+    id,
+    config,
+    expected: guardNode(canvasId, id, { config, expected: { config: expected } }).expected.config,
+  }));
+}
+
 export async function createCanvasEdgeApi(
   canvasId: string,
-  payload: {
+  payload: ConnectionChanges & {
     id?: string;
     source_node_id: string;
     target_node_id: string;
@@ -298,7 +322,7 @@ export async function createCanvasEdgeApi(
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(bodyPayload),
+    body: JSON.stringify({ ...bodyPayload, node_changes: guardConnection(canvasId, payload) }),
   });
   if (!res.ok) await throwHttpStatusError(res, '创建连线失败');
   return res.json();
@@ -307,7 +331,10 @@ export async function createCanvasEdgeApi(
 export async function updateCanvasEdgeApi(
   canvasId: string,
   edgeId: string,
-  payload: {
+  payload: ConnectionChanges & {
+    source_node_id?: string;
+    target_node_id?: string;
+    expected?: Record<string, unknown>;
     source_handle?: string | null;
     target_handle?: string | null;
     edge_meta?: Record<string, unknown>;
@@ -320,7 +347,7 @@ export async function updateCanvasEdgeApi(
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges/${edgeId}`, {
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(bodyPayload),
+    body: JSON.stringify({ ...bodyPayload, node_changes: guardConnection(canvasId, payload) }),
   });
   if (!res.ok) await throwHttpStatusError(res, '更新连线属性失败');
   return res.json();

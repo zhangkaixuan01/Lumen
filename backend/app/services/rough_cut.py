@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,7 @@ from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.services.audio_clip import probe_audio_duration_sync
+from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 from app.services.image_studio import (
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
@@ -64,6 +66,7 @@ from app.storage.auth import (
     normalize_storage_object_key,
 )
 from app.storage.base import cleanup_orphan_storage_keys
+from app.storage.media import track_render, upload_media_file
 
 ROUGH_CUT_MAX_BYTES = 150 * 1024 * 1024
 UNGENERATED_VIDEO_DETAIL = "所选视频节点尚未生成真实视频文件（MP4/MOV/WEBM），请先生成视频后再导出粗剪成片"
@@ -222,7 +225,7 @@ def _run_ffmpeg_pipeline_sync(
     transition: Literal["cut", "fade"] = "cut",
     clip_audio_mode: Literal["keep", "duck", "mute"] = "duck",
     clip_voiceover_paths: list[Path | None] | None = None,
-) -> tuple[bytes, float]:
+) -> tuple[Path, float]:
     """Normalize clips (with freeze-frame narration protection), concat, and mix VO + ducked BGM."""
     base_vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -783,7 +786,7 @@ def _run_ffmpeg_pipeline_sync(
 
     _, final_dur = _probe_clip_info_sync(ffmpeg_exe, final_path)
     total_dur = final_dur if final_dur > 0 else max(1.0, fallback_dur_sum, global_vo_dur)
-    return final_path.read_bytes(), total_dur
+    return final_path, total_dur
 
 
 def _burn_subtitles_on_rough_cut_sync(
@@ -793,11 +796,11 @@ def _burn_subtitles_on_rough_cut_sync(
     total_dur: float,
     raw_subtitle_text: str,
     work_dir: Path,
-) -> bytes:
+) -> Path:
     """Write normalized UTF-8 `subs.srt` into `work_dir` and burn subtitles onto `src_mp4`."""
     srt_body = build_normalized_srt(raw_subtitle_text, total_dur)
     if not srt_body.strip():
-        return src_mp4.read_bytes()
+        return src_mp4
     (work_dir / "subs.srt").write_text(srt_body, encoding="utf-8")
     out_subbed = work_dir / "final_subbed.mp4"
     cmd = [
@@ -830,7 +833,7 @@ def _burn_subtitles_on_rough_cut_sync(
     if res.returncode != 0 or not out_subbed.is_file():
         err_tail = (res.stderr or "").strip()[-300:]
         raise RuntimeError(f"粗剪成片字幕压制失败：{err_tail}")
-    return out_subbed.read_bytes()
+    return out_subbed
 
 
 def render_rough_cut_media_sync(
@@ -848,7 +851,8 @@ def render_rough_cut_media_sync(
     clip_voiceover_paths: list[Path | None] | None = None,
     node_ratio_hints: list[str] | None = None,
     node_dim_hints: list[tuple[int, int]] | None = None,
-) -> tuple[bytes, float, int, int, str]:
+    return_path: bool = False,
+) -> tuple[bytes | Path, float, int, int, str]:
     """Lock-free synchronous worker pipeline returning `(mp4_bytes, total_dur, w, h, resolved_ratio)`."""
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     clip_dims: list[tuple[int, int]] = []
@@ -870,7 +874,7 @@ def render_rough_cut_media_sync(
         resolution=resolution,
         clip_dims=dims_for_ratio,
     )
-    final_bytes, total_dur = _run_ffmpeg_pipeline_sync(
+    final_path, total_dur = _run_ffmpeg_pipeline_sync(
         ffmpeg_exe=ffmpeg_exe,
         clip_paths=clip_paths,
         audio_path=audio_path,
@@ -884,14 +888,14 @@ def render_rough_cut_media_sync(
         clip_voiceover_paths=clip_voiceover_paths,
     )
     if raw_subtitle_text.strip():
-        final_bytes = _burn_subtitles_on_rough_cut_sync(
+        final_path = _burn_subtitles_on_rough_cut_sync(
             ffmpeg_exe=ffmpeg_exe,
             src_mp4=work_dir / "final.mp4",
             total_dur=total_dur,
             raw_subtitle_text=raw_subtitle_text,
             work_dir=work_dir,
         )
-    return final_bytes, total_dur, target_w, target_h, resolved_ratio
+    return (final_path if return_path else final_path.read_bytes()), total_dur, target_w, target_h, resolved_ratio
 
 
 def _extract_node_active_version(output: Mapping[str, Any] | None) -> int | None:
@@ -1034,6 +1038,11 @@ def apply_timeline_render_version(
                 prompt_desc=prompt_desc,
             ),
         }
+        # A render owns the new media, not the editor's live prompt or unrelated model options.
+        if "prompt" in cur_cfg:
+            new_cfg["prompt"] = cur_cfg["prompt"]
+        if isinstance(cur_cfg.get("params"), dict):
+            new_cfg["params"] = {**new_cfg["params"], **cur_cfg["params"]}
         node.config = new_cfg
         flag_modified(node, "config")
 
@@ -1045,7 +1054,7 @@ async def persist_timeline_render_result(
     db: AsyncSession,
     canvas_id: str,
     requester_user_id: str,
-    mp4_bytes: bytes,
+    mp4_bytes: bytes | Path,
     duration_sec: float,
     width: int,
     height: int,
@@ -1062,6 +1071,7 @@ async def persist_timeline_render_result(
     filename: str = "rough_cut.mp4",
     summary_prefix: str = "粗剪成片",
     update_existing_title: bool = False,
+    expected_title: str | None = None,
     storage: StorageProvider | None = None,
     commit: bool = True,
     publish_sse: bool = True,
@@ -1088,18 +1098,31 @@ async def persist_timeline_render_result(
     eff_prompt_desc = prompt_desc or f"分镜成片合成（共 {len(spec.video_clips)} 镜 · {ratio}）"
 
     uploaded_keys: list[str] = []
-    db_persisted = False
+    committing = False
     persisted_node: CanvasNode | None = None
     created_edges: list[CanvasEdge] = []
     spec_overwritten = False
     target_deleted_fallback = False
 
+    if commit:
+        await track_render(store, obj_key)
     try:
-        stored = await store.put_bytes(mp4_bytes, object_key=obj_key, content_type="video/mp4")
+        stored = (
+            await upload_media_file(store, mp4_bytes, object_key=obj_key, content_type="video/mp4")
+            if isinstance(mp4_bytes, Path)
+            else await store.put_bytes(mp4_bytes, object_key=obj_key, content_type="video/mp4")
+        )
         uploaded_keys.append(stored.object_key)
 
         # Match the lock order of draft saves, edits and deletes, after storage I/O.
-        canvas_row = None if is_personal_export else await db.get(Canvas, canvas_id, with_for_update=True)
+        from app.api.deps import get_accessible_canvas, get_editable_canvas, invalidate_perm_cache
+
+        invalidate_perm_cache(db)
+        if is_personal_export:
+            await get_accessible_canvas(db, canvas_id, requester_user_id)
+            canvas_row = None
+        else:
+            canvas_row = await get_editable_canvas(db, canvas_id, requester_user_id, for_update=True)
         actual_mode = save_mode
         target_node: CanvasNode | None = None
         if save_mode == "update_node":
@@ -1216,7 +1239,7 @@ async def persist_timeline_render_result(
                 base_revision=base_revision,
                 prompt_desc=eff_prompt_desc,
             )
-            if update_existing_title and (title or "").strip():
+            if update_existing_title and (title or "").strip() and (target_node.title or "") == expected_title:
                 target_node.title = clean_title
             target_node.summary = f"{summary_prefix} ({len(spec.video_clips)} 镜 · {ratio} · {dur_rounded}s)"
             persisted_node = target_node
@@ -1310,19 +1333,22 @@ async def persist_timeline_render_result(
         if persisted_node is not None and canvas_row is not None:
             canvas_row.updated_at = datetime.now(UTC)
 
+        pending = reserve_sync(db, canvas_id) if commit and publish_sse and persisted_node is not None else None
         if commit:
             if before_commit is not None:
                 await before_commit()
+            # Once commit has started, its outcome may be unknown on disconnect.
+            committing = True
             await db.commit()
+            await track_render(store, obj_key, committed=True)
         else:
             await db.flush()
-        db_persisted = True
     except BaseException:
-        if not db_persisted:
+        if not committing:
             await cleanup_orphan_storage_keys(store, uploaded_keys)
         raise
 
-    if commit and publish_sse and persisted_node is not None:
+    if pending is not None and persisted_node is not None:
         try:
             from app.core import redis as redis_events
 
@@ -1338,6 +1364,7 @@ async def persist_timeline_render_result(
                     },
                 ),
             )
+            await acknowledge_sync(db, pending)
         except Exception:
             logging.getLogger(__name__).exception("Failed to publish rendered canvas %s", canvas_id)
 
@@ -1370,12 +1397,14 @@ async def export_storyboard_rough_cut(
     store = storage or get_storage_provider()
     eff_save_mode = payload.effective_save_mode
     target_nid = (payload.target_node_id or "").strip() or None
+    target_revision = None
     if eff_save_mode == "update_node":
         if not target_nid:
             raise HTTPException(status_code=400, detail="update_node 模式需要指定 target_node_id")
         target_existing = await db.get(CanvasNode, target_nid)
         if target_existing is None or target_existing.canvas_id != canvas_id:
             raise HTTPException(status_code=404, detail="目标成片节点不存在")
+        target_revision = _extract_node_timeline_revision(target_existing.config) or 0
         if target_existing.node_type != "video":
             raise HTTPException(status_code=400, detail="目标节点不是视频节点")
 
@@ -1540,20 +1569,32 @@ async def export_storyboard_rough_cut(
     cancel_token = SubprocessCancelToken()
     ctx_tok = activate_subprocess_cancel_token(cancel_token)
     try:
-        with tempfile.TemporaryDirectory(prefix="lumen_rough_cut_") as tmpdir_str:
+        with tempfile.TemporaryDirectory(prefix="lumen_rough_cut_") as tmpdir_str, ExitStack() as sources:
+
+            async def load_source(source: CanvasNode):
+                inline = str((source.output or {}).get("url") or "").strip().startswith("data:")
+                media = await load_node_media(
+                    source,
+                    store,
+                    max_inline_bytes=ROUGH_CUT_MAX_BYTES if inline else 1024 * 1024,
+                    db=None,
+                    requester_user_id=requester_user_id,
+                    preauthorized_keys=preauth_keys,
+                    allow_temp_file=not inline,
+                )
+                if media is not None:
+                    if media.is_temp_file:
+                        sources.callback(media.cleanup)
+                    if media.size > ROUGH_CUT_MAX_BYTES:
+                        raise HTTPException(400, "媒体文件大小超出上限")
+                return media
+
             try:
                 tmpdir = Path(tmpdir_str)
                 clip_paths: list[Path] = []
 
                 for idx, vnode in enumerate(video_nodes):
-                    media = await load_node_media(
-                        vnode,
-                        store,
-                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=None,
-                        requester_user_id=requester_user_id,
-                        preauthorized_keys=preauth_keys,
-                    )
+                    media = await load_source(vnode)
                     if media is None or (media.local_path is None and not media.data):
                         raise HTTPException(
                             status_code=400,
@@ -1574,14 +1615,7 @@ async def export_storyboard_rough_cut(
 
                 audio_path: Path | None = None
                 if audio_node is not None:
-                    amedia = await load_node_media(
-                        audio_node,
-                        store,
-                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=None,
-                        requester_user_id=requester_user_id,
-                        preauthorized_keys=preauth_keys,
-                    )
+                    amedia = await load_source(audio_node)
                     if amedia is None or (amedia.local_path is None and not amedia.data):
                         raise HTTPException(
                             status_code=400,
@@ -1598,14 +1632,7 @@ async def export_storyboard_rough_cut(
 
                 bgm_path: Path | None = None
                 if bgm_node is not None:
-                    bmedia = await load_node_media(
-                        bgm_node,
-                        store,
-                        max_inline_bytes=ROUGH_CUT_MAX_BYTES,
-                        db=None,
-                        requester_user_id=requester_user_id,
-                        preauthorized_keys=preauth_keys,
-                    )
+                    bmedia = await load_source(bgm_node)
                     if bmedia is None or (bmedia.local_path is None and not bmedia.data):
                         raise HTTPException(
                             status_code=400,
@@ -1634,7 +1661,7 @@ async def export_storyboard_rough_cut(
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"无法加载 BGM 链接：{exc}") from exc
 
-                def _render_and_build_legacy_spec() -> tuple[bytes, float, int, int, str, TimelineSpec]:
+                def _render_and_build_legacy_spec() -> tuple[bytes | Path, float, int, int, str, TimelineSpec]:
                     ff_exe = imageio_ffmpeg.get_ffmpeg_exe()
                     v_infos: list[MediaRefInfo] = []
                     has_image_clips = False
@@ -1726,7 +1753,7 @@ async def export_storyboard_rough_cut(
                             node_dim_hints=dim_hints_map,
                         )
                         return (
-                            tl_res.path.read_bytes(),
+                            tl_res.path,
                             tl_res.duration_sec,
                             tl_res.width,
                             tl_res.height,
@@ -1735,6 +1762,7 @@ async def export_storyboard_rough_cut(
                         )
 
                     mp4_b, tot_d, tw, th, res_ratio = render_rough_cut_media_sync(
+                        return_path=True,
                         clip_paths=clip_paths,
                         audio_path=audio_path,
                         bgm_path=bgm_path,
@@ -1768,35 +1796,35 @@ async def export_storyboard_rough_cut(
                     await asyncio.to_thread(cancel_token.cancel_and_kill_all, 3.0)
                 else:
                     cancel_token.cancel_and_kill_all(0.2)
+            clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
+            prompt_desc = f"分镜粗剪合成（共 {len(video_node_ids_ordered)} 镜 · {resolved_ratio}）"
+            persisted = await persist_timeline_render_result(
+                db=db,
+                canvas_id=canvas_id,
+                requester_user_id=requester_user_id,
+                mp4_bytes=final_bytes,
+                duration_sec=total_dur,
+                width=target_w,
+                height=target_h,
+                ratio=resolved_ratio,
+                spec=legacy_spec,
+                save_mode=eff_save_mode,
+                target_node_id=target_nid,
+                base_revision=target_revision,
+                title=clean_title,
+                prompt_desc=prompt_desc,
+                thumbnail_url_hint=first_thumb_url,
+                fallback_pos=(fallback_pos_x, fallback_pos_y),
+                object_category_suffix="rough_cuts",
+                filename="rough_cut.mp4",
+                summary_prefix="粗剪成片",
+                storage=store,
+                commit=commit,
+                publish_sse=commit,
+            )
+
     finally:
         reset_subprocess_cancel_token(ctx_tok)
-
-    clean_title = (payload.title or "").strip()[:200] or "分镜粗剪成片"
-    prompt_desc = f"分镜粗剪合成（共 {len(video_node_ids_ordered)} 镜 · {resolved_ratio}）"
-    persisted = await persist_timeline_render_result(
-        db=db,
-        canvas_id=canvas_id,
-        requester_user_id=requester_user_id,
-        mp4_bytes=final_bytes,
-        duration_sec=total_dur,
-        width=target_w,
-        height=target_h,
-        ratio=resolved_ratio,
-        spec=legacy_spec,
-        save_mode=eff_save_mode,
-        target_node_id=target_nid,
-        base_revision=None,
-        title=clean_title,
-        prompt_desc=prompt_desc,
-        thumbnail_url_hint=first_thumb_url,
-        fallback_pos=(fallback_pos_x, fallback_pos_y),
-        object_category_suffix="rough_cuts",
-        filename="rough_cut.mp4",
-        summary_prefix="粗剪成片",
-        storage=store,
-        commit=commit,
-        publish_sse=commit,
-    )
 
     return {
         "url": persisted["url"],

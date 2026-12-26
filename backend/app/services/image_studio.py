@@ -804,6 +804,33 @@ async def load_studio_media_to_path(
             raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)")
         return local_file
 
+    # The internal path check above validates authorization and object-key syntax first.
+    # Preserve the existing SDK/HTTP fallback for providers without disk streaming.
+    if (
+        authorized_internal
+        and object_key
+        and getattr(store, "root", None) is None
+        and getattr(type(store), "download_to_file", None) not in (None, StorageProvider.download_to_file)
+    ):
+        key = extract_storage_object_key(url, object_key=object_key, storage=store)
+        if not key:
+            raise ValueError("拒绝越界或非法内部存储链接")
+        suffix = Path(key).suffix.lower()
+        ext = suffix if re.fullmatch(r"\.[a-z0-9]{1,10}", suffix) else default_ext
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        target = dest_dir / f"{filename_prefix}{ext}"
+        try:
+            written = await asyncio.wait_for(
+                store.download_to_file(key, target, max_bytes=max_bytes), timeout=timeout_sec
+            )
+        except StorageObjectTooLargeError as exc:
+            raise ValueError(f"媒体文件大小超出上限 ({max_bytes // (1024 * 1024)}MB)") from exc
+        if written is not None:
+            if not 0 < written <= max_bytes or target.stat().st_size != written:
+                target.unlink(missing_ok=True)
+                raise ValueError("下载媒体文件大小异常")
+            return target
+
     data, mime = await load_studio_media_bytes(
         url,
         storage=store,

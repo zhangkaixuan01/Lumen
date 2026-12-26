@@ -2,7 +2,7 @@
 
 ## 升级顺序
 
-本轮包含数据库迁移 `0013_canvas_recovery`。先备份数据库，安排旧版客户端结束编辑。执行数据库升级后，部署同一版本的 API、Worker 和前端，并让用户刷新旧页面。
+第二轮继续使用第一轮的 `0013_canvas_recovery`，没有新增迁移。先备份数据库，安排旧版客户端结束编辑。执行数据库升级后，部署同一版本的 API、Worker 和前端，并让用户刷新旧页面。
 
 ```bash
 cd backend
@@ -13,10 +13,14 @@ uv run --frozen alembic check
 
 新表 `canvas_deletions` 保存删除快照，`canvas_sync_requests` 用于在协作通知投递失败时重新同步。回退到 0012 会删除两张表，回退前应先处理待恢复操作。迁移不会恢复旧版本运行期间已经丢失的历史记录。存量库若有索引差异，先检查原始 0004 至 0008 的 SQL 和当前索引定义，再决定迁移方案。
 
+升级前先排空旧版媒体任务并停止旧 Worker。第二轮把媒体配额调整为同一 Redis 库的所有 Worker 共享。混跑旧版和新版 Worker 会破坏这一约束。重新连接的 PATCH 增加了端点与关联修改，更新已有时间轴标题需要原始标题，请在 API 与 Worker 就绪后再发布前端。
+
 ## 编辑与协作约定
 
 - 前端根据实际改动构造 PATCH。标题、提示词等会带上 `expected` 中的原值。同一字段已变化时返回 409，客户端请求重新同步。其他集成应采用同样的条件写入方式。未附条件的旧客户端仍可以提交一般字段。
-- 对已有时间轴优先使用专用草稿接口并传 `expected_revision`。通用 PATCH 修改已有时间轴时必须传正确的 `expected_revision` 并写入更高的版本号。切换输出版本由后端从保留的快照生成新修订。
+- 节点位置、尺寸采用服务端确认值校验。模型、标记、Agent 属性、活动版本和连线用各自原值校验。重接保留原连线 ID，连线 PATCH 或创建请求中的 `slot_changes` 和 `node_changes` 在同一事务中修改相关槽位与目标配置。冲突整笔回滚。
+- 已绑定节点保存草稿时，标题未改则省略 `title`。需要改名时同时发送 `title` 和 `expected_title`。标题已变化时返回 409 和 `current_title`。队列中更新成片也会核对标题与草稿版本，保存前重查当前权限。个人预览、工程包与个人导出进度只传给发起人。
+- 对已有时间轴优先使用专用草稿接口并传 `expected_revision`。保存草稿或渲染并更新原节点时，若未传该字段，服务端会用提交的 `timeline_spec.revision` 校验。冲突后若重新加载失败，编辑器会保留本地草稿和冲突提示，请重试加载。通用 PATCH 修改已有时间轴时必须传正确的 `expected_revision` 并写入更高的版本号。切换输出版本由后端从保留的快照生成新修订。
 - 编辑器删除节点时发送 `operation_id`，恢复时向 `POST /api/v1/canvases/{canvas_id}/nodes/restore` 提交 `operation_ids` 数组。只允许原操作人且仍有当前画布编辑权限时恢复。服务端保留 24 小时，恢复后清除快照正文。没有操作 ID 的旧调用不会产生可撤销记录。
 - 页面内撤销记录上限为 50 步，页面刷新、账号切换或远端结构变化可能清除本地撤销栈。服务端快照用于保障恢复时的数据完整性，不能替代长期工程备份。已取消的任务不会因恢复节点自动重启。
 - 画布列表使用 `before_updated_at` 和 `before_id` 联合游标，继续查询时保持原筛选条件，可传 `search` 搜索标题。默认每页 100 项。工作区合并所有页面供本地排序和多选使用。首页最近项目仍使用显式上限。
@@ -25,9 +29,30 @@ uv run --frozen alembic check
 ## 后台执行和监控
 
 - `GET /api/v1/health` 用于存活检查，`GET /api/v1/ready` 用于确认数据库、Redis 与 ARQ Worker 都可以提供服务。依赖不可用时，后者返回 503。
-- 时间轴渲染和工程包导出共享每个 Worker 的媒体并发额度。`TIMELINE_MAX_CONCURRENT_JOBS` 默认 2。按内存和 CPU 负载调整，多个 Worker 的额度分别计算。ZIP 使用文件流上传。应结合素材下载、转码和成片内存监测峰值。
+- 时间轴 ARQ 渲染和工程包导出通过 Redis 共享并发额度。`TIMELINE_MAX_CONCURRENT_JOBS` 默认 2，所有 Worker 应统一配置。内存较小的实例可从 1 开始实测。额度不足时延迟 5 秒重新排队，释放 ARQ 执行名额。同一任务只能从 queued 领取一次。被中断的任务进入失败或取消状态，需要用户重新提交，避免重复执行。
+- 时间轴已授权云端素材优先使用存储 SDK 流式下载，粗剪大素材使用临时文件。时间轴、粗剪 MP4 和工程 ZIP 使用文件流上传。瞬时故障最多尝试 3 次，临时预览在上传前登记过期清理。普通成片上传前写入 Redis 待确认记录，落库后移除。每小时检查滞留 24 小时以上的记录，仅对指定成片目录下、数据库资产表未引用的随机对象键执行清理。Redis 不可用期间的手动导出会记录日志，需要核对对象清单。不同部署请隔离数据库、Redis 和对象存储命名空间。
 - 后台任务运行时每 20 秒刷新心跳，连续约 100 秒未续期后可被定时任务回收。排队时限为 40 分钟。每分钟的清理任务还会删除过期快照，并为滞留的协作通知发布重新同步信号。Worker 全部停机时要等至少一个实例恢复才能清理。
 - 建议对 `/ready` 持续失败、任务回收异常和反复同步失败设置告警。关注 Redis 的 `timeline:job_deadlines` 中逾期的任务以及 SQL 表 `canvas_sync_requests` 中最早请求的等待时间。
+
+## 备份、恢复验证与告警
+
+[备份脚本](../backend/scripts/lumen_backup.py) 适用于本机 PostgreSQL 与本地媒体目录。默认数据库为 `lumen`，默认本地媒体目录为 `/opt/lumen/storage`，备份目录为 `/opt/lumen/backup/sets`。运行前核对生产实际路径、数据库、磁盘余量与 Python 虚拟环境。Linux 上以 root 启动时由 postgres 系统账号执行数据库命令。容器环境可附加 `--container 容器名` 在 PostgreSQL 容器内运行数据库工具。
+
+从部署目录执行以下命令。先完成一次备份和恢复验证，再启用定时任务。
+
+```bash
+cd /opt/lumen/app/backend
+.venv/bin/python -m scripts.lumen_backup create
+.venv/bin/python -m scripts.lumen_backup verify
+.venv/bin/python -m scripts.lumen_monitor
+```
+
+- 备份目录权限为 0700，脚本先写临时目录，生成 PostgreSQL 自定义格式备份、本地媒体归档与 SHA-256 清单，校验后整体改名。默认不清理历史。定时模板使用 `--retain-days 7`，只轮换符合命名规则且校验通过的完整备份集，至少留下最近两份。请另存一份加密异地副本。
+- `verify` 默认读取最新备份，也可用 `--name` 指定目录名。它校验文件，解包到临时目录，在随机新建的 `lumen_verify_*` 数据库执行还原，读取迁移版本、画布和节点数，结束后删除本次演练库。不覆盖当前业务库。只对受信任来源的备份执行恢复。恢复演练至少预留一份解压后媒体与数据库的空间。
+- 备份不包含 TOS、S3、OSS 远端对象、Redis 中的在途任务、密钥和环境文件。对象存储需要独立配置版本保留、异地复制并抽检对象可读性，密钥与 `.env` 单独加密保管。数据库和文件按顺序采集，重要升级前应先暂停写入并排空队列。灾难恢复时使用独立库、独立 Redis 和独立存储目录核验用户、画布、版本与媒体，再切换服务。
+- [监控脚本](../backend/scripts/lumen_monitor.py) 从后端工作目录加载应用配置，输出 JSON。退出码 0 表示正常，1 表示存在告警。检查就绪接口、排队超过 5 分钟的任务、超期 90 秒仍未回收的心跳、超过 3 分钟未同步的画布、近 15 分钟创建且失败的 Agent 运行数达到 5、最新备份超过 36 小时、备份盘或 Linux 可用内存低于 10%。队列检查只采样最早 256 项并排除正在执行的任务。备份新鲜度检查不能代替完整恢复演练。
+- [systemd 模板](../deploy/systemd) 每日 03 点 15 分后随机延迟最多 5 分钟备份，每分钟监控一次。将四个文件复制到 `/etc/systemd/system/` 后运行 `systemctl daemon-reload` 及 `systemctl enable --now lumen-backup.timer lumen-monitor.timer`。用 `journalctl -u lumen-monitor.service -u lumen-backup.service` 检查结果。外部通知需由现有告警平台接入失败状态或日志。停用时执行 `systemctl disable --now lumen-backup.timer lumen-monitor.timer`。
+- [Nginx HTTPS 示例](../deploy/nginx-https.conf.example) 需要替换域名、证书、前端根目录、上游地址与上传限制。备份原站点配置，确认 DNS 和证书就绪，保留证书续签所需路径，再执行 `nginx -t`。验证登录、SSE 重连和历史媒体访问。回退时恢复原配置并再次测试，成功后重载。
 
 ## 本地验证
 
@@ -41,11 +66,11 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
 (
   cd backend
   uv sync --locked --extra dev
-  uv run --frozen ruff check app tests
-  uv run --frozen ruff format --check app tests
+  uv run --frozen ruff check app tests scripts/lumen_*.py
+  uv run --frozen ruff format --check app tests scripts/lumen_*.py
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check
-  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py
+  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py tests/test_media_stability.py
   export DATABASE_URL="sqlite+aiosqlite:///$(mktemp -d)/test.db"
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check
@@ -62,6 +87,6 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
 )
 ```
 
-浏览器测试需要本机 8000、4179 两个端口可用。已有 Chrome 的机器也可设置 `PLAYWRIGHT_CHANNEL=chrome`。价格对照测试直接调用后端虚拟环境的 Python，检查 TypeScript 和 Python 在同一组参数下的估算。测试结果不代表供应商报价、实际扣费或模型生成质量。
+浏览器测试使用独立的团队创建者和获授权的编辑者两个账号，需要本机 8000、4179 两个端口可用。已有 Chrome 的机器也可设置 `PLAYWRIGHT_CHANNEL=chrome`。价格对照测试直接调用后端虚拟环境的 Python，检查 TypeScript 和 Python 在同一组参数下的估算。测试结果不代表供应商报价、实际扣费或模型生成质量。
 
 扩大试用前仍应在受控预算下抽查真实模型和存储，核对审批价格、实际用量、供应商异常、长片内存峰值和多用户负载。评测命令 validate 只检查 YAML 结构。

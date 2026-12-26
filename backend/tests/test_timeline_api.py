@@ -1511,6 +1511,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                     "timeline_spec": valid_single_spec,
                     "expected_revision": 1,
                     "title": "  草稿改名V2  ",
+                    "expected_title": "初始草稿名",
                 },
             )
             assert r_upd_draft.status_code == 200
@@ -1528,6 +1529,7 @@ async def test_p0_1_p0_2_p1_1_p2_1_p2_4_p2_6_p2_14_and_p3_5_regressions(
                     "save_mode": "update_node",
                     "quality": "final",
                     "title": "最终定剪成片",
+                    "expected_title": "草稿改名V2",
                 },
             )
             assert r_ren_title.status_code == 202

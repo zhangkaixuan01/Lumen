@@ -98,6 +98,7 @@ from app.providers.volcengine.audio import (
     is_seed_audio_1_5_model,
     is_seed_icl_2_0_model,
 )
+from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 from app.services.image_studio import SubprocessCancelToken, run_ffmpeg_killable
 from app.services.tts_prompt_sanitizer import sanitize_verbatim_tts_prompt
 from app.services.usage_audit import (
@@ -2317,11 +2318,12 @@ def _coerce_bool(val: Any, default: bool = False) -> bool:
     return bool(val)
 
 
-async def _safe_publish(canvas_id: str, event: CanvasEvent) -> None:
+async def _safe_publish(canvas_id: str, event: CanvasEvent) -> bool:
     try:
         await publish_canvas_event(canvas_id, event)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _format_srt_ts(sec: float) -> str:
@@ -4309,6 +4311,8 @@ async def execute_node_directly(
 
     try:
         raw_model_spec = (model_spec or "").strip() if isinstance(model_spec, str) else ""
+        initial_config = dict(node.config or {})
+        initial_mode = node.execution_mode
         cfg_model_spec = str((node.config or {}).get("model") or "").strip()
         if raw_model_spec.lower() == "auto":
             raw_model_spec = ""
@@ -4777,13 +4781,28 @@ async def execute_node_directly(
         )
 
         await _abort_if_stopped_before_vendor_call(allow_graceful_resume=bool(resume_provider_task_id))
+        # Preflight can await external checks. Re-read under lock and keep fields changed since then.
+        with db.no_autoflush:
+            current = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == node_id, CanvasNode.canvas_id == canvas_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        if current is None:
+            raise ExecutionCancelledError("目标节点已被删除")
+        node = current
         node.status = "generating"
-        node.execution_mode = execution_mode
+        if node.execution_mode == initial_mode:
+            node.execution_mode = execution_mode
         base_cfg_clean = dict(node.config or {})
         base_cfg_clean.pop("last_skip_reason", None)
-        new_cfg = {**base_cfg_clean, "prompt": prompt, "params": params}
-        if model_spec:
-            new_cfg["model"] = model_spec
+        new_cfg = dict(base_cfg_clean)
+        for key, value in (("prompt", prompt), ("params", params), ("model", model_spec)):
+            if key == "model" and not value:
+                continue
+            if base_cfg_clean.get(key) == initial_config.get(key):
+                new_cfg[key] = value
         node.config = new_cfg
         flag_modified(node, "config")
         try:
@@ -9447,6 +9466,8 @@ async def execute_node_directly(
 
         pending_summary = str(node.summary or "")
         old_next_ver = next_ver
+        with db.no_autoflush:
+            await db.scalar(select(Canvas.id).where(Canvas.id == canvas_id).with_for_update())
         fresh_node_stmt = select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
         if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
             fresh_node_stmt = fresh_node_stmt.with_for_update()
@@ -10586,6 +10607,7 @@ async def execute_node_directly(
         if cancel_check is not None and not run_id and not task_id:
             if await cancel_check():
                 raise ExecutionCancelledError("任务已取消，放弃写入结果")
+        pending_sync = reserve_sync(db, canvas_id)
         try:
             await db.commit()
         except StaleDataError as stale_exc:
@@ -10594,7 +10616,7 @@ async def execute_node_directly(
                 raise ExecutionCancelledError("目标节点在提交前已被删除，放弃写入结果") from stale_exc
             return {"status": "cancelled", "deleted": True}
 
-        await _safe_publish(
+        delivered = await _safe_publish(
             canvas_id,
             CanvasEvent(
                 type="node.output",
@@ -10606,7 +10628,7 @@ async def execute_node_directly(
                     "output": merged_output,
                     "summary": node_summary,
                     "version": next_ver,
-                    "prompt": prompt,
+                    "prompt": fresh_cfg.get("prompt") or "",
                     **(
                         {
                             "graceful_landed": True,
@@ -10715,15 +10737,20 @@ async def execute_node_directly(
             if run_id:
                 patch_data["run_id"] = run_id
 
-            await _safe_publish(
-                canvas_id,
-                CanvasEvent(
-                    type="canvas.patch",
-                    canvas_id=canvas_id,
-                    run_id=run_id,
-                    data=patch_data,
-                ),
+            delivered = (
+                await _safe_publish(
+                    canvas_id,
+                    CanvasEvent(
+                        type="canvas.patch",
+                        canvas_id=canvas_id,
+                        run_id=run_id,
+                        data=patch_data,
+                    ),
+                )
+                and delivered
             )
+        if delivered:
+            await acknowledge_sync(db, pending_sync)
 
         if candidate_cover_url:
             is_pg_cov = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"

@@ -150,6 +150,8 @@ export interface UseTimelineStateArgs {
   canEdit: boolean;
   /** Title used when saving/creating a timeline draft node */
   draftTitle: string;
+  onTitleSynced?: (title: string) => void;
+  serverTitle?: string;
   /** Suppresses idle POST /timeline-draft auto-creation (e.g. when saveMode === 'export_only' or new_node render is active) */
   suppressAutoCreateDraft?: boolean;
   /** Raw `config.timeline_spec` of the bound node from the canvas store (for remote update detection) */
@@ -165,6 +167,8 @@ export function useTimelineState({
   canvasId,
   canEdit,
   draftTitle,
+  onTitleSynced,
+  serverTitle,
   suppressAutoCreateDraft = false,
   serverSpecRaw,
   expectedRenderRevision = null,
@@ -215,12 +219,15 @@ export function useTimelineState({
   const nodeIdRef = useRef<string | null>(null);
   const baseRevisionRef = useRef(0);
   const savedTitleRef = useRef('');
+  const conflictTitle = useRef<string | undefined>(undefined);
   const savingRef = useRef(false);
   const pendingSaveRef = useRef(false);
   const canvasIdRef = useRef(canvasId);
   canvasIdRef.current = canvasId;
   const draftTitleRef = useRef(draftTitle);
   draftTitleRef.current = draftTitle;
+  const titleSyncRef = useRef(onTitleSynced);
+  titleSyncRef.current = onTitleSynced;
   const onNodeCreatedRef = useRef(onNodeCreated);
   onNodeCreatedRef.current = onNodeCreated;
   const saveStateRef = useRef(saveState);
@@ -271,8 +278,14 @@ export function useTimelineState({
       const finalized = finalizeSpec(next);
       setNodeId(opts.nodeId);
       setBaseRevision(opts.nodeId ? Math.max(0, next.revision || 0) : 0);
+      conflictTitle.current = undefined;
       setSavedTitle((opts.title ?? draftTitleRef.current).trim());
-      dispatch({ type: 'reset', spec: finalized, keepHistory: false, clean: opts.markClean !== false });
+      dispatch({
+        type: 'reset',
+        spec: finalized,
+        keepHistory: false,
+        clean: opts.markClean !== false,
+      });
       saveStateRef.current = 'idle';
       setSaveState('idle');
       setSaveError(null);
@@ -381,6 +394,9 @@ export function useTimelineState({
       }
       if (!dirtyRef.current) return true;
       clearRetryTimer();
+      // Several callers can be waiting on the same save. Recheck the in-flight
+      // key after awaiting so only the first waiter submits the next revision.
+      return saveNowRef.current();
     } else if (savingRef.current) {
       pendingSaveRef.current = true;
       return false;
@@ -408,7 +424,9 @@ export function useTimelineState({
           ? await saveTimelineDraftApi(cid, targetId, {
               timeline_spec: payload,
               expected_revision: base,
-              ...(trimmedTitle ? { title: trimmedTitle } : {}),
+              ...(trimmedTitle && trimmedTitle !== savedTitleRef.current
+                ? { title: trimmedTitle, expected_title: savedTitleRef.current }
+                : {}),
             })
           : await createTimelineDraftApi(cid, {
               timeline_spec: payload,
@@ -425,22 +443,22 @@ export function useTimelineState({
         const rev = typeof res.revision === 'number' ? res.revision : base + 1;
         setBaseRevision(rev);
         const createdId = res.node && typeof res.node.id === 'string' ? res.node.id : null;
-        const effectiveId = targetId ?? createdId;
         if (!targetId && createdId) {
           setNodeId(createdId);
           onNodeCreatedRef.current?.(createdId);
         }
-        if (res.node && typeof res.node === 'object' && useCanvasStore.getState().activeCanvasId === cid) {
+        if (
+          res.node &&
+          typeof res.node === 'object' &&
+          useCanvasStore.getState().activeCanvasId === cid
+        ) {
           useCanvasStore.getState().upsertServerNodesAndEdges([res.node], []);
         }
-        if (effectiveId && trimmedTitle && useCanvasStore.getState().activeCanvasId === cid) {
-          runWithoutTemporalHistory(() => {
-            void useCanvasStore.getState().updateNodeData(effectiveId, { title: trimmedTitle }, false);
-          });
+        const saved = typeof res.node?.title === 'string' ? res.node.title.trim() : trimmedTitle;
+        setSavedTitle(saved);
+        if (draftTitleRef.current.trim() === trimmedTitle && saved !== trimmedTitle) {
+          titleSyncRef.current?.(saved);
         }
-        const serverNodeTitle =
-          res.node && typeof res.node.title === 'string' ? res.node.title.trim() : '';
-        setSavedTitle(trimmedTitle || serverNodeTitle || savedTitleRef.current);
         dispatch({ type: 'markSaved', seq: seqAtStart });
         saveStateRef.current = 'saved';
         setSaveState('saved');
@@ -457,6 +475,7 @@ export function useTimelineState({
         if (isTimelineConflictError(err)) {
           conflicted = true;
           saveStateRef.current = 'conflict';
+          conflictTitle.current = err.currentTitle;
           setConflictRevision(err.currentRevision);
           setSaveState('conflict');
           setSaveError(err.message);
@@ -467,11 +486,13 @@ export function useTimelineState({
         }
         return false;
       } finally {
-        if (inflightSaveTokenRef.current === saveToken) {
+        const ownsSave =
+          inflightSaveTokenRef.current === saveToken && epoch === sessionEpochRef.current;
+        if (ownsSave) {
           inflightSavePromiseRef.current = null;
+          savingRef.current = false;
         }
-        savingRef.current = false;
-        if (pendingSaveRef.current) {
+        if (ownsSave && pendingSaveRef.current) {
           pendingSaveRef.current = false;
           if (
             loadedRef.current &&
@@ -522,6 +543,20 @@ export function useTimelineState({
     normalizedDraftTitle,
     spec.video_clips.length,
   ]);
+
+  useEffect(() => {
+    if (!loaded || !nodeId || !serverTitle || saveState === 'saving' || saveState === 'conflict')
+      return;
+    const incoming = serverTitle.trim();
+    if (
+      incoming &&
+      incoming !== savedTitleRef.current &&
+      draftTitleRef.current.trim() === savedTitleRef.current
+    ) {
+      setSavedTitle(incoming);
+      titleSyncRef.current?.(incoming);
+    }
+  }, [loaded, nodeId, serverTitle, saveState, setSavedTitle]);
 
   // Remote (Agent / collaborator) update detection via canvas store `config.timeline_spec`
   useEffect(() => {
@@ -582,6 +617,11 @@ export function useTimelineState({
       const cid = canvasIdRef.current;
       const targetId = nodeIdRef.current;
       const epoch = sessionEpochRef.current;
+      if (mode === 'overwrite' && conflictTitle.current !== undefined) {
+        // Compare against the conflict the editor saw, never a subsequent unseen rename.
+        savedTitleRef.current = conflictTitle.current.trim();
+        conflictTitle.current = undefined;
+      }
       if (mode === 'reload') {
         if (cid && targetId) {
           try {
@@ -596,11 +636,18 @@ export function useTimelineState({
             }
             const authoritative = coerceTimelineSpec(snap.timeline_spec);
             if (authoritative) {
+              if (typeof snap.title === 'string') {
+                setSavedTitle(snap.title.trim());
+                titleSyncRef.current?.(snap.title);
+              }
               runWithoutTemporalHistory(() => {
                 if (useCanvasStore.getState().activeCanvasId === cid) {
                   void useCanvasStore.getState().updateNodeData(
                     targetId,
-                    { timelineSpec: snap.timeline_spec as unknown as Record<string, unknown> },
+                    {
+                      timelineSpec: snap.timeline_spec as unknown as Record<string, unknown>,
+                      ...(typeof snap.title === 'string' ? { title: snap.title } : {}),
+                    },
                     false,
                   );
                 }
@@ -609,6 +656,7 @@ export function useTimelineState({
                 typeof snap.timeline_spec?.revision === 'number'
                   ? snap.timeline_spec.revision
                   : Math.max(authoritative.revision || 0, conflictRevision ?? 0);
+              conflictTitle.current = undefined;
               setBaseRevision(snapRev);
               dispatch({
                 type: 'reset',
@@ -624,25 +672,20 @@ export function useTimelineState({
               return;
             }
           } catch {
-            if (!loadedRef.current || epoch !== sessionEpochRef.current) return;
+            // A cached graph may predate the conflict. Keep both the user's
+            // edits and the original baseline until the authoritative GET works.
           }
         }
-        const raw = useCanvasStore
-          .getState()
-          .nodes.find((n) => n.id === targetId);
-        const remote =
-          raw && raw.type === 'mediaNode' ? coerceTimelineSpec(raw.data.timelineSpec) : null;
-        if (remote) {
-          setBaseRevision(Math.max(remote.revision || 0, conflictRevision ?? 0));
-          dispatch({ type: 'reset', spec: finalizeSpec(remote), keepHistory: true, clean: true });
-        } else if (conflictRevision != null) {
-          setBaseRevision(Math.max(conflictRevision, baseRevisionRef.current));
+        if (
+          loadedRef.current &&
+          epoch === sessionEpochRef.current &&
+          canvasIdRef.current === cid &&
+          nodeIdRef.current === targetId
+        ) {
+          saveStateRef.current = 'conflict';
+          setSaveState('conflict');
+          setSaveError('读取最新时间轴失败，本地修改已保留，请重新加载');
         }
-        setRemoteUpdate(null);
-        setConflictRevision(null);
-        saveStateRef.current = 'idle';
-        setSaveState('idle');
-        setSaveError(null);
         return;
       }
       if (conflictRevision != null) setBaseRevision(conflictRevision);
@@ -654,7 +697,7 @@ export function useTimelineState({
       setSaveError(null);
       await saveNowRef.current();
     },
-    [conflictRevision, remoteUpdate, setBaseRevision],
+    [conflictRevision, remoteUpdate, setBaseRevision, setSavedTitle],
   );
 
   const toggleTrackMute = useCallback((id: keyof TrackMixMap) => {

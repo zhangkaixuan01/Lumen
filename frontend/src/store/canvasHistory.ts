@@ -5,6 +5,23 @@ type Graph = { nodes: LumenNode[]; edges: LumenEdge[] };
 // fields this operation touched from changes arriving via SSE while tracking was paused.
 const results = new WeakMap<object, Graph>();
 
+// A selection is optimistic. The server may omit null fields and increments
+// the timeline revision when it restores a version's private snapshot.
+const selections = new WeakMap<object, { output: object; revision: number }>();
+
+export function confirmVersionSelection(optimistic: object, output: object, revision: number) {
+  selections.set(optimistic, { output, revision });
+}
+
+export function versionBaseline(previous: MediaNodeData) {
+  const selection = previous.output && selections.get(previous.output);
+  return {
+    active_version: previous.output?.active_version ?? null,
+    active_version_id: previous.output?.active_version_id ?? null,
+    timeline_revision: selection?.revision ?? previous.timelineSpec?.revision ?? 0,
+  };
+}
+
 export function rememberGraphEdit(before: Graph, after: Graph): Graph {
   const snapshot = { nodes: before.nodes, edges: before.edges };
   results.set(snapshot, { nodes: after.nodes, edges: after.edges });
@@ -48,7 +65,14 @@ function inverseFields(previous: object, written: object, current: object) {
       if (old[key] !== next[key]) {
         merged[key] = inverseFields(old[key] as object, next[key] as object, live[key] as object);
       }
-    } else if (!isJsonValueEqual(old[key], next[key]) && isJsonValueEqual(next[key], live[key])) {
+    } else if (
+      !isJsonValueEqual(old[key], next[key]) &&
+      (isJsonValueEqual(next[key], live[key]) ||
+        (key === 'output' &&
+          next[key] &&
+          live[key] &&
+          isJsonValueEqual(selections.get(next[key] as object)?.output, live[key])))
+    ) {
       if (key in old) merged[key] = old[key];
       else delete merged[key];
     }
@@ -189,6 +213,13 @@ export function mediaEdit(
   if ('title' in patch) expected.title = previous.title;
   if ('executionMode' in patch) expected.execution_mode = previous.executionMode;
   const priorConfig = {
+    ...('model' in patch ? { model: previous.model ?? null } : {}),
+    ...('agentName' in patch ? { agent_name: previous.agentName ?? null } : {}),
+    ...('agentColor' in patch ? { agent_color: previous.agentColor ?? null } : {}),
+    ...('agentRole' in patch ? { agent_role: previous.agentRole ?? null } : {}),
+    ...('pinColor' in patch || 'pinColors' in patch
+      ? { pin_colors: previous.pinColors ?? (previous.pinColor ? [previous.pinColor] : []) }
+      : {}),
     ...('prompt' in patch ? { prompt: previous.prompt ?? '' } : {}),
     ...('params' in patch ? { params: previous.params ?? {} } : {}),
     ...('locked' in patch ? { locked: !!previous.locked } : {}),

@@ -245,6 +245,7 @@ export class TimelineApiError extends Error {
   status: number;
   /** Present on 409 revision conflicts. */
   currentRevision: number | null;
+  currentTitle?: string;
   constructor(message: string, status: number, currentRevision: number | null = null) {
     super(message);
     this.name = 'TimelineApiError';
@@ -260,11 +261,13 @@ export function isTimelineConflictError(err: unknown): err is TimelineApiError {
 async function throwTimelineError(res: Response, fallback: string): Promise<never> {
   let message = fallback;
   let currentRevision: number | null = null;
+  let currentTitle: string | undefined;
   if (res.status === 409) {
     // FastAPI may return either `{detail, current_revision}` or `{detail: {detail|message, current_revision}}`
     try {
       const body = (await res.clone().json()) as Record<string, unknown>;
       const detail = body?.detail;
+      if (typeof body?.current_title === 'string') currentTitle = body.current_title;
       const rawRev =
         body?.current_revision ??
         (detail && typeof detail === 'object'
@@ -282,7 +285,9 @@ async function throwTimelineError(res: Response, fallback: string): Promise<neve
       // ignore
     }
     if (message === fallback) message = '时间轴已被他人或 Agent 更新';
-    throw new TimelineApiError(message, res.status, currentRevision);
+    const error = new TimelineApiError(message, res.status, currentRevision);
+    error.currentTitle = currentTitle;
+    throw error;
   }
   message = await parseErrorMessage(res, fallback);
   throw new TimelineApiError(message, res.status, null);
@@ -302,6 +307,7 @@ export interface TimelineRenderRequest {
   target_node_id?: string;
   save_mode: TimelineSaveMode;
   quality: TimelineRenderQuality;
+  expected_title?: string;
   title?: string;
 }
 
@@ -350,7 +356,12 @@ export interface TimelineDraftResponse {
 export async function saveTimelineDraftApi(
   canvasId: string,
   nodeId: string,
-  body: { timeline_spec: TimelineSpec; expected_revision?: number; title?: string },
+  body: {
+    timeline_spec: TimelineSpec;
+    expected_revision?: number;
+    expected_title?: string;
+    title?: string;
+  },
 ): Promise<TimelineDraftResponse> {
   const res = await fetch(
     `${canvasPath(canvasId)}/nodes/${encodeURIComponent(nodeId)}/timeline-draft`,
@@ -394,7 +405,7 @@ export async function fetchTimelineSnapshotApi(
   canvasId: string,
   nodeId: string,
   version?: number | null,
-): Promise<{ timeline_spec: TimelineSpec; version: number | null }> {
+): Promise<{ title?: string; timeline_spec: TimelineSpec; version: number | null }> {
   const qs = typeof version === 'number' ? `?version=${encodeURIComponent(String(version))}` : '';
   const res = await fetch(
     `${canvasPath(canvasId)}/nodes/${encodeURIComponent(nodeId)}/timeline${qs}`,

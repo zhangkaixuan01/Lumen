@@ -1,0 +1,12 @@
+[Unit]
+Description=Lumen PostgreSQL and local media backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lumen/app/backend
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+ExecStart=/opt/lumen/app/backend/.venv/bin/python -m scripts.lumen_backup create --retain-days 7

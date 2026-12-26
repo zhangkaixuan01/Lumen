@@ -12,12 +12,30 @@ test('two independent editors see rename, undo and full version recovery', async
   expect(signup.ok()).toBeTruthy();
   const { access_token: token } = await signup.json();
   const headers = { Authorization: 'Bearer ' + token };
+  const teammate = 'peer' + Date.now();
+  const second = await request.post('/api/v1/auth/register', {
+    data: { username: teammate, nickname: '协作测试', password: 'sample-local-password' },
+  });
+  expect(second.ok()).toBeTruthy();
+  const { user: member } = await second.json();
+  const team = await request.post('/api/v1/teams', { headers, data: { name: '回归团队' } });
+  const { id: teamId } = await team.json();
+  const invite = await request.post('/api/v1/teams/' + teamId + '/members', {
+    headers,
+    data: { identifier: teammate },
+  });
+  expect(invite.ok()).toBeTruthy();
   const { id } = await (
     await request.post('/api/v1/canvases', {
       headers,
-      data: { title: '双端回归', space_type: 'team' },
+      data: { title: '双端回归', space_type: 'team', team_id: teamId },
     })
   ).json();
+  const grant = await request.post('/api/v1/permissions/grants', {
+    headers,
+    data: { resource_type: 'canvas', resource_id: id, user_id: member.id },
+  });
+  expect(grant.ok()).toBeTruthy();
   const base = '/api/v1/canvases/' + id;
   const { id: nodeId } = await (
     await request.post(base + '/nodes', {
@@ -40,10 +58,10 @@ test('two independent editors see rename, undo and full version recovery', async
   const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
   try {
     const [a, b] = await Promise.all(
-      contexts.map(async (context) => {
+      contexts.map(async (context, index) => {
         const page = await context.newPage();
         await page.goto(baseURL + '/#canvas/' + id);
-        await page.getByPlaceholder('输入用户名').fill(username);
+        await page.getByPlaceholder('输入用户名').fill(index === 0 ? username : teammate);
         await page.getByPlaceholder('输入密码').fill('sample-local-password');
         await page.getByRole('button', { name: '登录', exact: true }).click();
         await expect(page.getByText('初始标题', { exact: true }).first()).toBeVisible();

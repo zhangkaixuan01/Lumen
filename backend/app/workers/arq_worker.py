@@ -114,7 +114,12 @@ async def cron_recover_canvas_edits(ctx: dict[str, Any]) -> None:
 
 async def cron_cleanup_timeline_previews(ctx: dict[str, Any]) -> dict[str, int]:
     """Hourly sweep deleting >24h 480p timeline preview MP4s & bundle ZIPs tracked in `timeline:previews`."""
-    _ = ctx
+    from app.storage.media import recover_render_uploads
+
+    try:
+        await recover_render_uploads(get_storage_provider(), get_session_factory())
+    except Exception:
+        logger.exception("Render upload recovery failed")
     try:
         return await cleanup_expired_timeline_previews()
     except Exception as exc:
@@ -723,8 +728,9 @@ class WorkerSettings:
         arq.func(job_execute_generation_task, max_tries=240),
         arq.func(job_execute_node_direct, max_tries=1),
         arq.func(job_run_eval, max_tries=1, timeout=7200),
-        arq.func(render_timeline_job, max_tries=1),
-        arq.func(export_timeline_bundle_job, max_tries=1),
+        # Capacity deferrals only. A claimed render is never executed a second time.
+        arq.func(render_timeline_job, max_tries=500),
+        arq.func(export_timeline_bundle_job, max_tries=500),
     ]
     cron_jobs = [
         cron(cron_recover_orphaned_work, second={10, 55}),

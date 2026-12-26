@@ -26,6 +26,7 @@ from app.core.security import (
 )
 from app.models.canvas import Canvas
 from app.models.user import User
+from app.services.timeline_state import is_personal_timeline_job
 
 router = APIRouter(prefix="/canvases", tags=["events"])
 
@@ -256,6 +257,10 @@ async def subscribe_canvas_events(
                 if revoked_frame is not None:
                     yield revoked_frame
                     break
+            if ptype == "timeline.render_progress":
+                data = payload.get("data")
+                if not isinstance(data, dict) or (is_personal_timeline_job(data) and data.get("user_id") != user_id):
+                    continue
             if ptype == "memory.saved":
                 ev_data = payload.get("data") or {}
                 if (

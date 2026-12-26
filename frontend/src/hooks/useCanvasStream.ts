@@ -1758,6 +1758,15 @@ export function useCanvasStream(canvasId: string) {
             sseTouchedNodeIds.add(evt.node_id);
           }
           const out = evt.data.output as MediaNodeData['output'];
+          const current = canvasStore.nodes.find((n) => n.id === evt.node_id);
+          const currentMax =
+            current?.type === 'mediaNode'
+              ? Math.max(
+                  Number(current.data.output?.versions_max_version ?? 0),
+                  ...(current.data.output?.versions ?? []).map((v) => v.version),
+                )
+              : 0;
+          if (typeof evt.data.version === 'number' && evt.data.version < currentMax) return;
           const prompt = evt.data.prompt as string | undefined;
           const isGracefulLanded = Boolean(evt.data.graceful_landed);
           const landedTitle =
@@ -1776,7 +1785,7 @@ export function useCanvasStream(canvasId: string) {
             evt.node_id,
             {
               output: out,
-              ...(prompt && !keepLocalPrompt ? { prompt } : {}),
+              ...(typeof prompt === 'string' && !keepLocalPrompt ? { prompt } : {}),
             },
             false,
           );

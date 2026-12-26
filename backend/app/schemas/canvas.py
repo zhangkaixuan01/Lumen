@@ -169,7 +169,24 @@ class NodeRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class EdgeCreate(BaseModel):
+class EdgeSlotChange(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    expected_slot: str | None
+    slot: str
+
+
+class ConnectionConfigChange(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    expected: dict[str, Any]
+    config: dict[str, Any]
+
+
+class ConnectionChanges(BaseModel):
+    slot_changes: list[EdgeSlotChange] = Field(default_factory=list, max_length=500)
+    node_changes: list[ConnectionConfigChange] = Field(default_factory=list, max_length=2)
+
+
+class EdgeCreate(ConnectionChanges):
     id: str | None = Field(default=None, max_length=64)
     source_node_id: str = Field(..., min_length=1, max_length=64)
     target_node_id: str = Field(..., min_length=1, max_length=64)
@@ -187,7 +204,10 @@ class EdgeCreate(BaseModel):
         return v
 
 
-class EdgeUpdate(BaseModel):
+class EdgeUpdate(ConnectionChanges):
+    source_node_id: str | None = None
+    target_node_id: str | None = None
+    expected: dict[str, Any] | None = None
     source_handle: str | None = Field(default=None, max_length=64)
     target_handle: str | None = Field(default=None, max_length=64)
     edge_meta: dict[str, Any] | None = None

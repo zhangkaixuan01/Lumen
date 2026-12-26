@@ -298,3 +298,242 @@ async def test_readiness_survives_worker_probe_error(graph, monkeypatch):
     assert result.status_code == 503 and result.json()["worker"] == "offline"
     assert result.json()["redis"] == "ok"
     assert (await client.get("health")).status_code == 200
+
+
+async def test_draft_rename_is_independent_of_revision_and_delivery_is_durable(graph, monkeypatch):
+    c, base, factory, events, _ = graph
+    src = (await _node(c, base, node_type="video"))["id"]
+    spec = {"revision": 2, "fps": 30, "video_clips": [{"clip_id": "v1", "node_id": src, "in_sec": 0, "out_sec": 1}]}
+    nid = (await _node(c, base, node_type="video", config={"timeline_spec": spec}))["id"]
+    path = base + "/nodes/" + nid
+    (await c.patch(path, json={"title": "new", "expected": {"title": "start"}})).raise_for_status()
+    payload = {"expected_revision": 2, "timeline_spec": {**spec, "fps": 24}}
+    for extra in ({"title": "start"}, {"title": "other", "expected_title": "start"}):
+        conflict = await c.put(path + "/timeline-draft", json={**payload, **extra})
+        assert conflict.status_code == 409 and conflict.json()["current_revision"] == 2
+    saved = (await c.put(path + "/timeline-draft", json=payload)).raise_for_status().json()
+    assert saved["revision"] == 3 and saved["node"]["title"] == "new"
+    assert events[-1].data["nodes"][0]["config"]["timeline_spec"]["fps"] == 24
+
+    # A client without a separate expected_revision still sends its base in the specification.
+    assert (await c.put(path + "/timeline-draft", json={"timeline_spec": spec})).status_code == 409
+
+    async def fail(*args):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(canvas_edits, "publish_canvas_event", fail)
+    saved = (
+        (
+            await c.put(
+                path + "/timeline-draft",
+                json={**payload, "expected_revision": 3, "expected_title": "new", "title": "mine"},
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert saved["node"]["title"] == "mine"
+    async with factory() as db:
+        assert await db.scalar(select(CanvasSyncRequest.id).where(CanvasSyncRequest.canvas_id == base.split("/")[-1]))
+
+
+async def test_edge_and_active_version_stale_edits_are_rejected(graph):
+    c, base, _, _, _ = graph
+    versions = [{"id": str(n), "version": n, "text": str(n)} for n in range(1, 4)]
+    a = (await _node(c, base, output={"versions": versions, "active_version": 3, "active_version_id": "3"}))["id"]
+    b = (await _node(c, base))["id"]
+    edge = (await c.post(base + "/edges", json={"source_node_id": a, "target_node_id": b})).raise_for_status().json()
+    path = base + "/edges/" + edge["id"]
+    (
+        await c.patch(path, json={"target_handle": "first", "expected": {"target_handle": edge.get("target_handle")}})
+    ).raise_for_status()
+    assert (
+        await c.patch(path, json={"target_handle": "second", "expected": {"target_handle": edge.get("target_handle")}})
+    ).status_code == 409
+    for selector in ({"active_version_id": "gone"}, {"active_version": 1, "active_version_id": "2"}):
+        assert (await c.patch(base + "/nodes/" + a, json={"output": selector})).status_code == 409
+    change = {"output": {"active_version": 1, "active_version_id": "1"}, "expected": {"active_version_id": "3"}}
+    changed = (await c.patch(base + "/nodes/" + a, json=change)).raise_for_status().json()
+    assert changed["output"]["text"] == "1"
+    assert (await c.patch(base + "/nodes/" + a, json=change)).status_code == 409
+
+
+async def test_reconnect_and_slot_swap_rollback_on_conflict(graph):
+    from app.models.canvas import CanvasEdge
+
+    c, base, factory, events, _ = graph
+    a, b, d, target = [(await _node(c, base))["id"] for _ in range(4)]
+
+    async def create(src, slot):
+        return (
+            (
+                await c.post(
+                    base + "/edges", json={"source_node_id": src, "target_node_id": target, "edge_meta": {"slot": slot}}
+                )
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+
+    first = await create(a, "first_frame")
+    second = await create(b, "last_frame")
+    path = base + "/edges/" + first
+    patch = {
+        "source_node_id": d,
+        "edge_meta": {"slot": "last_frame"},
+        "expected": {"source_node_id": a, "edge_meta": {"slot": "first_frame"}},
+        "node_changes": [{"id": target, "config": {"params": {"ratio": "1:1"}}, "expected": {"params": {}}}],
+        "slot_changes": [{"id": second, "slot": "first_frame", "expected_slot": "reference"}],
+    }
+    assert (await c.patch(path, json=patch)).status_code == 409
+    async with factory() as db:
+        assert (await db.get(CanvasEdge, first)).source_node_id == a
+        assert not (await db.get(CanvasNode, target)).config.get("params")
+    patch["slot_changes"][0]["expected_slot"] = "last_frame"
+    (await c.patch(path, json=patch)).raise_for_status()
+    assert {e["id"] for e in events[-1].data["edges"]} == {first, second}
+    assert events[-1].data["nodes"][0]["config"]["params"] == {"ratio": "1:1"}
+    assert (await c.patch(path, json=patch)).status_code == 409
+    assert (await c.patch(path, json={"source_node_id": target})).status_code == 400
+    foreign = (await c.post("canvases", json={"title": "other", "space_type": "personal"})).json()["id"]
+    foreign_node = (await _node(c, "canvases/" + foreign))["id"]
+    assert (await c.patch(path, json={"source_node_id": foreign_node})).status_code == 400
+
+
+async def test_team_editor_loses_write_and_restore_access_after_revocation(graph, tmp_path):
+    from fastapi import HTTPException
+
+    from app.core.config import Settings
+    from app.services.rough_cut import persist_timeline_render_result
+    from app.services.timeline_jobs import normalize_timeline_spec
+    from app.storage.local import LocalStorageProvider
+
+    c, _, factory, _, _ = graph
+    owner = dict(c.headers)
+    username = "member" + uuid.uuid4().hex[:10]
+    member = (
+        (await c.post("auth/register", json={"username": username, "nickname": "editor", "password": "test-12345678"}))
+        .raise_for_status()
+        .json()
+    )
+    auth = {"Authorization": "Bearer " + member["access_token"]}
+    team = (await c.post("teams", headers=owner, json={"name": "Team"})).raise_for_status().json()["id"]
+    (await c.post(f"teams/{team}/members", json={"identifier": username})).raise_for_status()
+    cid = (
+        (await c.post("canvases", json={"title": "Shared", "space_type": "team", "team_id": team}))
+        .raise_for_status()
+        .json()["id"]
+    )
+    base = f"canvases/{cid}"
+    n = (await _node(c, base))["id"]
+    path = base + "/nodes/" + n
+    assert (await c.patch(path, headers=auth, json={"position_x": 10})).status_code == 403
+    grant = (
+        (
+            await c.post(
+                "permissions/grants",
+                json={"resource_type": "canvas", "resource_id": cid, "user_id": member["user"]["id"]},
+            )
+        )
+        .raise_for_status()
+        .json()["grant_id"]
+    )
+    (await c.patch(path, headers=auth, json={"position_x": 10})).raise_for_status()
+    assert (await c.patch(path, json={"position_x": 20, "expected": {"position_x": 0}})).status_code == 409
+    op = uuid.uuid4().hex
+    (await c.delete(path, headers=auth, params={"operation_id": op})).raise_for_status()
+    assert (await c.post(base + "/nodes/restore", json={"operation_ids": [op]})).status_code == 409
+    (await c.delete("permissions/grants/" + grant)).raise_for_status()
+    assert (await c.post(base + "/nodes/restore", headers=auth, json={"operation_ids": [op]})).status_code == 403
+    spec, _ = normalize_timeline_spec({"video_clips": [{"clip_id": "c", "node_id": n, "in_sec": 0, "out_sec": 1}]})
+    async with factory() as db:
+        with pytest.raises(HTTPException) as exc:
+            await persist_timeline_render_result(
+                db=db,
+                canvas_id=cid,
+                requester_user_id=member["user"]["id"],
+                mp4_bytes=b"test",
+                duration_sec=1,
+                width=16,
+                height=9,
+                ratio="16:9",
+                spec=spec,
+                save_mode="new_node",
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "storage"))),
+            )
+        assert exc.value.status_code == 403
+    assert not list(tmp_path.rglob("*.mp4"))
+
+
+async def test_progress_stream_does_not_deliver_other_users_private_files(graph, monkeypatch):
+    c, base, _, _, uid = graph
+
+    async def stream(canvas_id, last_event_id):
+        for idx, owner in enumerate(("other", uid)):
+            yield (
+                f"{idx + 1}-0",
+                {
+                    "type": "timeline.render_progress",
+                    "canvas_id": canvas_id,
+                    "data": {"user_id": owner, "kind": "bundle", "result": {"url": f"/{owner}.zip"}},
+                },
+            )
+
+    monkeypatch.setattr("app.api.v1.events.stream_canvas_events", stream)
+    monkeypatch.setattr("app.api.v1.events._is_user_revocation_flagged", lambda *a: asyncio.sleep(0, result=False))
+    events = (await c.get(base + "/events?last_event_id=0-0")).raise_for_status().text
+    assert f"/{uid}.zip" in events
+    assert "other.zip" not in events
+
+
+async def test_render_recovery_keeps_referenced_and_unrelated_files(graph, monkeypatch, tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from app.core.config import Settings
+    from app.models.asset import Asset
+    from app.storage.local import LocalStorageProvider
+    from app.storage.media import recover_render_uploads, track_render
+
+    _, base, factory, _, _ = graph
+    files = {}
+
+    async def add(k, items):
+        files.update(items)
+
+    async def remove(k, item):
+        files.pop(item, None)
+
+    async def find(k, lo, hi, **kwargs):
+        return [key for key, score in files.items() if score <= hi]
+
+    redis = SimpleNamespace(zadd=add, zrem=remove, zrangebyscore=find)
+    monkeypatch.setattr("app.core.redis.get_redis", lambda: redis)
+    root = tmp_path / "uploads"
+    store = LocalStorageProvider(Settings(storage_local_root=str(root)))
+    cid = base.split("/")[-1]
+    saved, orphan, recent = [
+        store.build_object_key(category=f"canvas/{cid}/timeline_renders", filename="movie.mp4") for _ in range(3)
+    ]
+    unrelated = "images/original.mp4"
+    for key in (saved, orphan, recent, unrelated):
+        await store.put_bytes(b"media", object_key=key, content_type="video/mp4")
+        await track_render(store, key)
+        if key != recent:
+            files[key] = time.time() - 90000
+    async with factory() as db:
+        db.add(
+            Asset(
+                canvas_id=cid,
+                media_type="video",
+                storage_provider=store.name,
+                object_key=saved,
+                public_url=store.get_public_url(saved),
+            )
+        )
+        await db.commit()
+    assert await recover_render_uploads(store, factory) == 1
+    assert await recover_render_uploads(store, factory) == 0
+    assert not (root / orphan).exists()
+    assert all((root / key).is_file() for key in (recent, saved, unrelated))
+    assert list(files) == [recent]

@@ -3,6 +3,8 @@ import { describe, expect, it, vi, afterEach } from 'vitest';
 import { deleteCanvasNodeApi, restoreCanvasNodes } from '@/api/canvasElements';
 import {
   completeGraphEdit,
+  confirmVersionSelection,
+  versionBaseline,
   finishGraphDrag,
   mediaEdit,
   prepareHistoryStep,
@@ -113,6 +115,27 @@ describe('compound history entries', () => {
       expect(entry.nodes[0].position).toEqual(remote ? current.position : start.position);
     },
   );
+
+  it('undo recognizes normalized server selections and preserves newer remote output', () => {
+    const first = node('n', 'cut', '');
+    first.data.output = { active_version: 1, text: 'old' };
+    const picked = node('n', 'cut', '');
+    picked.data.output = { active_version: 2, is_draft: false, text: 'new' };
+    const server = node('n', 'cut', '');
+    server.data.output = { active_version: 2, text: 'new' };
+    confirmVersionSelection(picked.data.output, server.data.output, 4);
+    expect(versionBaseline(picked.data).timeline_revision).toBe(4);
+    const step = () =>
+      rememberGraphEdit({ nodes: [first], edges: [] }, { nodes: [picked], edges: [] });
+    const undo = step();
+    expect(prepareHistoryStep(undo, { nodes: [server], edges: [] })).toBe(true);
+    expect(undo.nodes[0].data.output).toEqual(first.data.output);
+    const remote = node('n', 'cut', '');
+    remote.data.output = { active_version: 3, text: 'remote' };
+    const stale = step();
+    prepareHistoryStep(stale, { nodes: [remote], edges: [] });
+    expect(stale.nodes[0].data.output).toEqual(remote.data.output);
+  });
 
   it('only records confirmed deletion IDs and forgets consumed snapshots', async () => {
     const send = vi

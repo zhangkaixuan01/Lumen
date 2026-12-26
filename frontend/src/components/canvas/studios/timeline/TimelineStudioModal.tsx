@@ -196,6 +196,8 @@ export function TimelineStudioModal() {
     canvasId: activeCanvasId,
     canEdit,
     draftTitle: timelineTitle,
+    onTitleSynced: setTimelineTitle,
+    serverTitle: trackedNodeId ? nodes.find((n) => n.id === trackedNodeId)?.data.title : undefined,
     suppressAutoCreateDraft: saveMode === 'export_only' || renderBusy,
     serverSpecRaw,
     expectedRenderRevision: activeSubmittedRender
@@ -772,7 +774,7 @@ export function TimelineStudioModal() {
         ...(targetId ? { target_node_id: targetId, expected_revision: postSaveRev } : {}),
         save_mode: effMode,
         quality: 'final',
-        title: timelineTitle.trim() || (targetId ? undefined : `${canvasTitle || '分镜'} · 成片工程`),
+        title: targetId ? undefined : timelineTitle.trim() || `${canvasTitle || '分镜'} · 成片工程`,
       });
       submittedRenderRef.current = {
         jobId: res.job_id,
