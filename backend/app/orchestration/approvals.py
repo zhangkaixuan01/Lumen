@@ -20,6 +20,7 @@ from app.agents.model_policy import (
     is_voice_clone_audio_model,
     resolve_seed_audio_1_5_task,
 )
+from app.agents.ops.edge_rollback import remove_auto_edges
 from app.agents.ops.event_snapshots import serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.model_catalog import normalize_node_model_spec
@@ -386,52 +387,24 @@ async def _rollback_rejected_auto_edges(
                 explicit_edge_ids.add(eid_s)
 
     raw_cs = list(state.get("changeset") or [])  # type: ignore[arg-type]
-    if not raw_cs and not explicit_edge_ids:
-        return []
-    removed_edge_ids: list[str] = []
-    removed_edge_set: set[str] = set()
-    kept_cs: list[object] = []
-    for cs in raw_cs:
-        if not isinstance(cs, dict) or cs.get("kind") != "create_edge":
-            kept_cs.append(cs)
+    entries = [entry for entry in raw_cs if isinstance(entry, dict)]
+    for entry in entries:
+        if entry.get("task_id") not in cancelled_task_ids:
             continue
-        eid = str(cs.get("edge_id") or "").strip()
-        if not eid:
-            kept_cs.append(cs)
-            continue
-        cs_tid = str(cs.get("task_id") or "").strip()
-        is_rejected_auto = bool(eid in explicit_edge_ids or (cs_tid and cs_tid in cancelled_task_ids))
-        ed: CanvasEdge | None = None
-        if not is_rejected_auto and cancelled_node_ids:
-            ed = await db.get(CanvasEdge, eid)
-            if (
-                ed is not None
-                and ed.canvas_id == canvas_id
-                and ed.target_node_id in cancelled_node_ids
-                and (bool((ed.edge_meta or {}).get("auto_dependency")) or bool(cs.get("auto_dependency")))
-            ):
-                is_rejected_auto = True
-        if is_rejected_auto:
-            if ed is None:
-                ed = await db.get(CanvasEdge, eid)
-            if ed is not None and ed.canvas_id == canvas_id:
-                await db.delete(ed)
-            if eid not in removed_edge_set:
-                removed_edge_set.add(eid)
-                removed_edge_ids.append(eid)
-            continue
-        kept_cs.append(cs)
-    for extra_eid in explicit_edge_ids:
-        if extra_eid in removed_edge_set:
-            continue
-        extra_ed = await db.get(CanvasEdge, extra_eid)
-        if extra_ed is not None and extra_ed.canvas_id == canvas_id:
-            await db.delete(extra_ed)
-            removed_edge_set.add(extra_eid)
-            removed_edge_ids.append(extra_eid)
-    if removed_edge_ids and raw_cs:
-        state["changeset"] = kept_cs
-    return removed_edge_ids
+        if entry.get("kind") == "create_edge" and entry.get("edge_id"):
+            explicit_edge_ids.add(entry["edge_id"])
+        elif entry.get("kind") == "generate":
+            explicit_edge_ids.update(eid for eid in entry.get("created_edge_ids") or [] if eid)
+    removed = await remove_auto_edges(db, canvas_id, entries, explicit_edge_ids, cancelled_node_ids)
+    # Detach cancelled tasks from the undo journal even when a user now owns the edge.
+    detached = explicit_edge_ids.union(removed)
+    if detached and raw_cs:
+        state["changeset"] = [
+            cs
+            for cs in raw_cs
+            if not (isinstance(cs, dict) and cs.get("kind") == "create_edge" and cs.get("edge_id") in detached)
+        ]
+    return removed
 
 
 async def approve_run_pending_generations(

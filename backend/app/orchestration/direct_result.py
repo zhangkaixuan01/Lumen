@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.ops.event_snapshots import _edge_snapshot
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.voice_clone import UserVoiceClone
@@ -82,9 +83,15 @@ class StagedOutput:
     canvas_cards: list[dict[str, Any]] | None
     folder_cards: tuple[str, list[dict[str, Any]], list[str]] | None
 
-    def for_caller(self) -> dict[str, Any]:
+    def for_caller(self, *, include_edges: bool = False) -> dict[str, Any]:
         # Undo snapshots belong only to the worker, never to the stored output or SSE.
         result = dict(self.output)
+        if include_edges:
+            edges = [*self.changes.spawned_layer_edges, *self.changes.spawned_audio_derived_edges]
+            if self.changes.spawned_sub_edge is not None:
+                edges.append(self.changes.spawned_sub_edge)
+            if edges:
+                result["_derived_edges"] = {edge.id: _edge_snapshot(edge) for edge in edges}
         for key, before in (
             ("_updated_layer_group_before", self.changes.updated_layer_group_before),
             ("_updated_subtitle_group_before", self.changes.updated_subtitle_group_before),

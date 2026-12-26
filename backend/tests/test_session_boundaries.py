@@ -549,3 +549,252 @@ async def test_generation_worker_respects_approval_changes_before_claim(sessions
         assert fresh.status == ("ready" if already_approved else "pending")
         assert parent.status == ("waiting_generation" if already_approved else "waiting_approval")
         assert bool(fresh.result_payload.get("awaiting_approval")) != already_approved
+
+
+@pytest.mark.parametrize("status, epoch", [("cancelled", 1), ("completed", 1), ("running", 2)])
+async def test_superseded_tools_cannot_edit_generate_remember_or_cancel(sessions, status, epoch):
+    from sqlalchemy import select
+
+    from app.agents.tools.canvas_tools import canvas_ops
+    from app.agents.tools.generation_tools import cancel_generations, generate
+    from app.agents.tools.memory_tools import save_memory
+
+    async with sessions() as db:
+        canvas = Canvas(title="original")
+        db.add(canvas)
+        await db.flush()
+        node = CanvasNode(canvas_id=canvas.id, node_type="image", title="before")
+        run = AgentRun(canvas_id=canvas.id, status=status, goal="test", state={"lease_epoch": epoch})
+        db.add_all([node, run])
+        await db.flush()
+        task = TaskItem(
+            canvas_id=canvas.id,
+            run_id=run.id,
+            status="ready",
+            title="current",
+            instruction="test",
+            assigned_agent="image_agent",
+        )
+        db.add(task)
+        await db.commit()
+        cid, nid, tid = canvas.id, node.id, task.id
+        deps = AgentDeps(canvas_id=cid, run_id=run.id, lease_epoch=1, db=db, models=AsyncMock(), storage=AsyncMock())
+        deps.aliases.register_node(node)
+        ctx = SimpleNamespace(deps=deps, tool_call_id=None)
+        await canvas_ops(ctx, [{"op": "rename_canvas", "title": "stale"}])
+        for mode in ("manual", "smart", "auto"):
+            deps.generation_mode = mode
+            await generate(ctx, [{"target": nid, "prompt": "late change"}])
+        await cancel_generations(ctx, [tid])
+        await save_memory(ctx, "always use blue tones")
+        async with sessions() as observer:
+            live = await observer.get(Canvas, cid)
+            assert live.title == "original" and not live.settings.get("memories")
+            updated = await observer.get(CanvasNode, nid)
+            assert updated.status == "idle" and not updated.config.get("prompt")
+            tasks = (await observer.scalars(select(TaskItem).where(TaskItem.run_id == deps.run_id))).all()
+            assert [(t.id, t.status) for t in tasks] == [(tid, "ready")]
+
+
+async def test_lease_rechecked_after_media_preparation(sessions, monkeypatch):
+    from app.agents.ops import batch_executor
+
+    async with sessions() as db:
+        canvas = Canvas(title="original")
+        db.add(canvas)
+        await db.flush()
+        run = AgentRun(canvas_id=canvas.id, status="running", goal="test", state={"lease_epoch": 1})
+        db.add(run)
+        await db.commit()
+        deps = AgentDeps(
+            canvas_id=canvas.id, run_id=run.id, lease_epoch=1, db=db, models=AsyncMock(), storage=AsyncMock()
+        )
+
+        async def preflight(*args):
+            async with sessions() as other:
+                current = await other.get(AgentRun, deps.run_id)
+                current.state = {"lease_epoch": 2}
+                await other.commit()
+            return {}, ["temporary"]
+
+        cleanup = AsyncMock()
+        monkeypatch.setattr(batch_executor, "prepare_media", preflight)
+        monkeypatch.setattr(batch_executor, "_cleanup_uploaded_keys", cleanup)
+        monkeypatch.setattr(batch_executor, "_safe_publish", AsyncMock())
+        result = await batch_executor.execute_canvas_ops_batch(
+            deps=deps, ops=[{"op": "rename_canvas", "title": "stale"}, {"op": "video_clip"}]
+        )
+        assert not result["ok"] and not deps.changeset
+        cleanup.assert_awaited_once_with(deps, ["temporary"])
+        batch_executor._safe_publish.assert_not_awaited()
+        async with sessions() as observer:
+            assert (await observer.get(Canvas, deps.canvas_id)).title == "original"
+
+
+@pytest.mark.parametrize(
+    "action", ["disconnect", "reconnect", "unchanged", "change_slot", "legacy_reconnect", "legacy_unchanged"]
+)
+async def test_agent_revert_preserves_later_frame_edits(sessions, monkeypatch, action):
+    from sqlalchemy import select
+
+    from app.agents.ops import batch_executor, changeset
+    from app.models.canvas import CanvasEdge
+
+    monkeypatch.setattr(batch_executor, "_safe_publish", AsyncMock())
+    monkeypatch.setattr(changeset, "_safe_publish", AsyncMock())
+    async with sessions() as db:
+        canvas = Canvas(title="story")
+        db.add(canvas)
+        await db.flush()
+        a, b, video = [CanvasNode(canvas_id=canvas.id, node_type=t, title=t) for t in ("image", "image", "video")]
+        db.add_all([a, b, video])
+        await db.flush()
+        cid = canvas.id
+
+        def frame(src):
+            return CanvasEdge(
+                canvas_id=cid, source_node_id=src.id, target_node_id=video.id, edge_meta={"slot": "first_frame"}
+            )
+
+        if action in ("disconnect", "change_slot"):
+            db.add(frame(a))
+        await db.commit()
+        deps = AgentDeps(canvas_id=cid, db=db, models=AsyncMock(), storage=AsyncMock())
+        op = "disconnect" if action == "disconnect" else "connect"
+        result = await batch_executor.execute_canvas_ops_batch(
+            deps=deps,
+            ops=[
+                dict(
+                    op=op, source=a.id, target=video.id, slot="reference" if action == "change_slot" else "first_frame"
+                )
+            ],
+        )
+        assert result["succeeded_count"] == 1
+        if action.startswith("legacy_"):
+            for entry in deps.changeset:
+                entry.pop("after_edge", None)
+            action = action.removeprefix("legacy_")
+        run = AgentRun(canvas_id=cid, goal="test", status="completed", state={"changeset": deps.changeset})
+        db.add(run)
+        await db.commit()
+        query = select(CanvasEdge).where(CanvasEdge.canvas_id == cid)
+        async with sessions() as editor:
+            if action in ("disconnect", "change_slot"):
+                editor.add(frame(b))
+            if action == "reconnect":
+                (await editor.scalar(query)).source_node_id = b.id
+            await editor.commit()
+
+        undo = await changeset.revert_run_changeset(db=db, run=run)
+        assert bool(undo["skipped"]) == (action != "unchanged")
+        async with sessions() as observer:
+            edges = (await observer.scalars(query)).all()
+            frames = [e.source_node_id for e in edges if e.edge_meta.get("slot") == "first_frame"]
+            assert frames == ([] if action == "unchanged" else [b.id])
+            if action == "change_slot":
+                assert any(e.source_node_id == a.id and e.edge_meta["slot"] == "reference" for e in edges)
+
+
+@pytest.mark.parametrize("via_tool", [True, False])
+@pytest.mark.parametrize("reconnect", [True, False])
+async def test_rejection_only_removes_unchanged_auto_edges(sessions, monkeypatch, via_tool, reconnect):
+    from app.agents.ops.event_snapshots import _edge_snapshot
+    from app.agents.tools import generation_tools
+    from app.models.canvas import CanvasEdge
+    from app.orchestration import approvals, lease
+
+    published = AsyncMock()
+    monkeypatch.setattr(generation_tools, "_safe_publish", published)
+    monkeypatch.setattr(generation_tools, "emit_step", AsyncMock())
+    monkeypatch.setattr(lease, "_persist_run_state", AsyncMock())
+    async with sessions() as db:
+        canvas = Canvas(title="scene")
+        db.add(canvas)
+        await db.flush()
+        cid = canvas.id
+        a, b, c = [CanvasNode(canvas_id=cid, node_type="image") for _ in range(3)]
+        run = AgentRun(canvas_id=cid, goal="test", status="running", state={"lease_epoch": 1})
+        db.add_all([a, b, c, run])
+        await db.flush()
+        edge = CanvasEdge(canvas_id=cid, source_node_id=a.id, target_node_id=b.id, edge_meta={"auto_dependency": True})
+        db.add(edge)
+        await db.flush()
+        task = TaskItem(
+            canvas_id=cid,
+            run_id=run.id,
+            target_node_id=b.id,
+            status="pending",
+            title="task",
+            instruction="test",
+            assigned_agent="image_agent",
+            result_payload={"awaiting_approval": True, "created_edge_ids": [edge.id]},
+        )
+        db.add(task)
+        await db.commit()
+        eid = edge.id
+        entries = [{"kind": "create_edge", "edge_id": eid, "task_id": task.id, "after_edge": _edge_snapshot(edge)}]
+        if reconnect:
+            async with sessions() as editor:
+                (await editor.get(CanvasEdge, eid)).source_node_id = c.id
+                await editor.commit()
+        if via_tool:
+            deps = AgentDeps(
+                canvas_id=cid, run_id=run.id, lease_epoch=1, db=db, models=AsyncMock(), storage=AsyncMock()
+            )
+            deps.changeset = entries
+            await generation_tools.cancel_generations(SimpleNamespace(deps=deps), [task.id])
+            assert not deps.changeset
+            removed = [eid for call in published.await_args_list if call.args[1].type == "canvas.remove"]
+        else:
+            state = {"changeset": entries}
+            removed = await approvals._rollback_rejected_auto_edges(
+                db,
+                canvas_id=cid,
+                state=state,
+                cancelled_tasks=[task],
+                cancelled_task_ids={task.id},
+                cancelled_node_ids={b.id},
+            )
+            await db.commit()
+            assert not state["changeset"]
+        async with sessions() as observer:
+            live = await observer.get(CanvasEdge, eid)
+            if reconnect:
+                assert live is not None and live.source_node_id == c.id
+                assert not removed
+            else:
+                assert live is None and removed == [eid]
+
+
+async def test_manual_edge_protects_created_node_during_revert(sessions, monkeypatch):
+    from app.agents.ops import changeset
+    from app.models.canvas import CanvasEdge
+
+    monkeypatch.setattr(changeset, "_safe_publish", AsyncMock())
+    async with sessions() as db:
+        canvas = Canvas(title="scene")
+        db.add(canvas)
+        await db.flush()
+        cid = canvas.id
+        a, b = [CanvasNode(canvas_id=cid, node_type="image") for _ in range(2)]
+        db.add_all([a, b])
+        await db.flush()
+        entries = [
+            {
+                "kind": "create_node",
+                "node_id": a.id,
+                "after_version": a.version,
+                "after_updated_at": a.updated_at.isoformat(),
+            }
+        ]
+        run = AgentRun(canvas_id=cid, goal="test", status="completed", state={"changeset": entries})
+        db.add(run)
+        await db.commit()
+        edge = CanvasEdge(canvas_id=cid, source_node_id=a.id, target_node_id=b.id)
+        db.add(edge)
+        await db.commit()
+        result = await changeset.revert_run_changeset(db=db, run=run)
+        assert result["skipped"] and not result["reverted"]
+        async with sessions() as observer:
+            assert await observer.get(CanvasNode, a.id)
+            assert await observer.get(CanvasEdge, edge.id)

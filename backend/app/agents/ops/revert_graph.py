@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.ops.frame_slots import frame_slots_conflict
 from app.agents.ops.revert_plan import RevertBatch
 from app.agents.ops.serializers import VERSIONED_MEDIA_OUTPUT_KEYS
 from app.core.canvas_values import _safe_int
@@ -69,6 +70,10 @@ async def undo_node(batch: RevertBatch, kind: str, entry: dict[str, Any], ekey: 
                 )
             ).all()
         )
+        if any(e.id not in batch.conflicts.created_edges or e.id in batch.conflicts.changed_edges for e in attached):
+            batch.conflicts.skipped_creations.add(nd.id)
+            batch.record_skip(nd)
+            return
         for e in attached:
             if e.id not in batch.removed_edge_ids:
                 batch.removed_edge_ids.append(e.id)
@@ -350,6 +355,33 @@ async def undo_generation(batch: RevertBatch, kind: str, entry: dict[str, Any]) 
             batch.reverted_count += 1
 
 
+async def _restore_edge(batch: RevertBatch, before: dict[str, Any]) -> bool:
+    db = batch.db
+    eid = before.get("id")
+    if not eid or await db.get(CanvasEdge, eid) is not None:
+        return False
+    for key in ("source_node_id", "target_node_id"):
+        node = await db.get(CanvasNode, before[key])
+        if node is None or node.canvas_id != batch.run.canvas_id:
+            return False
+    edge = CanvasEdge(
+        id=eid,
+        canvas_id=batch.run.canvas_id,
+        source_node_id=before["source_node_id"],
+        target_node_id=before["target_node_id"],
+        source_handle=before.get("source_handle"),
+        target_handle=before.get("target_handle"),
+        edge_meta=dict(before.get("edge_meta") or {}),
+    )
+    if await frame_slots_conflict(db, edge.canvas_id, [edge]):
+        batch.skip_edge(edge)
+        return False
+    db.add(edge)
+    await db.flush()
+    batch.upserted_edges[edge.id] = edge
+    return True
+
+
 async def restore_deleted(batch: RevertBatch, kind: str, entry: dict[str, Any]) -> None:
     db = batch.db
     locked_run = batch.run
@@ -396,26 +428,16 @@ async def restore_deleted(batch: RevertBatch, kind: str, entry: dict[str, Any]) 
             batch.upserted_nodes[restored.id] = restored
             batch.reverted_count += 1
         for be in list(entry.get("before_edges") or []):
-            eid = str(be.get("id") or "")
-            if eid and await db.get(CanvasEdge, eid) is None:
-                if await db.get(CanvasNode, be["source_node_id"]) and await db.get(CanvasNode, be["target_node_id"]):
-                    ed = CanvasEdge(
-                        id=eid,
-                        canvas_id=locked_run.canvas_id,
-                        source_node_id=be["source_node_id"],
-                        target_node_id=be["target_node_id"],
-                        source_handle=be.get("source_handle"),
-                        target_handle=be.get("target_handle"),
-                        edge_meta=dict(be.get("edge_meta") or {}),
-                    )
-                    db.add(ed)
-                    await db.flush()
-                    batch.upserted_edges[ed.id] = ed
+            await _restore_edge(batch, be)
 
 
 async def undo_edge(batch: RevertBatch, kind: str, entry: dict[str, Any]) -> None:
     db = batch.db
-    locked_run = batch.run
+    if entry.get("edge_id") in batch.conflicts.changed_edges:
+        changed = await db.get(CanvasEdge, entry["edge_id"])
+        if changed is not None:
+            batch.skip_edge(changed)
+        return
     if kind == "create_edge":
         eid = str(entry.get("edge_id") or "")
         ed = await db.get(CanvasEdge, eid) if eid else None
@@ -440,29 +462,19 @@ async def undo_edge(batch: RevertBatch, kind: str, entry: dict[str, Any]) -> Non
             batch.reverted_count += 1
 
     elif kind == "delete_edge":
-        be = dict(entry.get("before") or {})
-        eid = str(be.get("id") or "")
-        if eid and await db.get(CanvasEdge, eid) is None:
-            if await db.get(CanvasNode, be["source_node_id"]) and await db.get(CanvasNode, be["target_node_id"]):
-                ed = CanvasEdge(
-                    id=eid,
-                    canvas_id=locked_run.canvas_id,
-                    source_node_id=be["source_node_id"],
-                    target_node_id=be["target_node_id"],
-                    source_handle=be.get("source_handle"),
-                    target_handle=be.get("target_handle"),
-                    edge_meta=dict(be.get("edge_meta") or {}),
-                )
-                db.add(ed)
-                await db.flush()
-                batch.upserted_edges[ed.id] = ed
-                batch.reverted_count += 1
+        if await _restore_edge(batch, dict(entry.get("before") or {})):
+            batch.reverted_count += 1
 
     elif kind == "update_edge":
         eid = str(entry.get("edge_id") or "")
         ed = await db.get(CanvasEdge, eid) if eid else None
         if ed is not None and ed.id not in batch.removed_edge_ids:
-            ed.edge_meta = copy.deepcopy(dict(entry.get("before_edge_meta") or {}))
+            previous = copy.deepcopy(dict(entry.get("before_edge_meta") or {}))
+            candidate = CanvasEdge(id=ed.id, target_node_id=ed.target_node_id, edge_meta=previous)
+            if await frame_slots_conflict(db, batch.run.canvas_id, [candidate]):
+                batch.skip_edge(ed)
+                return
+            ed.edge_meta = previous
             flag_modified(ed, "edge_meta")
             batch.upserted_edges[ed.id] = ed
             batch.reverted_count += 1

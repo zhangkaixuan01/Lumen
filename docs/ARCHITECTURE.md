@@ -2,6 +2,13 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## Agent 工具写入与协作
+
+- [执行权校验](../backend/app/agents/tool_lease.py) 直接查询运行状态、画布和 `lease_epoch`，避免复用会话缓存。会话工具先检查执行权，再在正式写入的短事务内加锁复核。媒体准备在加锁前执行。没有租约的独立调用沿用原行为。已经发出的供应商请求仍按原结算规则处理。
+- 画布设置、分享开关和图编辑写入共用画布锁。PostgreSQL 使用行锁，SQLite 在读取前[启动写事务](../backend/app/services/canvas_lock.py)。[首尾帧检查](../backend/app/agents/ops/frame_slots.py) 同时检查整批候选边，排除被替换的旧行，允许原子交换。
+- 新增或更新连线时，变更集用 `after_edge` 记录两端节点、连接点和元数据。派生媒体的连线快照仅传回 Worker。撤销前按每条边最后一次操作比对，旧记录只能从时间戳推断部分后续修改。拒绝审批、取消和入队失败共用[自动连线回滚](../backend/app/agents/ops/edge_rollback.py)，对比快照后只广播实际删除的连线。
+- [团队](../frontend/src/store/useTeamStore.ts)与[通知](../frontend/src/store/useNotificationStore.ts)分别按用户会话和请求顺序过滤迟到的回调。已读操作完成后合并期间的刷新请求。列表附带未读总数时直接使用，避免从截断的第一页推算。分享响应还要核对发起请求的画布。
+
 ## 跨阶段回归约束
 
 - [手动作业](../backend/app/services/direct_jobs.py) 的去重键在节点删除时保留，已置空的外键不能在撤销时重新关联。入队、准备和调用前使用[上下文格式规则](../backend/app/orchestration/upstream_text.py)校验文案。发送后仍按原有素材、权限和任务归属校验结果。

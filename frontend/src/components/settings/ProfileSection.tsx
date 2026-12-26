@@ -192,6 +192,10 @@ export function ProfileSection({
     });
     if (useAuthStore.getState().token !== curToken) return;
     setSession(curToken, updated);
+    setNickname(updated.nickname);
+    setBio(updated.preferences?.bio ?? '');
+    setEmail(updated.email ?? '');
+    setPhone(updated.phone ?? '');
   }, [token, nickname, bio, email, phone, setSession]);
 
   useEffect(() => {

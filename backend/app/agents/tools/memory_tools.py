@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.agents.canvas_ops import revert_run_changeset
 from app.agents.deps import AgentDeps
 from app.agents.memory import MemoryScope, persist_scoped_memory
+from app.agents.tool_lease import STALE_TURN, owned_edit
 from app.agents.tools.common import (
     _check_loop_breaker,
     check_mid_turn_probe_write_block,
@@ -114,7 +115,9 @@ category: style/character/workflow/constraint/general；冲突时传 replaces=<�
         return _record_result("记忆内容过短（非中文记忆至少需要 3 个字符），未保存。")
 
     allow_reenable = bool((replaces and replaces.strip()) or has_explicit_remember)
-    async with deps.op_lock:
+    async with deps.op_lock, owned_edit(deps) as allowed:
+        if not allowed:
+            return STALE_TURN
         canvas = (
             await deps.db.scalar(
                 select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
@@ -210,7 +213,9 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
     def _with_reminder(body: str) -> str:
         return f"{body}\n\n{reminder}" if reminder else body
 
-    async with deps.op_lock:
+    async with deps.op_lock, owned_edit(deps) as allowed:
+        if not allowed:
+            return STALE_TURN
         db = deps.db
         target_run: AgentRun | None = None
         if run_id:

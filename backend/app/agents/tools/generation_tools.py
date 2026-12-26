@@ -45,11 +45,13 @@ from app.agents.model_policy import (
 from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.connection_validator import validate_agent_connection
+from app.agents.ops.edge_rollback import remove_auto_edges
 from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
-from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.event_snapshots import _edge_snapshot, _node_snapshot
 from app.agents.ops.spatial import _infer_ratio_bucket
 from app.agents.perception import load_node_media, perceive_media_nodes_for_agent
 from app.agents.prompt import MAX_NODE_AUTO_RETRIES
+from app.agents.tool_lease import STALE_TURN, current_turn, lock_turn
 from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
@@ -826,6 +828,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
     if deps.canvas_ops_in_flight > 0:
         await deps.canvas_ops_idle_event.wait()
     async with deps.op_lock:
+        if not await current_turn(deps):
+            return STALE_TURN
         probe_block = check_mid_turn_probe_write_block(deps)
         if probe_block:
             return probe_block
@@ -1412,6 +1416,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             **({"tool_call_id": tc_id} if tc_id else {}),
                         }
                     )
+                await lock_turn(deps)
                 await db.commit()
             except BaseException as exc:
 
@@ -2307,6 +2312,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         new_gen_changesets: list[dict[str, Any]] = []
 
         try:
+            await lock_turn(deps)
             existing_edges_all = [e for e in cvs_edges_all if not _is_derived_provenance_edge(e)]
             all_raw_edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in cvs_edges_all}
             edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in existing_edges_all}
@@ -2536,6 +2542,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                         "entry_id": new_changeset_entry_id(),
                                         "kind": "create_edge",
                                         "edge_id": auto_ed.id,
+                                        "after_edge": _edge_snapshot(auto_ed),
                                         "task_id": task.id,
                                         **({"tool_call_id": tc_id} if tc_id else {}),
                                     }
@@ -2669,6 +2676,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     "entry_id": new_changeset_entry_id(),
                                     "kind": "create_edge",
                                     "edge_id": char_ed.id,
+                                    "after_edge": _edge_snapshot(char_ed),
                                     "task_id": task.id,
                                     **({"tool_call_id": tc_id} if tc_id else {}),
                                 }
@@ -2996,20 +3004,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                                     and cs.get("edge_id")
                                 }
                                 cand_rb_eids = [e.id for e in auto_created_edges if e.id in failed_auto_eids]
-                            if cand_rb_eids:
-                                rb_edges = list(
-                                    (
-                                        await db.scalars(
-                                            select(CanvasEdge).where(
-                                                CanvasEdge.canvas_id == deps.canvas_id,
-                                                CanvasEdge.id.in_(cand_rb_eids),
-                                            )
-                                        )
-                                    ).all()
-                                )
-                                for rb_ed in rb_edges:
-                                    await db.delete(rb_ed)
-                                    removed_enq_edge_ids.append(rb_ed.id)
+                            removed_enq_edge_ids.extend(
+                                await remove_auto_edges(db, deps.canvas_id, new_gen_changesets, set(cand_rb_eids))
+                            )
                         await db.commit()
                     except Exception:
                         try:
@@ -3330,7 +3327,6 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         unapproved_refund = 0.0
         voice_dispatch_refund_cnt = 0
         cancelled_tids: set[str] = set()
-        auto_edge_ids_to_rollback: set[str] = set()
         restored_nodes_sse: list[CanvasNode] = []
         restored_node_ids_seen: set[str] = set()
 
@@ -3344,6 +3340,7 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
         all_run_rows: list[TaskItem] = []
         try:
             is_pg = bool(db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql")
+            await lock_turn(deps)
             run_tasks_stmt = (
                 select(TaskItem)
                 .where(
@@ -3436,9 +3433,6 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     cancelled_task_objs.append(r)
                     refund += item_refund
                     unapproved_refund += item_unapproved_refund
-                    for ceid in list(pl.get("created_edge_ids") or []):
-                        if str(ceid or "").strip():
-                            auto_edge_ids_to_rollback.add(str(ceid).strip())
                     if r.target_node_id:
                         nd = cancel_nodes_by_id.get(r.target_node_id)
                         if nd and nd.canvas_id == deps.canvas_id and nd.status in ("queued", "needs_review"):
@@ -3483,9 +3477,9 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
             if cancelled_tids:
                 from app.orchestration.approvals import _rollback_rejected_auto_edges
 
-                cs_state: dict[str, object] = {"changeset": list(deps.changeset or [])}
+                cs_state: dict[str, Any] = {"changeset": list(deps.changeset or [])}
                 cancelled_nids = {ct.target_node_id for ct in cancelled_task_objs if ct.target_node_id}
-                helper_removed_eids = await _rollback_rejected_auto_edges(
+                removed_auto_edge_ids = await _rollback_rejected_auto_edges(
                     db,
                     canvas_id=deps.canvas_id,
                     state=cs_state,
@@ -3493,36 +3487,6 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                     cancelled_task_ids=cancelled_tids,
                     cancelled_node_ids=cancelled_nids,
                 )
-                for heid in helper_removed_eids:
-                    auto_edge_ids_to_rollback.add(heid)
-                    if heid not in removed_auto_edge_ids:
-                        removed_auto_edge_ids.append(heid)
-                if deps.changeset:
-                    for cs in deps.changeset:
-                        if cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids:
-                            for ceid in list(cs.get("created_edge_ids") or []):
-                                if str(ceid or "").strip():
-                                    auto_edge_ids_to_rollback.add(str(ceid).strip())
-                        elif cs.get("kind") == "create_edge" and cs.get("task_id") in cancelled_tids:
-                            ceid = str(cs.get("edge_id") or "").strip()
-                            if ceid:
-                                auto_edge_ids_to_rollback.add(ceid)
-
-            remaining_auto_eids = [eid for eid in auto_edge_ids_to_rollback if eid not in set(removed_auto_edge_ids)]
-            if remaining_auto_eids:
-                rollback_edges = list(
-                    (
-                        await db.scalars(
-                            select(CanvasEdge).where(
-                                CanvasEdge.canvas_id == deps.canvas_id,
-                                CanvasEdge.id.in_(remaining_auto_eids),
-                            )
-                        )
-                    ).all()
-                )
-                for ed in rollback_edges:
-                    await db.delete(ed)
-                    removed_auto_edge_ids.append(ed.id)
 
             await db.commit()
         except asyncio.CancelledError:
@@ -3565,17 +3529,10 @@ async def cancel_generations(ctx: RunContext[AgentDeps], task_ids: list[str] | N
                 rem_cs_ids.update(cancelled_tids)
             else:
                 deps.removed_changeset_task_ids = set(cancelled_tids)
-        if (cancelled_tids or auto_edge_ids_to_rollback) and deps.changeset:
             deps.changeset = [
                 cs
-                for cs in deps.changeset
-                if not (
-                    (cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids)
-                    or (
-                        cs.get("kind") == "create_edge"
-                        and (cs.get("task_id") in cancelled_tids or cs.get("edge_id") in auto_edge_ids_to_rollback)
-                    )
-                )
+                for cs in cs_state["changeset"]
+                if not (cs.get("kind") == "generate" and cs.get("task_id") in cancelled_tids)
             ]
         if unapproved_refund > 0 and hasattr(deps, "unapproved_spent_cny"):
             deps.unapproved_spent_cny = round(max(0.0, float(deps.unapproved_spent_cny or 0.0) - unapproved_refund), 6)

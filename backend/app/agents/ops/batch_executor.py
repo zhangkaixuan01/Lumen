@@ -27,7 +27,7 @@ from app.agents.ops.canvas_settings import (
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.comments import dispatch_add_comment, dispatch_reply_comment, dispatch_resolve_comment
 from app.agents.ops.edge_edits import dispatch_connect, dispatch_disconnect
-from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.event_snapshots import _edge_snapshot, serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.groups import dispatch_auto_layout, dispatch_group, dispatch_ungroup, dispatch_update_group
 from app.agents.ops.image_edits import dispatch_image_process, dispatch_image_studio_prompt
 from app.agents.ops.library_handlers import (
@@ -46,7 +46,6 @@ from app.agents.ops.media_planning import prepare_media
 from app.agents.ops.node_edits import dispatch_create_node, dispatch_update_node
 from app.agents.ops.node_lifecycle import dispatch_delete_nodes, dispatch_duplicate_node, dispatch_move_nodes
 from app.agents.ops.ops_catalog import (
-    CANVAS_SETTINGS_OPS,
     FOLDER_SETTINGS_OPS,
     MEDIA_STUDIO_OPS,
 )
@@ -65,11 +64,13 @@ from app.agents.ops.timeline_rules import _orm_node_to_media_ref_info as _orm_no
 from app.agents.ops.timeline_rules import _vspec_to_media_ref_info as _vspec_to_media_ref_info
 from app.agents.ops.versions import dispatch_lock, dispatch_pin, dispatch_set_active_version, dispatch_split_version
 from app.agents.ops.video_edits import dispatch_extend_video, dispatch_extract_video_frame, dispatch_video_clip
+from app.agents.tool_lease import STALE_TURN, current_turn, lock_turn
 from app.core.canvas_values import _as_str_list
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.services.canvas_delivery import acknowledge_sync, reserve_sync
+from app.services.canvas_lock import begin_sqlite_canvas_write
 from app.storage.auth import (
     is_internal_storage_url,
 )
@@ -119,6 +120,9 @@ async def execute_canvas_ops_batch(
             "results_text": cached_txt,
         }
 
+    if not await current_turn(deps):
+        return {"ok": False, "error": STALE_TURN}
+
     raw_ops_all = list(ops or [])
     executable_ops = raw_ops_all[:MAX_CANVAS_OPS_PER_BATCH]
     overflow_ops = raw_ops_all[MAX_CANVAS_OPS_PER_BATCH:]
@@ -135,7 +139,6 @@ async def execute_canvas_ops_batch(
         if isinstance(item, dict)
     }
     has_media_ops = bool(op_names_in_batch & MEDIA_STUDIO_OPS)
-    has_settings_ops = bool(op_names_in_batch & CANVAS_SETTINGS_OPS)
     has_folder_settings_ops = bool(op_names_in_batch & FOLDER_SETTINGS_OPS)
     has_user_folder_ops = any(
         isinstance(item, dict)
@@ -191,10 +194,11 @@ async def execute_canvas_ops_batch(
             await _refresh_active_node_ids(deps)
 
         # ---------------- STAGE C: Fast Single Atomic Commit ----------------
-        # Enforce canonical PG lock order: Canvas -> CanvasFolder -> User -> Asset
+        # Acquire the run only after media preparation, then Canvas -> CanvasFolder -> User -> Asset.
+        await lock_turn(deps)
         canvas_stmt = select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
-        if is_pg and (has_settings_ops or has_folder_settings_ops or has_user_folder_ops):
-            canvas_stmt = canvas_stmt.with_for_update()
+        await begin_sqlite_canvas_write(db, deps.canvas_id)
+        canvas_stmt = canvas_stmt.with_for_update()
         canvas = await db.scalar(canvas_stmt)
         if canvas is None:
             await db.rollback()
@@ -466,6 +470,9 @@ async def execute_canvas_ops_batch(
     for entry in batch.new_changeset_entries:
         if not entry.get("entry_id"):
             entry["entry_id"] = new_changeset_entry_id()
+        edge = batch.upserted_edges.get(entry.get("edge_id"))
+        if edge is not None and entry.get("kind") in ("create_edge", "update_edge"):
+            entry["after_edge"] = _edge_snapshot(edge)
         nid = entry.get("node_id")
         if nid and nid in by_id and nid not in batch.removed_node_ids:
             nd = by_id[nid]

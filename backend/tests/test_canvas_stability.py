@@ -2146,3 +2146,35 @@ async def test_frame_restore_and_concurrent_link_serialize_after_slot_check(grap
     async with factory() as db:
         edges = await db.scalars(select(CanvasEdge.source_node_id).where(CanvasEdge.target_node_id == target))
         assert edges.all() == [a]
+
+
+@pytest.mark.parametrize("enable", [True, False])
+async def test_sharing_and_concurrent_settings_preserve_both_writes(graph, monkeypatch, enable):
+    from app.api.v1 import shares
+
+    c, base, _, _, _ = graph
+    if not enable:
+        (await c.post(base + "/share")).raise_for_status()
+    checked, proceed = asyncio.Event(), asyncio.Event()
+    original = shares.can_manage_canvas
+
+    async def pause(*args):
+        allowed = await original(*args)
+        checked.set()
+        await proceed.wait()
+        return allowed
+
+    monkeypatch.setattr(shares, "can_manage_canvas", pause)
+    toggle = asyncio.create_task(c.request("POST" if enable else "DELETE", base + "/share"))
+    try:
+        await asyncio.wait_for(checked.wait(), 5)
+        edit = asyncio.create_task(c.patch(base, json={"settings": {"media_tier": "quality"}}))
+        await asyncio.wait([edit], timeout=0.3)
+    finally:
+        proceed.set()
+    for response in await asyncio.gather(toggle, edit):
+        response.raise_for_status()
+    settings = (await c.get(base)).raise_for_status().json()["settings"]
+    assert settings["media_tier"] == "quality"
+    assert settings["shared_public"] is enable
+    assert (await c.get(base + "/shared")).status_code == (200 if enable else 404)

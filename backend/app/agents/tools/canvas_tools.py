@@ -57,6 +57,7 @@ from app.agents.perception import (
     probe_node_media_timeline,
     resolve_node_version_url,
 )
+from app.agents.tool_lease import STALE_TURN, current_turn
 from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
@@ -1011,6 +1012,8 @@ async def inspect(
         return f"{body}\n\n{reminder}" if reminder else body
 
     async with deps.op_lock:
+        if not await current_turn(deps):
+            return STALE_TURN
         db = deps.db
         resolved_nids_ordered: list[str] = []
         for tok in _as_str_list(targets)[:8]:
@@ -2605,6 +2608,8 @@ async def ui_action(
             await idle_ev.wait()
     try:
         async with deps.op_lock:
+            if not await current_turn(deps):
+                return STALE_TURN
             return await _execute_ui_action_locked(
                 deps=deps,
                 kind=kind,

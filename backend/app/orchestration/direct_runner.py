@@ -1138,7 +1138,7 @@ async def execute_node_directly(
                     await db.rollback()
         if staged.cover_url:
             await _set_cover(db, canvas_id, node_id, staged.cover_url)
-        return staged.for_caller()
+        return staged.for_caller(include_edges=bool(task_id))
 
     except (NodeLockBusyError, NodeLockLostError):
         with contextlib.suppress(Exception):

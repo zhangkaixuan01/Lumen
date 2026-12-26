@@ -36,67 +36,86 @@ interface TeamStoreState {
 
 export const useTeamStore: UseBoundStore<StoreApi<TeamStoreState>> =
   getOrCreateDevSingleton('useTeamStore', () =>
-    create<TeamStoreState>()((set, get) => ({
-      teams: [],
-      activeTeamId: readStoredTeamId(),
+    create<TeamStoreState>()((set, get) => {
+      let session = 0;
+      let listRequest = 0;
+      return {
+        teams: [],
+        activeTeamId: readStoredTeamId(),
 
-      loadTeams: async () => {
-        const list = await fetchTeamsApi();
-        const curId = get().activeTeamId;
-        const validCurrent = list.find((t) => t.id === curId);
-        const fallback = list.find((t) => t.is_default) ?? list[0];
-        const resolvedId = validCurrent?.id ?? fallback?.id ?? '';
-        persistTeamId(resolvedId);
-        set({
-          teams: list,
-          activeTeamId: resolvedId,
-        });
-        return list;
-      },
+        loadTeams: async () => {
+          const userSession = session;
+          const request = ++listRequest;
+          const list = await fetchTeamsApi();
+          if (userSession !== session) return [];
+          if (request !== listRequest) return get().teams;
+          const curId = get().activeTeamId;
+          const validCurrent = list.find((t) => t.id === curId);
+          const fallback = list.find((t) => t.is_default) ?? list[0];
+          const resolvedId = validCurrent?.id ?? fallback?.id ?? '';
+          persistTeamId(resolvedId);
+          set({
+            teams: list,
+            activeTeamId: resolvedId,
+          });
+          return list;
+        },
 
-      setActiveTeamId: (teamId) => {
-        persistTeamId(teamId);
-        set({ activeTeamId: teamId });
-      },
+        setActiveTeamId: (teamId) => {
+          persistTeamId(teamId);
+          set({ activeTeamId: teamId });
+        },
 
-      createTeam: async (name) => {
-        const created = await createTeamApi(name);
-        persistTeamId(created.id);
-        set((s) => ({
-          teams: [...s.teams, created],
-          activeTeamId: created.id,
-        }));
-        return created;
-      },
+        createTeam: async (name) => {
+          const userSession = session;
+          const created = await createTeamApi(name);
+          if (session !== userSession) throw new Error('账号已切换');
+          listRequest++;
+          persistTeamId(created.id);
+          set((s) => ({
+            teams: [...s.teams.filter((t) => t.id !== created.id), created],
+            activeTeamId: created.id,
+          }));
+          return created;
+        },
 
-      renameTeam: async (teamId, name) => {
-        const updated = await updateTeamApi(teamId, name);
-        set((s) => ({
-          teams: s.teams.map((t) => (t.id === teamId ? updated : t)),
-        }));
-        return updated;
-      },
+        renameTeam: async (teamId, name) => {
+          const userSession = session;
+          const updated = await updateTeamApi(teamId, name);
+          if (session !== userSession) throw new Error('账号已切换');
+          listRequest++;
+          set((s) => ({
+            teams: s.teams.map((t) => (t.id === teamId ? updated : t)),
+          }));
+          return updated;
+        },
 
-      deleteTeam: async (teamId) => {
-        await deleteTeamApi(teamId);
-        set((s) => {
-          const remaining = s.teams.filter((t) => t.id !== teamId);
-          let nextActiveId = s.activeTeamId;
-          if (nextActiveId === teamId) {
-            const def = remaining.find((t) => t.is_default) ?? remaining[0];
-            nextActiveId = def?.id ?? '';
-            persistTeamId(nextActiveId);
-          }
-          return {
-            teams: remaining,
-            activeTeamId: nextActiveId,
-          };
-        });
-      },
+        deleteTeam: async (teamId) => {
+          const userSession = session;
+          await deleteTeamApi(teamId);
+          if (session !== userSession) throw new Error('账号已切换');
+          listRequest++;
+          set((s) => {
+            const remaining = s.teams.filter((t) => t.id !== teamId);
+            let nextActiveId = s.activeTeamId;
+            if (nextActiveId === teamId) {
+              const def = remaining.find((t) => t.is_default) ?? remaining[0];
+              nextActiveId = def?.id ?? '';
+              persistTeamId(nextActiveId);
+            }
+            return {
+              teams: remaining,
+              activeTeamId: nextActiveId,
+            };
+          });
+        },
 
-      resetTeams: () => {
-        persistTeamId('');
-        set({ teams: [], activeTeamId: '' });
-      },
-    })),
+        resetTeams: () => {
+          session++;
+          listRequest++;
+          persistTeamId('');
+          set({ teams: [], activeTeamId: '' });
+        },
+      };
+    }),
   );

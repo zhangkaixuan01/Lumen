@@ -18,6 +18,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.deps import AgentDeps
+from app.agents.tool_lease import STALE_TURN, current_turn
 from app.agents.tools.common import (
     _check_loop_breaker,
     _drain_steers_suffix,
@@ -190,6 +191,8 @@ async def mcp_call_tool(
 
     # --- Phase 1: serialize DB & AgentDeps mutations under `deps.op_lock` ---
     async with deps.op_lock:
+        if not await current_turn(deps):
+            return STALE_TURN
         if clean_action == "call_tool" and tc_id and tc_id in deps.executed_tool_calls:
             return deps.executed_tool_calls[tc_id]
 

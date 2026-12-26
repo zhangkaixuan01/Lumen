@@ -1979,6 +1979,7 @@ async def execute_generation_task(
                 )
             if task.status != "running" or task.run_id != run_id or task.target_node_id != node_id_str:
                 return {"status": task.status, "task_id": task_id}
+            derived_edges = output.pop("_derived_edges", {}) if isinstance(output, dict) else {}
             sub_grp_before = output.pop("_updated_subtitle_group_before", None) if isinstance(output, dict) else None
             layer_grp_before = output.pop("_updated_layer_group_before", None) if isinstance(output, dict) else None
             audio_derived_grp_before = (
@@ -2186,6 +2187,10 @@ async def execute_generation_task(
                                     "after_version": agrp_ver,
                                 }
                             )
+                if isinstance(derived_edges, dict):
+                    for entry in extra_sub_cs:
+                        if entry.get("kind") == "create_edge" and entry["edge_id"] in derived_edges:
+                            entry["after_edge"] = derived_edges[entry["edge_id"]]
         except asyncio.CancelledError:
             await db.rollback()
             task_c = await db.scalar(

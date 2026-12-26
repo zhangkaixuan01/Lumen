@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.ops.event_snapshots import _edge_snapshot
 from app.agents.ops.serializers import _parse_iso_utc_ts
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -31,6 +32,8 @@ class RevertConflicts:
     assets: set[str] = field(default_factory=set)
     templates: set[str] = field(default_factory=set)
     active_jobs: set[str] = field(default_factory=set)
+    changed_edges: set[str] = field(default_factory=set)
+    created_edges: set[str] = field(default_factory=set)
     skipped_creations: set[str] = field(default_factory=set)
 
 
@@ -80,9 +83,15 @@ async def find_conflicts(
     # Pre-compute conflicted nodes ONCE upfront BEFORE any revert mutation triggers ORM `onupdate`!
     latest_expected: dict[str, tuple[int | None, float]] = {}
     latest_expected_tl_rev: dict[str, int] = {}
+    expected_edges: dict[str, dict[str, Any] | None] = {}
     for orig_idx, entry in enumerate(changeset):
         if entry_key(orig_idx, entry) in already_reverted_ids:
             continue
+        eid = entry.get("edge_id")
+        if eid and entry.get("kind") == "create_edge":
+            result.created_edges.add(eid)
+        if eid and entry.get("kind") in ("create_edge", "update_edge"):
+            expected_edges[eid] = entry.get("after_edge")
         nid = str(entry.get("node_id") or "")
         if nid:
             touched.add(nid)
@@ -110,6 +119,28 @@ async def find_conflicts(
                         pos.get("after_version"),
                         _parse_iso_utc_ts(pos.get("after_updated_at")),
                     )
+
+    # Compare the last committed shape once. Earlier inverse entries for the
+    # same edge must not treat our own changes during replay as user edits.
+    edge_ids = sorted(expected_edges)
+    for start in range(0, len(edge_ids), 256):
+        edges = await db.scalars(
+            select(CanvasEdge)
+            .where(CanvasEdge.canvas_id == run.canvas_id, CanvasEdge.id.in_(edge_ids[start : start + 256]))
+            .execution_options(populate_existing=True)
+        )
+        for edge in edges:
+            expected = expected_edges[edge.id]
+            if expected is None:
+                # Older journals have no shape. Protect edits demonstrably newer than the run.
+                if (
+                    _parse_iso_utc_ts(edge.created_at)
+                    <= _parse_iso_utc_ts(run.updated_at)
+                    < _parse_iso_utc_ts(edge.updated_at)
+                ):
+                    result.changed_edges.add(edge.id)
+            elif _edge_snapshot(edge) != expected:
+                result.changed_edges.add(edge.id)
 
     # A manual job may have claimed an unchanged version inside the timestamp
     # tolerance. Serialize with reserve() and keep its node and receipt intact.
@@ -244,6 +275,18 @@ class RevertBatch:
             self.done.add(key)
             self.entry_ids.append(key)
             self.reverted_ids_changed = True
+
+    def skip_edge(self, edge: CanvasEdge) -> None:
+        key = f"edge:{edge.id}"
+        if key not in self.skipped_recorded:
+            self.skipped_recorded.add(key)
+            self.skipped.append(
+                {
+                    "node_id": edge.target_node_id,
+                    "title": "连线",
+                    "reason": "连线或首尾帧槽位已被后续修改，已跳过",
+                }
+            )
 
     def record_skip(self, nd: CanvasNode) -> None:
         if nd.id not in self.skipped_recorded:

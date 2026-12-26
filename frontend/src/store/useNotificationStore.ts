@@ -68,72 +68,47 @@ function stopSingletonStream() {
 export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState>> =
   getOrCreateDevSingleton('useNotificationStore', () =>
     create<NotificationStoreState>()((set, get) => {
-      const runRefreshNotifications = async (
-        isTrailingRetry: boolean,
-      ): Promise<NotificationItem[]> => {
-        const genAtStart = notifBag.activeStreamGeneration;
-        const hadInFlightAtStart = notifBag.inFlightMutations > 0;
-        const mutSeqAtStart = notifBag.notifMutationSeq;
-        const isInitial = get().items.length === 0;
-        if (isInitial) {
-          set({ loading: true });
+      let listSequence = 0;
+      let countSequence = 0;
+
+      const deferRefresh = (generation: number) => {
+        notifBag.pendingTrailingRefresh = true;
+        notifBag.pendingTrailingRefreshGen = generation;
+      };
+
+      const runRefreshNotifications = async (): Promise<NotificationItem[]> => {
+        const generation = notifBag.activeStreamGeneration;
+        if (notifBag.inFlightMutations > 0) {
+          deferRefresh(generation);
+          return get().items;
         }
+        const mutation = notifBag.notifMutationSeq;
+        const request = ++listSequence;
+        const countRequest = ++countSequence;
+        const current = () => generation === notifBag.activeStreamGeneration && request === listSequence;
+        if (!get().items.length) set({ loading: true });
         try {
-          const [listRes, countRes] = await Promise.all([
-            fetchNotificationsApi(40),
-            fetchUnreadNotificationCountApi().catch(() => null),
-          ]);
-          if (notifBag.activeStreamGeneration !== genAtStart) {
-            return get().items;
-          }
-          if (
-            notifBag.notifMutationSeq !== mutSeqAtStart ||
-            hadInFlightAtStart ||
-            notifBag.inFlightMutations > 0
-          ) {
-            if (get().loading) {
-              set({ loading: false });
+          const list = await fetchNotificationsApi(40);
+          if (!current()) return get().items;
+          // Current servers include the total, even for a truncated first page.
+          const items = list.items ?? [];
+          const count = list.unread_count ??
+            (await fetchUnreadNotificationCountApi().catch(() => null))?.unread_count ??
+            items.filter((n) => !n.is_read).length;
+          if (!current()) return get().items;
+          if (mutation !== notifBag.notifMutationSeq) {
+            if (notifBag.inFlightMutations > 0) {
+              deferRefresh(generation);
+              return get().items;
             }
-            if (!isTrailingRetry) {
-              if (notifBag.inFlightMutations > 0) {
-                notifBag.pendingTrailingRefresh = true;
-                notifBag.pendingTrailingRefreshGen = genAtStart;
-              } else if (!notifBag.pendingTrailingRefresh) {
-                notifBag.pendingTrailingRefresh = true;
-                notifBag.pendingTrailingRefreshGen = genAtStart;
-                return await Promise.resolve().then(() => {
-                  if (
-                    !notifBag.pendingTrailingRefresh ||
-                    notifBag.activeStreamGeneration !== genAtStart
-                  ) {
-                    return get().items;
-                  }
-                  notifBag.pendingTrailingRefresh = false;
-                  return runRefreshNotifications(true);
-                });
-              }
-            }
-            return get().items;
+            return runRefreshNotifications();
           }
-          const items = listRes.items ?? [];
-          const computedUnread = items.filter((n) => !n.is_read).length;
-          const unreadCount =
-            typeof countRes?.unread_count === 'number'
-              ? countRes.unread_count
-              : typeof listRes.unread_count === 'number'
-                ? listRes.unread_count
-                : computedUnread;
-          set({
-            items,
-            unreadCount: Math.max(0, unreadCount),
-            loading: false,
-          });
+          set({ items, ...(countRequest === countSequence ? { unreadCount: Math.max(0, count) } : {}) });
           return items;
         } catch {
-          if (notifBag.activeStreamGeneration === genAtStart) {
-            set({ loading: false });
-          }
           return get().items;
+        } finally {
+          if (current() && get().loading) set({ loading: false });
         }
       };
 
@@ -147,8 +122,37 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           notifBag.pendingTrailingRefresh = false;
           void Promise.resolve().then(() => {
             if (notifBag.activeStreamGeneration !== gen) return;
-            void runRefreshNotifications(true);
+            void runRefreshNotifications();
           });
+        }
+      };
+
+      const markRead = async (id?: string) => {
+        const gen = notifBag.activeStreamGeneration;
+        notifBag.notifMutationSeq++;
+        notifBag.inFlightMutations++;
+        try {
+          if (id) await markNotificationReadApi(id);
+          else await markAllNotificationsReadApi();
+          if (notifBag.activeStreamGeneration !== gen) return;
+          set((state) => {
+            const decrease = Number(state.items.some((item) => item.id === id && !item.is_read));
+            return {
+              items: state.items.map((item) => item.is_read || (id && item.id !== id)
+                ? item : { ...item, is_read: true }),
+              unreadCount: id ? Math.max(0, state.unreadCount - decrease) : 0,
+            };
+          });
+        } catch {
+          if (notifBag.activeStreamGeneration !== gen) return;
+          // A lost acknowledgement can still mean the write committed.
+          deferRefresh(gen);
+          useRuntimeStore.getState().showToast('未能确认通知已读状态，请稍后重试', 'warning');
+        } finally {
+          if (notifBag.activeStreamGeneration === gen) {
+            notifBag.inFlightMutations--;
+            flushTrailingRefreshIfReady(gen);
+          }
         }
       };
 
@@ -171,6 +175,7 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
         if (!notifBag.activeStreamUnsub) {
           notifBag.activeStreamGeneration += 1;
           const streamGen = notifBag.activeStreamGeneration;
+          set({ resolvingIds: {}, loading: false });
           notifBag.activeStreamUserId = userId;
           notifBag.streamSubscribers = 0;
           void get().refreshNotifications();
@@ -178,7 +183,12 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           notifBag.activeStreamUnsub = subscribeNotificationStream((evt) => {
             if (notifBag.activeStreamGeneration !== streamGen) return;
             if (evt.type === 'notification.sync') {
+              if (notifBag.inFlightMutations > 0) {
+                deferRefresh(streamGen);
+                return;
+              }
               if (typeof evt.unread_count === 'number') {
+                countSequence++;
                 set({ unreadCount: Math.max(0, evt.unread_count) });
               }
               return;
@@ -234,17 +244,21 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
         };
       },
 
-      refreshNotifications: () => runRefreshNotifications(false),
+      refreshNotifications: runRefreshNotifications,
 
       refreshUnreadCount: async () => {
         const genAtStart = notifBag.activeStreamGeneration;
-        const hadInFlightAtStart = notifBag.inFlightMutations > 0;
+        if (notifBag.inFlightMutations > 0) {
+          deferRefresh(genAtStart);
+          return get().unreadCount;
+        }
+        const request = ++countSequence;
         const mutSeqAtStart = notifBag.notifMutationSeq;
         try {
           const res = await fetchUnreadNotificationCountApi();
           if (
             notifBag.activeStreamGeneration !== genAtStart ||
-            hadInFlightAtStart ||
+            request !== countSequence ||
             notifBag.inFlightMutations > 0 ||
             notifBag.notifMutationSeq !== mutSeqAtStart
           ) {
@@ -259,48 +273,14 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
       },
 
       markRead: async (id) => {
-        if (!id) return;
-        const gen = notifBag.activeStreamGeneration;
-        notifBag.notifMutationSeq += 1;
-        notifBag.inFlightMutations += 1;
-        const target = get().items.find((n) => n.id === id);
-        const wasUnread = Boolean(target && !target.is_read);
-        if (target) {
-          set((s) => ({
-            items: s.items.map((n) => (n.id === id ? { ...n, is_read: true } : n)),
-            unreadCount: wasUnread ? Math.max(0, s.unreadCount - 1) : s.unreadCount,
-          }));
-        }
-        try {
-          await markNotificationReadApi(id).catch(() => {});
-        } finally {
-          if (notifBag.activeStreamGeneration === gen) {
-            notifBag.inFlightMutations = Math.max(0, notifBag.inFlightMutations - 1);
-            flushTrailingRefreshIfReady(gen);
-          }
-        }
+        if (id) await markRead(id);
       },
 
-      markAllRead: async () => {
-        const gen = notifBag.activeStreamGeneration;
-        notifBag.notifMutationSeq += 1;
-        notifBag.inFlightMutations += 1;
-        set((s) => ({
-          items: s.items.map((n) => (n.is_read ? n : { ...n, is_read: true })),
-          unreadCount: 0,
-        }));
-        try {
-          await markAllNotificationsReadApi().catch(() => {});
-        } finally {
-          if (notifBag.activeStreamGeneration === gen) {
-            notifBag.inFlightMutations = Math.max(0, notifBag.inFlightMutations - 1);
-            flushTrailingRefreshIfReady(gen);
-          }
-        }
-      },
+      markAllRead: () => markRead(),
 
       resolveRequestInline: async (notificationId, requestId, action, grantScope) => {
         if (!requestId) return;
+        const gen = notifBag.activeStreamGeneration;
         const key = notificationId || requestId;
         if (get().resolvingIds[key]) return;
 
@@ -314,7 +294,7 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
             ...(grantScope ? { grant_scope: grantScope } : {}),
           });
           const nextStatus = action === 'approve' ? 'approved' : 'rejected';
-          const gen = notifBag.activeStreamGeneration;
+          if (notifBag.activeStreamGeneration !== gen) return;
           notifBag.notifMutationSeq += 1;
 
           let decremented = 0;
@@ -370,6 +350,7 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
             );
           }
         } catch (err) {
+          if (notifBag.activeStreamGeneration !== gen) return;
           set((s) => {
             const nextResolving = { ...s.resolvingIds };
             delete nextResolving[key];

@@ -14,6 +14,7 @@ from pydantic_ai import RunContext
 
 from app.agents.deps import AgentDeps
 from app.agents.model_hints import _extract_latest_turn_text
+from app.agents.tool_lease import STALE_TURN, current_turn
 from app.agents.tools.common import (
     _check_loop_breaker,
     _emit_cost,
@@ -441,6 +442,8 @@ async def web_search_tool(
     affordable_q: list[str] = []
     est_reserve = 0.0
     async with deps.op_lock:
+        if not await current_turn(deps):
+            return STALE_TURN
         if use_ark_search_fallback:
             if not deps.cost.can_spend(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL):
                 return "预算不足，已跳过本次联网搜索。"
@@ -736,6 +739,8 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
     )
     est_fetch_reserve = round(float(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL), 6) if use_ark_fetch_fallback else 0.005
     async with deps.op_lock:
+        if not await current_turn(deps):
+            return STALE_TURN
         if not deps.cost.can_spend(est_fetch_reserve):
             return "预算不足，已跳过本次网页抓取。"
         _reserve_tool_cost(deps, est_fetch_reserve)

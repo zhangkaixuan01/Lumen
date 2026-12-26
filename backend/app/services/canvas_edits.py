@@ -8,11 +8,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
 from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.frame_slots import frame_slots_conflict
 from app.core.events import CanvasEvent
 from app.core.redis import publish_canvas_event
 from app.models.canvas import Canvas, CanvasDeletion, CanvasEdge, CanvasNode, CanvasSyncRequest
@@ -212,41 +212,12 @@ def archive_deletion(
         )
 
 
-def _frame_slot(edge: CanvasEdge) -> tuple[str, str] | None:
-    slot, _ = normalize_edge_slot((edge.edge_meta or {}).get("slot"))
-    if slot in ("first_frame", "last_frame") and not _is_derived_provenance_edge(edge):
-        return edge.target_node_id, slot
-    return None
-
-
 async def check_frame_slots(db: AsyncSession, canvas_id: str, edges: list[CanvasEdge]) -> None:
-    # While holding the canvas lock, check the final slots of all affected
-    # edges together. Exclude their old rows so atomic swaps remain valid.
-    incoming = [key for edge in edges if (key := _frame_slot(edge))]
-    if not incoming:
-        return
-    slots = set(incoming)
-    existing = await db.scalars(
-        select(CanvasEdge).where(
-            CanvasEdge.canvas_id == canvas_id,
-            CanvasEdge.target_node_id.in_({target for target, _ in slots}),
-            CanvasEdge.id.not_in([edge.id for edge in edges]),
-        )
-    )
-    if len(incoming) != len(slots) or any(_frame_slot(edge) in slots for edge in existing):
+    if await frame_slots_conflict(db, canvas_id, edges):
         raise HTTPException(409, "首帧或尾帧已被占用，请核对连线后重试")
 
 
 async def restore_deletions(db: AsyncSession, canvas: Canvas, user_id: str, operation_ids: list[str]) -> dict[str, Any]:
-    # SQLite ignores FOR UPDATE and may defer the write transaction until
-    # flush. Acquire it before reading the snapshots and checking live slots.
-    if db.bind is not None and db.bind.dialect.name == "sqlite":
-        await db.execute(
-            update(Canvas)
-            .where(Canvas.id == canvas.id)
-            .values(updated_at=Canvas.updated_at)
-            .execution_options(synchronize_session=False)
-        )
     rows = (
         await db.scalars(
             select(CanvasDeletion)

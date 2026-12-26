@@ -16,6 +16,7 @@ from app.models.folder import CanvasFolder
 from app.models.team import Team, TeamMember
 from app.models.user import User
 from app.schemas.canvas import AccessRole
+from app.services.canvas_lock import begin_sqlite_canvas_write
 
 READONLY_CANVAS_DETAIL = "当前画布为只读模式，请先向作者申请编辑权限"
 READONLY_FOLDER_DETAIL = "当前项目为只读模式，请先向作者申请编辑权限"
@@ -308,7 +309,8 @@ async def find_accessible_canvas(
             stmt = select(Canvas).where(Canvas.id == canvas_id)
             if load_graph:
                 stmt = stmt.options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
-            if for_update and db.bind is not None and db.bind.dialect.name == "postgresql":
+            if for_update:
+                await begin_sqlite_canvas_write(db, canvas_id)
                 stmt = stmt.with_for_update()
             canvas = await db.scalar(stmt.execution_options(populate_existing=for_update or fresh))
         else:

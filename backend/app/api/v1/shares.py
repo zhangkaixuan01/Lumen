@@ -69,7 +69,7 @@ async def enable_canvas_share_link(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Enable public read-only sharing & cloning link for a canvas."""
-    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
     if not await can_manage_canvas(db, canvas, current_user.id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅画布创建者可管理公开分享")
 
@@ -88,7 +88,7 @@ async def disable_canvas_share_link(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Disable public read-only sharing & cloning link for a canvas."""
-    canvas = await get_accessible_canvas(db, canvas_id, current_user.id)
+    canvas = await get_accessible_canvas(db, canvas_id, current_user.id, for_update=True)
     if not await can_manage_canvas(db, canvas, current_user.id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅画布创建者可管理公开分享")
 

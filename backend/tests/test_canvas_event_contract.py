@@ -53,3 +53,31 @@ async def test_direct_result_matches_browser_example(monkeypatch):
     canvas_id, event = publish.await_args.args
     assert canvas_id == "c"
     assert wire(event) == EXAMPLES["landed"]
+
+
+def test_derived_edge_snapshots_are_private_to_worker():
+    from app.models.canvas import CanvasEdge
+
+    def edge(eid):
+        return CanvasEdge(id=eid, canvas_id="c", source_node_id="src", target_node_id=eid, edge_meta={"derived": True})
+
+    staged = StagedOutput(
+        node=Mock(),
+        output={"url": "scene.mp4"},
+        version=1,
+        prompt="",
+        summary="",
+        title="",
+        cover_url=None,
+        canvas_cards=None,
+        folder_cards=None,
+        changes=DerivedChanges(
+            spawned_sub_edge=edge("sub"),
+            spawned_layer_edges=[edge("layer")],
+            spawned_audio_derived_edges=[edge("audio")],
+        ),
+    )
+    snapshots = staged.for_caller(include_edges=True)["_derived_edges"]
+    assert set(snapshots) == {"sub", "layer", "audio"}
+    assert all(key == value["target_node_id"] and value["source_node_id"] == "src" for key, value in snapshots.items())
+    assert staged.output == staged.for_caller() == {"url": "scene.mp4"}

@@ -44,6 +44,7 @@ from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
 from app.services.canvas_access import resolve_folder_access
+from app.services.canvas_lock import begin_sqlite_canvas_write
 from app.services.library_ops import (
     can_modify_template,
     get_user_team_ids,
@@ -66,17 +67,6 @@ def ensure_changeset_entry_id(entry: dict[str, Any]) -> dict[str, Any]:
     if not entry.get("entry_id"):
         entry["entry_id"] = new_changeset_entry_id()
     return entry
-
-
-_CANVAS_LOCK_KINDS = frozenset(
-    {
-        "rename_canvas",
-        "comment",
-        "upsert_character_card",
-        "delete_character_card",
-        "upsert_production_bible",
-    }
-)
 
 
 def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
@@ -1442,10 +1432,9 @@ async def revert_run_changeset(
                     )
         return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
 
-    touches_canvas_settings = any(str(e.get("kind") or "") in _CANVAS_LOCK_KINDS for e in changeset)
+    await begin_sqlite_canvas_write(db, locked_run.canvas_id)
     canvas_stmt = select(Canvas).where(Canvas.id == locked_run.canvas_id).execution_options(populate_existing=True)
-    if is_pg and touches_canvas_settings:
-        canvas_stmt = canvas_stmt.with_for_update()
+    canvas_stmt = canvas_stmt.with_for_update()
     canvas = await db.scalar(canvas_stmt)
 
     # Maintain canonical PG lock order (`AgentRun -> Canvas -> CanvasFolder -> User -> Asset/WorkflowTemplate`)

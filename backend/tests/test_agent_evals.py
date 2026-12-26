@@ -224,7 +224,7 @@ def test_alembic_0006_upgrade_downgrade_and_reupgrade(tmp_path: Path, monkeypatc
 # ---------------------------------------------------------------------------
 
 
-def test_44_canvas_ops_catalog_matches_batch_executor_ast() -> None:
+def test_canvas_ops_catalog_matches_batch_executor_ast() -> None:
     assert len(CANVAS_OPS_CATALOG) == 45
     assert len(CANVAS_OPS_SET) == 45
     ast_ops = extract_batch_executor_op_names()
@@ -236,11 +236,11 @@ def test_44_canvas_ops_catalog_matches_batch_executor_ast() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. All 67 golden YAML datasets validate cleanly
+# 3. All golden YAML datasets validate cleanly
 # ---------------------------------------------------------------------------
 
 
-def test_all_60_golden_yaml_datasets_validate_cleanly() -> None:
+def test_all_golden_yaml_datasets_validate_cleanly() -> None:
     cases, errors = validate_all_yaml_datasets()
     assert errors == [], f"YAML validation errors: {errors}"
     assert len(cases) == 69

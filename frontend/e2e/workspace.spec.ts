@@ -662,3 +662,85 @@ test('swapping video keyframes commits both links and URLs once and supports und
   await expect(swap).toBeEnabled();
   await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
 });
+
+test('profile saves block overlapping edits and leave the next change saveable', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const created = await request.post('/api/v1/canvases', { headers, data: { title: 'Profile' } });
+  await page.goto('/#canvas/' + (await created.json()).id);
+  // The workspace also has an account menu while the deep link is still loading.
+  await expect(page.getByRole('main').getByRole('button', { name: 'Profile', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '工作区回归', exact: true }).click();
+  await page.getByRole('button', { name: '设置', exact: true }).first().click();
+  const dialog = page.getByRole('dialog', { name: '设置' });
+  const name = dialog.getByPlaceholder('你的显示昵称');
+  const save = dialog.getByRole('button', { name: '保存', exact: true });
+  const hold = Promise.withResolvers<void>();
+  await page.route('**/auth/profile', async (route) => {
+    await hold.promise;
+    await route.continue();
+  });
+  await name.fill('  改名一  ');
+  await Promise.all([page.waitForRequest('**/auth/profile'), save.click()]);
+  try {
+    await expect(dialog.locator('[inert]').getByPlaceholder('你的显示昵称')).toBeVisible();
+    await expect(dialog.getByRole('button', { name: '关闭设置' })).toBeDisabled();
+  } finally {
+    hold.resolve();
+  }
+  await expect(name).toHaveValue('改名一');
+  await page.route('**/auth/profile', (route) => route.fulfill({
+    status: 422, json: { detail: '请调整昵称' },
+  }), { times: 1 });
+  await name.fill('未保存的修改');
+  const rejected = page.waitForResponse('**/auth/profile');
+  await save.click();
+  expect((await rejected).status()).toBe(422);
+  await expect(save).toBeEnabled();
+  await expect(name).toHaveValue('未保存的修改');
+  await name.fill('改名二');
+  await expect(save).toBeEnabled();
+  const saved = page.waitForResponse('**/auth/profile');
+  await save.click();
+  expect((await (await saved).json()).nickname).toBe('改名二');
+});
+
+test('a delayed sharing response stays on its original canvas', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const create = async (title: string) => {
+    const response = await request.post('/api/v1/canvases', { headers, data: { title } });
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).id;
+  };
+  const first = await create('开始分享');
+  const next = await create('仍为私密');
+  await page.setViewportSize({ width: 1680, height: 1040 });
+  await page.goto('/#canvas/' + first);
+  const canvasTitle = (name: string) => page.getByRole('main').getByRole('button', { name, exact: true });
+  await expect(canvasTitle('开始分享')).toBeVisible();
+  const share = page.getByRole('main').getByTitle('分享与协作');
+  const toggle = page.getByLabel('开启公开只读分享');
+  await share.click();
+  const hold = Promise.withResolvers<void>();
+  const pattern = '**/' + first + '/share';
+  await page.route(pattern, async (route) => {
+    const response = await route.fetch();
+    await hold.promise;
+    await route.fulfill({ response });
+  });
+  await Promise.all([page.waitForRequest(pattern), toggle.click()]);
+  const saved = page.waitForResponse(pattern);
+  try {
+    await page.keyboard.press('Escape');
+    await page.goto('/#canvas/' + next);
+    await expect(canvasTitle('仍为私密')).toBeVisible();
+  } finally {
+    hold.resolve();
+  }
+  expect((await saved).ok()).toBeTruthy();
+  await share.click();
+  await expect(toggle).toBeVisible();
+  await expect(page.getByRole('button', { name: '复制分享链接' })).toBeDisabled();
+  await expect(page.getByText('公开只读已开启')).toHaveCount(0);
+  expect((await request.get('/api/v1/canvases/' + first + '/shared')).status()).toBe(200);
+  expect((await request.get('/api/v1/canvases/' + next + '/shared')).status()).toBe(404);
+});

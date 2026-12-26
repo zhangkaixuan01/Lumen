@@ -6,6 +6,7 @@ import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { Badge, Button, Dialog, SegmentedControl, Switch } from '@/components/ui';
 import { getCanvasCoverGradient } from '@/lib/formatTime';
 import { LAYERS } from '@/lib/layers';
+import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
@@ -49,9 +50,16 @@ export function ShareCanvasModal() {
   const [movingSpace, setMovingSpace] = useState(false);
 
   useEffect(() => {
+    setConfirmMoveSpaceOpen(false);
+    setTogglingPublicShare(false);
+    setMovingSpace(false);
+    setMovedToast(false);
+    setCopied(false);
+  }, [activeCanvasId]);
+
+  useEffect(() => {
     if (!open) {
       setConfirmMoveSpaceOpen(false);
-      setTogglingPublicShare(false);
       return;
     }
     setCopied(false);
@@ -115,8 +123,16 @@ export function ShareCanvasModal() {
         : '请先在画布中选中一个节点，未选中时默认定位至当前对话视图。'
       : null;
 
+  const captureCanvas = () => {
+    const epoch = getCanvasEpoch();
+    const session = getCanvasSessionGeneration();
+    return () => getCanvasSessionGeneration() === session && getCanvasEpoch() === epoch &&
+      useCanvasStore.getState().activeCanvasId === activeCanvasId;
+  };
+
   const handleTogglePublicShare = async (next: boolean) => {
     if (!activeCanvasId || !isOwner || togglingPublicShare) return;
+    const isCurrent = captureCanvas();
     setTogglingPublicShare(true);
     setCopied(false);
     try {
@@ -125,6 +141,7 @@ export function ShareCanvasModal() {
       } else {
         await disableCanvasShareApi(activeCanvasId);
       }
+      if (!isCurrent()) return;
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
           canvasSettings: { ...s.canvasSettings, shared_public: next },
@@ -140,6 +157,7 @@ export function ShareCanvasModal() {
         next ? 'success' : 'info',
       );
     } catch (err) {
+      if (!isCurrent()) return;
       showToast(
         err instanceof Error
           ? err.message
@@ -149,7 +167,7 @@ export function ShareCanvasModal() {
         'warning',
       );
     } finally {
-      setTogglingPublicShare(false);
+      if (isCurrent()) setTogglingPublicShare(false);
     }
   };
 
@@ -183,6 +201,7 @@ export function ShareCanvasModal() {
         .showToast('当前尚未加入或创建团队，无法转移至团队空间', 'warning');
       return;
     }
+    const isCurrent = captureCanvas();
     setMovingSpace(true);
     try {
       await batchCanvasesApi({
@@ -191,15 +210,18 @@ export function ShareCanvasModal() {
         target_space_type: nextSpace,
         target_team_id: nextSpace === 'team' ? effectiveTeamId : null,
       });
+      if (!isCurrent()) return;
       await openCanvasInWorkspace(activeCanvasId);
+      if (useCanvasStore.getState().activeCanvasId !== activeCanvasId) return;
       setMovedToast(true);
       window.setTimeout(() => setMovedToast(false), 1800);
     } catch (err) {
+      if (!isCurrent()) return;
       useRuntimeStore
         .getState()
         .showToast(err instanceof Error ? err.message : '转移画布空间失败', 'warning');
     } finally {
-      setMovingSpace(false);
+      if (useCanvasStore.getState().activeCanvasId === activeCanvasId) setMovingSpace(false);
     }
   };
 
