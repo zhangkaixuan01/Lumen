@@ -27,6 +27,7 @@ from app.core.security import (
     is_token_payload_expired,
     verify_token_password_fingerprint,
 )
+from app.core.stream_drain import drainable_events
 from app.models.collaboration import UserNotification
 from app.models.user import User
 
@@ -245,7 +246,7 @@ async def subscribe_notification_stream(
             yield f"{id_prefix}data: {json.dumps(out_frame, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
-        event_generator(),
+        drainable_events(request, event_generator()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

@@ -24,7 +24,7 @@ vi.mock('@/store/useAuthStore', () => ({
     getState: () => session,
   }),
 }));
-vi.mock('@/store/useNavigationStore', () => ({ getSessionGeneration: () => session.generation }));
+vi.mock('@/store/useNavigationStore', () => ({ getSessionGeneration: () => session.generation, getNavigationSeq: () => 0, bumpNavigationSeq: vi.fn() }));
 vi.mock('@/api/voiceClones', () => ({ listVoiceClonesApi: vi.fn() }));
 
 afterEach(() => {

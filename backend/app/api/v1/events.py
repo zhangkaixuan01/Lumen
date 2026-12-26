@@ -24,6 +24,7 @@ from app.core.security import (
     is_token_payload_expired,
     verify_token_password_fingerprint,
 )
+from app.core.stream_drain import drainable_events
 from app.models.canvas import Canvas
 from app.models.user import User
 from app.services.timeline_state import is_personal_timeline_job
@@ -309,7 +310,7 @@ async def subscribe_canvas_events(
                 yield f"event: {ptype or 'message'}\ndata: {data_str}\n\n"
 
     return StreamingResponse(
-        event_generator(),
+        drainable_events(request, event_generator()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

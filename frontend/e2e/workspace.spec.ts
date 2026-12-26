@@ -140,7 +140,7 @@ test('layout worker runs on demand and writes back new positions', async ({ page
   );
   await title.press('Enter');
   expect((await committed).ok()).toBeTruthy();
-  await page.evaluate(() => (window as Window & { resumeLayout: () => void }).resumeLayout());
+  await page.evaluate(() => (window as Window & { resumeLayout?: () => void }).resumeLayout!());
   await expect(page.getByText(/排版期间画布发生变化/).first()).toBeVisible();
   await expect(page.getByText('DuringLayout', { exact: true }).first()).toBeVisible();
   const saved = page.waitForResponse(
@@ -253,6 +253,14 @@ test('media node controls and settings sections survive switching', async ({ pag
     await card.getByText('Media-' + kind, { exact: true }).click();
     await expect(card).toHaveClass(/selected/);
     await expect(page.locator('.lumen-node-hover-ui textarea:visible').first()).toBeVisible();
+    if (kind !== 'image') {
+      const panel = page.locator(kind === 'audio'
+        ? '[data-lumen-popover="audio-settings"]:visible'
+        : '[data-lumen-popover="settings"]:visible').first();
+      await panel.locator('button').first().click();
+      await expect(panel).toContainText(kind === 'audio' ? '输出格式' : '生成时长');
+      await panel.locator('button').first().click();
+    }
   }
   expect(errors).toEqual([]);
 });
@@ -308,4 +316,88 @@ test('an upload finishing after a remote edit preserves the new title and parame
     config: { params: { resolution: '2K', is_uploaded: true } },
     output: { active_version: 1 },
   });
+});
+
+async function openUploadedImage(page: Page, request: APIRequestContext) {
+  const { headers } = await login(page, request);
+  const create = await request.post('/api/v1/canvases', { headers, data: { title: 'Studio cancel' } });
+  const { id } = await create.json();
+  const nodes = '/api/v1/canvases/' + id + '/nodes';
+  const created = await request.post(nodes, {
+    headers, data: { node_type: 'image', title: 'Image', position_x: 80, position_y: 100 },
+  });
+  const nodeId = (await created.json()).id;
+  await page.setViewportSize({ width: 1550, height: 970 });
+  await page.goto('/#canvas/' + id);
+  const card = page.locator('.react-flow__node[data-id="' + nodeId + '"]');
+  const png = await card.screenshot();
+  const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' &&
+    r.url().endsWith(nodes + '/' + nodeId) && !!r.request().postDataJSON().output);
+  await card.locator('input[type="file"]').setInputFiles({
+    name: 'studio.png', mimeType: 'image/png', buffer: png,
+  });
+  expect((await saved).ok()).toBeTruthy();
+  await card.click();
+  return nodes;
+}
+
+test('closing the image studio during a crop upload cancels the old result', async ({ page, request }) => {
+  const nodes = await openUploadedImage(page, request);
+  const crop = page.getByRole('button', { name: '裁剪', exact: true });
+  const apply = page.getByRole('button', { name: /应用裁剪/ });
+  await crop.click();
+  const url = '**/api/v1/assets/upload';
+  let finish!: () => void;
+  const gate = new Promise<void>((done) => { finish = done; });
+  await page.route(url, async (route) => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const started = page.waitForRequest(url);
+  const posts: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith(nodes)) posts.push(r.url());
+  });
+  try {
+    await apply.click();
+    await started;
+    await page.getByRole('button', { name: '关闭图像工坊' }).click();
+    await expect(apply).not.toBeVisible();
+  } finally {
+    finish();
+  }
+  await crop.click();
+  await expect(apply).toBeEnabled();
+  const next = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(nodes));
+  await apply.click();
+  expect((await next).ok()).toBeTruthy();
+  await expect(apply).not.toBeVisible();
+  await expect(page.locator('.react-flow__node')).toHaveCount(2);
+  expect(posts).toHaveLength(1);
+});
+
+test('image studio never submits generation after a rejected node save', async ({ page, request }) => {
+  const submitted: string[] = [];
+  await page.route('**/api/v1/settings/providers', (route) =>
+    route.fulfill({ json: { ark_enabled: true, fields: {} } }));
+  await page.route('**/api/v1/nodes/*/execute-direct', (route) => {
+    submitted.push(route.request().url());
+    return route.fulfill({ status: 500, json: { detail: 'unexpected generation' } });
+  });
+  const nodes = await openUploadedImage(page, request);
+  let rejected = false;
+  await page.route('**' + nodes + '/*', async (route) => {
+    const req = route.request();
+    if (req.method() === 'PATCH' && req.postDataJSON()?.config?.params?.studio_mode === 'multi_angle') {
+      rejected = true;
+      return route.fulfill({ status: 409, json: { detail: '工作室保存冲突' } });
+    }
+    await route.continue();
+  });
+  await page.getByRole('button', { name: '多角度', exact: true }).click();
+  await page.getByRole('button', { name: '生成新机位图片节点' }).click();
+  await expect(page.getByText('工作室保存冲突').first()).toBeVisible();
+  expect(rejected).toBe(true);
+  expect(submitted).toEqual([]);
 });

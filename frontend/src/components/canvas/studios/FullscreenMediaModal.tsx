@@ -1,3 +1,4 @@
+import { connectDerivedProvenanceEdge, submitStudioNode, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
@@ -57,8 +58,6 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { downloadMediaFile } from '@/api/library';
 import {
-  createCanvasEdgeApi,
-  executeNodeDirect,
   triggerReceptionRun,
   uploadAssetFile,
 } from '@/lib/api';
@@ -68,9 +67,6 @@ import { captureVideoFrameToFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
-  enqueueNodeMutation,
-  flushPendingNodeMutations,
-  runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
@@ -87,75 +83,6 @@ function formatTransportMmSs(rawSec: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function connectDerivedProvenanceEdge(sourceNodeId: string, targetNodeId: string): void {
-  const { activeCanvasId, canEditActiveCanvas } = useCanvasStore.getState();
-  if (!canEditActiveCanvas || !sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) {
-    return;
-  }
-  const edgeId = `edg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const createdAtIso = new Date().toISOString();
-  useCanvasStore.setState((s) => {
-    if (s.edges.some((e) => e.source === sourceNodeId && e.target === targetNodeId)) {
-      return s;
-    }
-    return {
-      edges: [
-        ...s.edges,
-        {
-          id: edgeId,
-          type: 'scissorEdge',
-          source: sourceNodeId,
-          target: targetNodeId,
-          animated: false,
-          data: { relation: 'derived', created_at: createdAtIso },
-        },
-      ],
-    };
-  });
-  if (activeCanvasId) {
-    const originCanvasId = activeCanvasId;
-    void enqueueNodeMutation(
-      targetNodeId,
-      async () => {
-        await flushPendingNodeMutations([sourceNodeId]);
-        const createdEdge = await createCanvasEdgeApi(originCanvasId, {
-          id: edgeId,
-          source_node_id: sourceNodeId,
-          target_node_id: targetNodeId,
-          source_handle: null,
-          target_handle: null,
-          edge_meta: { relation: 'derived' },
-        });
-        if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
-          if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-          runWithoutTemporalHistory(() => {
-            useCanvasStore.setState((s) => {
-              if (s.activeCanvasId !== originCanvasId) return s;
-              return {
-                edges: s.edges.map((e) =>
-                  e.id === edgeId
-                    ? {
-                        ...e,
-                        id: createdEdge.id || edgeId,
-                        data: {
-                          ...(e.data ?? {}),
-                          ...(createdEdge.created_at
-                            ? { created_at: createdEdge.created_at }
-                            : {}),
-                        },
-                      }
-                    : e,
-                ),
-              };
-            });
-          });
-        }
-      },
-      { canvasId: originCanvasId },
-    );
-  }
 }
 
 type ImageCompareViewMode = 'slider' | 'side_by_side';
@@ -175,6 +102,7 @@ function isVideoResource(url: string, mime?: string): boolean {
 }
 
 export function FullscreenMediaModal() {
+  const beginOperation = useStudioOperation('fullscreenNodeId');
   const fullscreenNodeId = useRuntimeStore((s) => s.fullscreenNodeId);
   const fullscreenStartEdit = useRuntimeStore((s) => s.fullscreenStartEdit);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
@@ -849,6 +777,7 @@ export function FullscreenMediaModal() {
     const originCanvasId = activeCanvasId;
     const timeLabel = formatTransportMmSs(vidCurrentTime);
     setCapturingFrame(true);
+    const op = beginOperation(node.id);
     try {
       const file = await captureVideoFrameToFile(
         displayUrl,
@@ -857,9 +786,9 @@ export function FullscreenMediaModal() {
         mainVideoRef.current,
         { canvasId: originCanvasId, nodeId: node.id },
       );
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!op.writable()) return;
+      const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+      if (!op.writable()) return;
 
       let bmpW = 0;
       let bmpH = 0;
@@ -930,6 +859,7 @@ export function FullscreenMediaModal() {
       );
       const frameTitle = `${node.data.title || '视频'} · 抓拍帧 (${timeLabel})`;
       const framePrompt = `来自视频「${node.data.title || '视频'}」(${timeLabel}) 的当前帧抓拍`;
+      if (!op.writable()) return;
       const newId = addNode('image', pos, {
         title: frameTitle,
         executionMode: 'manual',
@@ -966,18 +896,20 @@ export function FullscreenMediaModal() {
         },
       });
       if (newId) {
-        setNodeRuntime(newId, { status: 'done', progress: 100 });
-        connectDerivedProvenanceEdge(node.id, newId);
+        await connectDerivedProvenanceEdge(node.id, newId);
+        if (!op.current()) return;
+        if (!markStudioResultDone(newId)) return;
         useRuntimeStore.getState().pulseFlashingNodes([newId]);
         useRuntimeStore.getState().pulseHighlightNode(newId);
       }
       showToast('已抓拍当前帧到画布', 'success');
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '抓拍当前帧失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setCapturingFrame(false);
+      if (op.ownsPanel()) setCapturingFrame(false);
     }
   };
 
@@ -1003,17 +935,10 @@ export function FullscreenMediaModal() {
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: 'Agent 正在包装字幕...' });
     openFullscreenNode(null);
     setComposerBanner({ kind: 'delivered', agentText: '正在原节点旁生成带标题字幕的包装视频' });
-    void (async () => {
-      try {
-        await updateNodeData(newId, { title: `${node.data.title} · 字幕包装`, prompt: packPrompt });
-        await flushPendingNodeMutations([newId]);
-        await executeNodeDirect(newId, packPrompt);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '生成失败';
-        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      }
-    })();
+    void submitStudioNode(node.id, newId, {
+      title: `${node.data.title} · 字幕包装`,
+      prompt: packPrompt,
+    }, '生成失败');
   };
 
   const handleSendFollowUp = async () => {

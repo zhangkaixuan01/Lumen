@@ -84,3 +84,29 @@ def test_sandbox_and_cloud_video_plan_match(provider, model, resolution, expecte
     offline = resolve_video_plan(**args, use_sandbox=True)
     assert offline.provider is None
     assert (offline.resolution, offline.output_format, offline.draft) == (expected, fmt, False)
+
+
+def test_provider_hooks_preserve_resume_contract_and_audit_duration():
+    from app.orchestration.provider_call import image_call_options, video_audit_duration, video_call_options
+
+    def legacy(**kwargs):
+        pass
+
+    def capable(*, resume_task_id, on_task_created):
+        pass
+
+    def positional(resume_task_id, /):
+        pass
+
+    for method in (legacy, positional):
+        with pytest.raises(ValueError, match="重复生成"):
+            video_call_options(method, print, print, print, "existing")
+    assert video_call_options(capable, print, print, print, "existing") == {
+        "on_progress": print,
+        "on_task_created": print,
+        "resume_task_id": "existing",
+    }
+    assert image_call_options(legacy, print, print) == {"on_progress": print, "cancel_check": print}
+    assert video_audit_duration({"usage": {"output_video_duration": "1.25"}, "duration": 2}, 3) == 1.25
+    assert video_audit_duration({"usage": {"output_video_duration": True}, "duration": "nan"}, 3) == 3
+    assert video_audit_duration({"duration": -4}, None) is None

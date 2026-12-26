@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIMIT = 3000
 LIMITS = {
     "backend/app/agents/ops/batch_executor.py": 650,
-    "backend/app/orchestration/direct_runner.py": 6200,
+    "backend/app/orchestration/direct_runner.py": 6100,
     "backend/app/orchestration/session_runner.py": 4500,
     "backend/app/agents/perception.py": 4950,
     "backend/app/agents/context.py": 3750,
@@ -23,11 +23,11 @@ LIMITS = {
     "backend/app/services/timeline_spec.py": 3450,
     "backend/app/agents/ops/serializers.py": 3400,
     "backend/app/agents/ops/library_handlers.py": 3300,
-    "frontend/src/store/useCanvasStore.ts": 1750,
+    "frontend/src/store/useCanvasStore.ts": 1650,
     "frontend/src/store/useRuntimeStore.ts": 1200,
     "frontend/src/components/settings/SettingsModal.tsx": 400,
-    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4650,
-    "frontend/src/components/canvas/nodes/VideoMediaNode.tsx": 4300,
+    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4450,
+    "frontend/src/components/canvas/nodes/VideoMediaNode.tsx": 4150,
     "frontend/src/components/canvas/nodes/ImageMediaNode.tsx": 1900,
     "frontend/src/components/evals/AdminEvalsPage.tsx": 4200,
     "frontend/src/components/canvas/BottomTaskComposer.tsx": 4100,
@@ -37,7 +37,7 @@ LIMITS = {
     "frontend/src/components/canvas/InfiniteCanvas.tsx": 3400,
     "frontend/src/components/chat/MainChatDrawer.tsx": 3350,
     "frontend/src/components/overlays/AssetLibraryDrawer.tsx": 3200,
-    "frontend/src/components/canvas/studios/ImageStudioModal.tsx": 3050,
+    "frontend/src/components/canvas/studios/ImageStudioModal.tsx": 3000,
 }
 OPS = "app.agents.ops"
 ORCHESTRATION = "app.orchestration"

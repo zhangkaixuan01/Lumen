@@ -1,18 +1,25 @@
+import { executeNodeDirect } from '@/api/canvasElements';
+import { isJsonValueEqual } from '@/store/canvasHistory';
+import { waitForNodeWrites } from '@/store/canvasMutationQueue';
 import { canEditMediaNode, findUploadTarget } from '@/lib/mediaNodeRules';
 import { useCanvasStore } from '@/store/useCanvasStore';
+import { getCanvasEpoch } from '@/store/canvasSession';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { MediaNodeData } from '@/types/canvas';
 
 // Capture identity, never the editable data. The node may change while uploading
 // or waiting for a previous operation in the per-node queue.
-export function captureMediaTarget(nodeId: string) {
+export function captureMediaTarget(nodeId: string, requiredSourceId?: string) {
+  let ownsSubmission = () => true;
+  const epoch = getCanvasEpoch();
   const origin = {
     nodeId,
     canvasId: useCanvasStore.getState().activeCanvasId,
     generation: getSessionGeneration(),
   };
   function current() {
+    if (epoch !== getCanvasEpoch()) return;
     return findUploadTarget(origin, useCanvasStore.getState(), getSessionGeneration());
   }
   function editable() {
@@ -25,14 +32,62 @@ export function captureMediaTarget(nodeId: string) {
     }
     return node;
   }
-  async function save(patch: Partial<MediaNodeData>) {
+  async function save(patch: Partial<MediaNodeData>, inputIds: string[] = []) {
     if (!editable()) return false;
-    await useCanvasStore.getState().updateNodeData(nodeId, patch, true, { rethrow: true });
+    const write = useCanvasStore.getState().updateNodeData(nodeId, patch, true, { rethrow: true });
+    await waitForNodeWrites([nodeId, ...inputIds], write);
     return Boolean(editable());
+  }
+  async function submit(
+    patch: Partial<MediaNodeData>,
+    prompt: string,
+    model?: string,
+    params?: Record<string, unknown>,
+    onSaved?: () => void,
+  ) {
+    const references = () => {
+      const { nodes, edges } = useCanvasStore.getState();
+      const links = edges.filter((edge) => edge.target === nodeId);
+      if (requiredSourceId && !links.some((edge) => edge.source === requiredSourceId)) {
+        throw new Error('未能连接来源节点，请核对引用后重试');
+      }
+      if (!links.length) return [];
+      const sources = new Map(nodes.map((node) => [node.id, node]));
+      return links.map(({ source, data }) => {
+        const node = sources.get(source);
+        if (node?.type !== 'mediaNode') throw new Error('引用节点已不存在，请核对后重试');
+        const output = node.data.output;
+        return {
+          source, slot: data?.slot, relation: data?.relation,
+          url: output?.url, text: output?.text,
+          version: output?.active_version, versionId: output?.active_version_id,
+        };
+      });
+    };
+    const inputs = references();
+    // The store applies our own edit synchronously. Compare with that snapshot,
+    // not the display data from before the edit or the provider-only options.
+    const pending = save(patch, inputs.map((edge) => edge.source));
+    const expected = current()?.data;
+    if (!(await pending)) return false;
+    const latest = editable()?.data;
+    if (!latest || !expected) return false;
+    if (expected.prompt !== latest.prompt || expected.model !== latest.model ||
+        !isJsonValueEqual(expected.params, latest.params) ||
+        !isJsonValueEqual(inputs, references())) {
+      throw new Error('生成参数或引用已变更，请核对后重试');
+    }
+    // A response can be lost after the server has already delivered a
+    // terminal event. Leave that event (and any newer run) authoritative.
+    const owner = useRuntimeStore.getState().nodeRuntime[nodeId];
+    ownsSubmission = () => owner === useRuntimeStore.getState().nodeRuntime[nodeId];
+    onSaved?.();
+    await executeNodeDirect(nodeId, prompt, model, params);
+    return Boolean(current());
   }
   function canReportError() {
     // Another task may now own the runtime status of the same node.
-    return Boolean(current() && !useRuntimeStore.getState().nodeRuntime[nodeId]?.lockedByAgent);
+    return Boolean(current() && ownsSubmission() && !useRuntimeStore.getState().nodeRuntime[nodeId]?.lockedByAgent);
   }
-  return { current, editable, save, canReportError };
+  return { current, editable, save, submit, canReportError };
 }

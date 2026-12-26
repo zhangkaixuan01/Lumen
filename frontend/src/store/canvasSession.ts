@@ -17,6 +17,7 @@ export function dispatchFolderMemoriesUpdated(folderId: string, memories: Canvas
 }
 
 export const canvasModuleBag = getOrCreateDevSingleton('useCanvasStore:moduleBag', () => ({
+  canvasEpoch: 0,
   nodePatchQueue: new Map<string, Promise<void>>(),
   nodeVersionSwitchSeq: new Map<string, number>(),
   folderMemSeq: {} as Record<string, number>,
@@ -81,6 +82,9 @@ export const {
   canvasCharCardBaselineSeq,
   canvasCharCardQueue,
 } = canvasModuleBag;
+
+// A navigation attempt can fail without ever changing the active canvas.
+export const getCanvasEpoch = () => canvasModuleBag.canvasEpoch ?? 0;
 
 export const getCanvasSessionGeneration = getSessionGeneration;
 

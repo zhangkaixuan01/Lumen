@@ -136,8 +136,10 @@ export async function listVoiceClonesApi(
 
 export async function enrollVoiceCloneApi(
   payload: EnrollVoiceClonePayload,
+  signal?: AbortSignal,
 ): Promise<VoiceCloneRecord> {
   const res = await fetch(`${API_BASE}/voice-clones/enroll`, {
+    signal,
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),

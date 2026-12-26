@@ -1,3 +1,5 @@
+import { waitForNodeWrites } from '@/store/canvasMutationQueue';
+import { submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
@@ -55,7 +57,7 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
-import { executeNodeDirect, uploadAssetFile } from '@/lib/api';
+import { uploadAssetFile } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import {
@@ -68,7 +70,7 @@ import {
   splitGridImageToFiles,
 } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { type ImageStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, MediaNodeData, NodeVersionItem } from '@/types/canvas';
 
@@ -499,6 +501,7 @@ function buildCleanStudioBaseParams(
 }
 
 export function ImageStudioModal() {
+  const beginOperation = useStudioOperation('imageStudioNodeId');
   const nodeId = useRuntimeStore((s) => s.imageStudioNodeId);
   const rawActiveTool = useRuntimeStore((s) => s.imageStudioTool);
   const activeTool = rawActiveTool as StudioToolId;
@@ -515,7 +518,6 @@ export function ImageStudioModal() {
   const addNode = useCanvasStore((s) => s.addNode);
   const onConnect = useCanvasStore((s) => s.onConnect);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
-  const updateNodeData = useCanvasStore((s) => s.updateNodeData);
 
   const node = nodes.find(
     (n): n is LumenMediaNode =>
@@ -535,7 +537,6 @@ export function ImageStudioModal() {
 
   const [busy, setBusy] = useState(false);
   const backdropPointerDownRef = useRef(false);
-  const cancelRef = useRef(0);
 
   // 1. Crop state
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
@@ -618,7 +619,6 @@ export function ImageStudioModal() {
   const [studioSize, setStudioSize] = useState<StudioOutputSize>('2K');
 
   const handleForceCloseStudio = () => {
-    cancelRef.current += 1;
     setBusy(false);
     openImageStudio(null);
   };
@@ -824,11 +824,13 @@ export function ImageStudioModal() {
   }
 
   const spawnUploadedImageNode = async (
+    op: StudioOperation,
     file: File,
     titleSuffix: string,
     posOffset = { dx: 320, dy: 0 },
   ) => {
-    const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+    const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+    if (!op.writable()) return;
     let w =
       typeof uploaded.width === 'number' && Number.isFinite(uploaded.width) && uploaded.width > 0
         ? Math.round(uploaded.width)
@@ -875,6 +877,7 @@ export function ImageStudioModal() {
       useCanvasStore.getState().nodes,
       { w: targetCardW, h: targetCardH },
     );
+    if (!op.writable()) return;
     const nid = addNode(
       'image',
       targetPos,
@@ -890,8 +893,11 @@ export function ImageStudioModal() {
         output: outputPatch,
       },
     );
+    if (!nid) return;
     onConnect({ source: activeNode.id, target: nid, sourceHandle: null, targetHandle: null });
-    setNodeRuntime(nid, { status: 'done', progress: 100 });
+    await waitForNodeWrites([nid]);
+    if (!op.current()) return;
+    if (!markStudioResultDone(nid)) return;
     return nid;
   };
 
@@ -910,17 +916,17 @@ export function ImageStudioModal() {
 
   const handleConfirmCrop = async () => {
     if (!canEditActiveCanvas) return;
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
       const file = await cropImageToFile(activeImgUrl, cropRect, `${activeNode.id}_crop.png`);
-      if (cancelRef.current !== opToken) return;
-      await spawnUploadedImageNode(file, '裁剪');
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
+      await spawnUploadedImageNode(op, file, '裁剪');
+      if (!op.writable()) return;
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已裁剪并在右侧生成相连的新图片节点' });
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '裁剪导出失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -928,13 +934,13 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
   const handleConfirmGridSplit = async () => {
     if (!canEditActiveCanvas) return;
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
       const slices = await splitGridImageToFiles(
@@ -943,22 +949,22 @@ export function ImageStudioModal() {
         gridDim,
         activeNode.data.title,
       );
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
       for (const sl of slices) {
-        if (cancelRef.current !== opToken) return;
-        await spawnUploadedImageNode(sl.file, `#${sl.row * gridDim + sl.col + 1}`, {
+        if (!op.writable()) return;
+        await spawnUploadedImageNode(op, sl.file, `#${sl.row * gridDim + sl.col + 1}`, {
           dx: 340 + sl.col * 290,
           dy: (sl.row - Math.floor(gridDim / 2)) * 270,
         });
       }
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
       openImageStudio(null);
       setComposerBanner({
         kind: 'delivered',
         agentText: `已按 ${gridDim}×${gridDim} 宫格切分为 ${slices.length} 个独立图片节点`,
       });
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '宫格切分失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -966,13 +972,13 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
   const handleRelightExport = async () => {
     if (!canEditActiveCanvas) return;
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
       const file = await relightImageToFile(
@@ -980,13 +986,13 @@ export function ImageStudioModal() {
         { lightX: lightPos.x, lightY: lightPos.y, brightness, warmth, rimLight },
         `${activeNode.id}_relight.png`,
       );
-      if (cancelRef.current !== opToken) return;
-      await spawnUploadedImageNode(file, '光影导出');
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
+      await spawnUploadedImageNode(op, file, '光影导出');
+      if (!op.writable()) return;
       openImageStudio(null);
       setComposerBanner({ kind: 'delivered', agentText: '已将打光效果直接导出为新图片节点' });
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '打光导出失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -994,7 +1000,7 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
@@ -1073,7 +1079,7 @@ export function ImageStudioModal() {
     const effectiveModel = resolveSelectedStudioAiModel();
     if (!guardConfiguredStudioImageModel(effectiveModel)) return;
 
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
       const { paddedBaseFile, outpaintMaskFile } = await renderOutpaintPaddedBaseAndMaskFiles(
@@ -1084,14 +1090,14 @@ export function ImageStudioModal() {
         outpaintPosY,
         activeNode.id,
       );
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
 
-      const ephemeralOpts = buildEphemeralStudioUploadOptions();
+      const ephemeralOpts = { ...buildEphemeralStudioUploadOptions(), signal: op.signal };
       const [paddedBase, outpaintMask] = await Promise.all([
         uploadAssetFile(paddedBaseFile, ephemeralOpts),
         uploadAssetFile(outpaintMaskFile, ephemeralOpts),
       ]);
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
 
       const modelShortLabel = getShortNodeModelLabel('image', effectiveModel);
       const cleanUserPrompt = outpaintPrompt.trim();
@@ -1124,29 +1130,19 @@ export function ImageStudioModal() {
         kind: 'delivered',
         agentText: `正在右侧新节点使用 ${modelShortLabel} 执行 ${outpaintRatio} 智能扩图`,
       });
-      void (async () => {
-        try {
-          await updateNodeData(newId, {
-            title: `${activeNode.data.title} · 扩图 ${outpaintRatio}`,
-            prompt,
-            model: effectiveModel,
-            params: nextParams,
-          });
-          await flushPendingNodeMutations([newId]);
-          await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '扩图生成失败';
-          setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-          setComposerBanner({ kind: 'error', text: msg });
-        }
-      })();
+      void submitStudioNode(activeNode.id, newId, {
+        title: `${activeNode.data.title} · 扩图 ${outpaintRatio}`,
+        prompt,
+        model: effectiveModel,
+        params: nextParams,
+      }, '扩图生成失败');
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '生成扩图底图或遮罩失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
@@ -1182,22 +1178,12 @@ export function ImageStudioModal() {
       kind: 'delivered',
       agentText: `正在右侧新节点使用 ${modelShortLabel} 生成 AI 重打光结果`,
     });
-    void (async () => {
-      try {
-        await updateNodeData(newId, {
-          title: `${activeNode.data.title} · AI重打光`,
-          prompt,
-          model: effectiveModel,
-          params: nextParams,
-        });
-        await flushPendingNodeMutations([newId]);
-        await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '生成失败';
-        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      }
-    })();
+    void submitStudioNode(activeNode.id, newId, {
+      title: `${activeNode.data.title} · AI重打光`,
+      prompt,
+      model: effectiveModel,
+      params: nextParams,
+    }, '生成失败');
   };
 
   const getMaskCoords = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -1309,7 +1295,7 @@ export function ImageStudioModal() {
 
   const handleSubmitBrushTask = async () => {
     if (!canEditActiveCanvas || !maskCanvasRef.current) return;
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBrushWarning(null);
     setBusy(true);
     try {
@@ -1317,7 +1303,7 @@ export function ImageStudioModal() {
         maskCanvasRef.current,
         `${activeNode.id}_${activeTool}_mask.png`,
       );
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
       if (!hasPixels) {
         const warnText = '请先在图片上涂抹需要重绘或擦除的区域';
         setBrushWarning(warnText);
@@ -1340,11 +1326,11 @@ export function ImageStudioModal() {
           maskCanvasRef.current,
           `${activeNode.id}_${activeTool}.png`,
         );
-        if (cancelRef.current !== opToken) return;
+        if (!op.writable()) return;
         const trimmedEditPrompt = editPrompt.trim();
         if (!trimmedEditPrompt) {
-          await spawnUploadedImageNode(compFile, '画笔标注');
-          if (cancelRef.current !== opToken) return;
+          await spawnUploadedImageNode(op, compFile, '画笔标注');
+          if (!op.writable()) return;
           openImageStudio(null);
           setComposerBanner({ kind: 'delivered', agentText: '已将画笔标注保存为新参考节点' });
           return;
@@ -1353,8 +1339,8 @@ export function ImageStudioModal() {
           setBusy(false);
           return;
         }
-        const uploadedRef = await uploadAssetFile(compFile, buildEphemeralStudioUploadOptions());
-        if (cancelRef.current !== opToken) return;
+        const uploadedRef = await uploadAssetFile(compFile, { ...buildEphemeralStudioUploadOptions(), signal: op.signal });
+        if (!op.writable()) return;
         const label = '按画笔标注修改';
         const prompt = `根据图片上的画笔标注进行编辑：${trimmedEditPrompt}。移除所有标注/涂鸦线条，保持原构图不变。`;
         const nextParams: Record<string, unknown> = {
@@ -1379,22 +1365,12 @@ export function ImageStudioModal() {
           kind: 'delivered',
           agentText: `正在右侧新节点使用 ${modelShortLabel} 执行「${label}」`,
         });
-        void (async () => {
-          try {
-            await updateNodeData(newId, {
-              title: `${activeNode.data.title} · ${label}`,
-              prompt,
-              model: effectiveModel,
-              params: nextParams,
-            });
-            await flushPendingNodeMutations([newId]);
-            await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : '生成失败';
-            setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-            setComposerBanner({ kind: 'error', text: msg });
-          }
-        })();
+        void submitStudioNode(activeNode.id, newId, {
+          title: `${activeNode.data.title} · ${label}`,
+          prompt,
+          model: effectiveModel,
+          params: nextParams,
+        }, '生成失败');
         return;
       }
 
@@ -1402,8 +1378,8 @@ export function ImageStudioModal() {
         setBusy(false);
         return;
       }
-      const uploadedMask = await uploadAssetFile(maskFile, buildEphemeralStudioUploadOptions());
-      if (cancelRef.current !== opToken) return;
+      const uploadedMask = await uploadAssetFile(maskFile, { ...buildEphemeralStudioUploadOptions(), signal: op.signal });
+      if (!op.writable()) return;
       const label = activeTool === 'erase' ? '智能擦除涂抹区域' : '局部重绘';
       const prompt = `${activeNode.data.prompt || activeNode.data.title} · [${label}：${editPrompt.trim() || '自然修复融合涂抹区域'}]`;
       const nextParams: Record<string, unknown> = {
@@ -1428,24 +1404,14 @@ export function ImageStudioModal() {
         kind: 'delivered',
         agentText: `正在右侧新节点使用 ${modelShortLabel} 执行「${label}」`,
       });
-      void (async () => {
-        try {
-          await updateNodeData(newId, {
-            title: `${activeNode.data.title} · ${label}`,
-            prompt,
-            model: effectiveModel,
-            params: nextParams,
-          });
-          await flushPendingNodeMutations([newId]);
-          await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '生成失败';
-          setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-          setComposerBanner({ kind: 'error', text: msg });
-        }
-      })();
+      void submitStudioNode(activeNode.id, newId, {
+        title: `${activeNode.data.title} · ${label}`,
+        prompt,
+        model: effectiveModel,
+        params: nextParams,
+      }, '生成失败');
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提交涂抹编辑失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -1453,7 +1419,7 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
@@ -1487,27 +1453,17 @@ export function ImageStudioModal() {
       kind: 'delivered',
       agentText: `正在右侧使用 ${modelShortLabel} 生成「${yawLabel} · ${pitch}」新视角`,
     });
-    void (async () => {
-      try {
-        await updateNodeData(newId, {
-          title: `${activeNode.data.title} · ${yawLabel}${pitch}`,
-          prompt,
-          model: effectiveModel,
-          params: nextParams,
-        });
-        await flushPendingNodeMutations([newId]);
-        await executeNodeDirect(newId, prompt, effectiveModel, nextParams);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '生成失败';
-        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      }
-    })();
+    void submitStudioNode(activeNode.id, newId, {
+      title: `${activeNode.data.title} · ${yawLabel}${pitch}`,
+      prompt,
+      model: effectiveModel,
+      params: nextParams,
+    }, '生成失败');
   };
 
   const handleConfirmResize = async () => {
     if (!canEditActiveCanvas) return;
-    const opToken = cancelRef.current;
+    const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
       const file = await resizeImageToFile(
@@ -1516,16 +1472,16 @@ export function ImageStudioModal() {
         targetH,
         `${activeNode.id}_${targetW}x${targetH}.png`,
       );
-      if (cancelRef.current !== opToken) return;
-      await spawnUploadedImageNode(file, `${targetW}×${targetH}`);
-      if (cancelRef.current !== opToken) return;
+      if (!op.writable()) return;
+      await spawnUploadedImageNode(op, file, `${targetW}×${targetH}`);
+      if (!op.writable()) return;
       openImageStudio(null);
       setComposerBanner({
         kind: 'delivered',
         agentText: `已调整像素尺寸为 ${targetW}×${targetH} 并生成新节点`,
       });
     } catch (err) {
-      if (cancelRef.current !== opToken) return;
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '调整尺寸失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -1533,7 +1489,7 @@ export function ImageStudioModal() {
         text: msg,
       });
     } finally {
-      if (cancelRef.current === opToken) setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
@@ -1567,21 +1523,12 @@ export function ImageStudioModal() {
       kind: 'delivered',
       agentText: '正在右侧新节点执行一键主体抠图去背（Seedream 5.5 透明 PNG）',
     });
-    void Promise.resolve(
-      updateNodeData(newId, {
-        title: `${activeNode.data.title} · 透明抠图`,
-        prompt,
-        model,
-        params: nextParams,
-      }),
-    )
-      .then(() => flushPendingNodeMutations([newId]))
-      .then(() => executeNodeDirect(newId, prompt, model, nextParams))
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : '主体抠图失败';
-        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      });
+    void submitStudioNode(activeNode.id, newId, {
+      title: `${activeNode.data.title} · 透明抠图`,
+      prompt,
+      model,
+      params: nextParams,
+    }, '主体抠图失败');
   };
 
   const handleLayerDecompositionGenerate = () => {
@@ -1624,21 +1571,12 @@ export function ImageStudioModal() {
       kind: 'delivered',
       agentText: '正在使用 Seedream 5.5 智能拆解前景与背景图层...',
     });
-    void Promise.resolve(
-      updateNodeData(newId, {
-        title: `${activeNode.data.title} · 图层拆解`,
-        prompt,
-        model,
-        params: nextParams,
-      }),
-    )
-      .then(() => flushPendingNodeMutations([newId]))
-      .then(() => executeNodeDirect(newId, prompt, model, nextParams))
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : '智能图层拆解失败';
-        setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      });
+    void submitStudioNode(activeNode.id, newId, {
+      title: `${activeNode.data.title} · 图层拆解`,
+      prompt,
+      model,
+      params: nextParams,
+    }, '智能图层拆解失败');
   };
 
   const showCheckerboardStage =

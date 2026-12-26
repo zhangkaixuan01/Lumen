@@ -24,7 +24,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  executeNodeDirect,
   polishNodePromptApi,
   saveNodeToAssetsApi,
   triggerReceptionRun,
@@ -588,14 +587,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     });
     try {
       promptDirtyRef.current = false;
-      const saved = await target.save({
+      await target.submit({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
-      });
-      if (!saved) return;
-      await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
+      }, promptToRun, selectedModel, cleanParams);
     } catch (err) {
       if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
@@ -625,11 +622,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       setComposerBanner({ kind: 'error', text: msg });
       return;
     }
+    const target = captureMediaTarget(id);
     try {
       const rawText = await file.text();
-      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
-      const curOutput =
-        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
+      const latest = target.editable();
+      if (!latest) return;
+      const curOutput = latest.data.output;
       const curVersions = curOutput?.versions ?? versions;
       const prevCount = curOutput?.versions_count ?? 0;
       const maxVer = Math.max(
@@ -646,10 +644,11 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         created_at: new Date().toISOString(),
         text: rawText,
       };
-      await updateNodeData(id, {
+      const title = latest.data.title;
+      const saved = await target.save({
         title:
-          data.title && data.title !== 'Text' && data.title !== '文本'
-            ? data.title
+          title !== data.title || (title && title !== 'Text' && title !== '文本')
+            ? title
             : file.name.replace(/\.[^.]+$/, '').slice(0, 32) || file.name.slice(0, 32),
         output: {
           ...curOutput,
@@ -661,9 +660,11 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           versions_max_version: nextVer,
         },
       });
+      if (!saved) return;
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
       showToast(`已导入文档「${file.name}」`, 'success');
     } catch (err) {
+      if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '读取文本文件失败';
       setNodeRuntime(id, {
         status: 'failed',

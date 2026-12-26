@@ -6,6 +6,7 @@ const folders = [
   'components/canvas/nodes',
   'components/canvas/nodes/shared',
   'components/settings',
+  'components/canvas/studios',
 ];
 
 // Keep type-only dependencies out of the runtime import graph.

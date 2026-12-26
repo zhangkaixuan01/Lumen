@@ -1,3 +1,6 @@
+import { captureMediaTarget } from '../nodes/shared/mediaTarget';
+import { syncClipResults } from '../nodes/shared/mediaResults';
+import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -55,9 +58,6 @@ import {
   analyzeVideoBreakdownApi,
   applyVideoBreakdownApi,
   clipVideoNodeApi,
-  createCanvasEdgeApi,
-  executeNodeDirect,
-  fetchCanvasDetail,
   type NodeVideoClipResponse,
   uploadAssetFile,
   type VideoBreakdownAnalyzeResponse,
@@ -69,8 +69,6 @@ import { captureVideoFrameToFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
-  enqueueNodeMutation,
-  flushPendingNodeMutations,
   runWithoutTemporalHistory,
   useCanvasStore,
 } from '@/store/useCanvasStore';
@@ -191,6 +189,7 @@ function isSubtitleLikeNode(n: LumenMediaNode): boolean {
 }
 
 export function VideoStudioModal() {
+  const beginOperation = useStudioOperation('videoStudioNodeId');
   const nodeId = useRuntimeStore((s) => s.videoStudioNodeId);
   const activeTool = useRuntimeStore((s) => s.videoStudioTool);
   const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
@@ -215,13 +214,11 @@ export function VideoStudioModal() {
         isNodeModelProviderConfigured('video', m.id, providerStatus),
     );
 
-  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
   const addNode = useCanvasStore((s) => s.addNode);
   const onConnect = useCanvasStore((s) => s.onConnect);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
-  const updateNodeData = useCanvasStore((s) => s.updateNodeData);
   const upsertServerNodesAndEdges = useCanvasStore((s) => s.upsertServerNodesAndEdges);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -430,35 +427,18 @@ export function VideoStudioModal() {
   };
 
   const finalizeVideoClipSuccess = async (
+    op: StudioOperation,
     res: NodeVideoClipResponse,
     customSuccessText?: string,
   ) => {
-    if (activeCanvasId) {
-      try {
-        const detail = await fetchCanvasDetail(activeCanvasId);
-        upsertServerNodesAndEdges(
-          (detail.nodes ?? []) as unknown as Record<string, unknown>[],
-          (detail.edges ?? []) as unknown as Record<string, unknown>[],
-        );
-      } catch {
-        // SSE stream will also deliver node updates if available
-      }
-    }
-
     const fromItems = (res.items ?? [])
       .map((it) => it.node_id)
       .filter((id): id is string => Boolean(id));
     const createdNodeIds =
       fromItems.length > 0 ? fromItems : res.node_id ? [res.node_id] : [];
 
-    for (const nid of createdNodeIds) {
-      setNodeRuntime(nid, {
-        status: 'done',
-        progress: 100,
-        lockedByAgent: false,
-        message: '',
-      });
-    }
+    if (!await syncClipResults(op, createdNodeIds)) return;
+    for (const nid of createdNodeIds) markStudioResultDone(nid);
 
     openVideoStudio(null);
 
@@ -484,6 +464,7 @@ export function VideoStudioModal() {
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setBusyAction(`capture:${mode}`);
     setBusyMessage('正在提取高清视频帧...');
+    const op = beginOperation(activeNode.id);
     try {
       const label = mode === 'first' ? '首帧截图' : mode === 'last' ? '尾帧截图' : '当前帧截图';
       const file = await captureVideoFrameToFile(
@@ -493,12 +474,12 @@ export function VideoStudioModal() {
         videoRef.current,
         { canvasId: originCanvasId, nodeId: activeNode.id },
       );
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!op.writable()) return;
       const [uploaded, decodedDims] = await Promise.all([
-        uploadAssetFile(file, resolveActiveCanvasUploadSpace()),
+        uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal }),
         decodeImageFileDims(file),
       ]);
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!op.writable()) return;
 
       const vidW = Math.round(videoRef.current?.videoWidth || 0);
       const vidH = Math.round(videoRef.current?.videoHeight || 0);
@@ -566,69 +547,16 @@ export function VideoStudioModal() {
         },
       });
       if (nid) {
-        setNodeRuntime(nid, { status: 'done', progress: 100 });
-        const edgeId = `edg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const createdAtIso = new Date().toISOString();
-        useCanvasStore.setState((s) => ({
-          edges: [
-            ...s.edges,
-            {
-              id: edgeId,
-              type: 'scissorEdge',
-              source: activeNode.id,
-              target: nid,
-              animated: false,
-              data: { relation: 'derived', created_at: createdAtIso },
-            },
-          ],
-        }));
-        if (originCanvasId) {
-          void enqueueNodeMutation(
-            nid,
-            async () => {
-              await flushPendingNodeMutations([activeNode.id]);
-              const createdEdge = await createCanvasEdgeApi(originCanvasId, {
-                id: edgeId,
-                source_node_id: activeNode.id,
-                target_node_id: nid,
-                source_handle: null,
-                target_handle: null,
-                edge_meta: { relation: 'derived' },
-              });
-              if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
-                if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-                runWithoutTemporalHistory(() => {
-                  useCanvasStore.setState((s) => {
-                    if (s.activeCanvasId !== originCanvasId) return s;
-                    return {
-                      edges: s.edges.map((e) =>
-                        e.id === edgeId
-                          ? {
-                              ...e,
-                              id: createdEdge.id || edgeId,
-                              data: {
-                                ...(e.data ?? {}),
-                                ...(createdEdge.created_at
-                                  ? { created_at: createdEdge.created_at }
-                                  : {}),
-                              },
-                            }
-                          : e,
-                      ),
-                    };
-                  });
-                });
-              }
-            },
-            { canvasId: originCanvasId },
-          );
-        }
+        await connectDerivedProvenanceEdge(activeNode.id, nid);
+        if (!op.current()) return;
+        if (!markStudioResultDone(nid)) return;
         pulseFlashingNodes([nid]);
         pulseHighlightNode(nid);
       }
       openVideoStudio(null);
       showToast('已抓拍当前帧到画布', 'success');
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '截取视频帧失败';
       showToast(msg, 'warning');
       setComposerBanner({
@@ -636,8 +564,10 @@ export function VideoStudioModal() {
         text: msg,
       });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -650,22 +580,12 @@ export function VideoStudioModal() {
   ) => {
     if (!targetNodeId) return;
     const execModel = modelOverride ?? activeNode.data.model;
-    void (async () => {
-      try {
-        await updateNodeData(targetNodeId, {
-          title: titleText,
-          prompt: promptText,
-          ...(modelOverride ? { model: modelOverride } : {}),
-          ...(paramsObj ? { params: paramsObj } : {}),
-        });
-        await flushPendingNodeMutations([targetNodeId]);
-        await executeNodeDirect(targetNodeId, promptText, execModel, paramsObj);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '生成失败';
-        setNodeRuntime(targetNodeId, { status: 'failed', progress: 0, message: msg });
-        setComposerBanner({ kind: 'error', text: msg });
-      }
-    })();
+    void submitStudioNode(activeNode.id, targetNodeId, {
+      title: titleText,
+      prompt: promptText,
+      ...(modelOverride ? { model: modelOverride } : {}),
+      ...(paramsObj ? { params: paramsObj } : {}),
+    }, '生成失败', execModel);
   };
 
   const handleExportTrimmed = async () => {
@@ -678,6 +598,7 @@ export function VideoStudioModal() {
         ? '正在无损修剪片段并压制画布字幕...'
         : '正在执行 FFmpeg 无损区间修剪...',
     );
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'trim',
@@ -685,15 +606,18 @@ export function VideoStudioModal() {
         end_sec: Number(safeEnd.toFixed(2)),
         subtitle_node_id: selectedSubtitleNodeId || null,
         save_to_canvas: true,
-      });
-      await finalizeVideoClipSuccess(res);
+      }, op.signal);
+      await finalizeVideoClipSuccess(op, res);
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '导出修剪片段失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -703,6 +627,7 @@ export function VideoStudioModal() {
     const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
     setBusyAction('extract_audio');
     setBusyMessage('正在无损提取选段纯音轨 (WAV)...');
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'extract_audio',
@@ -710,18 +635,22 @@ export function VideoStudioModal() {
         end_sec: Number(safeEnd.toFixed(2)),
         output_format: 'wav',
         save_to_canvas: true,
-      });
+      }, op.signal);
       await finalizeVideoClipSuccess(
+        op,
         res,
         '零模型消耗 · 已提取选段纯音频节点 (WAV)，可直接连入声音复刻',
       );
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提取选段音轨失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -729,20 +658,24 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy) return;
     setBusyAction('split');
     setBusyMessage(`正在无损切分为 ${splitCount} 段分镜节点...`);
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'split',
         split_count: splitCount,
         save_to_canvas: true,
-      });
-      await finalizeVideoClipSuccess(res);
+      }, op.signal);
+      await finalizeVideoClipSuccess(op, res);
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '视频分段切分失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -750,20 +683,24 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy || !selectedSubtitleNodeId) return;
     setBusyAction('burn_subtitles');
     setBusyMessage('正在将画布字幕压制烧录为成片...');
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'burn_subtitles',
         subtitle_node_id: selectedSubtitleNodeId,
         save_to_canvas: true,
-      });
-      await finalizeVideoClipSuccess(res);
+      }, op.signal);
+      await finalizeVideoClipSuccess(op, res);
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '烧录字幕成片失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -864,6 +801,7 @@ export function VideoStudioModal() {
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
     setBusyAction('extend_last_frame');
     setBusyMessage('正在提取原视频尾帧作为续拍首帧...');
+    const op = beginOperation(activeNode.id);
     try {
       const isStaticImageFrameUrl = (cand?: string | null): boolean => {
         if (!cand) return false;
@@ -897,12 +835,12 @@ export function VideoStudioModal() {
             videoRef.current,
             { canvasId: originCanvasId, nodeId: activeNode.id },
           );
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-          const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          if (!op.writable()) return;
+          const uploaded = await uploadAssetFile(frameFile, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+          if (!op.writable()) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          if (!op.writable()) return;
           resolvedFrameUrl = safeThumbFallback || (!isRealVideo ? activeVideoUrl : '');
         }
       }
@@ -915,12 +853,16 @@ export function VideoStudioModal() {
       }
 
       if (!activeNode.data.output?.last_frame_url && resolvedFrameUrl !== activeVideoUrl) {
-        void updateNodeData(activeNode.id, {
-          output: {
-            ...activeNode.data.output,
-            last_frame_url: resolvedFrameUrl,
-          },
-        });
+        const latest = useCanvasStore.getState().nodes.find((n) => n.id === activeNode.id);
+        if (latest?.type !== 'mediaNode' || latest.data.output?.url !== activeNode.data.output?.url) return;
+        if (latest.data.output?.last_frame_url) {
+          resolvedFrameUrl = latest.data.output.last_frame_url;
+        } else {
+          const saved = await captureMediaTarget(activeNode.id).save({
+            output: { ...latest.data.output, last_frame_url: resolvedFrameUrl },
+          });
+          if (!saved || !op.writable()) return;
+        }
       }
 
       const contCaps = getVideoModelCapabilities(continuationModel);
@@ -981,12 +923,15 @@ export function VideoStudioModal() {
         continuationModel,
       );
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提取尾帧接续延长失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusyAction(null);
-      setBusyMessage('');
+      if (op.ownsPanel()) {
+        setBusyAction(null);
+        setBusyMessage('');
+      }
     }
   };
 
@@ -1259,14 +1204,15 @@ export function VideoStudioModal() {
     const reqCanvasId = useCanvasStore.getState().activeCanvasId;
     setBusyAction('breakdown_analyze');
     setBusyMessage('AI 导演语义切镜与 FFmpeg 毫秒级磁吸抽帧中...');
+    const op = beginOperation(activeNode.id);
     try {
       const res = await analyzeVideoBreakdownApi(reqNodeId, {
         max_shots: bdMaxShots,
         sensitivity: bdSensitivity,
         adaptation_hint: bdAdaptationHint.trim() || null,
-      });
+      }, op.signal);
       if (
-        bdReqSeqRef.current !== reqSeq ||
+        !op.current() || bdReqSeqRef.current !== reqSeq ||
         useCanvasStore.getState().activeCanvasId !== reqCanvasId ||
         useRuntimeStore.getState().videoStudioNodeId !== reqNodeId
       ) {
@@ -1279,12 +1225,13 @@ export function VideoStudioModal() {
       setBdActiveShotIndex(res.shots[0]?.index ?? null);
       showToast(`已拆解出 ${res.shots.length} 个分镜并提取高清首帧`, 'success');
     } catch (err) {
+      if (!op.current()) return;
       if (bdReqSeqRef.current !== reqSeq) return;
       const msg = err instanceof Error ? err.message : '视频分镜拉片拆解失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      if (bdReqSeqRef.current === reqSeq) {
+      if (op.ownsPanel() && bdReqSeqRef.current === reqSeq) {
         setBusyAction(null);
         setBusyMessage('');
       }
@@ -1325,6 +1272,7 @@ export function VideoStudioModal() {
         ? `正在无损切分 ${chosenBdShots.length} 段原片并铺入分镜拉片工作流...`
         : `正在将 ${chosenBdShots.length} 组首帧、拉片脚本与复刻骨架铺入画布...`,
     );
+    const op = beginOperation(activeNode.id);
     try {
       const res = await applyVideoBreakdownApi(reqNodeId, {
         include_summary_card: bdIncludeSummaryCard,
@@ -1351,8 +1299,8 @@ export function VideoStudioModal() {
           image_prompt: s.image_prompt,
           video_prompt: s.video_prompt,
         })),
-      });
-      if (useCanvasStore.getState().activeCanvasId !== reqCanvasId) {
+      }, op.signal);
+      if (!op.current() || bdReqSeqRef.current !== reqSeq || useCanvasStore.getState().activeCanvasId !== reqCanvasId) {
         return;
       }
 
@@ -1380,12 +1328,13 @@ export function VideoStudioModal() {
         : `已铺入 ${chosenBdShots.length} 镜拉片首帧与拆解脚本`;
       showToast(msg, 'success');
     } catch (err) {
+      if (!op.current()) return;
       if (bdReqSeqRef.current !== reqSeq) return;
       const msg = err instanceof Error ? err.message : '铺入分镜拉片失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      if (bdReqSeqRef.current === reqSeq) {
+      if (op.ownsPanel() && bdReqSeqRef.current === reqSeq) {
         setBusyAction(null);
         setBusyMessage('');
       }

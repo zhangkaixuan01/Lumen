@@ -1,3 +1,6 @@
+import { getCanvasEpoch } from '@/store/canvasSession';
+import { getSessionGeneration } from '@/store/useNavigationStore';
+import { watchGroupWrites, groupInputs, groupNodeBusy } from './groupExecution';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeResizer, NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
@@ -90,8 +93,8 @@ const GROUP_COLOR_THEMES: Record<
   },
 };
 
-function collectGroupMediaNodes(groupId: string): LumenMediaNode[] {
-  const { nodes: allNodes, edges: allEdges } = useCanvasStore.getState();
+function groupMembers(groupId: string): LumenMediaNode[] {
+  const { nodes: allNodes } = useCanvasStore.getState();
   const grp = allNodes.find((n) => n.id === groupId);
   if (!grp || grp.type !== 'groupNode') return [];
 
@@ -115,7 +118,13 @@ function collectGroupMediaNodes(groupId: string): LumenMediaNode[] {
     );
   }
 
+  return inside;
+}
+
+function collectGroupMediaNodes(groupId: string): LumenMediaNode[] {
+  const inside = groupMembers(groupId);
   if (inside.length <= 1) return inside;
+  const { edges: allEdges } = useCanvasStore.getState();
 
   // Topological sort so upstream nodes inside the group execute first
   const idSet = new Set(inside.map((n) => n.id));
@@ -460,7 +469,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
   const handleConfirmRunGroup = async () => {
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId || '';
-    if (isGroupWaveRunning(originCanvasId, id)) return;
+    if (!originCanvasId || !useCanvasStore.getState().canEditActiveCanvas ||
+        isGroupWaveRunning(originCanvasId, id)) return;
+    const generation = getSessionGeneration();
+    const epoch = getCanvasEpoch();
     const waves = collectGroupTopologicalWaves(id);
     const totalExecCount = waves.reduce((acc, w) => acc + w.length, 0);
     setActivePopover(null);
@@ -483,6 +495,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
     }
 
     const abortCtrl = startGroupWave(originCanvasId, id);
+    const cancelled = () => abortCtrl.signal.aborted || epoch !== getCanvasEpoch() ||
+      generation !== getSessionGeneration() ||
+      useCanvasStore.getState().activeCanvasId !== originCanvasId;
+    const inputs = groupInputs(execIdSet, useCanvasStore.getState().edges);
 
     setComposerBanner({
       kind: 'delivered',
@@ -495,27 +511,37 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
     let skippedCount = 0;
     let lastDoneNodeId: string | undefined;
 
+    const writes = watchGroupWrites(inputs);
     try {
+      await writes.wait();
       for (let wi = 0; wi < waves.length; wi += 1) {
-        if (
-          abortCtrl.signal.aborted ||
-          (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
-        ) {
+        if (cancelled()) {
           break;
         }
         const wave = waves[wi];
-        const latestNodesById = new Map(
-          useCanvasStore
-            .getState()
-            .nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode' && !n.hidden)
-            .map((n) => [n.id, n]),
-        );
+        const waveIds = new Set(wave.map((node) => node.id));
+        if (wi > 0) await writes.wait(waveIds);
+        if (cancelled()) return;
+        const canvas = useCanvasStore.getState();
+        if (!canvas.canEditActiveCanvas) {
+          setComposerBanner({ kind: 'error', text: '画布权限已变更，已停止后续生成' });
+          return;
+        }
+        const currentInputs = groupInputs(waveIds, canvas.edges);
+        const liveRuntime = useRuntimeStore.getState().nodeRuntime;
+        const allNodeIds = new Set(canvas.nodes.map((node) => node.id));
+        const latestNodesById = new Map(groupMembers(id).map((n) => [n.id, n]));
 
         const runnableNodes: LumenMediaNode[] = [];
         const runtimeBatch: Record<string, Partial<NodeRuntimeInfo>> = {};
         for (const nd of wave) {
           const fresh = latestNodesById.get(nd.id);
-          if (!fresh || fresh.data.locked) {
+          if (!writes.ready(nd.id, currentInputs.get(nd.id)!, allNodeIds, canvas.hasPendingNodeMutation)) {
+            failedOrSkippedIds.add(nd.id);
+            failedCount++;
+            continue;
+          }
+          if (!fresh || isNonExecutableReferenceNode(fresh) || groupNodeBusy(liveRuntime[nd.id])) {
             failedOrSkippedIds.add(nd.id);
             skippedCount += 1;
             continue;
@@ -546,6 +572,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
         if (runnableNodes.length === 0) continue;
 
+        const queued = useRuntimeStore.getState().nodeRuntime;
         const dispatchFailedIds = new Set<string>();
         await Promise.all(
           runnableNodes.map(async (nd) => {
@@ -581,12 +608,10 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
               dispatchFailedIds.add(nd.id);
               failedOrSkippedIds.add(nd.id);
               failedCount += 1;
-              if (
-                abortCtrl.signal.aborted ||
-                (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
-              ) {
+              if (cancelled()) {
                 return;
               }
+              if (useRuntimeStore.getState().nodeRuntime[nd.id] !== queued[nd.id]) return;
               setNodeRuntime(nd.id, {
                 status: 'failed',
                 progress: 0,
@@ -598,10 +623,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           }),
         );
 
-        if (
-          abortCtrl.signal.aborted ||
-          (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
-        ) {
+        if (cancelled()) {
           break;
         }
 
@@ -611,10 +633,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
         if (enqueuedIds.length > 0) {
           await waitForWaveSettlement(enqueuedIds, originCanvasId, abortCtrl.signal);
-          if (
-            abortCtrl.signal.aborted ||
-            (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
-          ) {
+          if (cancelled()) {
             break;
           }
           const liveAfterSet = new Set(
@@ -642,10 +661,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         }
       }
 
-      if (
-        abortCtrl.signal.aborted ||
-        (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId)
-      ) {
+      if (cancelled()) {
         return;
       }
 
@@ -660,13 +676,14 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           kind: 'error',
           text: `「${titleVal}」执行结束：成功 ${succeededCount} 项，失败 ${failedCount} 项${skippedCount > 0 ? `，跳过下游 ${skippedCount} 项` : ''}`,
         });
-      } else if (succeededCount > 0) {
+      } else if (skippedCount > 0) {
         setComposerBanner({
           kind: 'delivered',
-          agentText: `「${titleVal}」执行完成：成功 ${succeededCount} 项`,
+          agentText: `「${titleVal}」执行完成：成功 ${succeededCount} 项，跳过 ${skippedCount} 项`,
         });
       }
     } finally {
+      writes.stop();
       finishGroupWave(originCanvasId, id, abortCtrl);
     }
   };

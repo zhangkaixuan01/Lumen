@@ -36,6 +36,7 @@ from app.providers.volcengine.audio import (
     is_seed_audio_1_5_model,
 )
 from app.providers.volcengine.client import ARK_PROBE_MODELS
+from app.services.usage_audit import drain_pending_audit_tasks, set_audit_session_factory
 from app.storage.local import LocalStorageProvider
 
 
@@ -402,6 +403,7 @@ async def test_direct_runner_spawns_seed_audio_1_5_stems_dubbed_video_and_srt(
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    set_audit_session_factory(session_factory)
 
     async def _fake_lock(*_a, **_kw):
         return "tok_sa15"
@@ -500,6 +502,8 @@ async def test_direct_runner_spawns_seed_audio_1_5_stems_dubbed_video_and_srt(
             sub_nd = next(n for n in all_nodes if n.node_type == "text")
             assert "Hello world" in str((sub_nd.output or {}).get("text") or "")
     finally:
+        await drain_pending_audit_tasks()
+        set_audit_session_factory(None)
         await engine.dispose()
 
 
@@ -689,6 +693,7 @@ async def test_seed_audio_1_5_review_regressions(tmp_path, monkeypatch: pytest.M
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    set_audit_session_factory(session_factory)
 
     async def _fake_lock(*_a, **_kw):
         return "tok_reg"
@@ -858,4 +863,6 @@ async def test_seed_audio_1_5_review_regressions(tmp_path, monkeypatch: pytest.M
                     allow_sandbox=False,
                 )
     finally:
+        await drain_pending_audit_tasks()
+        set_audit_session_factory(None)
         await engine.dispose()

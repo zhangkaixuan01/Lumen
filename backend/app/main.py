@@ -19,6 +19,7 @@ from app.core.client_ip import current_client_ip_var, extract_client_ip_from_hea
 from app.core.config import get_settings
 from app.core.database import close_db, ensure_default_admin_user, init_db_tables
 from app.core.redis import close_redis
+from app.core.stream_drain import watch_drain_file
 from app.providers import get_model_registry
 from app.providers.registry import close_cached_registries
 from app.storage import get_storage_provider
@@ -114,7 +115,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Warm up pluggable storage & model registries on startup so misconfiguration fails fast
     get_storage_provider()
     get_model_registry()
-    yield
+    async with watch_drain_file(app):
+        yield
     with contextlib.suppress(Exception):
         from app.services.usage_audit import drain_pending_audit_tasks
 

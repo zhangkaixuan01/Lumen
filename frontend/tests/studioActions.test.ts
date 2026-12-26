@@ -1,0 +1,249 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import { executeNodeDirect } from '@/api/canvasElements';
+import { fetchCanvasDetail } from '@/api/workspace';
+import { queueNodeWrites, waitForNodeWrites } from '@/store/canvasMutationQueue';
+import { canvasModuleBag, nodePatchQueue } from '@/store/canvasSession';
+import { watchGroupWrites, groupInputs, groupNodeBusy } from '@/components/canvas/nodes/groupExecution';
+import {
+  markStudioResultDone, submitStudioNode, useStudioOperation, type StudioOperation,
+} from '@/components/canvas/studios/studioActions';
+import { syncClipResults } from '@/components/canvas/nodes/shared/mediaResults';
+import type { CanvasSummary } from '@/types/canvas';
+
+const mock = vi.hoisted(() => ({
+  state: {
+    activeCanvasId: 'c', canEditActiveCanvas: true, nodes: [{ id: 'n', type: 'mediaNode', data: {} }, { id: 'ref', type: 'mediaNode', data: {} }],
+    edges: [{ source: 'ref', target: 'n' }] as { source: string; target: string }[], upsertServerNodesAndEdges: vi.fn(), updateNodeData: vi.fn(),
+  },
+  runtime: { nodeRuntime: {}, setNodeRuntime: vi.fn(), setComposerBanner: vi.fn(), imageStudioNodeId: 'n' },
+  events: new Set<(a: unknown, b: unknown) => void>(),
+}));
+vi.mock('@/api/canvasElements', () => ({ executeNodeDirect: vi.fn() }));
+vi.mock('@/api/workspace', () => ({ fetchCanvasDetail: vi.fn() }));
+vi.mock('@/store/useCanvasStore', () => ({ useCanvasStore: { getState: () => mock.state, subscribe: () => () => {} } }));
+vi.mock('@/store/useRuntimeStore', () => ({
+  useRuntimeStore: {
+    getState: () => mock.runtime,
+    subscribe: (event: (a: unknown, b: unknown) => void) => {
+      mock.events.add(event);
+      return () => mock.events.delete(event);
+    },
+  },
+}));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+  nodePatchQueue.clear();
+  mock.state.activeCanvasId = 'c';
+  mock.state.edges = [{ source: 'ref', target: 'n' }];
+  mock.state.nodes[1].data = {};
+  mock.runtime.nodeRuntime = {};
+  mock.state.nodes[0].data = {};
+  mock.state.canEditActiveCanvas = true;
+});
+
+it('blocks paid POST after a failed edge dependency and accepts a new independent edit', async () => {
+  const save = vi.fn(async () => {});
+  mock.state.updateNodeData.mockImplementation(() => queueNodeWrites(['n'], save, vi.fn(), true));
+  void queueNodeWrites(['src','n'], async () => { throw new Error('edge conflict'); }, vi.fn());
+  await submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  expect(save).not.toHaveBeenCalled();
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledWith('n', expect.objectContaining({ message: 'edge conflict' }));
+  await submitStudioNode('ref', 'n', { prompt: 'next', model: 'm', params: { x: 1 } }, 'failed');
+  expect(executeNodeDirect).toHaveBeenCalledExactlyOnceWith('n','next','m',{ x: 1 });
+});
+
+it('observes changes queued during the save and drops late errors after navigation', async () => {
+  mock.state.updateNodeData.mockImplementation(() => queueNodeWrites(['n'], async () => {
+    void queueNodeWrites(['n'], async () => { throw new Error('late'); }, vi.fn());
+  }, vi.fn(), true));
+  await submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  mock.state.updateNodeData.mockImplementationOnce(async () => {
+    mock.state.activeCanvasId = 'other';
+    throw new Error('late');
+  });
+  await submitStudioNode('ref', 'n', { prompt: 'q' }, 'failed');
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledTimes(1);
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+});
+
+it('isolates failed references by branch and leaves busy nodes alone', async () => {
+  const inputs = groupInputs(new Set(['a','b']), [{source:'ref',target:'a'}]);
+  void queueNodeWrites(['ref'], async () => { throw new Error('conflict'); }, vi.fn());
+  const writes = watchGroupWrites(inputs);
+  await writes.wait();
+  const existing = new Set(['a', 'b', 'ref']);
+  expect(writes.ready('a', inputs.get('a')!, existing, () => false)).toBe(false);
+  expect(writes.ready('b', inputs.get('b')!, existing, () => false)).toBe(true);
+  writes.stop();
+  expect(groupNodeBusy({ status: 'planning', progress: 0 })).toBe(true);
+  expect(groupNodeBusy({ status: 'done', progress: 100, lockedByAgent: true })).toBe(true);
+  expect(groupNodeBusy(undefined)).toBe(false);
+});
+
+it('expires the dependent action even if a write never resolves', async () => {
+  vi.useFakeTimers();
+  const wait = waitForNodeWrites([], new Promise<void>(() => {}), 100);
+  const checked = expect(wait).rejects.toThrow('超时');
+  await vi.advanceTimersByTimeAsync(100);
+  await checked;
+});
+
+it('rejects a late snapshot after closing and reopening the same editor or switching canvases', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let begin!: (id: string) => StudioOperation;
+  function Panel() {
+    begin = useStudioOperation('imageStudioNodeId');
+    return null;
+  }
+  const root = createRoot(document.createElement('div'));
+  const detail = {
+    id: 'c', nodes: [{id: 'n'}, {id: 'made'}, {id: 'other'}],
+    edges: [{id: 'e', source_node_id: 'n', target_node_id: 'made'}],
+  } as unknown as CanvasSummary;
+  vi.mocked(fetchCanvasDetail).mockResolvedValue(detail);
+  try {
+    await act(async () => root.render(createElement(Panel)));
+    mock.state.nodes[0].data = { output: { url: 'same', active_version: 1 } };
+    const earlier = begin('n');
+    mock.state.nodes[0].data = { output: { url: 'same', active_version: 1, last_frame_url: 'thumb' } };
+    expect(earlier.writable()).toBe(true);
+    mock.state.nodes[0].data = { output: { url: 'same', active_version: 2 } };
+    expect(earlier.writable()).toBe(false);
+    expect(earlier.ownsPanel()).toBe(true);
+    const prev = begin('n');
+    const first = syncClipResults(prev, ['made']);
+    for (const callback of mock.events) callback({ imageStudioNodeId: null }, mock.runtime);
+    expect(prev.signal.aborted).toBe(true);
+    expect(await first).toBe(false);
+    const second = syncClipResults(begin('n'), ['made']);
+    mock.state.activeCanvasId = 'other';
+    expect(await second).toBe(false);
+    expect(mock.state.upsertServerNodesAndEdges).not.toHaveBeenCalled();
+    mock.state.activeCanvasId = 'c';
+    expect(await syncClipResults(begin('n'), ['made'])).toBe(true);
+    expect(mock.state.upsertServerNodesAndEdges).toHaveBeenCalledExactlyOnceWith([{id: 'made'}], detail.edges);
+  } finally {
+    await act(async () => root.unmount());
+  }
+  expect(mock.events.size).toBe(0);
+});
+
+it('does not submit when permissions or references change during a save, even on returning to the same canvas', async () => {
+  const save = mock.state.updateNodeData;
+  save.mockImplementationOnce(async () => { mock.state.canEditActiveCanvas = false; });
+  await submitStudioNode('ref', 'n', { prompt: 'permission' }, 'failed');
+  mock.state.canEditActiveCanvas = true;
+  save.mockImplementationOnce(async () => { canvasModuleBag.canvasEpoch += 2; });
+  await submitStudioNode('ref', 'n', { prompt: 'reopened' }, 'failed');
+  save.mockImplementationOnce(async () => { mock.state.edges.push({ source: 'other', target: 'n' }); });
+  await submitStudioNode('ref', 'n', { prompt: 'changed' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledTimes(2);
+});
+
+it('blocks direct generation on a pending failure in an upstream reference', async () => {
+  mock.state.edges = [{ source: 'ref', target: 'n' }];
+  void queueNodeWrites(['ref'], async () => { throw new Error('update failed'); }, vi.fn());
+  await submitStudioNode('ref', 'n', { prompt: 'using ref' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+});
+
+it.each(['prompt', 'model', 'params'])('does not submit with obsolete %s', async (key) => {
+  mock.state.updateNodeData.mockImplementationOnce(async () => {
+    mock.state.nodes[0].data = { prompt: 'pending' };
+    await Promise.resolve();
+    mock.state.nodes[0].data = { prompt: 'pending', [key]: key === 'params' ? { size: '2K' } : 'changed' };
+  });
+  await submitStudioNode('ref', 'n', { prompt: 'pending' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledWith('n', expect.objectContaining({
+    message: expect.stringContaining('已变更'),
+  }));
+});
+
+it('remembers a fast reference failure while another save is still pending', async () => {
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  mock.state.edges = [{ source: 'ref', target: 'n' }];
+  mock.state.updateNodeData.mockReturnValueOnce(slow);
+  const request = submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  await queueNodeWrites(['ref'], async () => { throw new Error('late conflict'); }, vi.fn());
+  release();
+  await request;
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledWith('n', expect.objectContaining({ message: 'late conflict' }));
+});
+
+it('keeps fast failures isolated while waiting for a slow independent branch', async () => {
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  void queueNodeWrites(['b'], () => slow, vi.fn());
+  const inputs = groupInputs(new Set(['a', 'b']), [{ source: 'ref', target: 'a' }]);
+  const writes = watchGroupWrites(inputs);
+  const result = writes.wait();
+  await queueNodeWrites(['ref'], async () => { throw new Error('late conflict'); }, vi.fn());
+  release();
+  await result;
+  const existing = new Set(['a', 'b', 'ref']);
+  expect(writes.ready('a', inputs.get('a')!, existing, () => false)).toBe(false);
+  expect(writes.ready('b', inputs.get('b')!, existing, () => false)).toBe(true);
+  writes.stop();
+});
+
+it('rejects a changed slot, relation or failed edit between waves even with the same sources', async () => {
+  const input = (slot: string, relation = 'reference') => groupInputs(
+    new Set(['a']), [{ source: 'ref', target: 'a', data: { slot, relation } }],
+  );
+  const writes = watchGroupWrites(input('first_frame'));
+  const ready = (slot: string, relation?: string) =>
+    writes.ready('a', input(slot, relation).get('a')!, new Set(['a', 'ref']), () => false);
+  await writes.wait();
+  expect(ready('first_frame')).toBe(true);
+  expect(ready('last_frame')).toBe(false);
+  expect(ready('first_frame', 'derived')).toBe(false);
+  await queueNodeWrites(['ref'], async () => { throw new Error('conflict'); }, vi.fn());
+  await writes.wait(new Set(['a']));
+  expect(ready('first_frame')).toBe(false);
+  writes.stop();
+});
+
+it('requires the intended connection and a stable source version before a studio POST', async () => {
+  mock.state.edges = [];
+  await submitStudioNode('ref', 'n', { prompt: 'missing' }, 'failed');
+  expect(mock.state.updateNodeData).not.toHaveBeenCalled();
+  mock.state.edges = [{ source: 'ref', target: 'n' }];
+  mock.state.updateNodeData.mockImplementationOnce(async () => {
+    mock.state.nodes[1].data = { output: { active_version_id: 'replaced' } };
+  });
+  await submitStudioNode('ref', 'n', { prompt: 'replaced' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+});
+
+it('preserves an SSE result if the generation response fails late', async () => {
+  mock.runtime.nodeRuntime = { n: { status: 'generating' } };
+  vi.mocked(executeNodeDirect).mockImplementationOnce(async () => {
+    mock.runtime.nodeRuntime = { n: { status: 'done' } };
+    throw new Error('lost response');
+  });
+  await submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  expect(executeNodeDirect).toHaveBeenCalledTimes(1);
+  expect(mock.runtime.setNodeRuntime).not.toHaveBeenCalled();
+});
+
+it('does not re-create deleted results or overwrite the runtime of an active job', () => {
+  expect(markStudioResultDone('deleted')).toBe(false);
+  mock.runtime.nodeRuntime = { n: { status: 'generating' } };
+  expect(markStudioResultDone('n')).toBe(false);
+  expect(mock.runtime.setNodeRuntime).not.toHaveBeenCalled();
+  mock.runtime.nodeRuntime = {};
+  expect(markStudioResultDone('n')).toBe(true);
+  expect(mock.runtime.setNodeRuntime).toHaveBeenCalledTimes(1);
+});

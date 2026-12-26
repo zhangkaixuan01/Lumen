@@ -1,3 +1,4 @@
+import { AudioTuningPanel } from './AudioTuningPanel';
 import {
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
@@ -34,7 +35,7 @@ import {
   UserRound,
   Volume2,
 } from 'lucide-react';
-import { executeNodeDirect, polishNodePromptApi, uploadAssetFile } from '@/api';
+import { polishNodePromptApi, uploadAssetFile } from '@/api';
 import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
 import { type VoiceCloneRecord } from '@/api/voiceClones';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
@@ -72,10 +73,9 @@ import {
 import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
-import { Badge, SegmentedControl, Slider, Switch } from '@/components/ui';
+import { Badge, Switch } from '@/components/ui';
 import {
   ALL_AUDIO_VOICE_OPTIONS,
-  AUDIO_DIALOGUE_ENHANCEMENT_OPTIONS,
   AUDIO_DUBBING_LANGUAGES,
   AUDIO_FORMAT_OPTIONS,
   AUDIO_MODELS,
@@ -371,7 +371,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !isSeparateMode && !isDubbingMode && !isQwen3Vc && !isVolcIcl && !isMiniMaxMusic;
   const supportsVolumeSlider =
     !isSeparateMode && !isDubbingMode && !isQwen3Vc && !isMiniMaxMusic;
-  const hasAnyTuningSlider = supportsSpeedSlider || supportsPitchSlider || supportsVolumeSlider;
   const activeAudioLeftItems =
     isMiniMaxSpeech || isMiniMaxMusic
       ? AUDIO_VOICE_LEFT_CONTEXT_ITEMS.filter((it) => it.modality === 'text')
@@ -1740,14 +1739,12 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      const saved = await target.save({
+      await target.submit({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
-      });
-      if (!saved) return;
-      await executeNodeDirect(id, promptToRun, selectedModel, execParams);
+      }, promptToRun, selectedModel, execParams);
     } catch (err) {
       if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
@@ -4239,202 +4236,35 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </button>
 
                 {settingsMenuOpen && (
-                  <div
-                    style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                    className={`${menuPopDirectionCls} nodrag nopan absolute left-0 max-h-[min(360px,calc(var(--lumen-stage-h,100vh)-180px))] w-[268px] max-w-[calc(var(--lumen-stage-w,100vw)-112px)] space-y-3 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-elevated p-3.5 shadow-lm-lg`}
-                  >
-                    {supportsFormatSelect ? (
-                      <div>
-                        <div className="mb-1.5 flex items-center justify-between">
-                          <span className="text-[11px] font-medium text-fg-faint">输出格式</span>
-                          {!isDefaultTuning && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSpeedRatio(1.0);
-                                setPitch(0);
-                                setVolumeRatio(1.0);
-                                setSubtitlesOn(false);
-                                setDialogueEnhancement('off');
-                                syncAudioParams({
-                                  speed_ratio: 1.0,
-                                  pitch: 0,
-                                  volume_ratio: 1.0,
-                                  subtitles: false,
-                                  dialogue_enhancement: 'off',
-                                });
-                              }}
-                              className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
-                            >
-                              重置参数
-                            </button>
-                          )}
-                        </div>
-                        <SegmentedControl<AudioFormat>
-                          size="sm"
-                          fullWidth
-                          value={effectiveAudioFormat}
-                          onChange={(val) => {
-                            setAudioFormat(val);
-                            syncAudioParams({ format: val });
-                          }}
-                          options={availableFormatOptions.map((f) => ({
-                            value: f.id,
-                            label: f.label,
-                          }))}
-                        />
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between text-[11px] text-fg-faint">
-                        <span>
-                          {isMiniMaxMusic
-                            ? '输出格式：MP3（44.1kHz / 256kbps）'
-                            : '输出格式：WAV（Qwen3-TTS 固定）'}
-                        </span>
-                        {!isDefaultTuning && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSubtitlesOn(false);
-                              syncAudioParams({ subtitles: false });
-                            }}
-                            className="font-medium text-accent hover:underline cursor-pointer"
-                          >
-                            重置参数
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {hasAnyTuningSlider && (
-                      <div className="space-y-2.5">
-                        {supportsSpeedSlider && (
-                          <div
-                            title={isSpeedLockedByVideo ? '同步输出视频时语速自动锁定原速' : undefined}
-                            className={`space-y-1 ${isSpeedLockedByVideo ? 'opacity-60' : ''}`}
-                          >
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="text-fg-muted">语速</span>
-                              <span className="font-medium tabular-nums text-fg">
-                                {isSpeedLockedByVideo ? '1.0x (原速)' : `${speedRatio.toFixed(1)}x`}
-                              </span>
-                            </div>
-                            <Slider
-                              min={0.5}
-                              max={2.0}
-                              step={0.1}
-                              value={isSpeedLockedByVideo ? 1.0 : speedRatio}
-                              disabled={isSpeedLockedByVideo}
-                              ariaLabel="语速"
-                              onChange={(val) => {
-                                setSpeedRatio(val);
-                                syncAudioParams({ speed_ratio: val });
-                              }}
-                            />
-                          </div>
-                        )}
-
-                        {supportsPitchSlider && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="text-fg-muted">声调</span>
-                              <span className="font-medium tabular-nums text-fg">
-                                {pitch > 0 ? `+${pitch}` : pitch}
-                              </span>
-                            </div>
-                            <Slider
-                              min={-12}
-                              max={12}
-                              step={1}
-                              value={pitch}
-                              ariaLabel="声调"
-                              onChange={(val) => {
-                                setPitch(val);
-                                syncAudioParams({ pitch: val });
-                              }}
-                            />
-                          </div>
-                        )}
-
-                        {supportsVolumeSlider && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="text-fg-muted">音量</span>
-                              <span className="font-medium tabular-nums text-fg">
-                                {volumeRatio.toFixed(1)}x
-                              </span>
-                            </div>
-                            <Slider
-                              min={0.5}
-                              max={2.0}
-                              step={0.1}
-                              value={volumeRatio}
-                              ariaLabel="音量"
-                              onChange={(val) => {
-                                setVolumeRatio(val);
-                                syncAudioParams({ volume_ratio: val });
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {isDubbingMode && (
-                      <div title="压低背景音">
-                        <div className="mb-1.5 text-[11px] font-medium text-fg-faint">
-                          人声增强
-                        </div>
-                        <SegmentedControl<AudioDialogueEnhancement>
-                          size="sm"
-                          fullWidth
-                          value={dialogueEnhancement}
-                          onChange={(val) => {
-                            setDialogueEnhancement(val);
-                            syncAudioParams({ dialogue_enhancement: val });
-                          }}
-                          options={AUDIO_DIALOGUE_ENHANCEMENT_OPTIONS.map((o) => ({
-                            value: o.value,
-                            label: o.label,
-                          }))}
-                        />
-                      </div>
-                    )}
-
-                    {isAudio15 && (isDubbingMode || hasUpstreamVideoRef) && !isSeparateMode && (
-                      <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
-                        <span className="text-[12px] text-fg-muted">
-                          {isDubbingMode ? '同步输出「翻配视频」节点' : '同步输出「配音视频」节点'}
-                        </span>
-                        <Switch
-                          size="sm"
-                          checked={includeVideo}
-                          ariaLabel="同步输出视频节点"
-                          onChange={(val) => {
-                            setIncludeVideo(val);
-                            syncAudioParams({ include_video: val });
-                          }}
-                        />
-                      </div>
-                    )}
-
-                    {!isSeparateMode && (
-                      <div className="flex items-center justify-between gap-3 border-t border-line pt-2.5">
-                        <span className="text-[12px] text-fg-muted">
-                          {isDubbingMode ? '自动生成「双语字幕」节点' : '自动生成「音频字幕」节点'}
-                        </span>
-                        <Switch
-                          size="sm"
-                          checked={subtitlesOn}
-                          ariaLabel="自动生成音频字幕节点"
-                          onChange={(val) => {
-                            setSubtitlesOn(val);
-                            syncAudioParams({ subtitles: val });
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
+                  <AudioTuningPanel
+                    menuPopDirectionCls={menuPopDirectionCls}
+                    supportsFormatSelect={supportsFormatSelect}
+                    availableFormatOptions={availableFormatOptions}
+                    isDefaultTuning={isDefaultTuning}
+                    isMiniMaxMusic={isMiniMaxMusic}
+                    supportsSpeedSlider={supportsSpeedSlider}
+                    supportsPitchSlider={supportsPitchSlider}
+                    supportsVolumeSlider={supportsVolumeSlider}
+                    isSpeedLockedByVideo={isSpeedLockedByVideo}
+                    isDubbingMode={isDubbingMode}
+                    showVideoToggle={isAudio15 && (isDubbingMode || hasUpstreamVideoRef) && !isSeparateMode}
+                    isSeparateMode={isSeparateMode}
+                    values={{
+                      format: effectiveAudioFormat, speed_ratio: speedRatio, volume_ratio: volumeRatio,
+                      pitch, dialogue_enhancement: dialogueEnhancement, include_video: includeVideo,
+                      subtitles: subtitlesOn,
+                    }}
+                    onChange={(patch) => {
+                      if (patch.format !== undefined) setAudioFormat(patch.format);
+                      if (patch.speed_ratio !== undefined) setSpeedRatio(patch.speed_ratio);
+                      if (patch.pitch !== undefined) setPitch(patch.pitch);
+                      if (patch.volume_ratio !== undefined) setVolumeRatio(patch.volume_ratio);
+                      if (patch.subtitles !== undefined) setSubtitlesOn(patch.subtitles);
+                      if (patch.dialogue_enhancement !== undefined) setDialogueEnhancement(patch.dialogue_enhancement);
+                      if (patch.include_video !== undefined) setIncludeVideo(patch.include_video);
+                      syncAudioParams(patch);
+                    }}
+                  />
                 )}
               </div>
             </div>

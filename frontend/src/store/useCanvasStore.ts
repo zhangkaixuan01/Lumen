@@ -1,3 +1,4 @@
+import { queueNodeWrites } from './canvasMutationQueue';
 import { resetEditBaselines } from '@/api/editBaselines';
 import { completeGraphEdit, rememberGraphEdit } from './canvasHistory';
 import { clearDeleteHistory } from '@/api/canvasElements';
@@ -234,34 +235,7 @@ export function enqueueNodeMutation(
   task: () => Promise<unknown>,
   opts?: EnqueueMutationOptions,
 ): Promise<void> {
-  const gen = getSessionGeneration();
-  const originCanvasId = opts?.canvasId ?? useCanvasStore.getState().activeCanvasId;
-  const prev = nodePatchQueue.get(nodeId) ?? Promise.resolve();
-  let capturedErr: unknown = null;
-  let failed = false;
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      if (gen !== getSessionGeneration()) return;
-      await task();
-    })
-    .catch((err) => {
-      failed = true;
-      capturedErr = err;
-      handleNodeMutationFailure(err, gen, originCanvasId);
-    });
-  const tracked = next.finally(() => {
-    if (nodePatchQueue.get(nodeId) === tracked) {
-      nodePatchQueue.delete(nodeId);
-    }
-  });
-  nodePatchQueue.set(nodeId, tracked);
-  if (opts?.rethrow) {
-    return tracked.then(() => {
-      if (failed) throw capturedErr;
-    });
-  }
-  return tracked;
+  return enqueueBatchNodeMutation([nodeId], task, opts);
 }
 
 export function enqueueBatchNodeMutation(
@@ -271,38 +245,14 @@ export function enqueueBatchNodeMutation(
 ): Promise<void> {
   const gen = getSessionGeneration();
   const originCanvasId = opts?.canvasId ?? useCanvasStore.getState().activeCanvasId;
-  const uniqueIds = Array.from(new Set(nodeIds.filter(Boolean)));
-  const prevPromises = uniqueIds
-    .map((id) => nodePatchQueue.get(id))
-    .filter((p): p is Promise<void> => Boolean(p));
-  let capturedErr: unknown = null;
-  let failed = false;
-  const next = Promise.allSettled(prevPromises)
-    .then(async () => {
-      if (gen !== getSessionGeneration()) return;
-      await task();
-    })
-    .catch((err) => {
-      failed = true;
-      capturedErr = err;
-      handleNodeMutationFailure(err, gen, originCanvasId);
-    });
-  const tracked = next.finally(() => {
-    for (const id of uniqueIds) {
-      if (nodePatchQueue.get(id) === tracked) {
-        nodePatchQueue.delete(id);
-      }
-    }
-  });
-  for (const id of uniqueIds) {
-    nodePatchQueue.set(id, tracked);
-  }
-  if (opts?.rethrow) {
-    return tracked.then(() => {
-      if (failed) throw capturedErr;
-    });
-  }
-  return tracked;
+  return queueNodeWrites(
+    Array.from(new Set(nodeIds.filter(Boolean))),
+    async () => {
+      if (gen === getSessionGeneration()) await task();
+    },
+    (err) => handleNodeMutationFailure(err, gen, originCanvasId),
+    opts?.rethrow,
+  );
 }
 
 export function hasPendingNodeMutation(nodeId: string): boolean {
@@ -1624,6 +1574,7 @@ runDevSingletonOnce('useCanvasStore:subscriptions', () => {
   // and stop background audio whenever the active audio node is removed, hidden, or its URL changes.
   useCanvasStore.subscribe((state, prev) => {
     if (state.activeCanvasId !== prev.activeCanvasId) {
+      canvasModuleBag.canvasEpoch = (canvasModuleBag.canvasEpoch ?? 0) + 1;
       const nav = useNavigationStore.getState();
       if (nav.activeCanvasId !== state.activeCanvasId) {
         nav.setActiveCanvasId(state.activeCanvasId);

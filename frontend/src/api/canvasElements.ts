@@ -77,6 +77,7 @@ export async function createCanvasNodeApi(
   },
 ): Promise<ApiNodeRecord> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes`, {
+    signal: AbortSignal.timeout?.(30_000),
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
@@ -105,6 +106,7 @@ export async function updateCanvasNodeApi(
   },
 ): Promise<ApiNodeRecord> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes/${nodeId}`, {
+    signal: AbortSignal.timeout?.(30_000),
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(guardNode(canvasId, nodeId, payload)),
@@ -319,6 +321,7 @@ export async function createCanvasEdgeApi(
       ? { ...restPayload, edge_meta: sanitizedMeta }
       : restPayload;
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges`, {
+    signal: AbortSignal.timeout?.(30_000),
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ...bodyPayload, node_changes: guardConnection(canvasId, payload) }),
@@ -521,8 +524,10 @@ export interface NodeVideoClipResponse {
 export async function clipVideoNodeApi(
   nodeId: string,
   payload: NodeVideoClipPayload,
+  signal?: AbortSignal,
 ): Promise<NodeVideoClipResponse> {
   const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-clip`, {
+    signal,
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
@@ -557,8 +562,10 @@ export interface NodeAudioClipResponse {
 export async function clipAudioNodeApi(
   nodeId: string,
   payload: NodeAudioClipPayload,
+  signal?: AbortSignal,
 ): Promise<NodeAudioClipResponse> {
   const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/audio-clip`, {
+    signal,
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
@@ -649,8 +656,10 @@ export interface VideoBreakdownApplyResponse {
 export async function analyzeVideoBreakdownApi(
   nodeId: string,
   payload: VideoBreakdownAnalyzePayload,
+  signal?: AbortSignal,
 ): Promise<VideoBreakdownAnalyzeResponse> {
   const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-breakdown`, {
+    signal,
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
@@ -662,8 +671,10 @@ export async function analyzeVideoBreakdownApi(
 export async function applyVideoBreakdownApi(
   nodeId: string,
   payload: VideoBreakdownApplyPayload,
+  signal?: AbortSignal,
 ): Promise<VideoBreakdownApplyResponse> {
   const res = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-breakdown/apply`, {
+    signal,
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
@@ -737,6 +748,7 @@ export async function cancelNodeGenerationApi(
   const res = await fetch(
     `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/${encodeURIComponent(nodeId)}/cancel-generation`,
     {
+      signal: AbortSignal.timeout?.(30_000),
       method: 'POST',
       headers: authHeaders(),
     },

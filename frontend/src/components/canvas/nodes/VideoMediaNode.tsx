@@ -1,3 +1,6 @@
+import { isJsonValueEqual } from '@/store/canvasHistory';
+import { syncClipResults } from './shared/mediaResults';
+import { VideoDurationControl, VideoRatioControl } from './VideoParameterControls';
 import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
@@ -27,8 +30,6 @@ import {
 import {
   cancelNodeGenerationApi,
   clipVideoNodeApi,
-  executeNodeDirect,
-  fetchCanvasDetail,
   polishNodePromptApi,
   updateCanvasEdgeApi,
   uploadAssetFile,
@@ -45,7 +46,6 @@ import {
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import {
-  MiniRatioFrame,
   NodePinColorMenu,
   TopBarIconBtn,
 } from '@/components/canvas/nodes/shared/NodePinColorMenu';
@@ -79,7 +79,6 @@ import {
   formatVideoRatioLabel,
   getMissingProviderHintForNodeModel,
   getShortNodeModelLabel,
-  getVideoDurationPresetsForModel,
   getVideoModelCapabilities,
   getVideoRatioSpec,
   isHappyWanVideoModel,
@@ -100,7 +99,6 @@ import {
   isWan30VideoModel,
   resolveCanonicalNodeModel,
   VIDEO_MODELS,
-  VIDEO_RATIO_SPECS,
   type VideoMode,
   type VideoRatio,
   type VideoResolution,
@@ -983,17 +981,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const isHailuo23Locked1080p = isHailuo23 && resolution === '1080p';
   const isKlingStdProModel =
     isKlingVideoModel(selectedModel) && !isKling45VideoModel(selectedModel);
-  const displayedRatioSpecs = useMemo(() => {
-    const allowed = modelCaps.allowedRatios;
-    let filtered =
-      Array.isArray(allowed) && allowed.length > 0
-        ? VIDEO_RATIO_SPECS.filter((sp) => allowed.includes(sp.ratio))
-        : VIDEO_RATIO_SPECS;
-    if (isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef) {
-      filtered = filtered.filter((sp) => sp.ratio !== 'adaptive');
-    }
-    return filtered.length > 0 ? filtered : VIDEO_RATIO_SPECS;
-  }, [modelCaps.allowedRatios, selectedModel, hasAnyVisualRef]);
   const effectiveDisplayRatio: VideoRatio =
     isMiniMaxH3Model(selectedModel) && !hasAnyVisualRef && ratio === 'adaptive' ? '16:9' : ratio;
   const videoModeOptions = useMemo<{ value: VideoMode; label: string }[]>(() => {
@@ -1019,15 +1006,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       })),
     [modelCaps.resolutions],
   );
-  const durationPresets = useMemo(
-    () => getVideoDurationPresetsForModel(selectedModel, resolution),
-    [selectedModel, resolution],
-  );
-  const hasDiscreteDurationsOnly =
-    (Array.isArray(modelCaps.discreteDurations) && modelCaps.discreteDurations.length > 0) ||
-    modelCaps.minDuration >= modelCaps.maxDuration;
-  const totalDurationChipCount =
-    (modelCaps.supportsAdaptiveDuration ? 1 : 0) + durationPresets.length;
   const activeModeLabel =
     videoMode === 'first_last'
       ? isHailuo23
@@ -2100,7 +2078,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const handleExtractAudio = async () => {
     if (!canEditActiveCanvas || lockedByAgent || isBusy || extractingAudio || !hasVideo) return;
     setCtxMenuPos(null);
-    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const target = captureMediaTarget(id);
     setExtractingAudio(true);
     try {
       const res = await clipVideoNodeApi(id, {
@@ -2108,28 +2086,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         output_format: 'wav',
         save_to_canvas: true,
       });
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      if (originCanvasId) {
-        try {
-          const detail = await fetchCanvasDetail(originCanvasId);
-          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
-            useCanvasStore
-              .getState()
-              .upsertServerNodesAndEdges(
-                (detail.nodes ?? []) as unknown as Record<string, unknown>[],
-                (detail.edges ?? []) as unknown as Record<string, unknown>[],
-              );
-          }
-        } catch {
-          // SSE canvas.patch will also deliver the extracted audio node
-        }
-      }
       const fromItems = (res.items ?? [])
         .map((it) => it.node_id)
         .filter((nid): nid is string => Boolean(nid));
       const createdNodeIds =
         fromItems.length > 0 ? fromItems : res.node_id ? [res.node_id] : [];
+      if (!await syncClipResults(target, createdNodeIds)) return;
       for (const nid of createdNodeIds) {
+        if (useRuntimeStore.getState().nodeRuntime[nid]?.lockedByAgent) continue;
         setNodeRuntime(nid, {
           status: 'done',
           progress: 100,
@@ -2152,7 +2116,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       showToast(msg, 'success');
       setComposerBanner({ kind: 'delivered', agentText: msg });
     } catch (err) {
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.current()) return;
       const msg = err instanceof Error ? err.message : '提取音轨失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
@@ -2166,9 +2130,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const canvasId = useCanvasStore.getState().activeCanvasId;
     if (!canvasId) return;
     setCtxMenuPos(null);
+    const target = captureMediaTarget(id);
+    const started = useRuntimeStore.getState().nodeRuntime[id]?.startedAt;
     setCancellingGen(true);
     try {
       const res = await cancelNodeGenerationApi(canvasId, id);
+      if (!target.current() || useRuntimeStore.getState().nodeRuntime[id]?.startedAt !== started) return;
       const nextStatus = (res.node_status as NodeStatus | undefined) || (hasVideo ? 'done' : 'idle');
       setNodeRuntime(id, {
         status: nextStatus,
@@ -2181,6 +2148,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       showToast('已放弃本次等待并释放生成槽位', 'info');
     } catch (err) {
+      if (!target.current()) return;
       showToast(err instanceof Error ? err.message : '放弃等待失败', 'warning');
     } finally {
       setCancellingGen(false);
@@ -2227,15 +2195,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     try {
       promptDirtyRef.current = false;
       setResolution(targetRes);
-      const saved = await target.save({
+      if (!await target.submit({
         executionMode: 'manual',
         ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
         model: selectedModel,
         params: persistedParams,
-      });
-      if (!saved) return;
-      submitted = true;
-      await executeNodeDirect(id, promptToRun, selectedModel, upscaleRequestParams);
+      }, promptToRun, selectedModel, upscaleRequestParams, () => { submitted = true; })) return;
       if (!target.current()) return;
       setComposerBanner({
         kind: 'delivered',
@@ -2250,10 +2215,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       const msg = err instanceof Error ? err.message : '样片升清失败';
       const rollback = draftUpscaleRollbackRef.current;
       draftUpscaleRollbackRef.current = null;
-      setResolution(rollback?.resolution ?? prevResolution);
-      runWithoutTemporalHistory(() => {
-        void updateNodeData(id, { params: rollback?.params ?? prevParams }, submitted);
-      });
+      if (isJsonValueEqual(target.current()?.data.params, persistedParams)) {
+        setResolution(rollback?.resolution ?? prevResolution);
+        runWithoutTemporalHistory(() => {
+          void updateNodeData(id, { params: rollback?.params ?? prevParams }, submitted);
+        });
+      }
       setNodeRuntime(id, { status: 'failed', progress: 0, message: msg });
       setComposerBanner({ kind: 'error', text: msg });
     }
@@ -2302,18 +2269,15 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       kind: 'delivered',
       agentText: '正在原样片右侧生成相连的 1080P 正式片视频节点',
     });
-    const target = captureMediaTarget(newId);
+    const target = captureMediaTarget(newId, id);
     void target
-      .save({
+      .submit({
         title: `${data.title || 'Video'} · 正式片 1080P`,
         executionMode: 'manual',
         prompt,
         model: selectedModel,
         params: hdParams,
-      })
-      .then(async (saved) => {
-        if (saved) await executeNodeDirect(newId, prompt, selectedModel, hdParams);
-      })
+      }, prompt, selectedModel, hdParams)
       .catch((err) => {
         if (!target.canReportError()) return;
         const msg = err instanceof Error ? err.message : '生成失败';
@@ -2429,14 +2393,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      const saved = await target.save({
+      await target.submit({
         executionMode: 'manual',
         ...(isAudioLipSyncMode ? {} : { prompt: promptToRun }),
         model: selectedModel,
         params: cleanParams,
-      });
-      if (!saved) return;
-      await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
+      }, promptToRun, selectedModel, cleanParams);
     } catch (err) {
       if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
@@ -2459,6 +2421,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       openSettingsModal(true, 'providers');
       return;
     }
+    const target = captureMediaTarget(id);
+    const originalDraft = localPromptRef.current;
     setPolishing(true);
     try {
       const res = await polishNodePromptApi(
@@ -2476,17 +2440,22 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         },
         { model: selectedModel },
       );
+      const live = target.editable();
+      if (!live || localPromptRef.current !== originalDraft ||
+          (live.data.prompt !== data.prompt && live.data.prompt !== originalDraft)) return;
       if (res.polished_prompt?.trim()) {
         const polished = res.polished_prompt.trim();
         setPrePolishPrompt(raw);
         promptDirtyRef.current = false;
         localPromptRef.current = polished;
         setLocalPrompt(polished);
-        void updateNodeData(id, { prompt: polished });
+        if (!await target.save({ prompt: polished })) return;
+        if (localPromptRef.current !== polished) return;
         showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
         requestAnimationFrame(() => promptInputRef.current?.focus());
       }
     } catch (err) {
+      if (!target.canReportError()) return;
       showToast(err instanceof Error ? err.message : '提示词润色失败', 'warning');
     } finally {
       setPolishing(false);
@@ -2507,6 +2476,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (!canEditActiveCanvas || isBusy || continuingLastFrame) return;
     setCtxMenuPos(null);
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const target = captureMediaTarget(id);
     setContinuingLastFrame(true);
     try {
       const safeFallbackImg = hasRealPoster ? rawPosterUrl : (!isRealVideo ? previewSrc : '');
@@ -2521,16 +2491,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             null,
             { canvasId: originCanvasId, nodeId: id },
           );
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          if (!target.current()) return;
           const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          if (!target.current()) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
-          if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+          if (!target.current()) return;
           resolvedFrameUrl = safeFallbackImg;
         }
       }
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.current()) return;
       if (!resolvedFrameUrl) {
         resolvedFrameUrl = safeFallbackImg;
       }
@@ -2539,19 +2509,20 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         return;
       }
 
-      if (!data.output?.last_frame_url && resolvedFrameUrl && resolvedFrameUrl !== videoUrl) {
-        void updateNodeData(id, {
-          output: {
-            ...data.output,
-            last_frame_url: resolvedFrameUrl,
-          },
-        });
+      const live = target.current();
+      if (!live || !useCanvasStore.getState().canEditActiveCanvas ||
+          live.data.output?.url !== data.output?.url) return;
+      if (live.data.output?.last_frame_url) {
+        resolvedFrameUrl = live.data.output.last_frame_url;
+      } else if (!live.data.locked && resolvedFrameUrl !== videoUrl) {
+        const saved = await target.save({ output: { ...live.data.output, last_frame_url: resolvedFrameUrl } });
+        if (!saved) return;
       }
 
       const newId = branchDownstreamNode(id, 'video', { slot: 'first_frame' });
       if (!newId) return;
-      await updateNodeData(newId, {
-        title: `${data.title || '视频'} · 续镜`,
+      const saved = await captureMediaTarget(newId).save({
+        title: `${live.data.title || '视频'} · 续镜`,
         executionMode: 'manual',
         model: selectedModel,
         prompt: '',
@@ -2566,7 +2537,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           generate_audio: audioOn,
         },
       });
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!saved || !target.current()) return;
 
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
@@ -2579,7 +2550,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       showToast(msg, 'success');
       setComposerBanner({ kind: 'delivered', agentText: msg });
     } catch (err) {
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.current()) return;
       showToast(err instanceof Error ? err.message : '提取尾帧续拍失败', 'warning');
     } finally {
       setContinuingLastFrame(false);
@@ -3895,64 +3866,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               />
                             </div>
 
-                            <div>
-                              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-fg-muted">
-                                <span>画面比例</span>
-                                {isRatioLockedByMode && (
-                                  <Badge tone="accent" className="text-[10px]">
-                                    自动对齐输入
-                                  </Badge>
-                                )}
-                              </div>
-                              <div
-                                className={`grid gap-1 ${
-                                  displayedRatioSpecs.length <= 3
-                                    ? 'grid-cols-3'
-                                    : displayedRatioSpecs.length <= 4
-                                      ? 'grid-cols-4'
-                                      : displayedRatioSpecs.length <= 6
-                                        ? 'grid-cols-6'
-                                        : 'grid-cols-7'
-                                } ${isRatioLockedByMode ? 'opacity-50' : ''}`}
-                              >
-                                {displayedRatioSpecs.map((sp) => {
-                                  const isAct = isRatioLockedByMode
-                                    ? sp.ratio === 'adaptive'
-                                    : effectiveDisplayRatio === sp.ratio;
-                                  return (
-                                    <button
-                                      key={sp.ratio}
-                                      type="button"
-                                      disabled={isRatioLockedByMode}
-                                      title={
-                                        isRatioLockedByMode
-                                          ? 'Seedance 旗舰模型首尾帧 / 编辑 / 延长模式自动沿用输入画幅'
-                                          : undefined
-                                      }
-                                      onClick={() => handleSelectRatio(sp.ratio)}
-                                      className={`flex flex-col items-center justify-center gap-1 rounded-[8px] border py-1.5 transition-colors ${
-                                        isRatioLockedByMode
-                                          ? 'cursor-not-allowed'
-                                          : 'cursor-pointer'
-                                      } ${
-                                        isAct
-                                          ? 'border-accent/40 bg-accent-soft text-accent'
-                                          : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                                      }`}
-                                    >
-                                      <MiniRatioFrame
-                                        iconW={sp.iconW}
-                                        iconH={sp.iconH}
-                                        active={isAct}
-                                      />
-                                      <span className="text-[10px] font-medium tabular-nums">
-                                        {sp.label}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
+                            <VideoRatioControl
+                              selectedModel={selectedModel}
+                              hasAnyVisualRef={hasAnyVisualRef}
+                              effectiveDisplayRatio={effectiveDisplayRatio}
+                              isRatioLockedByMode={isRatioLockedByMode}
+                              handleSelectRatio={handleSelectRatio}
+                            />
 
                             <div>
                               <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
@@ -3976,118 +3896,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               />
                             </div>
 
-                            <div>
-                              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-muted">
-                                <span className="inline-flex items-center gap-1.5">
-                                  <span>
-                                    生成时长
-                                    <span className="ml-1 text-[10px] text-fg-faint">
-                                      {hasDiscreteDurationsOnly
-                                        ? `（${durationPresets.map((d) => `${d}s`).join(' / ')}）`
-                                        : `（${modelCaps.minDuration} ~ ${modelCaps.maxDuration}s）`}
-                                    </span>
-                                  </span>
-                                  {isHailuo23Locked1080p && (
-                                    <span className="rounded-[4px] bg-warn/14 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                                      1080P 仅支持 6s
-                                    </span>
-                                  )}
-                                </span>
-                                {isDurationLockedByMode ? (
-                                  <Badge tone="accent" className="text-[10px]">
-                                    自动对齐输入
-                                  </Badge>
-                                ) : (
-                                  <span className="tabular-nums text-fg">
-                                    {duration === -1 ? '自适应' : `${duration}s`}
-                                  </span>
-                                )}
-                              </div>
-                              <div
-                                className={`space-y-2 ${isDurationLockedByMode ? 'opacity-50' : ''}`}
-                              >
-                                <div
-                                  style={{
-                                    gridTemplateColumns: `repeat(${Math.max(1, Math.min(9, totalDurationChipCount))}, minmax(0, 1fr))`,
-                                  }}
-                                  className="grid gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
-                                >
-                                  {modelCaps.supportsAdaptiveDuration && (
-                                    <button
-                                      type="button"
-                                      disabled={isDurationLockedByMode}
-                                      onClick={() => handleSelectDuration(-1)}
-                                      title={
-                                        isDurationLockedByMode
-                                          ? 'Seedance 旗舰模型视频编辑模式自动保持与原视频一致的时长'
-                                          : '由模型根据脚本与参考素材自动决定时长'
-                                      }
-                                      className={`h-6 rounded-[6px] text-[10px] font-medium transition-colors ${
-                                        isDurationLockedByMode
-                                          ? 'cursor-not-allowed'
-                                          : 'cursor-pointer'
-                                      } ${
-                                        isDurationLockedByMode || duration === -1
-                                          ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
-                                          : 'text-fg-muted hover:text-fg'
-                                      }`}
-                                    >
-                                      自适应
-                                    </button>
-                                  )}
-                                  {durationPresets.map((sec) => {
-                                    const isAct = !isDurationLockedByMode && duration === sec;
-                                    return (
-                                      <button
-                                        key={sec}
-                                        type="button"
-                                        disabled={isDurationLockedByMode}
-                                        onClick={() => handleSelectDuration(sec)}
-                                        className={`h-6 rounded-[6px] text-[11px] font-medium tabular-nums transition-colors ${
-                                          isDurationLockedByMode
-                                            ? 'cursor-not-allowed'
-                                            : 'cursor-pointer'
-                                        } ${
-                                          isAct
-                                            ? 'bg-panel text-fg ring-1 ring-line-strong shadow-lm-sm dark:bg-elevated'
-                                            : 'text-fg-muted hover:text-fg'
-                                        }`}
-                                      >
-                                        {sec}s
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                                {!hasDiscreteDurationsOnly && (
-                                  <input
-                                    type="range"
-                                    min={modelCaps.minDuration}
-                                    max={modelCaps.maxDuration}
-                                    step={1}
-                                    disabled={isDurationLockedByMode}
-                                    value={
-                                      duration === -1
-                                        ? Math.min(
-                                            modelCaps.maxDuration,
-                                            Math.max(modelCaps.minDuration, 5),
-                                          )
-                                        : clampVideoDurationForModel(
-                                            duration,
-                                            selectedModel,
-                                            resolution,
-                                          )
-                                    }
-                                    onChange={(e) => handleSelectDuration(Number(e.target.value))}
-                                    aria-label="视频生成时长"
-                                    className={`h-1.5 w-full accent-[var(--lm-cta)] ${
-                                      isDurationLockedByMode
-                                        ? 'cursor-not-allowed'
-                                        : 'cursor-pointer'
-                                    }`}
-                                  />
-                                )}
-                              </div>
-                            </div>
+                            <VideoDurationControl
+                              selectedModel={selectedModel}
+                              resolution={resolution}
+                              duration={duration}
+                              isHailuo23Locked1080p={isHailuo23Locked1080p}
+                              isDurationLockedByMode={isDurationLockedByMode}
+                              handleSelectDuration={handleSelectDuration}
+                            />
 
                             {modelCaps.supportsAudioGenerate && (
                               <div className="flex items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-2.5 py-2">

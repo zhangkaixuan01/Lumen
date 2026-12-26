@@ -1,3 +1,4 @@
+import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { useTimelineJobPolling } from './useTimelineJobPolling';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -709,12 +710,25 @@ export function TimelineStudioModal() {
     }
 
     const originCanvasId = activeCanvasId;
+    const before = useCanvasStore.getState().nodes.find((n) => n.id === resultNodeId);
+    const epoch = getCanvasEpoch();
+    const generation = getCanvasSessionGeneration();
     void fetchCanvasDetail(originCanvasId)
       .then((detail) => {
-        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+        if (generation !== getCanvasSessionGeneration() || epoch !== getCanvasEpoch() ||
+            useCanvasStore.getState().activeCanvasId !== originCanvasId || detail.id !== originCanvasId) return;
+        const live = useCanvasStore.getState();
+        const node = live.nodes.find((n) => n.id === resultNodeId);
+        // A newer edit, deletion or SSE update takes precedence over the snapshot.
+        if (node !== before || live.hasPendingNodeMutation(resultNodeId)) return;
+        const existing = new Set(live.edges.map((edge) => edge.id));
+        const incoming = (detail.nodes ?? []).filter((n) => n.id === resultNodeId);
+        if (!incoming.length) return;
         upsertServerNodesAndEdges(
-          (detail.nodes ?? []) as unknown as Record<string, unknown>[],
-          (detail.edges ?? []) as unknown as Record<string, unknown>[],
+          incoming as unknown as Record<string, unknown>[],
+          (detail.edges ?? []).filter((edge) => !existing.has(edge.id) &&
+            (edge.target_node_id === resultNodeId || edge.source_node_id === resultNodeId)
+          ) as unknown as Record<string, unknown>[],
         );
       })
       .catch(() => {});

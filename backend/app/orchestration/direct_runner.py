@@ -51,7 +51,6 @@ from app.core.redis import (
 )
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.asset import Asset
-from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
@@ -148,9 +147,11 @@ from app.orchestration.media_processing import (
     _synthesize_bbox_mask_bytes_sync,
 )
 from app.orchestration.media_processing import _prepare_layer_decomp_image_sync as _prepare_layer_decomp_image_sync
+from app.orchestration.media_result import persist_media_result as _persist_media_result
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.orchestration.provider_call import image_call_options, video_audit_duration, video_call_options
 from app.orchestration.sandbox import (
     synthesize_sandbox_svg,
     synthesize_sandbox_text,
@@ -203,7 +204,6 @@ from app.storage.auth import (
     extract_storage_object_key,
     is_internal_storage_url,
 )
-from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -2159,14 +2159,7 @@ async def execute_node_directly(
                         **img_extra_params,
                     },
                 )
-                gen_img_kwargs: dict[str, Any] = {"on_progress": _report_progress}
-                try:
-                    gi_params = inspect.signature(provider.generate_image).parameters
-                    gi_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gi_params.values())
-                    if gi_var_kw or "cancel_check" in gi_params:
-                        gen_img_kwargs["cancel_check"] = _is_execution_cancelled
-                except (TypeError, ValueError):
-                    pass
+                gen_img_kwargs = image_call_options(provider.generate_image, _report_progress, _is_execution_cancelled)
 
                 active_audit_handle = img_audit
                 vendor_dispatched = True
@@ -3858,26 +3851,15 @@ async def execute_node_directly(
                     if on_provider_task_created is not None:
                         await on_provider_task_created(ptid)
 
-                gen_vid_kwargs: dict[str, Any] = {"on_progress": _report_progress}
                 generated_provider_name = getattr(provider, "provider_name", None)
-                supports_on_task_created = False
-                try:
-                    gv_params = inspect.signature(provider.generate_video).parameters
-                    gv_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gv_params.values())
-                    if gv_var_kw or "cancel_check" in gv_params:
-                        gen_vid_kwargs["cancel_check"] = _is_execution_cancelled
-                    supports_on_task_created = bool(gv_var_kw or "on_task_created" in gv_params)
-                    if supports_on_task_created:
-                        gen_vid_kwargs["on_task_created"] = _audited_on_task_created
-                    # **kwargs alone may silently ignore the ID and create another paid task.
-                    if "resume_task_id" in gv_params and resume_provider_task_id:
-                        gen_vid_kwargs["resume_task_id"] = resume_provider_task_id
-                except (TypeError, ValueError):
-                    pass
-
-                if resume_provider_task_id and "resume_task_id" not in gen_vid_kwargs:
-                    raise ValueError("当前视频提供方无法继续查询原任务，为避免重复生成已停止")
-                vendor_dispatched = bool(resume_provider_task_id) or not supports_on_task_created
+                gen_vid_kwargs = video_call_options(
+                    provider.generate_video,
+                    _report_progress,
+                    _is_execution_cancelled,
+                    _audited_on_task_created,
+                    resume_provider_task_id,
+                )
+                vendor_dispatched = bool(resume_provider_task_id) or "on_task_created" not in gen_vid_kwargs
                 await release_readonly_tx(db)
                 try:
                     with vid_audit.bind(), generation_attempt.dispatch():
@@ -3905,22 +3887,7 @@ async def execute_node_directly(
                     or vid_meta.get("id")
                 )
                 vid_vtid = vid_vtid_pre
-                vid_dur_for_audit: float | None = None
-                for raw_d_pre in (
-                    (vid_usage_pre or {}).get("output_video_duration"),
-                    vid_meta.get("duration"),
-                    (vid_usage_pre or {}).get("video_duration"),
-                    (vid_usage_pre or {}).get("duration"),
-                    duration_sec if duration_sec > 0 else None,
-                ):
-                    if raw_d_pre is not None and not isinstance(raw_d_pre, bool):
-                        try:
-                            fv_pre = float(raw_d_pre)
-                            if math.isfinite(fv_pre) and fv_pre > 0:
-                                vid_dur_for_audit = fv_pre
-                                break
-                        except (TypeError, ValueError):
-                            pass
+                vid_dur_for_audit = video_audit_duration(vid_meta, duration_sec if duration_sec > 0 else None)
                 try:
                     with contextlib.ExitStack() as vid_mirror_stack:
                         shared_local_video_path: Path | None = None
@@ -4102,21 +4069,7 @@ async def execute_node_directly(
                     served_res_out = str(usage_obj.get("resolution") or "").strip().lower()
                     result_entry["resolution"] = served_res_out or video_plan.resolution
                     result_entry["watermark"] = watermark
-                    for raw_d_cand in (
-                        usage_obj.get("output_video_duration"),
-                        vid_meta.get("duration"),
-                        usage_obj.get("video_duration"),
-                        usage_obj.get("duration"),
-                        eff_result_dur,
-                    ):
-                        if raw_d_cand is not None and not isinstance(raw_d_cand, bool):
-                            try:
-                                fv = float(raw_d_cand)
-                                if math.isfinite(fv) and fv > 0:
-                                    vid_dur_for_audit = fv
-                                    break
-                            except (TypeError, ValueError):
-                                pass
+                    vid_dur_for_audit = video_audit_duration(vid_meta, eff_result_dur)
                     await vid_audit.finish(
                         status="success",
                         usage=usage_obj or None,
@@ -6090,95 +6043,3 @@ async def execute_node_directly(
             pass
         if cancelled_in_finally is not None and not unwinding_exc:
             raise cancelled_in_finally
-
-
-async def _persist_media_result(
-    db: AsyncSession,
-    node: CanvasNode,
-    storage: StorageProvider,
-    media_url: str | None,
-    media_bytes: bytes | None,
-    mime_type: str,
-    *,
-    owner_user_id: str | None = None,
-    prompt: str = "",
-    media_type_override: str | None = None,
-    max_mirror_bytes: int | None = None,
-    pending_assets: list[Asset] | None = None,
-    local_copy_path: Path | None = None,
-) -> dict[str, Any]:
-    """Always mirror vendor/generated media into our configured StorageProvider so URLs never expire."""
-    if media_url and media_url.startswith("data:"):
-        header, _, b64_payload = media_url.partition(",")
-        data_mime = mime_type
-        if ";" in header and header.startswith("data:"):
-            parsed_m = header[5:].split(";", 1)[0].strip()
-            if parsed_m:
-                data_mime = parsed_m
-        raw_data = await _b64decode_async(b64_payload)
-        key = storage.build_object_key(
-            category=f"canvas/{node.canvas_id}",
-            content_type=data_mime,
-        )
-        stored = await upload_media_bytes(storage, raw_data, object_key=key, content_type=data_mime)
-    elif media_url:
-        mirror_kwargs: dict[str, Any] = {
-            "category": f"canvas/{node.canvas_id}",
-            "fallback_content_type": (mime_type if mime_type and mime_type != "application/octet-stream" else None),
-        }
-        if max_mirror_bytes is not None:
-            mirror_kwargs["max_bytes"] = max_mirror_bytes
-        if local_copy_path is not None:
-            mirror_sig = inspect.signature(storage.mirror_from_url).parameters
-            if "local_copy_path" in mirror_sig or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in mirror_sig.values()
-            ):
-                mirror_kwargs["local_copy_path"] = local_copy_path
-        stored = await storage.mirror_from_url(media_url, **mirror_kwargs)
-    elif media_bytes is not None:
-        ext = ".svg" if mime_type == "image/svg+xml" else ".wav" if mime_type == "audio/wav" else None
-        filename = f"{node.id}{ext}" if ext else None
-        key = storage.build_object_key(
-            category=f"canvas/{node.canvas_id}",
-            filename=filename,
-            content_type=mime_type,
-        )
-        stored = await upload_media_bytes(storage, media_bytes, object_key=key, content_type=mime_type)
-    else:
-        raise RuntimeError("Provider returned neither media_url nor media_bytes.")
-
-    eff_media_type = (media_type_override or node.node_type or "image").strip()
-    asset_id = generate_id("ast")
-    asset = Asset(
-        id=asset_id,
-        canvas_id=node.canvas_id,
-        media_type=eff_media_type,
-        storage_provider=stored.provider,
-        object_key=stored.object_key,
-        public_url=stored.public_url,
-        thumbnail_url=stored.thumbnail_url or stored.public_url,
-        mime_type=stored.content_type,
-        file_size=stored.size,
-        meta={
-            "user_id": owner_user_id,
-            "source_node_id": node.id,
-            "title": node.title or eff_media_type,
-            "prompt": prompt[:500],
-            "saved": False,
-        },
-    )
-    if pending_assets is not None:
-        # Defer `db.add` until the final commit transaction AFTER `fresh_node is None` check
-        # so zero PG transactions remain open during vendor downloads/mirroring.
-        pending_assets.append(asset)
-    else:
-        db.add(asset)
-        await db.flush()
-    return {
-        "url": stored.public_url,
-        "thumbnail_url": stored.thumbnail_url or stored.public_url,
-        "object_key": stored.object_key,
-        "mime_type": stored.content_type,
-        "size_bytes": stored.size,
-        "asset_id": asset_id,
-    }

@@ -250,8 +250,9 @@ export async function fetchCanvasBootstrap(
   return res.json();
 }
 
-export async function fetchCanvasDetail(canvasId: string): Promise<CanvasSummary> {
+export async function fetchCanvasDetail(canvasId: string, signal?: AbortSignal): Promise<CanvasSummary> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}`, {
+    signal: readSignal(signal),
     headers: authHeaders(),
   });
   if (!res.ok) {

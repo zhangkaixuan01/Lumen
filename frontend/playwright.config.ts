@@ -16,6 +16,8 @@ export default defineConfig({
   webServer: [
     {
       command: 'cd ../backend && uv run --frozen uvicorn app.main:app --host 127.0.0.1 --port 8000',
+      // Run canvas pixel reads through the same-origin /static proxy.
+      env: { STORAGE_PUBLIC_BASE_URL: 'http://127.0.0.1:4179/static/storage' },
       url: 'http://127.0.0.1:8000/api/v1/health',
       timeout: 90_000,
     },

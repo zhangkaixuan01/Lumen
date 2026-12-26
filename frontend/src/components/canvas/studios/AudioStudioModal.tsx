@@ -1,3 +1,5 @@
+import { syncClipResults } from '../nodes/shared/mediaResults';
+import { type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -43,7 +45,6 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
   clipAudioNodeApi,
-  fetchCanvasDetail,
   type NodeAudioClipResponse,
 } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
@@ -69,20 +70,18 @@ const WAVEFORM_BARS = [
 ] as const;
 
 export function AudioStudioModal() {
+  const beginOperation = useStudioOperation('audioStudioNodeId');
   const nodeId = useRuntimeStore((s) => s.audioStudioNodeId);
   const activeTool = useRuntimeStore((s) => s.audioStudioTool);
   const openAudioStudio = useRuntimeStore((s) => s.openAudioStudio);
-  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const showToast = useRuntimeStore((s) => s.showToast);
   const pulseFlashingNodes = useRuntimeStore((s) => s.pulseFlashingNodes);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
 
-  const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
-  const upsertServerNodesAndEdges = useCanvasStore((s) => s.upsertServerNodesAndEdges);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const backdropPointerDownRef = useRef(false);
@@ -278,30 +277,13 @@ export function AudioStudioModal() {
   };
 
   const finalizeAudioClipSuccess = async (
+    op: StudioOperation,
     res: NodeAudioClipResponse,
     toastText: string,
   ) => {
-    if (activeCanvasId) {
-      try {
-        const detail = await fetchCanvasDetail(activeCanvasId);
-        upsertServerNodesAndEdges(
-          (detail.nodes ?? []) as unknown as Record<string, unknown>[],
-          (detail.edges ?? []) as unknown as Record<string, unknown>[],
-        );
-      } catch {
-        // SSE stream also syncs server nodes if available
-      }
-    }
-
     const createdId = res.node_id;
-    if (createdId) {
-      setNodeRuntime(createdId, {
-        status: 'done',
-        progress: 100,
-        lockedByAgent: false,
-        message: '',
-      });
-    }
+    if (!await syncClipResults(op, createdId ? [createdId] : [])) return;
+    if (createdId) markStudioResultDone(createdId);
 
     openAudioStudio(null);
 
@@ -324,6 +306,7 @@ export function AudioStudioModal() {
     const safeStart = Math.max(0, Math.min(startSec, Math.max(0, audioDuration - 0.2)));
     const safeEnd = Math.max(safeStart + 0.2, Math.min(endSec, audioDuration));
     setBusy(true);
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipAudioNodeApi(activeNode.id, {
         mode: 'process',
@@ -337,14 +320,15 @@ export function AudioStudioModal() {
         pitch_semitones: pitchSemitones,
         output_format: outputFormat,
         save_to_canvas: true,
-      });
-      await finalizeAudioClipSuccess(res, '零模型消耗 · 已导出精修音频节点');
+      }, op.signal);
+      await finalizeAudioClipSuccess(op, res, '零模型消耗 · 已导出精修音频节点');
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '导出精修音频失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 
@@ -373,6 +357,7 @@ export function AudioStudioModal() {
     if (confirmOverwrite) {
       setCloneOverwriteInfo(null);
     }
+    const op = beginOperation(activeNode.id);
     try {
       const rec = await enrollVoiceCloneApi({
         audio_node_id: activeNode.id,
@@ -382,13 +367,15 @@ export function AudioStudioModal() {
         end_sec: Number(safeEnd.toFixed(2)),
         ...(isIcl && trimmedSpeaker ? { speaker_id: trimmedSpeaker } : {}),
         confirm_overwrite: confirmOverwrite,
-      });
+      }, op.signal);
+      if (!op.current()) return;
       setCloneOverwriteInfo(null);
       setLastEnrolledClone(rec);
       const cacheNote = rec.cache_hit ? '（命中缓存 · 免重复扣费）' : '';
       const okMsg = `已复刻音色「${rec.name || trimmedName}」${cacheNote}，可在音频节点或角色卡中选用`;
       showToast(okMsg, 'success');
     } catch (err) {
+      if (!op.current()) return;
       if (err instanceof VoiceCloneOverwriteConfirmError) {
         setCloneOverwriteInfo(err.info);
         setCloneError('');
@@ -399,26 +386,28 @@ export function AudioStudioModal() {
       setCloneError(msg);
       showToast(msg, 'warning');
     } finally {
-      setEnrollingClone(false);
+      if (op.ownsPanel()) setEnrollingClone(false);
     }
   };
 
   const handleExtractSubtitles = async () => {
     if (!guardWritable() || busy || enrollingClone) return;
     setBusy(true);
+    const op = beginOperation(activeNode.id);
     try {
       const res = await clipAudioNodeApi(activeNode.id, {
         mode: 'extract_subtitles',
         dialogue_hint: textHint.trim() || null,
         save_to_canvas: true,
-      });
-      await finalizeAudioClipSuccess(res, '已在右侧生成时间轴对齐的 SRT 字幕节点');
+      }, op.signal);
+      await finalizeAudioClipSuccess(op, res, '已在右侧生成时间轴对齐的 SRT 字幕节点');
     } catch (err) {
+      if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提取 SRT 字幕节点失败';
       showToast(msg, 'warning');
       setComposerBanner({ kind: 'error', text: msg });
     } finally {
-      setBusy(false);
+      if (op.ownsPanel()) setBusy(false);
     }
   };
 

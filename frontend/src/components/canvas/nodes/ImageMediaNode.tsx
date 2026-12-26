@@ -19,7 +19,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { executeNodeDirect, polishNodePromptApi, uploadAssetFile } from '@/api';
+import { polishNodePromptApi, uploadAssetFile } from '@/api';
 import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
 import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
@@ -734,17 +734,14 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       delete nextParams.background;
     }
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}中...` });
-    const target = captureMediaTarget(newId);
+    const target = captureMediaTarget(newId, id);
     void target
-      .save({
+      .submit({
         title: `${cleanSourceTitle} · ${label}`,
         prompt,
         model: targetModel,
         params: nextParams,
-      })
-      .then(async (saved) => {
-        if (saved) await executeNodeDirect(newId, prompt, targetModel, nextParams);
-      })
+      }, prompt, targetModel, nextParams)
       .catch((err) => {
         if (!target.canReportError()) return;
         const msg = err instanceof Error ? err.message : '生成失败';
@@ -794,14 +791,12 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      const saved = await target.save({
+      await target.submit({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
-      });
-      if (!saved) return;
-      await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
+      }, promptToRun, selectedModel, cleanParams);
     } catch (err) {
       if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
@@ -823,6 +818,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       openSettingsModal(true, 'providers');
       return;
     }
+    const target = captureMediaTarget(id);
+    const originalDraft = localPromptRef.current;
     setPolishing(true);
     try {
       const res = await polishNodePromptApi(
@@ -843,17 +840,22 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         },
         { model: selectedModel },
       );
+      const live = target.editable();
+      if (!live || localPromptRef.current !== originalDraft ||
+          (live.data.prompt !== data.prompt && live.data.prompt !== originalDraft)) return;
       if (res.polished_prompt?.trim()) {
         const polished = res.polished_prompt.trim();
         setPrePolishPrompt(raw);
         promptDirtyRef.current = false;
         localPromptRef.current = polished;
         setLocalPrompt(polished);
-        void updateNodeData(id, { prompt: polished });
+        if (!await target.save({ prompt: polished })) return;
+        if (localPromptRef.current !== polished) return;
         showToast('已完成提示词专业润色，可点击「撤回」恢复原文', 'success');
         requestAnimationFrame(() => promptInputRef.current?.focus());
       }
     } catch (err) {
+      if (!target.canReportError()) return;
       showToast(err instanceof Error ? err.message : '提示词润色失败', 'warning');
     } finally {
       setPolishing(false);
