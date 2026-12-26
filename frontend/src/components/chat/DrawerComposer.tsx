@@ -1044,10 +1044,13 @@ export const DrawerComposer = memo(function DrawerComposer({
     }
   }, [canEditActiveCanvas, clearComposerStyleRefs, stopDictation]);
 
+  const lastExpandTick = useRef(composerExpandTick);
   useEffect(() => {
+    const requestedFocus = composerExpandTick > lastExpandTick.current;
+    lastExpandTick.current = composerExpandTick;
     if (!canEditActiveCanvas) return;
     if (receptionOpen && (composerExpandTick > 0 || currentThreadId)) {
-      requestAnimationFrame(() => {
+      const frame = requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
           const m = detectAtMentionAtCursor(el.value, el.selectionStart, mentionSourcesRef.current);
@@ -1055,6 +1058,9 @@ export const DrawerComposer = memo(function DrawerComposer({
           setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
         const activeEl = document.activeElement;
+        // The drawer loads lazily. A canvas control may already own keyboard
+        // shortcuts by the time the initial focus callback runs.
+        if (!requestedFocus && activeEl?.closest('.react-flow')) return;
         if (
           activeEl instanceof HTMLInputElement ||
           (activeEl instanceof HTMLTextAreaElement && activeEl !== el)
@@ -1063,6 +1069,7 @@ export const DrawerComposer = memo(function DrawerComposer({
         }
         el?.focus();
       });
+      return () => cancelAnimationFrame(frame);
     }
   }, [canEditActiveCanvas, receptionOpen, composerExpandTick, currentThreadId]);
 

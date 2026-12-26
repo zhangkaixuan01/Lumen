@@ -611,7 +611,14 @@ test('swapping video keyframes commits both links and URLs once and supports und
       detail.edges.find((e: { source_node_id: string }) => e.source_node_id === source).edge_meta.slot)];
   }
   await page.setViewportSize({ width: 1680, height: 1040 });
-  await page.goto('/#canvas/' + id);
+  // Load the chat drawer after the user has already interacted with the canvas.
+  let openDrawer!: () => void;
+  const drawerReady = new Promise<void>(resolve => { openDrawer = resolve; });
+  await page.route('**/MainChatDrawer-*.js*', async route => {
+    await drawerReady;
+    await route.continue();
+  }, { times: 1 });
+  await page.goto('/#canvas/' + id, { waitUntil: 'domcontentloaded' });
   await page.getByText('帧交换视频', { exact: true }).first().click();
   const swap = page.getByTitle('互换首帧与尾帧');
   await expect(swap).toBeEnabled();
@@ -621,11 +628,25 @@ test('swapping video keyframes commits both links and URLs once and supports und
     if (req.url().includes(base + '/edges/')) writes.push('edge');
     if (req.url().endsWith('/nodes/' + target) && req.postDataJSON()?.config?.params) writes.push('params');
   });
-  await swap.click();
-  await expect.poll(saved).toEqual([urls[1], urls[0], 'last_frame', 'first_frame']);
+  try {
+    await swap.click();
+    await expect.poll(saved).toEqual([urls[1], urls[0], 'last_frame', 'first_frame']);
+    await expect(swap).toBeFocused();
+  } finally {
+    openDrawer();
+  }
+  const composer = page.locator('[data-reception-input]');
+  await expect(composer).toBeVisible();
+  // Let the drawer's autofocus frame run before testing the canvas shortcut.
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
   expect(writes).toEqual(['edge']);
+  await expect(swap).toBeFocused();
   await page.keyboard.press('Control+z');
   await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
+  await page.keyboard.press('/');
+  await expect(composer).toBeFocused();
   await page.reload();
   await page.getByText('帧交换视频', { exact: true }).first().click();
   await expect(swap).toBeEnabled();
