@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIMIT = 3000
 LIMITS = {
     "backend/app/agents/ops/batch_executor.py": 650,
-    "backend/app/orchestration/direct_runner.py": 6100,
-    "backend/app/orchestration/session_runner.py": 4500,
+    "backend/app/orchestration/direct_runner.py": 6020,
+    "backend/app/orchestration/session_runner.py": 4380,
     "backend/app/agents/perception.py": 4950,
     "backend/app/agents/context.py": 3750,
     "backend/app/agents/tools/generation_tools.py": 3650,
@@ -26,8 +26,8 @@ LIMITS = {
     "frontend/src/store/useCanvasStore.ts": 1650,
     "frontend/src/store/useRuntimeStore.ts": 1200,
     "frontend/src/components/settings/SettingsModal.tsx": 400,
-    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4450,
-    "frontend/src/components/canvas/nodes/VideoMediaNode.tsx": 4150,
+    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4350,
+    "frontend/src/components/canvas/nodes/VideoMediaNode.tsx": 4050,
     "frontend/src/components/canvas/nodes/ImageMediaNode.tsx": 1900,
     "frontend/src/components/evals/AdminEvalsPage.tsx": 4200,
     "frontend/src/components/canvas/BottomTaskComposer.tsx": 4100,

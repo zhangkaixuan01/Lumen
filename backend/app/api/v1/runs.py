@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -44,6 +44,7 @@ from app.api.deps import (
     can_manage_canvas,
     cancel_agent_run_in_tx,
     flush_pending_user_revocations,
+    get_accessible_canvas,
     get_editable_canvas,
 )
 from app.core.canvas_values import sanitize_viewport_rect as _sanitize_viewport_rect
@@ -67,6 +68,7 @@ from app.core.user_credentials import (
 )
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.collaboration import EditPermissionGrant
+from app.models.direct_job import DirectJob
 from app.models.evals import AgentSpecVersion
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
@@ -106,6 +108,7 @@ from app.schemas.execution import (
     RunRevertResponse,
     ThreadCompactResponse,
 )
+from app.services import direct_jobs
 from app.services.usage_audit import audit_scope
 from app.storage import get_storage_provider
 from app.storage.auth import (
@@ -1711,6 +1714,37 @@ async def cancel_run_task(
     )
 
 
+@router.get("/{canvas_id}/direct-jobs")
+async def direct_job_statuses(
+    canvas_id: str,
+    requests: str = Query(min_length=1, max_length=5000),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, dict[str, str]]:
+    """Read only the caller's own receipts. Missing is not evidence of success."""
+    await get_accessible_canvas(db, canvas_id, current_user.id)
+    ids = requests.split(",")
+    if len(ids) > 50:
+        raise HTTPException(400, "一次最多查询 50 个生成请求")
+    rows = await db.execute(
+        # Avoid transferring full node histories on every poll of unfinished work.
+        select(DirectJob, CanvasNode.status, CanvasNode.version, case((DirectJob.status == "done", CanvasNode.output)))
+        .join(CanvasNode, CanvasNode.id == DirectJob.node_id)
+        .where(CanvasNode.canvas_id == canvas_id, DirectJob.user_id == current_user.id, DirectJob.request_id.in_(ids))
+    )
+    return {
+        job.request_id: {
+            "node_id": job.node_id,
+            "job_id": job.id,
+            "status": "superseded"
+            if job.status == "done"
+            and (status != "done" or job.result_hash != direct_jobs.output_digest(version, output or {}))
+            else job.status,
+        }
+        for job, status, version, output in rows
+    }
+
+
 @router.post("/{canvas_id}/nodes/{node_id}/cancel-generation")
 async def cancel_node_generation(
     canvas_id: str,
@@ -1723,6 +1757,40 @@ async def cancel_node_generation(
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="Node not found")
+
+    # Serialize with successful output commits. A queued message has no
+    # ability to revive a cancelled job, even after Redis restarts.
+    selected = await db.scalar(
+        select(DirectJob.id).where(DirectJob.node_id == node_id, DirectJob.status.in_(direct_jobs.ACTIVE))
+    )
+    if selected:
+        locked = await direct_jobs.locked_node(db, node_id)
+        if locked is None:
+            raise HTTPException(404, "Node not found")
+        manual = await direct_jobs.active_job(db, node_id)
+        if manual is None or manual.id != selected:
+            raise HTTPException(409, "任务已结束，请刷新后核对")
+        if manual.user_id != current_user.id and not await can_manage_canvas(db, canvas, current_user.id):
+            raise HTTPException(403, "仅发起人或管理者可取消本次生成")
+        final = await direct_jobs.terminate(db, node_id, manual.id, "已取消生成", cancel=True)
+        if not final:
+            raise HTTPException(409, "生成状态已改变，请刷新")
+        await _safe_publish(
+            canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=canvas_id,
+                node_id=node_id,
+                data={"status": final, "progress": 0, "message": "已取消生成", "direct_job_id": manual.id},
+            ),
+        )
+        return {
+            "status": "cancelled",
+            "node_id": node_id,
+            "node_status": final,
+            "cancelled_task_ids": [],
+            "woke_run": False,
+        }
 
     active_rows = list(
         (
@@ -1769,6 +1837,12 @@ async def cancel_node_generation(
         if res.get("woke_run"):
             any_woke = True
 
+    # Do not let a stale legacy cancellation reset a newer queued job.
+    if not cancelled_task_ids:
+        await direct_jobs.locked_node(db, node_id)
+        if await direct_jobs.active_job(db, node_id):
+            raise HTTPException(409, "已有新任务，请刷新后核对")
+
     # P1-5: Signal any in-flight manual `job_execute_node_direct` worker via Redis cancel marker.
     try:
         rds = get_redis()
@@ -1782,8 +1856,9 @@ async def cancel_node_generation(
             await rds.set(f"lumen:cancel:node_direct:{node_id}:{active_nonce}", "1", ex=600)
         elif not cancelled_task_ids:
             await rds.set(f"lumen:cancel:node_direct:{node_id}", "1", ex=120)
-    except Exception:
-        pass
+    except Exception as exc:
+        if not cancelled_task_ids:
+            raise HTTPException(503, "未确认取消，请稍后核对任务状态") from exc
 
     fresh_node = await db.scalar(
         select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)

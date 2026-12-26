@@ -163,6 +163,42 @@ asyncio.run(seed())
       .not.toBe(info.transform);
     console.log({ size, dragMs, undoMs, selectMs, zoomMs: Date.now() - zoomStart });
     expect(batches).toEqual([count, count]);
+    if (size === 2000) {
+      const alternate = await request.post('/api/v1/canvases', { headers, data: { title: 'Alternate' } });
+      const alternateId = (await alternate.json()).id;
+      const other = await request.post('/api/v1/canvases/' + alternateId + '/nodes', {
+        headers, data: { node_type: 'text', title: 'Alternate text', output: { text: 'Switch target' } },
+      });
+      const otherId = (await other.json()).id;
+      const cdp = await page.context().newCDPSession(page);
+      const rounds = Number(process.env.LUMEN_SWITCH_ROUNDS || 6);
+      test.setTimeout(120_000 + rounds * 15_000);
+      const origin = await page.evaluate(() => performance.timeOrigin);
+      const metrics: { round: number; heapMiB: number; listeners: number; dom: number }[] = [];
+      try {
+        for (let round = 1; round <= rounds; round++) {
+          await page.evaluate((cid) => { location.hash = 'canvas/' + cid; }, alternateId);
+          await expect(page.locator('.react-flow__node[data-id="' + otherId + '"]')).toBeVisible();
+          await expect(cards).toHaveCount(1);
+          await page.evaluate((cid) => { location.hash = 'canvas/' + cid; }, id);
+          await expect(page.locator('.react-flow__edge').first()).toBeAttached();
+          await expect.poll(async () => cards.count()).toBeGreaterThan(1);
+          expect(await cards.count()).toBeLessThan(size);
+          if (round === 1 || round % 3 === 0 || round === rounds) {
+            await page.waitForTimeout(400);
+            await cdp.send('HeapProfiler.collectGarbage');
+            const heap = await cdp.send('Runtime.getHeapUsage');
+            const counters = await cdp.send('Memory.getDOMCounters');
+            metrics.push({ round, heapMiB: Math.round(heap.usedSize / 1048576),
+              listeners: counters.jsEventListeners, dom: counters.nodes });
+          }
+        }
+        expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin);
+        console.log('canvas switches after GC', metrics);
+      } finally {
+        await cdp.detach();
+      }
+    }
     expect(errors).toEqual([]);
   });
 }

@@ -31,6 +31,7 @@ from app.core.redis import (
 )
 from app.models.audit import UsageAuditLog
 from app.models.canvas import CanvasNode
+from app.models.direct_job import DirectJob
 from app.models.evals import EvalRun
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
@@ -715,6 +716,11 @@ async def recover_orphaned_work() -> dict[str, int]:
                 ).all()
             )
             for gnd in unlocked_gen_nodes:
+                # Durable manual jobs have a separate deadline and recovery path.
+                if await db.scalar(
+                    select(DirectJob.id).where(DirectJob.node_id == gnd.id, DirectJob.status.in_(("running", "queued")))
+                ):
+                    continue
                 active_ti = await db.scalar(
                     select(TaskItem.id)
                     .where(

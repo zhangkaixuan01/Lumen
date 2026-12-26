@@ -40,6 +40,7 @@ from app.core.redis import (
 )
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
+from app.models.direct_job import DirectJob
 from app.models.evals import EvalRun
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
@@ -64,6 +65,7 @@ from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
 from app.providers.registry import close_cached_registries, get_model_registry
+from app.services import direct_jobs
 from app.services.timeline_jobs import (
     cleanup_expired_timeline_previews,
     export_timeline_bundle_job,
@@ -88,16 +90,25 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
             logger.warning("Worker startup AgentSpecVersion snapshot failed: %s", exc)
     try:
         if await acquire_leader_lock("orphan_sweep", ttl_seconds=25):
-            await recover_orphaned_work()
+            await _recover_jobs()
     except Exception:
         logger.exception("Orphan recovery failed")
+
+
+async def _recover_jobs() -> None:
+    try:
+        async with get_session_factory()() as db:
+            await direct_jobs.recover(db)
+    except Exception:
+        logger.exception("Direct generation recovery failed")
+    await recover_orphaned_work()
 
 
 async def cron_recover_orphaned_work(ctx: dict[str, Any]) -> None:
     """Periodic 45s leader-locked sweep catching fast worker restarts (<90s lease TTL) & multi-worker crashes."""
     try:
         if await acquire_leader_lock("orphan_sweep", ttl_seconds=40):
-            await recover_orphaned_work()
+            await _recover_jobs()
     except Exception:
         logger.exception("Orphan recovery failed")
 
@@ -462,14 +473,22 @@ async def job_execute_node_direct(
     user_id: str | None = None,
     client_ip: str | None = None,
     exec_nonce: str | None = None,
+    direct_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Manual fast-path execution ('自己写提示词') — executes prompt verbatim without Agent rewrite."""
+    if direct_job_id:
+        async with get_session_factory()() as db:
+            if not await direct_jobs.claim(db, direct_job_id, node_id, user_id):
+                return {"status": "skipped", "node_id": node_id}
     clean_nonce = (exec_nonce or "").strip() or None
     nonce_key = f"lumen:node_direct_nonce:{node_id}"
     bare_cancel_key = f"lumen:cancel:node_direct:{node_id}"
     nonce_cancel_key = f"lumen:cancel:node_direct:{node_id}:{clean_nonce}" if clean_nonce else None
 
     async def _direct_cancel_check() -> bool:
+        if direct_job_id:
+            async with get_session_factory()() as check_db:
+                return await check_db.scalar(select(DirectJob.status).where(DirectJob.id == direct_job_id)) != "running"
         try:
             rds = get_redis()
             if nonce_cancel_key is not None:
@@ -487,10 +506,12 @@ async def job_execute_node_direct(
             return False
         return False
 
+    settled = False
     _cas_del_lua = 'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end'
 
     try:
         if await _direct_cancel_check():
+            settled = True
             logger.info("Skipping direct execution for node_id=%s (cancelled before start)", node_id)
             return {"status": "cancelled", "node_id": node_id}
 
@@ -499,7 +520,10 @@ async def job_execute_node_direct(
             node = await db.get(CanvasNode, node_id)
             if node is None or is_group_node(node):
                 return {"status": "not_found", "node_id": node_id}
+            canvas_id = node.canvas_id
             try:
+                if direct_job_id:
+                    await direct_jobs.check_inputs(db, direct_job_id, node_id, preparing=True)
                 models = await resolve_user_registry(db, user_id)
                 with audit_scope(
                     user_id=user_id,
@@ -520,8 +544,12 @@ async def job_execute_node_direct(
                         allow_sandbox=False,
                         inject_upstream_text=True,
                         cancel_check=_direct_cancel_check,
+                        direct_job_id=direct_job_id,
                         client_ip=client_ip,
                     )
+                if direct_job_id and output.get("deleted") and output.get("status") == "cancelled":
+                    return {"status": "cancelled", "node_id": node_id}
+                settled = True
                 return {"status": "done", "node_id": node_id, "output": output}
             except (NodeLockBusyError, NodeLockLostError) as lock_exc:
                 logger.info(
@@ -541,10 +569,31 @@ async def job_execute_node_direct(
                     cancel_exc,
                 )
                 await db.rollback()
+                if direct_job_id:
+                    await direct_jobs.terminate(db, node_id, direct_job_id, str(cancel_exc), cancel=True)
+                    settled = True
                 return {"status": "cancelled", "node_id": node_id}
             except Exception as exc:
                 logger.exception("Unhandled error in job_execute_node_direct for node_id=%s", node_id)
                 await db.rollback()
+                if direct_job_id:
+                    failed = await direct_jobs.terminate(db, node_id, direct_job_id, str(exc))
+                    settled = True
+                    if failed:
+                        with contextlib.suppress(Exception):
+                            await publish_canvas_event(
+                                canvas_id,
+                                CanvasEvent(
+                                    type="node.status",
+                                    canvas_id=canvas_id,
+                                    node_id=node_id,
+                                    data={"status": failed, "error": str(exc), "direct_job_id": direct_job_id},
+                                ),
+                            )
+                        return {"status": "failed", "node_id": node_id}
+                    # A post-commit notification error must not turn success into cancellation.
+                    outcome = await db.scalar(select(DirectJob.status).where(DirectJob.id == direct_job_id))
+                    return {"status": outcome or "cancelled", "node_id": node_id}
                 fresh_n = await db.get(CanvasNode, node_id)
                 if fresh_n is not None and fresh_n.status != "failed":
                     fresh_n.status = "failed"
@@ -565,6 +614,10 @@ async def job_execute_node_direct(
                         pass
                 return {"status": "failed", "node_id": node_id, "error": str(exc)[:500]}
     finally:
+        if direct_job_id and not settled:
+            # Only interrupted jobs need cleanup. Normal success commits atomically.
+            async with get_session_factory()() as cleanup:
+                await direct_jobs.terminate(cleanup, node_id, direct_job_id, "生成中断，请核对结果后重试")
         if clean_nonce:
             with contextlib.suppress(Exception):
                 rds = get_redis()

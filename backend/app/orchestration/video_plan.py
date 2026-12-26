@@ -11,6 +11,7 @@ from app.orchestration.generation_rules import (
     _SEEDANCE_VIDEO_RATIO_FALLBACKS,
     _coerce_bool,
     _infer_video_provider_name,
+    _is_happywan_model,
     _is_kling_45_model,
     _is_kling_omni_model,
     _is_minimax_h3_model,
@@ -216,3 +217,12 @@ def resolve_video_plan(
         is_seedance_2_5_flash=is_seedance_2_5_flash,
         is_seedance_2_5_any=is_seedance_2_5_any,
     )
+
+
+def validate_draft_upscale(video_plan: VideoPlan, vid_full_spec_exec: str, is_seedance_provider: bool) -> None:
+    if _is_happywan_model(vid_full_spec_exec):
+        raise ValueError("HappyWan 不支持 Seedance 2.5 两步法样片升清 (draft_task_id)，请使用 Seedance 2.5 旗舰版")
+    if not (is_seedance_provider and video_plan.is_seedance_2_5_any and not video_plan.is_seedance_2_5_flash):
+        raise ValueError(
+            "两步法样片升清 (draft_task_id) 仅火山方舟 Seedance 2.5 旗舰版支持，请切换至 Seedance 2.5 旗舰版"
+        )

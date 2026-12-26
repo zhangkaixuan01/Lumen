@@ -395,7 +395,24 @@ export async function deleteCanvasThreadApi(canvasId: string, threadId: string):
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除会话失败'));
 }
 
+export class UnconfirmedSubmission extends Error {
+  constructor(readonly requestId: string) {
+    super('未收到生成确认，请先核对任务状态，避免重复提交');
+  }
+}
+
+export type DirectReceipt = { node_id: string; job_id: string; status: string };
+
+export async function readDirectJobs(canvasId: string, requests: string[], signal: AbortSignal) {
+  const url = API_BASE + '/canvases/' + encodeURIComponent(canvasId) +
+    '/direct-jobs?' + new URLSearchParams({ requests: requests.join(',') });
+  const res = await fetch(url, { headers: authHeaders(), signal, cache: 'no-store' });
+  if (!res.ok) throw new Error('暂时无法核对生成状态');
+  return await res.json() as Record<string, DirectReceipt>;
+}
+
 type DirectSubmission = {
+  request_id: string;
   node_id: string;
   job_id: string;
   mode: string;
@@ -417,14 +434,19 @@ export async function executeNodeDirect(
   prompt: string,
   model?: string,
   params?: Record<string, unknown>,
+  parentRequests?: Record<string, string>,
 ): Promise<DirectSubmission> {
-  const body = JSON.stringify({ prompt, model, params: params ?? {} });
+  const payload = { prompt, model, params: params ?? {}, parent_requests: parentRequests };
+  const body = JSON.stringify(payload);
   const headers = authHeaders({ 'Content-Type': 'application/json' });
   const current = submitting.get(nodeId);
   if (current && current.session === headers.Authorization) {
     if (current.body === body) return current.result;
     throw new Error('该节点正在提交生成任务，请稍后再试');
   }
+  // getRandomValues is also available on the HTTP preview deployment.
+  const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+    n.toString(16).padStart(8, '0')).join('');
   const reconcile = () => {
     if (typeof window !== 'undefined' && authHeaders().Authorization === headers.Authorization) {
       window.dispatchEvent(new CustomEvent('lumen:canvas-reconcile', { detail: { nodeId } }));
@@ -436,15 +458,16 @@ export async function executeNodeDirect(
       response = await fetch(`${API_BASE}/nodes/${nodeId}/execute-direct`, {
         method: 'POST',
         headers,
-        body,
+        body: JSON.stringify({ ...payload, request_id: requestId }),
         signal: AbortSignal.timeout?.(30_000),
       });
-      if (response.ok) return (await response.json()) as DirectSubmission;
+      if (response.ok) return { ...await response.json(), request_id: requestId } as DirectSubmission;
     } catch {
       reconcile();
-      throw new Error('未收到生成确认，请先核对任务状态，避免重复提交');
+      throw new UnconfirmedSubmission(requestId);
     }
     if (response.status === 409 || response.status === 408 || response.status >= 500) reconcile();
+    if (response.status === 408 || response.status >= 500) throw new UnconfirmedSubmission(requestId);
     throw new Error(await parseErrorMessage(response, '节点直接生成失败'));
   })();
   submitting.set(nodeId, { session: headers.Authorization, body, result });

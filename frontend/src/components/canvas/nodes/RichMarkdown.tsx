@@ -1,3 +1,4 @@
+import type { TextBaseline } from '../studios/saveFullscreenText';
 import {
   type ReactNode,
   memo,
@@ -711,6 +712,8 @@ function countVisibleChars(raw: string): number {
 
 export function FullscreenTextEditor({
   initialMarkdown,
+  version,
+  versionId,
   readOnly = false,
   title,
   onSave,
@@ -719,7 +722,9 @@ export function FullscreenTextEditor({
   initialMarkdown: string;
   readOnly?: boolean;
   title?: string;
-  onSave: (markdown: string) => void;
+  version?: number;
+  versionId?: string | null;
+  onSave: (markdown: string, baseline: TextBaseline) => Promise<void>;
   onClose: () => void;
 }) {
   const editorRef = useRef<HTMLDivElement | null>(null);
@@ -729,7 +734,15 @@ export function FullscreenTextEditor({
   const initializedRef = useRef(false);
   const composingRef = useRef(false);
   const dirtyRef = useRef(false);
-  const latestMdRef = useRef(initialMarkdown);
+  const baselineRef = useRef<TextBaseline>({ text: initialMarkdown, version, versionId });
+  const saving = useRef<Promise<boolean> | null>(null);
+  const mounted = useRef(false);
+  const saveRef = useRef(onSave);
+  saveRef.current = onSave;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const [saveError, setSaveError] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
   const [phase, setPhase] = useState<'entering' | 'open' | 'closing'>('entering');
   const [isEmpty, setIsEmpty] = useState(!initialMarkdown.trim());
   const [charCount, setCharCount] = useState(() => countVisibleChars(initialMarkdown));
@@ -762,42 +775,60 @@ export function FullscreenTextEditor({
     setCharCount(countVisibleChars(rawTxt));
   }, []);
 
-  const flushSave = useCallback(() => {
-    if (readOnly) return;
-    if (composingRef.current) return;
+  const flushSave = useCallback((): Promise<boolean> => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    if (!dirtyRef.current) return;
-    if (!editorRef.current) return;
-    dirtyRef.current = false;
-    const md = editorDomToMarkdown(editorRef.current);
-    if (md !== latestMdRef.current) {
-      latestMdRef.current = md;
-      onSave(md);
-    }
-  }, [onSave, readOnly]);
-
-  const flushSaveRef = useRef(flushSave);
-  flushSaveRef.current = flushSave;
+    if (saving.current) return saving.current;
+    if (!dirtyRef.current) return Promise.resolve(true);
+    if (composingRef.current) return Promise.resolve(false);
+    const drain = async () => {
+      if (mounted.current) {
+        setSaveError('');
+        setIsSaving(true);
+      }
+      try {
+        while (dirtyRef.current && editorRef.current) {
+          if (readOnlyRef.current) throw new Error('编辑权限已变更，请复制保留草稿');
+          if (composingRef.current) return false;
+          const text = editorDomToMarkdown(editorRef.current);
+          const baseline = baselineRef.current;
+          dirtyRef.current = false;
+          if (text === baseline.text) continue;
+          await saveRef.current(text, baseline);
+          baselineRef.current = { ...baseline, text };
+        }
+        return !dirtyRef.current;
+      } catch (err) {
+        dirtyRef.current = true;
+        if (mounted.current) setSaveError(err instanceof Error ? err.message : '文稿保存失败');
+        return false;
+      }
+    };
+    saving.current = drain().finally(() => {
+      saving.current = null;
+      if (mounted.current) setIsSaving(false);
+    });
+    return saving.current;
+  }, []);
 
   const scheduleSave = useCallback(() => {
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      if (composingRef.current) return;
-      flushSave();
-    }, 380);
+    saveTimerRef.current = window.setTimeout(() => { void flushSave(); }, 380);
   }, [flushSave]);
 
-  const requestClose = useCallback(() => {
-    if (closingRef.current) return;
+  const requestClose = useCallback(async () => {
+    if (closingRef.current || composingRef.current) return;
     closingRef.current = true;
-    composingRef.current = false;
-    flushSave();
+    const ok = await flushSave();
+    if (!ok || dirtyRef.current || !mounted.current) {
+      closingRef.current = false;
+      return;
+    }
     setPhase('closing');
     closeTimerRef.current = window.setTimeout(() => {
-      onClose();
+      if (mounted.current) onClose();
     }, 160);
   }, [flushSave, onClose]);
 
@@ -827,14 +858,16 @@ export function FullscreenTextEditor({
     const el = editorRef.current;
     if (!el) return;
     if (initializedRef.current) {
-      if (initialMarkdown === latestMdRef.current || document.activeElement === el) {
+      const baseline = baselineRef.current;
+      if (dirtyRef.current || saving.current || document.activeElement === el ||
+          (initialMarkdown === baseline.text && version === baseline.version && versionId === baseline.versionId)) {
         return;
       }
     }
     initializedRef.current = true;
     dirtyRef.current = false;
     el.innerHTML = markdownToEditorHtml(initialMarkdown);
-    latestMdRef.current = initialMarkdown;
+    baselineRef.current = { text: initialMarkdown, version, versionId };
     syncEditorMetrics();
     if (readOnly) return;
     el.focus();
@@ -847,7 +880,7 @@ export function FullscreenTextEditor({
       sel.addRange(range);
     }
     syncFormatState();
-  }, [initialMarkdown, readOnly, syncEditorMetrics, syncFormatState]);
+  }, [initialMarkdown, version, versionId, readOnly, syncEditorMetrics, syncFormatState]);
 
   useEffect(() => {
     const onSelChange = () => {
@@ -860,12 +893,14 @@ export function FullscreenTextEditor({
   }, [readOnly, syncFormatState]);
 
   useLayoutEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       if (saveTimerRef.current !== null && dirtyRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
         composingRef.current = false;
-        flushSaveRef.current();
+        void flushSave();
       } else if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -923,7 +958,7 @@ export function FullscreenTextEditor({
 
   const handleCopyAll = async () => {
     const md =
-      !readOnly && editorRef.current ? editorDomToMarkdown(editorRef.current) : latestMdRef.current;
+      editorRef.current ? editorDomToMarkdown(editorRef.current) : baselineRef.current.text;
     if (!md.trim()) return;
     try {
       if (!navigator.clipboard?.writeText) {
@@ -971,11 +1006,23 @@ export function FullscreenTextEditor({
               {resolvedTitle}
             </span>
             <span className="shrink-0 text-[12px] tabular-nums text-fg-faint">
-              · {charCount} 字{readOnly ? ' · 只读' : ''}
+              · {charCount} 字{readOnly ? ' · 只读' : ''}{isSaving ? ' · 保存中' : ''}
             </span>
           </div>
         </div>
 
+        {saveError && (
+          <div role="alert" className="flex min-w-0 items-center gap-2 text-xs text-red-500">
+            <span className="truncate" title={saveError}>{saveError}</span>
+            {!readOnly && <button className="shrink-0 underline" onClick={() => void flushSave()}>重试保存</button>}
+            <button className="shrink-0 underline" onClick={() => {
+              if (window.confirm('放弃未保存的文稿并退出？')) {
+                dirtyRef.current = false;
+                onClose();
+              }
+            }}>放弃草稿</button>
+          </div>
+        )}
         {!readOnly && (
           <div className="flex flex-wrap items-center gap-0.5 rounded-[8px] border border-line bg-panel p-0.5 shadow-lm-sm">
             <HeaderFormatBtn
@@ -1088,7 +1135,7 @@ export function FullscreenTextEditor({
           )}
           <div
             ref={editorRef}
-            contentEditable={!readOnly}
+            contentEditable={!readOnly && phase !== 'closing'}
             suppressContentEditableWarning
             onCompositionStart={() => {
               composingRef.current = true;

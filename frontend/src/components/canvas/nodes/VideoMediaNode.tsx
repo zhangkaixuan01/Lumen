@@ -34,7 +34,7 @@ import {
   updateCanvasEdgeApi,
   uploadAssetFile,
 } from '@/api';
-import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
+import { downloadMediaFile } from '@/api/library';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
@@ -128,7 +128,6 @@ import type {
   CharacterCardItem,
   LumenEdgeData,
   LumenMediaNode,
-  MediaNodeData,
   NodeModality,
   NodeStatus,
   PinColor,
@@ -144,7 +143,8 @@ import {
 } from './videoNodeRules';
 import { HoverPreviewVideo } from './HoverPreviewVideo';
 import { VideoModelIcon, KeyframeSlotPill } from './KeyframeSlotPill';
-import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { uploadTimedMedia } from './shared/uploadTimedMedia';
+import { isEligibleMediaDrag } from '@/lib/mediaNodeRules';
 import { captureMediaTarget } from './shared/mediaTarget';
 import { useMediaNodeActions } from './shared/useMediaNodeActions';
 import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
@@ -1991,48 +1991,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
       return;
     }
-    const target = captureMediaTarget(id);
-    try {
-      setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传视频中...' });
-      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      const latestNode = target.editable();
-      if (!latestNode) return;
-      const curOutput = latestNode.data.output;
-      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
-        uploadVersionInfo(curOutput, data.output);
-      const uploadedPatch = buildUploadedNodeOutput(uploaded, {
-        file,
-        mimeType: file.type || 'video/mp4',
-        prompt: `本地上传: ${file.name}`,
-      });
-      const firstVer = uploadedPatch.versions[0];
-      const newVerItem = {
-        ...firstVer,
-        version: nextVer,
-      };
-      const saved = await target.save({
-        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions, uploadedPatch.ratio),
-        output: {
-          ...curOutput,
-          ...uploadedPatch,
-          is_draft: false,
-          active_version: nextVer,
-          active_version_id: null,
-          versions: [...curVersions, newVerItem],
-          versions_count: Math.max(prevCount, curVersions.length) + 1,
-          versions_max_version: nextVer,
-        } as MediaNodeData['output'],
-      });
-      if (!saved) return;
-      setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
-    } catch (err) {
-      if (!target.canReportError()) return;
-      setNodeRuntime(id, {
-        status: 'failed',
-        progress: 0,
-        message: err instanceof Error ? err.message : '上传失败',
-      });
-    }
+    await uploadTimedMedia(id, data, file);
   };
 
   const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {
@@ -2146,7 +2105,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         stage: undefined,
         message: '',
       });
-      showToast('已放弃本次等待并释放生成槽位', 'info');
+      showToast('已停止等待，供应商已接收的任务可能继续执行', 'info');
     } catch (err) {
       if (!target.current()) return;
       showToast(err instanceof Error ? err.message : '放弃等待失败', 'warning');
@@ -2477,6 +2436,13 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setCtxMenuPos(null);
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
     const target = captureMediaTarget(id);
+    const sameSource = () => {
+      const node = target.current();
+      const next = node?.data.output;
+      return node && next?.url === data.output?.url &&
+        next?.active_version === data.output?.active_version &&
+        next?.active_version_id === data.output?.active_version_id && useCanvasStore.getState().canEditActiveCanvas;
+    };
     setContinuingLastFrame(true);
     try {
       const safeFallbackImg = hasRealPoster ? rawPosterUrl : (!isRealVideo ? previewSrc : '');
@@ -2491,16 +2457,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             null,
             { canvasId: originCanvasId, nodeId: id },
           );
-          if (!target.current()) return;
+          if (!sameSource()) return;
           const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
-          if (!target.current()) return;
+          if (!sameSource()) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
-          if (!target.current()) return;
+          if (!sameSource()) return;
           resolvedFrameUrl = safeFallbackImg;
         }
       }
-      if (!target.current()) return;
+      if (!sameSource()) return;
       if (!resolvedFrameUrl) {
         resolvedFrameUrl = safeFallbackImg;
       }
@@ -2516,7 +2482,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         resolvedFrameUrl = live.data.output.last_frame_url;
       } else if (!live.data.locked && resolvedFrameUrl !== videoUrl) {
         const saved = await target.save({ output: { ...live.data.output, last_frame_url: resolvedFrameUrl } });
-        if (!saved) return;
+        if (!saved || !sameSource()) return;
       }
 
       const newId = branchDownstreamNode(id, 'video', { slot: 'first_frame' });

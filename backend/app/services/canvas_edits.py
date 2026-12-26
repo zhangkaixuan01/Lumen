@@ -52,6 +52,9 @@ def assert_expected_fields(node: CanvasNode, expected: dict[str, Any]) -> None:
             spec = (node.config or {}).get("timeline_spec")
             if (spec.get("revision", 0) if isinstance(spec, dict) else 0) == old:
                 continue
+        elif key == "output_text" and node.node_type == "text":
+            if ((node.output or {}).get("text") or "") == old:
+                continue
         elif key in {"active_version", "active_version_id"}:
             if (node.output or {}).get(key) == old:
                 continue

@@ -3139,3 +3139,39 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
         await drain_pending_audit_tasks()
         set_audit_session_factory(None)
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_voice_enrollment_rechecks_after_prep_without_billing_cancelled_requests(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.services import voice_clone_prep
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'vc_cancel.db'}")
+    vendor = AsyncMock()
+    audit = AsyncMock()
+    monkeypatch.setattr(DashScopeAudioProvider, "enroll_qwen_voice", vendor)
+    monkeypatch.setattr(voice_clone_prep, "record_completed_audit", audit)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            db.add(User(id="author", username="author", nickname="Author", password_hash="x"))
+            await db.commit()
+            check = AsyncMock(side_effect=ValueError("generation cancelled"))
+            with pytest.raises(ValueError, match="generation cancelled"):
+                await resolve_or_enroll_voice_clone(
+                    db=db,
+                    requester_user_id="author",
+                    models=ModelRegistry(Settings(dashscope_api_key="key")),
+                    provider_name="dashscope",
+                    target_model=QWEN_TTS_VC_MODEL_ID,
+                    raw_audio_bytes=_make_sine_wav_bytes(4.0),
+                    before_enroll=check,
+                )
+            check.assert_awaited_once()
+            vendor.assert_not_called()
+            audit.assert_not_called()
+            assert await db.scalar(select(UserVoiceClone.status)) == "failed"
+    finally:
+        await engine.dispose()

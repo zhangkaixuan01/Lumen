@@ -35,10 +35,9 @@ import {
   UserRound,
   Volume2,
 } from 'lucide-react';
-import { polishNodePromptApi, uploadAssetFile } from '@/api';
-import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
+import { polishNodePromptApi } from '@/api';
+import { downloadMediaFile } from '@/api/library';
 import { type VoiceCloneRecord } from '@/api/voiceClones';
-import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
@@ -129,7 +128,8 @@ import {
   probeLocalAudioDuration,
 } from './audioNodeRules';
 import { WAVEFORM_BAR_HEIGHTS, formatAudioTime, AudioPlaybackScrubber } from './AudioPlaybackScrubber';
-import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { uploadTimedMedia } from './shared/uploadTimedMedia';
+import { isEligibleMediaDrag } from '@/lib/mediaNodeRules';
 import { captureMediaTarget } from './shared/mediaTarget';
 import { useMediaNodeActions } from './shared/useMediaNodeActions';
 import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
@@ -1519,67 +1519,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       return;
     }
-    const target = captureMediaTarget(id);
-    try {
-      setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传音频中...' });
-      const [uploaded, probedDuration] = await Promise.all([
-        uploadAssetFile(file, resolveActiveCanvasUploadSpace()),
-        probeLocalAudioDuration(file),
-      ]);
-      const latestNode = target.editable();
-      if (!latestNode) return;
-      const curOutput = latestNode.data.output;
-      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
-        uploadVersionInfo(curOutput, data.output);
-      const mergedDuration =
-        probedDuration ??
-        (typeof uploaded.duration === 'number' &&
-        Number.isFinite(uploaded.duration) &&
-        uploaded.duration > 0
-          ? uploaded.duration
-          : undefined);
-      const uploadedPatch = buildUploadedNodeOutput(
-        {
-          ...uploaded,
-          ...(mergedDuration !== undefined ? { duration: mergedDuration } : {}),
-        },
-        {
-          file,
-          mimeType: file.type || uploaded.mime_type || 'audio/mpeg',
-          prompt: `本地上传: ${file.name}`,
-        },
-      );
-      const firstVer = uploadedPatch.versions[0];
-      const newVerItem = {
-        ...firstVer,
-        version: nextVer,
-      };
-      const nextOutput: Record<string, unknown> = {
-        ...(curOutput ?? {}),
-        ...uploadedPatch,
-        active_version: nextVer,
-        active_version_id: null,
-        versions: [...curVersions, newVerItem],
-        versions_count: Math.max(prevCount, curVersions.length) + 1,
-        versions_max_version: nextVer,
-      };
-      if (uploadedPatch.duration === undefined) {
-        delete nextOutput.duration;
-      }
-      const saved = await target.save({
-        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions),
-        output: nextOutput as LumenMediaNode['data']['output'],
-      });
-      if (!saved) return;
-      setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
-    } catch (err) {
-      if (!target.canReportError()) return;
-      setNodeRuntime(id, {
-        status: 'failed',
-        progress: 0,
-        message: err instanceof Error ? err.message : '上传失败',
-      });
-    }
+    await uploadTimedMedia(id, data, file, probeLocalAudioDuration);
   };
 
   const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {

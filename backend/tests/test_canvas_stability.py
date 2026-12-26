@@ -581,3 +581,416 @@ async def test_workspace_order_and_cursor_scope(graph, sort):
     assert (await c.get("canvases", params=params)).status_code == 400
     del params["before_" + col]
     assert (await c.get("canvases", params=params)).status_code == 400
+
+
+@pytest.fixture
+async def manual(graph, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.api.v1 import nodes
+    from app.orchestration import direct_runner
+    from app.workers import arq_worker
+
+    c, base, factory, _, user = graph
+    node = (await _node(c, base))["id"]
+    pool = AsyncMock()
+    monkeypatch.setattr(nodes, "get_arq_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(nodes, "is_node_locked", AsyncMock(return_value=False))
+    monkeypatch.setattr(nodes, "require_user_credentials_for_generation", lambda *a, **kw: None)
+    monkeypatch.setattr(arq_worker, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(direct_runner, "acquire_node_lock", AsyncMock(return_value="token"))
+    monkeypatch.setattr(direct_runner, "release_node_lock", AsyncMock(return_value=True))
+
+    async def sandbox(**kwargs):
+        kwargs["allow_sandbox"] = True
+        return await direct_runner.execute_node_directly(**kwargs)
+
+    monkeypatch.setattr(arq_worker, "execute_node_directly", sandbox)
+
+    async def submit(request="first", prompt="hello"):
+        return await c.post(
+            f"nodes/{node}/execute-direct",
+            json={"model": "deepseek:deepseek-flash", "request_id": request, "prompt": prompt},
+        )
+
+    async def run(index=0):
+        delivery = pool.enqueue_job.await_args_list[index]
+        options = {k: v for k, v in delivery.kwargs.items() if k != "_job_id"}
+        return await arq_worker.job_execute_node_direct({}, *delivery.args[1:], **options)
+
+    async def statuses(keys="first"):
+        return (await c.get(f"{base}/direct-jobs", params={"requests": keys})).raise_for_status().json()
+
+    return SimpleNamespace(
+        c=c, base=base, factory=factory, node=node, user=user, pool=pool, submit=submit, run=run, statuses=statuses
+    )
+
+
+async def test_manual_duplicate_receipt_and_exact_result(manual):
+    m = manual
+    first = (await m.submit()).raise_for_status().json()
+    assert first["status"] == "queued"
+    assert (await m.submit()).json() == first
+    assert (await m.submit(prompt="other")).status_code == 409
+    assert (await m.submit("other")).status_code == 409
+    assert m.pool.enqueue_job.await_count == 1
+    assert (await m.run())["status"] == "done"
+    assert (await m.run())["status"] == "skipped"
+    assert (await m.submit()).json()["status"] == "done"
+    assert (await m.statuses())["first"]["status"] == "done"
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.output = {"text": "other output"}
+        await db.commit()
+    assert (await m.statuses())["first"]["status"] == "superseded"
+
+
+async def test_manual_ambiguous_queue_does_not_spend_or_cancel_next(manual):
+    m = manual
+    m.pool.enqueue_job.side_effect = TimeoutError
+    assert (await m.submit()).status_code == 503
+    m.pool.enqueue_job.side_effect = None
+    assert (await m.submit("next")).status_code == 202
+    assert (await m.run())["status"] == "skipped"
+    assert (await m.statuses("next"))["next"]["status"] == "queued"
+
+
+async def test_manual_cancel_survives_redis_loss_and_redelivery(manual, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.api.v1 import runs
+
+    m = manual
+    assert (await m.submit()).status_code == 202
+    monkeypatch.setattr(runs, "get_redis", Mock(side_effect=ConnectionError))
+    cancel = await m.c.post(f"{m.base}/nodes/{m.node}/cancel-generation")
+    assert cancel.raise_for_status().json()["status"] == "cancelled"
+    assert (await m.run())["status"] == "skipped"
+    assert (await m.statuses())["first"]["status"] == "cancelled"
+
+
+async def test_manual_edited_input_or_revoked_permission_blocks_provider(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.workers import arq_worker
+
+    m = manual
+    ref = (await _node(m.c, m.base, output={"text": "before"}))["id"]
+    (await m.c.post(m.base + "/edges", json={"source_node_id": ref, "target_node_id": m.node})).raise_for_status()
+    assert (await m.submit()).status_code == 202
+    async with m.factory() as db:
+        upstream = await db.get(CanvasNode, ref)
+        upstream.output = {"text": "changed"}
+        await db.commit()
+    runner = AsyncMock()
+    monkeypatch.setattr(arq_worker, "execute_node_directly", runner)
+    assert (await m.run())["status"] == "failed"
+    assert (await m.submit("next")).status_code == 202
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.config = {**node.config, "locked": True}
+        await db.commit()
+    assert (await m.run(1))["status"] == "failed"
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_manual_expiry_fences_delayed_messages_and_late_commits(manual, running):
+    from app.models.direct_job import DirectJob
+    from app.services import direct_jobs
+
+    m = manual
+    job_id = (await m.submit()).raise_for_status().json()["job_id"]
+    async with m.factory() as db:
+        if running:
+            assert await direct_jobs.claim(db, job_id, m.node, m.user)
+        job = await db.get(DirectJob, job_id)
+        job.deadline = datetime.now(UTC) - timedelta(minutes=1)
+        await db.commit()
+        assert await direct_jobs.recover(db) >= 1
+        assert not await direct_jobs.finish(db, await db.get(CanvasNode, m.node), job_id)
+        await db.rollback()
+    assert (await m.run())["status"] == "skipped"
+    assert (await m.statuses())["first"]["status"] == "failed"
+
+
+@pytest.mark.skipif(os.getenv("LUMEN_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL")
+async def test_manual_racing_queues_and_worker_claims(manual):
+    from app.services import direct_jobs
+
+    m = manual
+    responses = await asyncio.gather(*(m.submit() for _ in range(5)))
+    assert {r.status_code for r in responses} == {202}
+    assert len({r.json()["job_id"] for r in responses}) == 1
+    assert m.pool.enqueue_job.await_count == 1
+    job_id = responses[0].json()["job_id"]
+
+    async def attempt():
+        async with m.factory() as db:
+            return await direct_jobs.claim(db, job_id, m.node, m.user)
+
+    assert sum(await asyncio.gather(*(attempt() for _ in range(4)))) == 1
+
+
+async def test_manual_lost_enqueue_ack_after_claim_keeps_the_original_job(manual):
+    from app.services import direct_jobs
+
+    m = manual
+
+    async def timeout(*args, **kw):
+        async with m.factory() as db:
+            assert await direct_jobs.claim(db, kw["direct_job_id"], m.node, m.user)
+        raise TimeoutError
+
+    m.pool.enqueue_job.side_effect = timeout
+    response = (await m.submit()).raise_for_status().json()
+    assert response["status"] == "running"
+    assert (await m.submit()).json() == response
+    assert m.pool.enqueue_job.await_count == 1
+
+
+async def test_manual_cancellation_wins_before_commit_and_no_stale_error_after_restart(manual, monkeypatch):
+    from app.services import direct_jobs
+    from app.workers import arq_worker
+
+    m = manual
+    first = (await m.submit()).raise_for_status().json()["job_id"]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def provider(**kw):
+        started.set()
+        await release.wait()
+        assert await kw["cancel_check"]()
+        raise RuntimeError("late provider error")
+
+    monkeypatch.setattr(arq_worker, "execute_node_directly", provider)
+    task = asyncio.create_task(m.run())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        (await m.c.post(f"{m.base}/nodes/{m.node}/cancel-generation")).raise_for_status()
+        assert (await m.submit("next")).status_code == 202
+    finally:
+        release.set()
+    assert (await task)["status"] == "cancelled"
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assert node.status == "queued"
+        assert not await direct_jobs.finish(db, node, first)
+    states = await m.statuses("first,next")
+    assert states["first"]["status"] == "cancelled" and states["next"]["status"] == "queued"
+
+
+async def test_manual_upstream_result_must_still_belong_to_this_group(manual):
+    m = manual
+    (await m.submit()).raise_for_status()
+    assert (await m.run())["status"] == "done"
+    child = (await _node(m.c, m.base))["id"]
+    (await m.c.post(m.base + "/edges", json={"source_node_id": m.node, "target_node_id": child})).raise_for_status()
+    path = f"nodes/{child}/execute-direct"
+    payload = {
+        "model": "deepseek:deepseek-flash",
+        "prompt": "next",
+        "request_id": "downstream",
+        "parent_requests": {m.node: "unknown"},
+    }
+    assert (await m.c.post(path, json=payload)).status_code == 409
+    payload["parent_requests"] = {m.node: "first"}
+    assert (await m.c.post(path, json=payload)).status_code == 202
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.output = {"text": "a different version"}
+        await db.commit()
+    assert (await m.run(1))["status"] == "failed"
+
+
+async def test_manual_permission_revoked_between_enqueue_and_claim(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.models.user import User
+    from app.workers import arq_worker
+
+    m = manual
+    (await m.submit()).raise_for_status()
+    async with m.factory() as db:
+        owner = await db.get(User, m.user)
+        owner.is_active = False
+        await db.commit()
+    runner = AsyncMock()
+    monkeypatch.setattr(arq_worker, "execute_node_directly", runner)
+    assert (await m.run())["status"] == "failed"
+    runner.assert_not_called()
+
+
+async def test_text_save_checks_original_even_with_same_version(graph):
+    c, base, _, _, _ = graph
+    node = (await _node(c, base, output={"text": "original", "active_version": 1}))["id"]
+    path = f"{base}/nodes/{node}"
+    patch = {"expected": {"output_text": "original", "active_version": 1}, "output": {"text": "accepted"}}
+    assert (await c.patch(path, json=patch)).status_code == 200
+    patch["output"] = {"text": "late edit"}
+    assert (await c.patch(path, json=patch)).status_code == 409
+    assert (await c.get(base)).json()["nodes"][0]["output"]["text"] == "accepted"
+
+
+@pytest.mark.skipif(os.getenv("LUMEN_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL and Redis")
+async def test_manual_real_queue_round_trip_and_redelivery(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from arq import create_pool, func
+    from arq.connections import RedisSettings
+    from arq.worker import Worker
+
+    from app.api.v1 import nodes
+    from app.core.config import get_settings
+    from app.core.redis import acquire_node_lock, release_node_lock
+    from app.orchestration import direct_runner
+    from app.workers import arq_worker
+
+    m = manual
+    queue = "test:direct:" + uuid.uuid4().hex
+    pool = await create_pool(RedisSettings.from_dsn(get_settings().redis_url), default_queue_name=queue)
+    monkeypatch.setattr(nodes, "get_arq_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(direct_runner, "acquire_node_lock", acquire_node_lock)
+    monkeypatch.setattr(direct_runner, "release_node_lock", release_node_lock)
+    worker = Worker(
+        [func(arq_worker.job_execute_node_direct, max_tries=1)],
+        redis_pool=pool,
+        queue_name=queue,
+        handle_signals=False,
+        burst=True,
+        poll_delay=0.05,
+    )
+    try:
+        first = (await m.submit()).raise_for_status().json()
+        assert (await m.submit()).json() == first
+        assert await pool.zcard(queue) == 1
+        await asyncio.wait_for(worker.async_run(), 15)
+        assert worker.jobs_complete == 1 and worker.jobs_failed == 0
+        assert (await m.statuses())["first"]["status"] == "done"
+        assert (await m.submit()).json()["job_id"] == first["job_id"]
+        assert await pool.zcard(queue) == 0
+    finally:
+        await worker.close()
+        await pool.aclose()
+
+
+async def test_manual_cancel_during_generation_suppresses_late_progress(manual, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.orchestration import direct_runner
+
+    m = manual
+    progress = []
+    cancelled = False
+
+    async def capture(canvas_id, event):
+        if event.type == "node.status" and event.data["status"] == "generating":
+            progress.append(event.data["progress"])
+        return True
+
+    async def cancel_during_sandbox(delay):
+        nonlocal cancelled
+        if not cancelled and progress:
+            cancelled = True
+            (await m.c.post(f"{m.base}/nodes/{m.node}/cancel-generation")).raise_for_status()
+
+    clock = SimpleNamespace(**vars(asyncio))
+    clock.sleep = cancel_during_sandbox
+    monkeypatch.setattr(direct_runner, "asyncio", clock)
+    monkeypatch.setattr(direct_runner, "_safe_publish", capture)
+    assert (await m.submit()).status_code == 202
+    assert (await m.run())["status"] == "cancelled"
+    assert cancelled and progress == [15]
+    assert (await m.statuses())["first"]["status"] == "cancelled"
+
+
+async def test_manual_duplicate_during_lock_check_returns_first_receipt(manual, monkeypatch):
+    from app.api.v1 import nodes
+
+    m = manual
+    submitted = None
+
+    async def locked(*args, **kwargs):
+        nonlocal submitted
+        if submitted is not None:
+            return False
+        submitted = {}
+        submitted = (await m.submit()).raise_for_status().json()
+        return True
+
+    monkeypatch.setattr(nodes, "is_node_locked", locked)
+    response = await m.submit()
+    assert response.status_code == 202 and response.json() == submitted
+    assert m.pool.enqueue_job.await_count == 1
+
+
+async def test_manual_change_between_validation_and_reservation(manual, monkeypatch):
+    from app.api.v1 import nodes
+
+    m = manual
+
+    async def change_config(*args, **kwargs):
+        async with m.factory() as db:
+            node = await db.get(CanvasNode, m.node)
+            node.config = {**node.config, "prompt": "later"}
+            await db.commit()
+        return False
+
+    monkeypatch.setattr(nodes, "is_node_locked", change_config)
+    assert (await m.submit()).status_code == 409
+    m.pool.enqueue_job.assert_not_called()
+
+
+async def test_manual_prompt_changed_after_prepare_blocks_dispatch(manual, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.orchestration import direct_runner
+
+    m = manual
+
+    async def change_config(canvas_id, event):
+        if event.type == "node.status" and event.data.get("progress") == 15:
+            async with m.factory() as db:
+                node = await db.get(CanvasNode, m.node)
+                node.config = {**node.config, "prompt": "edited after preparation"}
+                await db.commit()
+        return True
+
+    generate = Mock(return_value="obsolete")
+    monkeypatch.setattr(direct_runner, "_safe_publish", change_config)
+    monkeypatch.setattr(direct_runner, "synthesize_sandbox_text", generate)
+    assert (await m.submit()).status_code == 202
+    assert (await m.run())["status"] == "failed"
+    generate.assert_not_called()
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assert node.config["prompt"] == "edited after preparation"
+        assert not node.output.get("text")
+
+
+async def test_manual_worker_keeps_success_after_post_commit_error(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.orchestration import direct_runner
+
+    m = manual
+    monkeypatch.setattr(direct_runner, "_safe_publish", AsyncMock(return_value=True))
+    monkeypatch.setattr(direct_runner, "acknowledge_sync", AsyncMock(side_effect=RuntimeError("late failure")))
+    assert (await m.submit()).status_code == 202
+    result = await m.run()
+    assert (await m.statuses())["first"]["status"] == "done"
+    assert result["status"] == "done"
+
+
+async def test_manual_worker_does_not_relock_a_committed_node(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.services import direct_jobs
+
+    m = manual
+    assert (await m.submit()).status_code == 202
+    terminate = AsyncMock(wraps=direct_jobs.terminate)
+    monkeypatch.setattr(direct_jobs, "terminate", terminate)
+    assert (await m.run())["status"] == "done"
+    terminate.assert_not_awaited()

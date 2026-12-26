@@ -1,4 +1,4 @@
-import { executeNodeDirect } from '@/api/canvasElements';
+import { executeNodeDirect, readDirectJobs, UnconfirmedSubmission } from '@/api/canvasElements';
 import { isJsonValueEqual } from '@/store/canvasHistory';
 import { waitForNodeWrites } from '@/store/canvasMutationQueue';
 import { canEditMediaNode, findUploadTarget } from '@/lib/mediaNodeRules';
@@ -82,7 +82,20 @@ export function captureMediaTarget(nodeId: string, requiredSourceId?: string) {
     const owner = useRuntimeStore.getState().nodeRuntime[nodeId];
     ownsSubmission = () => owner === useRuntimeStore.getState().nodeRuntime[nodeId];
     onSaved?.();
-    await executeNodeDirect(nodeId, prompt, model, params);
+    try {
+      await executeNodeDirect(nodeId, prompt, model, params);
+    } catch (error) {
+      if (!(error instanceof UnconfirmedSubmission) || !current() || !ownsSubmission()) throw error;
+      // Resolve an ambiguous acknowledgement with a read, never a second POST.
+      const rows = await readDirectJobs(origin.canvasId, [error.requestId], AbortSignal.timeout?.(7000))
+        .catch(() => undefined);
+      if (!current()) return false;
+      const receipt = rows?.[error.requestId];
+      if (receipt?.node_id !== nodeId) throw error;
+      if (receipt.status === 'failed') throw new Error('生成未成功，请核对任务状态');
+      if (receipt.status === 'cancelled' || receipt.status === 'superseded') return false;
+      if (!['queued', 'running', 'done'].includes(receipt.status)) throw error;
+    }
     return Boolean(current());
   }
   function canReportError() {

@@ -104,6 +104,8 @@ it('keeps an untouched title out of autosave and only overwrites a confirmed con
     spec.video_clips.push({
       clip_id: 'v',
       node_id: 'source',
+      source_version: 1,
+      source_duration_sec: 1,
       media_type: 'video',
       title: 'clip',
       in_sec: 0,

@@ -210,6 +210,8 @@ class ReceptionRunResponse(BaseModel):
 
 
 class NodeDirectExecuteRequest(BaseModel):
+    parent_requests: dict[str, str] = Field(default_factory=dict, max_length=512)
+    request_id: str | None = Field(default=None, min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9_-]+$")
     prompt: str = Field(default="", max_length=50000)
     model: str | None = Field(
         default=None,

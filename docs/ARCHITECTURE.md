@@ -2,6 +2,14 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 第七轮维护边界
+
+[第七轮设计与验收](ROUND7.md)记录手动任务、分组和编辑的并发约束。以下模块延续原有入口，架构脚本同步收紧生成入口、会话入口、音频节点和视频节点的行数上限。
+
+- [direct_jobs.py](../backend/app/services/direct_jobs.py) 管理请求受理、领取、取消、输出校验和回收。成功写入和任务完成由生成入口在同一事务提交。[node_lease.py](../backend/app/orchestration/node_lease.py) 只维护 Redis 执行锁，数据库记录决定任务能否提交。
+- [session_meter.py](../backend/app/orchestration/session_meter.py) 根据会话历史和模型用量计算上下文数据，主循环仍负责会话流程和唤醒。
+- [groupExecution.ts](../frontend/src/components/canvas/nodes/groupExecution.ts) 负责分组依赖与任务结果确认。[uploadTimedMedia.ts](../frontend/src/components/canvas/nodes/shared/uploadTimedMedia.ts) 合并音视频上传结果，[saveFullscreenText.ts](../frontend/src/components/canvas/studios/saveFullscreenText.ts) 按编辑基线提交文本，二者共用当前画布与节点身份检查。
+
 ## 第五轮设计
 
 本轮以 `767dd7f` 为基线。保留现有 HTTP、SSE、ARQ 任务、画布操作名、模型参数、数据库结构和用户界面。一次改动应能说明谁持有状态、谁有权提交、出错后谁负责恢复。按下表从后端到前端分步验证，每一步都可以独立回退代码。

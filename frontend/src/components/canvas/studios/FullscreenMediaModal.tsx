@@ -39,6 +39,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { saveFullscreenText } from './saveFullscreenText';
 import { FullscreenTextEditor } from '@/components/canvas/nodes/RichMarkdown';
 import { getModalityIcon } from '@/components/canvas/nodes/shared/nodeConstants';
 import {
@@ -121,7 +122,6 @@ export function FullscreenMediaModal() {
   const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
-  const updateNodeData = useCanvasStore((s) => s.updateNodeData);
 
   const loupeRootRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -493,27 +493,12 @@ export function FullscreenMediaModal() {
         key={node.id}
         initialMarkdown={node.data.output?.text ?? ''}
         readOnly={isTextReadOnly}
-        onSave={(markdown) => {
-          if (
-            isTextReadOnly ||
-            !canEditActiveCanvas ||
-            node.data.locked ||
-            useRuntimeStore.getState().nodeRuntime[node.id]?.lockedByAgent
-          ) {
-            return;
-          }
-          void updateNodeData(node.id, {
-            output: {
-              ...node.data.output,
-              text: markdown,
-              active_version: node.data.output?.active_version || 1,
-            },
-          });
-          if (markdown.trim()) {
-            setNodeRuntime(node.id, { status: 'done', progress: 100, message: '' });
-          }
+        version={node.data.output?.active_version}
+        versionId={node.data.output?.active_version_id}
+        onSave={async (markdown, baseline) => saveFullscreenText(node.id, markdown, baseline)}
+        onClose={() => {
+          if (useRuntimeStore.getState().fullscreenNodeId === node.id) openFullscreenNode(null);
         }}
-        onClose={() => openFullscreenNode(null)}
       />
     );
   }

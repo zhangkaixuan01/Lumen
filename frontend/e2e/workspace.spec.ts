@@ -401,3 +401,100 @@ test('image studio never submits generation after a rejected node save', async (
   expect(rejected).toBe(true);
   expect(submitted).toEqual([]);
 });
+
+test('fullscreen text retains a rejected draft and waits for the latest committed text before closing', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const canvas = await request.post('/api/v1/canvases', { headers, data: { title: 'Text confirmation' } });
+  const { id } = await canvas.json();
+  const nodes = '/api/v1/canvases/' + id + '/nodes';
+  const created = await request.post(nodes, {
+    headers, data: { node_type: 'text', title: 'Text', position_x: 80, position_y: 100, output: { text: 'baseline' } },
+  });
+  const nodeId = (await created.json()).id;
+  await page.goto('/#canvas/' + id);
+  const card = page.locator('.react-flow__node[data-id="' + nodeId + '"]');
+  await card.getByText('baseline', { exact: true }).first().dblclick();
+  const close = page.getByRole('button', { name: /返回画布/ });
+  await expect(close).toBeVisible();
+  const editor = page.locator('[contenteditable="true"]:visible').last();
+  const path = nodes + '/' + nodeId;
+  const attempts: string[] = [];
+  let resume!: () => void;
+  const delay = new Promise<void>((resolve) => { resume = resolve; });
+  await page.route('**' + path, async route => {
+    if (route.request().method() !== 'PATCH' || !route.request().postDataJSON().output) return route.continue();
+    const body = route.request().postDataJSON();
+    attempts.push(body.output.text);
+    if (attempts.length === 1) return route.fulfill({ status: 409, json: { detail: '文稿保存冲突' } });
+    if (attempts.length === 2) await delay;
+    return route.continue();
+  });
+  await editor.fill('first draft');
+  await close.click();
+  await expect(page.getByRole('button', { name: '重试保存' })).toBeVisible();
+  await expect(editor).toContainText('first draft');
+  await page.getByRole('button', { name: '重试保存' }).click();
+  try {
+    await expect.poll(() => attempts.length).toBe(2);
+    await editor.fill('latest draft');
+    await close.click();
+    await expect(close).toBeVisible();
+  } finally {
+    resume();
+  }
+  await expect(close).not.toBeVisible();
+  expect(attempts).toEqual(['first draft', 'first draft', 'latest draft']);
+  await page.reload();
+  await expect(card).toContainText('latest draft');
+});
+
+test('group waits for its exact upstream receipt even with a previous output and lost acknowledgement', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const canvas = await request.post('/api/v1/canvases', { headers, data: { title: 'Receipt group' } });
+  const { id } = await canvas.json();
+  const base = '/api/v1/canvases/' + id;
+  const add = async (title: string, x: number, extra = {}) => {
+    const response = await request.post(base + '/nodes', {
+      headers, data: { node_type: 'text', title, position_x: x, position_y: 200,
+        config: { prompt: 'test ' + title }, output: { text: 'previous output' }, ...extra },
+    });
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).id as string;
+  };
+  const parent = await add('upstream', 150);
+  const child = await add('child', 620);
+  await add('Run test group', 80, {
+    position_y: 140, width: 980, height: 530, config: { is_group: true, member_node_ids: [parent, child] }, output: {},
+  });
+  const edge = await request.post(base + '/edges', { headers, data: { source_node_id: parent, target_node_id: child } });
+  expect(edge.ok()).toBeTruthy();
+  const submitted: string[] = [];
+  const keys = new Map<string, string>();
+  let reads = 0;
+  let dependency = '';
+  await page.route('**/api/v1/nodes/*/execute-direct', async (route) => {
+    const node = route.request().url().split('/').at(-2)!;
+    const payload = route.request().postDataJSON();
+    submitted.push(node);
+    keys.set(node, payload.request_id);
+    if (node === parent) return route.abort('failed');
+    dependency = payload.parent_requests?.[parent];
+    return route.fulfill({ json: { node_id: child, job_id: 'second', status: 'queued' } });
+  });
+  await page.route('**/direct-jobs?*', async (route) => {
+    const key = new URL(route.request().url()).searchParams.get('requests')!;
+    const source = key === keys.get(parent);
+    if (source) reads++;
+    return route.fulfill({ json: { [key]: { node_id: source ? parent : child,
+      job_id: source ? 'first' : 'second', status: source && reads === 1 ? 'running' : 'done' } } });
+  });
+  await page.goto('/#canvas/' + id);
+  await page.getByText('Run test group', { exact: true }).first().hover();
+  await page.getByRole('button', { name: '整组执行', exact: true }).click();
+  await page.getByRole('button', { name: '确认执行' }).click();
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  expect(submitted).toEqual([parent]);
+  await expect.poll(() => submitted).toEqual([parent, child]);
+  expect(reads).toBeGreaterThan(1);
+  expect(dependency).toBe(keys.get(parent));
+});

@@ -9,6 +9,7 @@ from app.models.collaboration import (
     EditPermissionRequest,
     UserNotification,
 )
+from app.models.direct_job import DirectJob
 from app.models.evals import (
     AgentSpecVersion,
     EvalCase,
@@ -39,6 +40,7 @@ __all__ = [
     "CanvasEdge",
     "CanvasFolder",
     "CanvasNode",
+    "DirectJob",
     "EditPermissionGrant",
     "EditPermissionRequest",
     "EvalCase",

@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 import wave
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -510,6 +510,7 @@ async def resolve_or_enroll_voice_clone(
     node_id: str | None = None,
     storage: StorageProvider | None = None,
     persist_clean_wav_category: str | None = None,
+    before_enroll: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[UserVoiceClone, bool]:
     """Resolve an existing cached `UserVoiceClone` for `requester_user_id` or enroll a new one.
 
@@ -727,7 +728,13 @@ async def resolve_or_enroll_voice_clone(
         await release_readonly_tx(db)
 
         enroll_res: dict[str, Any]
+        ready_to_enroll = False
         try:
+            # Preprocessing and waiting for the speaker slot can outlive the
+            # originating job. Never send a cancelled enrollment or overwrite.
+            if before_enroll is not None:
+                await before_enroll()
+            ready_to_enroll = True
             if prov == "dashscope":
                 ds_audio, _ = models.resolve_audio(f"dashscope:{bare_model}")
                 if not isinstance(ds_audio, DashScopeAudioProvider):
@@ -812,6 +819,8 @@ async def resolve_or_enroll_voice_clone(
             except BaseException:
                 pass
 
+            if not ready_to_enroll:
+                raise
             try:
                 await record_completed_audit(
                     category="voice_enroll",

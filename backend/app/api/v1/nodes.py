@@ -32,7 +32,7 @@ from app.agents.ops.serializers import (
 from app.api.deps import get_accessible_node, get_editable_node
 from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, release_readonly_tx
-from app.core.redis import get_arq_pool, get_redis, is_node_locked
+from app.core.redis import get_arq_pool, is_node_locked
 from app.core.security import get_current_user
 from app.core.user_credentials import (
     _has_kling_credentials,
@@ -40,8 +40,8 @@ from app.core.user_credentials import (
     require_user_credentials_for_generation,
     resolve_user_registry,
 )
-from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
+from app.models.direct_job import DirectJob
 from app.models.folder import CanvasFolder
 from app.models.user import User
 from app.orchestration.direct_runner import (
@@ -64,6 +64,7 @@ from app.schemas.execution import (
     NodePolishPromptResponse,
     NodeVideoClipRequest,
 )
+from app.services import direct_jobs
 from app.services.audio_clip import execute_node_audio_clip
 from app.services.usage_audit import audit_scope, begin_audit
 from app.services.video_breakdown import (
@@ -1863,6 +1864,17 @@ async def execute_node_direct_endpoint(
     db: AsyncSession = Depends(get_db),
 ) -> NodeExecuteResponse:
     node = await _get_executable_node(db, node_id, current_user.id)
+    uid = current_user.id
+    validated_target = direct_jobs.target_key(node)
+    key = direct_jobs.digest(payload.model_dump(exclude={"request_id"}))
+
+    def receipt(job: DirectJob) -> NodeExecuteResponse:
+        return NodeExecuteResponse(node_id=node_id, job_id=job.id, mode="manual", status=job.status)
+
+    if payload.request_id:
+        prior = await direct_jobs.replay(db, uid, payload.request_id, node_id, key)
+        if prior:
+            return receipt(prior)
     payload_model_str = (payload.model or "").strip()
     cfg_model_str = str((node.config or {}).get("model") or "").strip()
     raw_model = payload_model_str or cfg_model_str or None
@@ -2063,39 +2075,36 @@ async def execute_node_direct_endpoint(
 
     require_user_credentials_for_generation(current_user, modality=node.node_type, model_spec=eff_model_for_cred)
 
-    if await is_node_locked(node.id, default_on_error=False):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="该节点正在生成中，请勿重复提交",
-        )
-
-    exec_nonce = generate_id("ndir")
+    busy = await is_node_locked(node.id, default_on_error=False)
+    job, created = await direct_jobs.reserve(
+        db, node_id, uid, payload.request_id, key, payload.parent_requests, validated_target=validated_target, busy=busy
+    )
+    if not created:
+        return receipt(job)
+    job_id = job.id
     try:
-        rds = get_redis()
-        await rds.set(f"lumen:node_direct_nonce:{node.id}", exec_nonce, ex=3600)
-        await rds.delete(f"lumen:cancel:node_direct:{node.id}")
-    except Exception:
-        pass
-
-    client_ip = get_current_client_ip()
-    pool = await get_arq_pool()
-    job = await pool.enqueue_job(
-        "job_execute_node_direct",
-        node.id,
-        payload.prompt,
-        enqueue_model,
-        payload.params,
-        current_user.id,
-        client_ip=client_ip,
-        exec_nonce=exec_nonce,
-    )
-
-    return NodeExecuteResponse(
-        node_id=node.id,
-        job_id=job.job_id if job else "",
-        mode="manual",
-        status="queued",
-    )
+        pool = await get_arq_pool()
+        await pool.enqueue_job(
+            "job_execute_node_direct",
+            node_id,
+            payload.prompt,
+            enqueue_model,
+            payload.params,
+            uid,
+            client_ip=get_current_client_ip(),
+            direct_job_id=job_id,
+            _job_id=job_id,
+        )
+    except Exception as exc:
+        # An enqueue timeout is ambiguous. Fence an unclaimed delivery before
+        # returning an error, never invalidate a worker that already claimed it.
+        stopped = await direct_jobs.terminate(db, node_id, job_id, "生成排队未确认", only_queued=True)
+        if stopped is None:
+            current = await db.get(DirectJob, job_id, populate_existing=True)
+            if current:
+                return receipt(current)
+        raise HTTPException(503, "生成排队未确认，请先核对任务状态") from exc
+    return receipt(job)
 
 
 @router.post("/{node_id}/video-clip")

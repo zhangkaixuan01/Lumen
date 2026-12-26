@@ -74,6 +74,7 @@ export async function waitForNodeWrites(
   ids: string[],
   ownWrite?: Promise<void>,
   timeoutMs = 30_000,
+  signal?: AbortSignal,
 ): Promise<void> {
   let writes = pending(ids).map(requireSuccess);
   if (ownWrite) writes.push(ownWrite);
@@ -81,7 +82,11 @@ export async function waitForNodeWrites(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let observed: Failure | undefined;
   const stop = observeWriteFailures(new Set(ids), (_, failure) => { observed ??= failure; });
+  let abort!: () => void;
   const deadline = new Promise<never>((_, reject) => {
+    abort = () => reject(new Error('已停止等待保存'));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => reject(new Error('等待画布保存超时，请核对节点状态后重试')), timeoutMs);
   });
   try {
@@ -91,6 +96,7 @@ export async function waitForNodeWrites(
       writes = pending(ids).map(requireSuccess);
     }
   } finally {
+    signal?.removeEventListener('abort', abort);
     stop();
     clearTimeout(timer);
   }

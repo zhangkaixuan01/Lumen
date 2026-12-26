@@ -2,7 +2,9 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { executeNodeDirect } from '@/api/canvasElements';
+import { executeNodeDirect, readDirectJobs, UnconfirmedSubmission } from '@/api/canvasElements';
+import { uploadAssetFile } from '@/api';
+import { uploadTimedMedia } from '@/components/canvas/nodes/shared/uploadTimedMedia';
 import { fetchCanvasDetail } from '@/api/workspace';
 import { queueNodeWrites, waitForNodeWrites } from '@/store/canvasMutationQueue';
 import { canvasModuleBag, nodePatchQueue } from '@/store/canvasSession';
@@ -21,7 +23,12 @@ const mock = vi.hoisted(() => ({
   runtime: { nodeRuntime: {}, setNodeRuntime: vi.fn(), setComposerBanner: vi.fn(), imageStudioNodeId: 'n' },
   events: new Set<(a: unknown, b: unknown) => void>(),
 }));
-vi.mock('@/api/canvasElements', () => ({ executeNodeDirect: vi.fn() }));
+vi.mock('@/api/canvasElements', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/canvasElements')>(),
+  readDirectJobs: vi.fn(), executeNodeDirect: vi.fn(),
+}));
+vi.mock('@/api', () => ({ uploadAssetFile: vi.fn() }));
+vi.mock('@/lib/canvasUpload', () => ({ resolveActiveCanvasUploadSpace: () => ({}) }));
 vi.mock('@/api/workspace', () => ({ fetchCanvasDetail: vi.fn() }));
 vi.mock('@/store/useCanvasStore', () => ({ useCanvasStore: { getState: () => mock.state, subscribe: () => () => {} } }));
 vi.mock('@/store/useRuntimeStore', () => ({
@@ -246,4 +253,47 @@ it('does not re-create deleted results or overwrite the runtime of an active job
   mock.runtime.nodeRuntime = {};
   expect(markStudioResultDone('n')).toBe(true);
   expect(mock.runtime.setNodeRuntime).toHaveBeenCalledTimes(1);
+});
+
+it('reconciles a lost manual response using the same request key, without a second POST', async () => {
+  vi.mocked(executeNodeDirect).mockRejectedValueOnce(new UnconfirmedSubmission('once'));
+  vi.mocked(readDirectJobs).mockResolvedValueOnce({ once: { node_id: 'n', job_id: 'job', status: 'done' } });
+  await submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  expect(executeNodeDirect).toHaveBeenCalledTimes(1);
+  expect(readDirectJobs).toHaveBeenCalledWith('c', ['once'], expect.anything());
+  expect(mock.runtime.setNodeRuntime).not.toHaveBeenCalled();
+});
+
+it.each(['audio', 'video'] as const)('preserves the %s upload across an idle snapshot refresh', async modality => {
+  const initial = { title: 'before', prompt: '', modality, executionMode: 'manual' as const };
+  mock.state.nodes[0].data = initial;
+  vi.mocked(uploadAssetFile).mockImplementationOnce(async () => {
+    mock.runtime.nodeRuntime = { n: { status: 'idle', progress: 0 } };
+    mock.state.nodes[0].data = { ...initial, title: 'remote', output: { active_version: 2 } };
+    return { id: 'item', url: '/media', thumbnail_url: '/thumb', duration: 3 };
+  });
+  await uploadTimedMedia('n', initial, new File(['data'], 'source'), modality === 'audio' ? async () => 5 : undefined);
+  expect(mock.state.updateNodeData).toHaveBeenCalledExactlyOnceWith('n', expect.objectContaining({
+    output: expect.objectContaining({ active_version: 3, duration: modality === 'audio' ? 5 : 3 }),
+  }), true, { rethrow: true });
+  expect(mock.state.updateNodeData.mock.calls[0][1]).not.toHaveProperty('title');
+});
+
+it.each(['audio', 'video'] as const)('never saves an older %s upload after a newer one has finished', async modality => {
+  const initial = { title: 'before', prompt: '', modality, executionMode: 'manual' as const };
+  mock.state.nodes[0].data = initial;
+  mock.runtime.setNodeRuntime.mockImplementation((id, data) => { mock.runtime.nodeRuntime = { [id]: data }; });
+  let resume!: () => void;
+  const wait = new Promise<void>(resolve => { resume = resolve; });
+  vi.mocked(uploadAssetFile).mockImplementationOnce(async () => {
+    await wait;
+    return { id: 'old', url: '/old', thumbnail_url: '/old-thumb', duration: 3 };
+  }).mockResolvedValueOnce({ id: 'new', url: '/new', thumbnail_url: '/thumb', duration: 3 });
+  const first = uploadTimedMedia('n', initial, new File(['a'], 'old'));
+  mock.runtime.nodeRuntime = { n: { status: 'idle', progress: 0 } };
+  await uploadTimedMedia('n', initial, new File(['b'], 'new'));
+  resume();
+  await first;
+  expect(mock.state.updateNodeData).toHaveBeenCalledTimes(1);
+  expect(mock.state.updateNodeData.mock.calls[0][1].output.url).toBe('/new');
 });

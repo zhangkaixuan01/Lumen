@@ -1,0 +1,299 @@
+"""Ownership and recovery of manual jobs. Redis transports work, SQL owns the outcome."""
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_editable_node, invalidate_perm_cache
+from app.core.config import get_settings
+from app.models.base import generate_id
+from app.models.canvas import CanvasEdge, CanvasNode
+from app.models.direct_job import DirectJob
+from app.models.task import TaskItem
+from app.models.user import User
+from app.orchestration.node_status_utils import reset_cancelled_node_status
+from app.services.canvas_delivery import reserve_sync
+
+ACTIVE = ("queued", "running")
+QUEUE_TTL = timedelta(minutes=15)
+RETENTION = timedelta(days=7)
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def output_key(node: CanvasNode) -> str:
+    return output_digest(node.version, node.output or {})
+
+
+def output_digest(version: int, output: dict[str, Any]) -> str:
+    return digest(
+        [
+            version,
+            *(
+                output.get(k)
+                for k in (
+                    "asset_id",
+                    "url",
+                    "text",
+                    "active_version_id",
+                    "active_version",
+                    "first_frame_url",
+                    "last_frame_url",
+                )
+            ),
+        ]
+    )
+
+
+def config_key(config: dict[str, Any]) -> str:
+    return digest([config.get(k) for k in ("prompt", "model", "params")])
+
+
+def target_key(node: CanvasNode) -> str:
+    return digest([node.node_type, config_key(node.config or {}), output_key(node)])
+
+
+async def input_key(
+    db: AsyncSession,
+    node: CanvasNode,
+    *,
+    parent_hashes: dict[str, str | None] | None = None,
+) -> str:
+    refs = await db.execute(
+        select(CanvasEdge, CanvasNode)
+        .join(CanvasNode, CanvasEdge.source_node_id == CanvasNode.id)
+        .where(CanvasEdge.target_node_id == node.id, CanvasEdge.canvas_id == node.canvas_id)
+        .order_by(CanvasEdge.created_at, CanvasEdge.id)
+        .execution_options(populate_existing=True)
+    )
+    rows = refs.all()
+    if parent_hashes:
+        # Validate and fingerprint the exact same source snapshot.
+        live = {src.id: output_key(src) for _, src in rows if src.id in parent_hashes and src.status == "done"}
+        if live != parent_hashes:
+            raise HTTPException(409, "前置任务或输出已变更，请核对后再生成")
+    inputs = [
+        (source.id, edge.edge_meta, output_key(source))
+        for edge, source in rows
+        if str((edge.edge_meta or {}).get("relation") or "").strip().lower() != "derived"
+    ]
+    return digest([node.node_type, output_key(node), inputs])
+
+
+async def locked_node(db: AsyncSession, node_id: str) -> CanvasNode | None:
+    return await db.scalar(
+        select(CanvasNode).where(CanvasNode.id == node_id).with_for_update().execution_options(populate_existing=True)
+    )
+
+
+async def active_job(db: AsyncSession, node_id: str) -> DirectJob | None:
+    return await db.scalar(
+        select(DirectJob)
+        .where(DirectJob.node_id == node_id, DirectJob.status.in_(ACTIVE))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+async def replay(db: AsyncSession, user_id: str, request_id: str, node_id: str, payload_hash: str) -> DirectJob | None:
+    prior = await db.scalar(select(DirectJob).where(DirectJob.user_id == user_id, DirectJob.request_id == request_id))
+    if prior and (prior.node_id != node_id or prior.payload_hash != payload_hash):
+        raise HTTPException(409, "该请求编号已用于其他生成参数")
+    return prior
+
+
+async def reserve(
+    db: AsyncSession,
+    node_id: str,
+    user_id: str,
+    request_id: str | None,
+    payload_hash: str,
+    parents: dict[str, str],
+    *,
+    validated_target: str,
+    busy: bool,
+) -> tuple[DirectJob, bool]:
+    node = await locked_node(db, node_id)
+    if node is None:
+        raise HTTPException(404, "节点已删除")
+    request_id = request_id or generate_id("req")
+    prior = await replay(db, user_id, request_id, node_id, payload_hash)
+    if prior:
+        return prior, False
+    if (node.config or {}).get("is_group") or target_key(node) != validated_target:
+        raise HTTPException(409, "生成参数或素材在校验期间发生变化，请核对后再生成")
+    if (
+        busy
+        or (node.config or {}).get("locked")
+        or node.status in ("planning", "queued", "generating")
+        or await active_job(db, node_id)
+        or await db.scalar(
+            select(TaskItem.id)
+            .where(TaskItem.target_node_id == node_id, TaskItem.status.in_(("ready", "running", "pending")))
+            .limit(1)
+        )
+    ):
+        raise HTTPException(409, "该节点已锁定或正在生成中，请勿重复提交")
+    parent_hashes = {}
+    if parents:
+        receipts = await db.scalars(
+            select(DirectJob).where(
+                DirectJob.user_id == user_id, DirectJob.request_id.in_(parents.values()), DirectJob.status == "done"
+            )
+        )
+        parent_hashes = {r.node_id: r.result_hash for r in receipts if parents.get(r.node_id) == r.request_id}
+        if len(parent_hashes) != len(parents):
+            raise HTTPException(409, "前置任务已变更，请核对后再生成")
+    job = DirectJob(
+        node_id=node_id,
+        user_id=user_id,
+        request_id=request_id,
+        payload_hash=payload_hash,
+        input_hash=digest([await input_key(db, node, parent_hashes=parent_hashes), config_key(node.config or {})]),
+        status="queued",
+        deadline=datetime.now(UTC) + QUEUE_TTL,
+    )
+    db.add(job)
+    node.status = "queued"
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        prior = await replay(db, user_id, request_id, node_id, payload_hash)
+        if prior:
+            return prior, False
+        raise HTTPException(409, "节点已有生成请求，请核对状态") from None
+    return job, True
+
+
+async def claim(db: AsyncSession, job_id: str, node_id: str, user_id: str | None) -> bool:
+    now = datetime.now(UTC)
+    result = await db.execute(
+        update(DirectJob)
+        .where(
+            DirectJob.id == job_id,
+            DirectJob.node_id == node_id,
+            DirectJob.user_id == user_id,
+            DirectJob.status == "queued",
+            DirectJob.deadline > now,
+        )
+        .values(status="running", deadline=now + timedelta(seconds=get_settings().arq_job_timeout_seconds + 120))
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def check_inputs(
+    db: AsyncSession, job_id: str, node_id: str, *, preparing: bool = False, expected_config: str | None = None
+) -> tuple[DirectJob, str]:
+    job = await db.scalar(
+        select(DirectJob)
+        .where(DirectJob.id == job_id, DirectJob.node_id == node_id, DirectJob.status == "running")
+        .execution_options(populate_existing=True)
+    )
+    if job is None:
+        raise ValueError("任务已停止")
+    if not await db.scalar(select(User.is_active).where(User.id == job.user_id)):
+        raise ValueError("生成发起人已不可用")
+    invalidate_perm_cache(db)
+    node = await get_editable_node(db, node_id, job.user_id)
+    cfg = node.config or {}
+    sources = await input_key(db, node)
+    if (
+        cfg.get("locked")
+        or cfg.get("is_group")
+        or (expected_config is not None and expected_config != config_key(cfg))
+        or job.input_hash != (digest([sources, config_key(cfg)]) if preparing else sources)
+    ):
+        raise ValueError("生成参数、素材版本或引用已改变，请核对后重试")
+    return job, sources
+
+
+async def prepare(db: AsyncSession, job_id: str, node_id: str, config: dict[str, Any]) -> str:
+    # Keep the exact inputs just validated. Re-reading them here could accept
+    # a concurrent change. Check normalized settings until dispatch, then
+    # allow editing the next prompt while awaiting an already paid result.
+    job, sources = await check_inputs(db, job_id, node_id, preparing=True)
+    job.input_hash = sources
+    return config_key(config)
+
+
+async def finish(db: AsyncSession, node: CanvasNode, job_id: str) -> bool:
+    # The caller already holds the node lock. Cancellation serializes on the
+    # same row. Only the current owner can commit the output and its receipt.
+    result = await db.execute(
+        update(DirectJob)
+        .where(
+            DirectJob.id == job_id,
+            DirectJob.node_id == node.id,
+            DirectJob.status == "running",
+        )
+        .values(status="done", result_hash=output_key(node))
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+async def terminate(
+    db: AsyncSession,
+    node_id: str,
+    job_id: str,
+    reason: str,
+    *,
+    cancel: bool = False,
+    only_queued: bool = False,
+    expired_at: datetime | None = None,
+) -> str | None:
+    node = await locked_node(db, node_id)
+    if node is None:
+        await db.rollback()
+        return None
+    guard = [DirectJob.id == job_id, DirectJob.node_id == node_id, DirectJob.status.in_(ACTIVE)]
+    if only_queued:
+        guard.append(DirectJob.status == "queued")
+    if expired_at is not None:
+        guard.append(DirectJob.deadline <= expired_at)
+    outcome = "cancelled" if cancel else "failed"
+    result = await db.execute(
+        update(DirectJob).where(*guard).values(status=outcome).execution_options(synchronize_session=False)
+    )
+    if not result.rowcount:
+        await db.rollback()
+        return None
+    if node.status in ("queued", "generating"):
+        node.status = reset_cancelled_node_status(node) if cancel else "failed"
+        if not cancel:
+            node.output = {**(node.output or {}), "error": reason[:500]}
+    reserve_sync(db, node.canvas_id)
+    status = node.status
+    await db.commit()
+    return status
+
+
+async def recover(db: AsyncSession) -> int:
+    now = datetime.now(UTC)
+    expired = (
+        await db.execute(
+            select(DirectJob.node_id, DirectJob.id)
+            .where(DirectJob.status.in_(ACTIVE), DirectJob.deadline <= now)
+            .order_by(DirectJob.deadline)
+            .limit(100)
+        )
+    ).all()
+    count = 0
+    for node_id, job_id in expired:
+        if await terminate(db, node_id, job_id, "生成任务中断或超时，请核对结果后再操作", expired_at=now):
+            count += 1
+    old = select(DirectJob.id).where(~DirectJob.status.in_(ACTIVE), DirectJob.updated_at < now - RETENTION).limit(500)
+    await db.execute(delete(DirectJob).where(DirectJob.id.in_(old)).execution_options(synchronize_session=False))
+    await db.commit()
+    return count

@@ -148,6 +148,7 @@ from app.orchestration.media_processing import (
 )
 from app.orchestration.media_processing import _prepare_layer_decomp_image_sync as _prepare_layer_decomp_image_sync
 from app.orchestration.media_result import persist_media_result as _persist_media_result
+from app.orchestration.node_lease import NodeLease
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
@@ -168,7 +169,7 @@ from app.orchestration.upstream_media import _resolve_ref_tokens_with_labels as 
 from app.orchestration.upstream_media import _SlottedUpstreamContext
 from app.orchestration.upstream_media import collect_upstream_context as collect_upstream_context
 from app.orchestration.upstream_media import fetch_upstream_nodes as fetch_upstream_nodes
-from app.orchestration.video_plan import resolve_video_plan
+from app.orchestration.video_plan import resolve_video_plan, validate_draft_upscale
 from app.orchestration.voice_backfill import (
     _select_unambiguous_card_for_vc_backfill_with_reason as _select_unambiguous_card_for_vc_backfill_with_reason,
 )
@@ -188,6 +189,7 @@ from app.providers.volcengine.audio import (
     is_seed_audio_1_5_model,
     is_seed_icl_2_0_model,
 )
+from app.services import direct_jobs
 from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 from app.services.usage_audit import (
     audit_scope,
@@ -298,6 +300,7 @@ async def execute_node_directly(
     ephemeral_inpaint: dict[str, Any] | None = None,
     run_id: str | None = None,
     task_id: str | None = None,
+    direct_job_id: str | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
@@ -332,38 +335,11 @@ async def execute_node_directly(
     if lock_token is None:
         raise NodeLockBusyError(f"Node {node_id} is currently locked by another running task.")
 
-    stop_renew = asyncio.Event()
-    lock_lost = asyncio.Event()
-
-    async def _lock_heartbeat() -> None:
-        while not stop_renew.is_set():
-            try:
-                await asyncio.wait_for(stop_renew.wait(), timeout=60.0)
-            except TimeoutError:
-                ok = False
-                for attempt in range(2):
-                    try:
-                        ok = await renew_node_lock(node_id, lock_token, ttl_seconds=300)
-                    except Exception:
-                        ok = False
-                    if ok or stop_renew.is_set():
-                        break
-                    if attempt == 0:
-                        try:
-                            await asyncio.wait_for(stop_renew.wait(), timeout=1.5)
-                            return
-                        except TimeoutError:
-                            pass
-                if stop_renew.is_set():
-                    return
-                if not ok:
-                    lock_lost.set()
-                    return
-
-    renew_task = asyncio.create_task(_lock_heartbeat())
+    lease = NodeLease(node_id, lock_token, renew_node_lock, release_node_lock)
     audit_stack = contextlib.ExitStack()
     active_audit_handle: Any = None
 
+    prepared: str | None = None
     vendor_dispatched = False
     generation_attempt = generation_attempt or GenerationAttempt()
     graceful_landing_active = False
@@ -427,8 +403,12 @@ async def execute_node_directly(
 
     async def _abort_if_stopped_before_vendor_call(*, allow_graceful_resume: bool = False) -> None:
         """Prevent spending vendor money if the run/task was stopped before the HTTP call left."""
-        if lock_lost.is_set():
+        if lease.lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired before generation; aborting.")
+        if direct_job_id and prepared:
+            # A fresh session also discards any cached permission decision.
+            async with AsyncSession(bind=db.bind) as check_db:
+                await direct_jobs.check_inputs(check_db, direct_job_id, node_id, expected_config=prepared)
         if cancel_check is not None:
             try:
                 if await cancel_check():
@@ -436,7 +416,8 @@ async def execute_node_directly(
             except (NodeLockLostError, ExecutionCancelledError):
                 raise
             except Exception:
-                pass
+                if direct_job_id:
+                    raise
         if task_id:
             from app.core.redis import is_task_cancelled
 
@@ -452,6 +433,8 @@ async def execute_node_directly(
 
     async def _report_progress(pct: int, msg: str) -> None:
         nonlocal graceful_landing_active
+        if direct_job_id and await _is_execution_cancelled():
+            return
         eff_msg = msg
         is_gl = graceful_landing_active
         if not is_gl and vendor_dispatched and run_id and task_id:
@@ -484,7 +467,7 @@ async def execute_node_directly(
                 await on_progress(pct, eff_msg)
 
     async def _is_execution_cancelled() -> bool:
-        if lock_lost.is_set():
+        if lease.lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired during generation; aborting.")
         if cancel_check is not None:
             try:
@@ -986,17 +969,20 @@ async def execute_node_directly(
         if current is None:
             raise ExecutionCancelledError("目标节点已被删除")
         node = current
+        if not direct_job_id and await direct_jobs.active_job(db, node_id):
+            raise NodeLockBusyError("该节点已有手动生成请求")
         node.status = "generating"
         if node.execution_mode == initial_mode:
             node.execution_mode = execution_mode
-        base_cfg_clean = dict(node.config or {})
-        base_cfg_clean.pop("last_skip_reason", None)
-        new_cfg = dict(base_cfg_clean)
+        new_cfg = dict(node.config or {})
+        new_cfg.pop("last_skip_reason", None)
         for key, value in (("prompt", prompt), ("params", params), ("model", model_spec)):
             if key == "model" and not value:
                 continue
-            if base_cfg_clean.get(key) == initial_config.get(key):
+            if new_cfg.get(key) == initial_config.get(key):
                 new_cfg[key] = value
+        if direct_job_id:
+            prepared = await direct_jobs.prepare(db, direct_job_id, node_id, new_cfg)
         node.config = new_cfg
         flag_modified(node, "config")
         try:
@@ -2621,17 +2607,7 @@ async def execute_node_directly(
                 coerced_vid_seed = _coerce_seed_int(params.get("seed"))
 
                 if draft_task_id_param:
-                    if _is_happywan_model(vid_full_spec_exec):
-                        raise ValueError(
-                            "HappyWan 不支持 Seedance 2.5 两步法样片升清 (draft_task_id)，请使用 Seedance 2.5 旗舰版"
-                        )
-                    if not (
-                        is_seedance_provider and video_plan.is_seedance_2_5_any and not video_plan.is_seedance_2_5_flash
-                    ):
-                        raise ValueError(
-                            "两步法样片升清 (draft_task_id) 仅火山方舟 Seedance 2.5 旗舰版支持，"
-                            "请切换至 Seedance 2.5 旗舰版"
-                        )
+                    validate_draft_upscale(video_plan, vid_full_spec_exec, is_seedance_provider)
                     # Step 2 two-step draft upscale (`draft_task`): allow empty prompt, no extra refs/params!
                     first_frame: str | None = None
                     last_frame: str | None = None
@@ -4779,6 +4755,7 @@ async def execute_node_directly(
                                 is_video_ref_vc = ref_ext in (".mp4", ".mov", ".mkv", ".webm")
                                 enrolled_vc, hit_vc = await resolve_or_enroll_voice_clone(
                                     db=db,
+                                    before_enroll=_abort_if_stopped_before_vendor_call,
                                     requester_user_id=owner_user_id,
                                     models=models,
                                     provider_name="dashscope",
@@ -4845,6 +4822,7 @@ async def execute_node_directly(
                                 try:
                                     enrolled_vc, hit_vc = await resolve_or_enroll_voice_clone(
                                         db=db,
+                                        before_enroll=_abort_if_stopped_before_vendor_call,
                                         requester_user_id=owner_user_id,
                                         models=models,
                                         provider_name="volcengine",
@@ -5472,7 +5450,7 @@ async def execute_node_directly(
             else:
                 raise ValueError(f"Unsupported node_type: {node.node_type}")
 
-        if lock_lost.is_set():
+        if lease.lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired during generation; aborting commit.")
 
         if await _is_execution_cancelled():
@@ -5520,6 +5498,9 @@ async def execute_node_directly(
             if run_id or task_id:
                 raise ExecutionCancelledError("目标节点已被删除或撤销，放弃写入结果")
             return {"status": "cancelled", "deleted": True}
+        if direct_job_id:
+            with db.no_autoflush:
+                await direct_jobs.check_inputs(db, direct_job_id, node_id)
         node = fresh_node
         for _pa in pending_assets:
             db.add(_pa)
@@ -5698,7 +5679,10 @@ async def execute_node_directly(
                 upstream_raw_audio_url=upstream_raw_audio_url,
                 upstream_title_vc=upstream_title_vc,
             )
-        if cancel_check is not None and not run_id and not task_id:
+        if direct_job_id:
+            if not await direct_jobs.finish(db, node, direct_job_id):
+                raise ExecutionCancelledError("任务已取消，放弃写入结果")
+        elif cancel_check is not None and not run_id and not task_id:
             if await cancel_check():
                 raise ExecutionCancelledError("任务已取消，放弃写入结果")
         pending_sync = reserve_sync(db, canvas_id)
@@ -5921,6 +5905,11 @@ async def execute_node_directly(
         raise
 
     except ExecutionCancelledError as exc:
+        if direct_job_id:
+            if active_audit_handle is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await active_audit_handle.finish(status="cancelled", error=exc)
+            raise
         restored_status: str | None = None
         try:
             await db.rollback()
@@ -5961,6 +5950,8 @@ async def execute_node_directly(
         if active_audit_handle is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await active_audit_handle.finish(status="cancelled", error=c_exc)
+        if direct_job_id:
+            raise
         updated_failed_cancel = False
         try:
             await db.rollback()
@@ -5992,6 +5983,8 @@ async def execute_node_directly(
         if active_audit_handle is not None:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await active_audit_handle.finish(status="failed", error=exc)
+        if direct_job_id:
+            raise
         updated_failed_exc = False
         try:
             await db.rollback()
@@ -6023,23 +6016,4 @@ async def execute_node_directly(
         unwinding_exc = sys.exc_info()[0] is not None
         with contextlib.suppress(Exception):
             audit_stack.close()
-        stop_renew.set()
-        renew_task.cancel()
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            await renew_task
-
-        async def _release_lock_safe() -> None:
-            try:
-                await asyncio.wait_for(release_node_lock(node_id, lock_token), timeout=5.0)
-            except Exception:
-                pass
-
-        cancelled_in_finally: asyncio.CancelledError | None = None
-        try:
-            await asyncio.shield(_release_lock_safe())
-        except asyncio.CancelledError as c_fin:
-            cancelled_in_finally = c_fin
-        except Exception:
-            pass
-        if cancelled_in_finally is not None and not unwinding_exc:
-            raise cancelled_in_finally
+        await lease.close(unwinding_exc=unwinding_exc)
