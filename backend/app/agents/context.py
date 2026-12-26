@@ -2845,7 +2845,7 @@ async def build_canvas_blackboard_and_diff(
         match_character_cards_in_prompt,
         render_character_cards_blackboard,
     )
-    from app.agents.ops.serializers import _coerce_param_bool
+    from app.core.model_params import is_enabled_param as _coerce_param_bool
     from app.orchestration.generation_rules import sort_incoming_edges_deterministically
     from app.orchestration.input_references import (
         _is_derived_provenance_edge,
@@ -3384,10 +3384,7 @@ async def build_canvas_blackboard_and_diff(
 
         cfg_params = dict(cfg.get("params") or {})
         spec_bits: list[str] = []
-        from app.agents.ops.serializers import (
-            get_default_node_model_spec,
-            normalize_node_model_spec,
-        )
+        from app.core.model_catalog import get_default_node_model_spec, normalize_node_model_spec
 
         active_ver_entry: dict[str, Any] = {}
         if vers_list:

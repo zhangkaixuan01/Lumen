@@ -40,14 +40,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _is_asset_authorized,
-    clamp_video_params_for_model,
-    resolve_smart_default_node_model,
-    serialize_edge_for_sse,
-    serialize_node_for_sse,
-)
+from app.agents.model_policy import clamp_video_params_for_model
+from app.agents.model_selection import resolve_smart_default_node_model
+from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.serializers import MODALITY_BADGES, _is_asset_authorized
 from app.agents.ops.spatial import _find_non_overlapping_pos
 from app.agents.perception import (
     _extract_storage_object_key,
@@ -56,7 +52,6 @@ from app.agents.perception import (
     _is_safe_download_url,
     load_node_media,
 )
-from app.api.deps import has_canvas_access
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.user_credentials import resolve_user_registry
@@ -65,6 +60,7 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.user import User
 from app.providers import ModelRegistry, TextGenerationRequest
+from app.services.canvas_access import has_canvas_access
 from app.services.image_studio import (
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
@@ -2489,9 +2485,9 @@ async def apply_video_breakdown_to_canvas(
 
     if publish_sse:
         try:
-            import app.api.v1.canvases as _canvases_api
+            from app.core.redis import publish_canvas_event
 
-            await _canvases_api.publish_canvas_event(
+            await publish_canvas_event(
                 canvas_id,
                 CanvasEvent(
                     type="canvas.patch",

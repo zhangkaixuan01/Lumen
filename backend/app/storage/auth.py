@@ -9,9 +9,9 @@ from urllib.parse import unquote, urlparse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import has_canvas_access, is_team_member_or_owner
 from app.models.asset import Asset
 from app.models.canvas import Canvas
+from app.services.canvas_access import has_canvas_access, is_team_member_or_owner
 from app.storage.base import StorageProvider
 
 __all__ = [

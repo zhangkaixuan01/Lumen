@@ -6,18 +6,14 @@ from app.agents.ops.changeset import (
     revert_run_changeset,
     summarize_changeset,
 )
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _as_str_list,
-    _is_template_authorized,
-    serialize_edge_for_sse,
-    serialize_node_for_sse,
-)
+from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.serializers import MODALITY_BADGES, _is_template_authorized
 from app.agents.ops.spatial import (
     _compute_semantic_position,
     _find_containing_group,
     _recompute_group_bounds,
 )
+from app.core.canvas_values import _as_str_list
 
 __all__ = [
     "MODALITY_BADGES",

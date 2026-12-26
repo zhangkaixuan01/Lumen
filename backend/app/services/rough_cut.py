@@ -1115,14 +1115,21 @@ async def persist_timeline_render_result(
         uploaded_keys.append(stored.object_key)
 
         # Match the lock order of draft saves, edits and deletes, after storage I/O.
-        from app.api.deps import get_accessible_canvas, get_editable_canvas, invalidate_perm_cache
+        from app.services.canvas_access import READONLY_CANVAS_DETAIL, find_accessible_canvas, resolve_canvas_access
 
-        invalidate_perm_cache(db)
+        canvas_row = await find_accessible_canvas(
+            db,
+            canvas_id,
+            requester_user_id,
+            for_update=not is_personal_export,
+            fresh=True,
+        )
+        if canvas_row is None:
+            raise HTTPException(404, "画布不存在")
         if is_personal_export:
-            await get_accessible_canvas(db, canvas_id, requester_user_id)
             canvas_row = None
-        else:
-            canvas_row = await get_editable_canvas(db, canvas_id, requester_user_id, for_update=True)
+        elif not (await resolve_canvas_access(db, canvas_row, requester_user_id))[0]:
+            raise HTTPException(403, READONLY_CANVAS_DETAIL)
         actual_mode = save_mode
         target_node: CanvasNode | None = None
         if save_mode == "update_node":

@@ -1,12 +1,9 @@
 import { isDerivedEdge } from '@/lib/edgeMetadata';
+import { getAudioModelCapabilities } from '@/config/models/audio';
+import { getImageModelCapabilities } from '@/config/models/image';
 import {
-  getAudioModelCapabilities,
-  getImageModelCapabilities,
-  getShortNodeModelLabel,
-  getVideoModelCapabilities,
   isCosyVoiceV3FlashModel,
   isCosyVoiceV3PlusModel,
-  isKeyframeOnlyVideoModel,
   isMiniMaxHailuo23FastModel,
   isMiniMaxHailuo23Model,
   isMiniMaxM4Model,
@@ -21,9 +18,10 @@ import {
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
   isWan22S2vModel,
-  resolveCanonicalNodeModel,
-  resolveSmartDefaultNodeModel,
-} from '@/config/models';
+} from '@/config/models/names';
+import { resolveCanonicalNodeModel } from '@/config/models/normalization';
+import { getShortNodeModelLabel, resolveSmartDefaultNodeModel } from '@/config/models/selection';
+import { getVideoModelCapabilities, isKeyframeOnlyVideoModel } from '@/config/models/video';
 import {
   coerceParamBool,
   extractMediaUrlStrings,

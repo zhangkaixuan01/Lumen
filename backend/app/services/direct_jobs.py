@@ -10,7 +10,6 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_editable_node, invalidate_perm_cache
 from app.core.config import get_settings
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
@@ -18,6 +17,7 @@ from app.models.direct_job import DirectJob
 from app.models.task import TaskItem
 from app.models.user import User
 from app.orchestration.node_status_utils import reset_cancelled_node_status
+from app.services.canvas_access import READONLY_CANVAS_DETAIL, find_accessible_node, resolve_canvas_access
 from app.services.canvas_delivery import reserve_sync
 
 ACTIVE = ("queued", "running")
@@ -204,8 +204,12 @@ async def check_inputs(
         raise ValueError("任务已停止")
     if not await db.scalar(select(User.is_active).where(User.id == job.user_id)):
         raise ValueError("生成发起人已不可用")
-    invalidate_perm_cache(db)
-    node = await get_editable_node(db, node_id, job.user_id)
+    pair = await find_accessible_node(db, node_id, job.user_id, fresh=True)
+    if pair is None:
+        raise ValueError("Node not found")
+    node, canvas = pair
+    if not (await resolve_canvas_access(db, canvas, job.user_id))[0]:
+        raise ValueError(READONLY_CANVAS_DETAIL)
     cfg = node.config or {}
     sources = await input_key(db, node)
     if (

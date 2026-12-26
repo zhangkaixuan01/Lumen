@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.ops.serializers import serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.redis import publish_canvas_event
 from app.models.canvas import Canvas, CanvasDeletion, CanvasEdge, CanvasNode, CanvasSyncRequest

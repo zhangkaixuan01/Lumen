@@ -1,10 +1,7 @@
 import { confirmVersionSelection, versionBaseline, mediaEdit } from './canvasHistory';
-import {
-  isSeedAudio15Model,
-  NODE_MODEL_LISTS,
-  resolveSmartDefaultNodeModel,
-  tryNormalizeNodeModel,
-} from '@/config/models';
+import { isSeedAudio15Model } from '@/config/models/names';
+import { NODE_MODEL_LISTS, tryNormalizeNodeModel } from '@/config/models/normalization';
+import { resolveSmartDefaultNodeModel } from '@/config/models/selection';
 import { createCanvasNodeApi, updateCanvasNodeApi } from '@/lib/api';
 import { SEED_AUDIO_1_5_MODEL_ID } from '@/lib/connectionValidator';
 import { nodeSize } from '@/lib/flowGeometry';

@@ -1,17 +1,18 @@
+import { getAudioModelCapabilities } from '@/config/models/audio';
+import { type AudioFormat, type AudioPurpose } from '@/config/models/catalog';
 import {
-  AUDIO_PURPOSE_OPTIONS,
-  getAudioModelCapabilities,
   isCosyVoiceAudioModel,
   isQwen3TtsVcModel,
   isSeedAudio15Model,
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
+} from '@/config/models/names';
+import { resolveCanonicalNodeModel } from '@/config/models/normalization';
+import {
+  AUDIO_PURPOSES,
   MINIMAX_SPEECH_EMOTIONS,
-  resolveCanonicalNodeModel,
-  type AudioFormat,
-  type AudioPurpose,
   type MinimaxSpeechEmotion,
-} from '@/config/models';
+} from '@/config/models/options';
 
 export function resolveAudioVoiceFromParams(params?: Record<string, unknown>): string {
   if (!params) return 'auto';
@@ -210,7 +211,7 @@ export function resolveAudioPurposeFromParams(
     return semanticHint;
   }
 
-  if (AUDIO_PURPOSE_OPTIONS.some((p) => p.id === rawPurpose)) {
+  if (AUDIO_PURPOSES.some((p) => p.id === rawPurpose)) {
     const candidate = rawPurpose as AudioPurpose;
     if (isPurposeSupportedByAudioCaps(candidate, caps)) {
       return candidate;

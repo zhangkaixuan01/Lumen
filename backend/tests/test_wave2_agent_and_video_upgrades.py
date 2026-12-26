@@ -904,7 +904,7 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
         published_events.append((canvas_id, pl))
         return "1-0"
 
-    monkeypatch.setattr("app.api.v1.canvases.publish_canvas_event", _fake_pub)
+    monkeypatch.setattr("app.core.redis.publish_canvas_event", _fake_pub)
     monkeypatch.setattr("app.api.v1.nodes.get_storage_provider", lambda: local_storage)
 
     src_mp4 = tmp_path / "src_3s_audio.mp4"

@@ -12,11 +12,8 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.ops.serializers import (
-    clamp_video_params_for_model,
-    normalize_edge_slot,
-    normalize_node_model_spec,
-)
+from app.agents.model_policy import clamp_video_params_for_model
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.api.deps import (
     can_manage_canvas,
     cancel_agent_run_in_tx,
@@ -26,6 +23,7 @@ from app.api.deps import (
 )
 from app.core.database import get_db
 from app.core.events import CanvasEvent
+from app.core.model_catalog import normalize_node_model_spec
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.base import generate_id

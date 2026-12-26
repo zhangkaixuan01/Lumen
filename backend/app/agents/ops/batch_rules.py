@@ -17,10 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.deps import AgentDeps
-from app.agents.ops.serializers import (
-    _coerce_param_bool,
-    _safe_float,
-)
 from app.agents.ops.spatial import (
     DEFAULT_NODE_H,
     DEFAULT_NODE_W,
@@ -31,6 +27,8 @@ from app.agents.ops.spatial import (
     _find_non_overlapping_pos,
     get_node_dimensions,
 )
+from app.core.canvas_values import _safe_float
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 
 _DAG_COL_GAP_X = max(GAP_X, 96.0)

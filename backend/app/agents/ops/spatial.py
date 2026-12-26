@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy import inspect as sa_inspect
 
-from app.agents.ops.serializers import _safe_float
+from app.core.canvas_values import _safe_float
 from app.models.canvas import CanvasEdge, CanvasNode
 
 DEFAULT_NODE_W = 280.0

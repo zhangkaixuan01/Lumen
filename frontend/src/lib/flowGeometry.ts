@@ -1,5 +1,6 @@
 import { Position } from '@xyflow/react';
-import { getImageRatioSpec, getVideoRatioSpec } from '@/config/models';
+import { getImageRatioSpec } from '@/config/models/image';
+import { getVideoRatioSpec } from '@/config/models/video';
 import type { LumenNode } from '@/types/canvas';
 
 export const VIRTUALIZE_ABOVE = 55;

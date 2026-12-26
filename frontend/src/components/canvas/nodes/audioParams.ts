@@ -2,6 +2,13 @@ import {
   ALL_AUDIO_VOICE_OPTIONS,
   getAudioModelCapabilities,
   getVoicePresetProvider,
+} from '@/config/models/audio';
+import {
+  type AudioDialogueEnhancement,
+  type AudioFormat,
+  type AudioPurpose,
+} from '@/config/models/catalog';
+import {
   isCosyVoiceAudioModel,
   isMiniMaxMusicModel,
   isMiniMaxSpeechModel,
@@ -9,11 +16,8 @@ import {
   isSeedAudio15Model,
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
-  type AudioDialogueEnhancement,
-  type AudioFormat,
-  type AudioPurpose,
-  type MinimaxSpeechEmotion,
-} from '@/config/models';
+} from '@/config/models/names';
+import { type MinimaxSpeechEmotion } from '@/config/models/options';
 import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE, MAX_AUDIO_REFS_FOR_VOICE_CLONE } from '@/lib/mediaParams';
 import { isPurposeSupportedByAudioCaps, pickDefaultPurposeForAudioCaps } from './audioNodeRules';
 

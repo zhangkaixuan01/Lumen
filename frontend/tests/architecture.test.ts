@@ -1,10 +1,12 @@
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 
-const stateOrViewPackage = /^(react|react-dom|zustand)(\/|$)/;
+const stateOrViewPackage = /^(react|react-dom|zustand|lucide-react)(\/|$)/;
 const audioPlan = 'components/canvas/nodes/audioParams';
 const pureRules = new Set([
   audioPlan,
+  ...['catalog', 'normalization', 'names', 'audio', 'image', 'video', 'options', 'selection', 'pricing', 'speech']
+    .map(name => 'config/models/' + name),
   'components/canvas/nodes/audioNodeRules',
   'components/canvas/nodes/audioEdgeRules',
   'components/canvas/nodes/videoNodeRules',
@@ -140,6 +142,18 @@ it('checks all source directories, including state owners and pure stream and me
     expect(sources[file + '.ts'], file).toBeDefined();
   }
   checkSources(sources);
+});
+
+it('keeps model rules independent of the presentation facade and icons', () => {
+  expect(() => checkSources({
+    'config/models/pricing': "export * from './catalog'",
+    'config/models/catalog': "import { Music } from 'lucide-react'",
+  })).toThrow('catalog -> lucide-react');
+  expect(() => checkSources({
+    'config/models/selection': "import('@/config/models')",
+    'config/models': "export * from './models/display'",
+    'config/models/display': "import { Music } from 'lucide-react'",
+  })).toThrow('selection -> config/models -> config/models/display -> lucide-react');
 });
 
 it('resolves trailing directory separators and checks runtime package subpaths', () => {

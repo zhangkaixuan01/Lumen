@@ -9,8 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.ops.revert_plan import RevertBatch
-from app.api.deps import resolve_folder_access
 from app.models.folder import CanvasFolder
+from app.services.canvas_access import resolve_folder_access
 
 
 def _revert_character_cards_diff(

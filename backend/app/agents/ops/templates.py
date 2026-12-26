@@ -17,6 +17,7 @@ from app.agents.character_cards import (
 )
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import EPHEMERAL_TEMPLATE_PARAM_KEYS
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.ops.library_handlers import (
     _authorize_media_url,
     _enqueue_library_event,
@@ -28,10 +29,7 @@ from app.agents.ops.serializers import (
     MODALITY_BADGES,
     VALID_GROUP_COLORS,
     VALID_MODALITIES,
-    _as_str_list,
     _is_template_authorized,
-    _safe_float,
-    normalize_edge_slot,
     scrub_cross_user_character_cards,
     scrub_cross_user_output,
     scrub_cross_user_params,
@@ -44,6 +42,7 @@ from app.agents.ops.spatial import (
     _recompute_group_bounds,
     get_node_dimensions,
 )
+from app.core.canvas_values import _as_str_list, _safe_float
 from app.core.events import CanvasEvent
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -929,7 +928,7 @@ async def dispatch_apply_template(batch: BatchContext, idx: int, raw_op: dict[st
     merged_bundled_count = 0
     skipped_bundled_cap = 0
     if raw_bundled_cards:
-        from app.api.deps import has_canvas_access
+        from app.services.canvas_access import has_canvas_access
 
         c_settings = dict(batch.canvas.settings or {})
         cur_cards = [

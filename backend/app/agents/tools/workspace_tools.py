@@ -223,7 +223,7 @@ async def _is_media_caption_trusted(
             # (never cache negative prefix, since individual keys may still be shared via Team Library).
             if ok and prefix == "canvas" and target_id and authorized_canvas_ids is not None:
                 if requester_user_id:
-                    from app.api.deps import has_canvas_access
+                    from app.services.canvas_access import has_canvas_access
 
                     t_cvs = await db.get(Canvas, target_id)
                     if await has_canvas_access(db, t_cvs, requester_user_id):

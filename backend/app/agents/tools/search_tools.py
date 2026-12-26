@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from pydantic_ai import RunContext
 
 from app.agents.deps import AgentDeps
-from app.agents.ops.serializers import _extract_latest_turn_text
+from app.agents.model_hints import _extract_latest_turn_text
 from app.agents.tools.common import (
     _check_loop_breaker,
     _emit_cost,

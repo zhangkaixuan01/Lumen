@@ -886,9 +886,9 @@ async def execute_node_video_clip(
 
         if commit and created_nodes:
             try:
-                import app.api.v1.canvases as _canvases_api
+                from app.core.redis import publish_canvas_event
 
-                await _canvases_api.publish_canvas_event(
+                await publish_canvas_event(
                     canvas_id,
                     CanvasEvent(
                         type="canvas.patch",
@@ -1112,9 +1112,9 @@ async def execute_node_video_clip(
 
     if commit and created_nodes:
         try:
-            import app.api.v1.canvases as _canvases_api
+            from app.core.redis import publish_canvas_event
 
-            await _canvases_api.publish_canvas_event(
+            await publish_canvas_event(
                 canvas_id,
                 CanvasEvent(
                     type="canvas.patch",

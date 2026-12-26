@@ -14,12 +14,12 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.api.deps import has_canvas_access, is_team_member_or_owner
 from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.library import WorkflowTemplate
 from app.models.team import Team
 from app.models.user import User
+from app.services.canvas_access import has_canvas_access, is_team_member_or_owner
 from app.services.team_access import get_user_accessible_team_ids
 
 __all__ = [

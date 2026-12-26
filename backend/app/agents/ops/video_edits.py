@@ -10,6 +10,8 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.model_policy import clamp_video_params_for_model, enforce_economy_tier_model_guard
+from app.agents.model_selection import resolve_smart_default_node_model
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import (
     _compute_header_aware_semantic_position,
@@ -18,23 +20,16 @@ from app.agents.ops.batch_rules import (
     _normalize_extend_direction,
     _stamp_upload_provenance,
 )
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _as_str_list,
-    _check_node_writable,
-    _node_snapshot,
-    _safe_int,
-    clamp_video_params_for_model,
-    enforce_economy_tier_model_guard,
-    normalize_node_model_spec,
-    resolve_smart_default_node_model,
-)
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.serializers import MODALITY_BADGES, _check_node_writable
 from app.agents.ops.spatial import (
     _compute_semantic_position,
     _estimate_node_dimensions,
     _infer_ratio_bucket,
     get_node_dimensions,
 )
+from app.core.canvas_values import _as_str_list, _safe_int
+from app.core.model_catalog import normalize_node_model_spec
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.asset import Asset
 from app.models.base import generate_id

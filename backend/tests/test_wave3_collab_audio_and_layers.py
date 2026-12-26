@@ -642,11 +642,10 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
         published_events.append((cid, ev))
         return "1-0"
 
-    import app.api.v1.canvases as _canvases_api
     import app.api.v1.nodes as _nodes_api
 
     local_storage = _make_local_storage(tmp_path)
-    monkeypatch.setattr(_canvases_api, "publish_canvas_event", _capture_publish)
+    monkeypatch.setattr("app.core.redis.publish_canvas_event", _capture_publish)
     monkeypatch.setattr(_nodes_api, "get_storage_provider", lambda: local_storage)
     app.dependency_overrides[get_db] = _override_get_db
 

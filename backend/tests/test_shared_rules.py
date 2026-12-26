@@ -85,3 +85,28 @@ def test_entry_points_forward_to_the_same_implementations():
     assert serializers.VALID_EDGE_SLOTS is edge_rules.VALID_EDGE_SLOTS
     assert teams.get_user_accessible_team_ids is team_access.get_user_accessible_team_ids
     assert video_breakdown.get_user_accessible_team_ids is team_access.get_user_accessible_team_ids
+
+
+def test_model_entry_points_keep_original_bindings_and_legacy_flags():
+    from app.agents import model_policy, model_selection
+    from app.agents.ops import event_snapshots
+    from app.core import model_catalog, model_params
+
+    assert serializers.NODE_MODEL_CATALOG is model_catalog.NODE_MODEL_CATALOG
+    assert serializers.normalize_node_model_spec is model_catalog.normalize_node_model_spec
+    assert serializers.enforce_economy_tier_model_guard is model_policy.enforce_economy_tier_model_guard
+    assert serializers.resolve_smart_default_node_model is model_selection.resolve_smart_default_node_model
+    assert serializers.serialize_node_for_sse is event_snapshots.serialize_node_for_sse
+    assert serializers._coerce_param_bool is model_params.is_enabled_param
+    for flag in [False, 0, "", "0", "false", " NO ", "off", "none"]:
+        assert not model_params.is_enabled_param(flag)
+        assert not model_params.parse_provider_flag(flag, default=True)
+    for flag in [True, 1, "1", " ON ", "true", "yes"]:
+        assert model_params.is_enabled_param(flag)
+        assert model_params.parse_provider_flag(flag)
+    # Absent provider flags inherit their default. Non-empty historical
+    # strings still pass the provider check but must not enable quote options.
+    assert model_params.parse_provider_flag(None, default=True)
+    assert not model_params.is_enabled_param(None)
+    assert model_params.parse_provider_flag("legacy")
+    assert not model_params.is_enabled_param("legacy")

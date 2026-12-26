@@ -24,12 +24,9 @@ from app.agents.character_cards import (
     strip_dangling_voice_clone_model_spec,
 )
 from app.agents.deps import AgentDeps
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _is_asset_authorized,
-    _is_derived_provenance_edge,
-)
-from app.api.deps import has_canvas_access, has_folder_access, resolve_folder_access
+from app.agents.ops.edge_rules import _is_derived_provenance_edge
+from app.agents.ops.serializers import _is_asset_authorized
+from app.core.canvas_values import _as_str_list
 from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -38,6 +35,7 @@ from app.models.collaboration import EditPermissionGrant
 from app.models.folder import CanvasFolder
 from app.models.library import WorkflowTemplate
 from app.models.voice_clone import UserVoiceClone
+from app.services.canvas_access import has_canvas_access, has_folder_access, resolve_folder_access
 from app.services.library_ops import (
     can_modify_template,
     delete_user_asset_folder,

@@ -17,17 +17,14 @@ from app.agents.character_cards import (
 )
 from app.agents.deps import AgentDeps
 from app.agents.ops.batch_rules import _resolve_split_grid_refs
-from app.agents.ops.serializers import (
-    VALID_MODALITIES,
-    _as_str_list,
-    _check_node_writable,
-    _node_snapshot,
-)
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.serializers import VALID_MODALITIES, _check_node_writable
 from app.agents.ops.source_urls import _extract_create_node_raw_url
 from app.agents.ops.spatial import (
     _find_containing_group,
     _recompute_group_bounds,
 )
+from app.core.canvas_values import _as_str_list
 from app.core.events import CanvasEvent
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.base import generate_id

@@ -80,13 +80,13 @@ async def build_canvas_runtime_snapshot(
     pre_captured_stream_id: str | None = None,
 ) -> dict[str, Any]:
     """Hydrate threads, messages, active/recent AgentRuns, pending confirmations & stream cursor atomically."""
-    from app.api.deps import (
-        get_cached_folder,
-        resolve_canvas_permission_metadata,
-        resolve_folder_access,
-    )
     from app.core import redis as redis_events
     from app.models.collaboration import EditPermissionRequest
+    from app.services.access_metadata import resolve_canvas_permission_metadata
+    from app.services.canvas_access import (
+        get_cached_folder,
+        resolve_folder_access,
+    )
 
     canvas_id = canvas.id
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"

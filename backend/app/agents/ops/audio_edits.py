@@ -17,18 +17,15 @@ from app.agents.ops.batch_rules import (
     _is_node_upload_sourced,
     _stamp_upload_provenance,
 )
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _check_node_writable,
-    _node_snapshot,
-    _safe_int,
-)
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.serializers import MODALITY_BADGES, _check_node_writable
 from app.agents.ops.spatial import (
     _compute_semantic_position,
     _estimate_node_dimensions,
     _find_containing_group,
     get_node_dimensions,
 )
+from app.core.canvas_values import _safe_int
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode

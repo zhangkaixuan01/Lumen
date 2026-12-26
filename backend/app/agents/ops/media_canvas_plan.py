@@ -14,26 +14,24 @@ from app.agents.ops.batch_rules import (
     _is_spec_upload_sourced,
     _stamp_upload_provenance,
 )
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.ops.media_graph import MediaPlan, clone_spec, has_content
 from app.agents.ops.serializers import (
     VALID_MODALITIES,
     VERSIONED_MEDIA_OUTPUT_KEYS,
-    _as_str_list,
     _check_node_writable,
     _is_asset_authorized,
-    _safe_float,
-    _safe_int,
-    normalize_edge_slot,
 )
 from app.agents.ops.source_urls import _infer_direct_url_mime_type, _validate_create_node_direct_url
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
+from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
 from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.task import TaskItem
 
 
 async def plan_node(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: str) -> None:
-    from app.api.deps import has_canvas_access
+    from app.services.canvas_access import has_canvas_access
 
     deps = plan.deps
     canvas = plan.canvas

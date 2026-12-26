@@ -15,15 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
-from app.agents.ops.serializers import (
-    _coerce_param_bool,
+from app.agents.model_policy import (
     clamp_video_params_for_model,
     is_voice_clone_audio_model,
-    normalize_node_model_spec,
     resolve_seed_audio_1_5_task,
-    serialize_node_for_sse,
 )
+from app.agents.ops.event_snapshots import serialize_node_for_sse
 from app.core.events import CanvasEvent
+from app.core.model_catalog import normalize_node_model_spec
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.core.pricing import HIGH_COST_APPROVAL_THRESHOLD_CNY as HIGH_COST_APPROVAL_THRESHOLD_CNY
 from app.core.pricing import (
     estimate_generation_cost_cny,

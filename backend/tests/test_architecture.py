@@ -132,7 +132,7 @@ def test_recursive_service_and_rule_boundaries():
     assert not check_boundaries({"app.services.nested.video": "if TYPE_CHECKING:\n    from ...api.v1 import teams\n"})
 
 
-def test_package_cycles_and_retiring_route_exceptions():
+def test_package_cycles_and_retired_route_exceptions():
     assert any(
         "Import cycle" in error
         for error in check_boundaries(
@@ -142,21 +142,42 @@ def test_package_cycles_and_retiring_route_exceptions():
             }
         )
     )
-    module = "app.services.video_breakdown"
-    assert not check_boundaries({module: "def apply():\n    import app.api.v1.canvases"})
-    assert any("Remove unused" in e for e in check_boundaries({module: ""}))
-    assert any("must not import" in e for e in check_boundaries({module: "import app.api.v1.canvases"}))
-
-
-def test_route_exceptions_only_apply_inside_functions():
-    module = "app.services.audio_clip"
-    for initialization in (
-        "if enabled:\n    import app.api.v1.canvases",
-        "canvases = importlib.import_module('app.api.v1.canvases')",
+    for module in (
+        "app.services.video_breakdown",
+        "app.services.audio_clip",
+        "app.services.video_clip",
+        "app.agents.title_generator",
+        "app.storage.auth",
+        "app.workers.arq_worker",
+        "app.orchestration.jobs",
     ):
-        errors = check_boundaries({module: initialization})
-        assert any("must not import app.api.v1.canvases" in error for error in errors)
-    assert not check_boundaries({module: "async def render():\n    import app.api.v1.canvases"})
+        for source in (
+            "if enabled:\n    import app.api.v1.canvases",
+            "from app import api",
+            "from ..api import deps",
+            "async def apply():\n    import app.api.v1.canvases",
+            "def late():\n    importlib.import_module('..api.deps', __package__)",
+            "runs = importlib.import_module('app.api.v1.runs')",
+            "deps = importlib.import_module('..api.deps', package=__package__)",
+            "deps = importlib.import_module(name='..api.deps', package='app.workers')",
+        ):
+            assert any("must not import app.api" in e for e in check_boundaries({module: source}))
+        assert not check_boundaries({module: "from app.services.canvas_access import has_canvas_access"})
+
+
+def test_access_and_catalog_ownership():
+    errors = check_boundaries(
+        {
+            "app.services.canvas_access": "from fastapi import HTTPException",
+            "app.services.permission_cleanup": "async def write(db):\n    await db.commit()",
+            "app.services.run_cancellation": "from app.orchestration.session_runner import run",
+            "app.core.model_catalog": "from app.providers import registry",
+            "app.agents.model_selection": "from app.agents.ops.serializers import normalize_node_model_spec",
+        }
+    )
+    assert len(errors) == 5
+    assert any("commit belongs to caller" in e for e in errors)
+    assert not check_boundaries({"app.core.model_catalog": "import re"})
 
 
 def test_generation_modules_leave_transactions_and_events_to_the_runner():

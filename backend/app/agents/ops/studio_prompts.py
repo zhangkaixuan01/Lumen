@@ -5,9 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from app.agents.ops.serializers import (
-    _safe_float,
-)
+from app.core.canvas_values import _safe_float
 from app.models.canvas import CanvasNode
 
 _STUDIO_CANONICAL_RATIO_BUCKETS: tuple[tuple[str, float], ...] = (

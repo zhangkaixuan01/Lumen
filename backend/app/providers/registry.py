@@ -321,7 +321,7 @@ class ModelRegistry:
             if eff_low in _CANONICAL_LLM_SPECS:
                 eff_spec = _CANONICAL_LLM_SPECS[eff_low]
             elif ":" not in eff_spec:
-                from app.agents.ops.serializers import normalize_node_model_spec
+                from app.core.model_catalog import normalize_node_model_spec
 
                 norm, _ = normalize_node_model_spec("text", eff_spec)
                 if norm:
@@ -354,7 +354,7 @@ class ModelRegistry:
             if eff_low in _CANONICAL_IMAGE_SPECS:
                 eff_spec = _CANONICAL_IMAGE_SPECS[eff_low]
             elif ":" not in eff_spec:
-                from app.agents.ops.serializers import normalize_node_model_spec
+                from app.core.model_catalog import normalize_node_model_spec
 
                 norm, _ = normalize_node_model_spec("image", eff_spec)
                 if norm:
@@ -375,7 +375,7 @@ class ModelRegistry:
             if eff_low in _CANONICAL_VIDEO_SPECS:
                 eff_spec = _CANONICAL_VIDEO_SPECS[eff_low]
             else:
-                from app.agents.ops.serializers import normalize_node_model_spec
+                from app.core.model_catalog import normalize_node_model_spec
 
                 norm, _ = normalize_node_model_spec("video", eff_spec)
                 if norm:
@@ -429,7 +429,7 @@ class ModelRegistry:
         if raw and (raw_low.startswith(("dashscope:", "bailian:")) or is_dashscope_voice_clone_model(raw)):
             return self._ensure_dashscope_audio_provider(), normalize_dashscope_audio_model_id(raw)
         if raw and raw_low not in ("deepseek", "deepseek-tts") and not raw_low.startswith("deepseek:"):
-            from app.agents.ops.serializers import normalize_node_model_spec
+            from app.core.model_catalog import normalize_node_model_spec
 
             norm, _ = normalize_node_model_spec("audio", raw)
             if norm:

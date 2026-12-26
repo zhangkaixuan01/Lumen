@@ -647,6 +647,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(tmp_pat
     monkeypatch.setattr("app.agents.canvas_agent.is_node_locked", lambda *_a, **_k: _async_val(False))
     monkeypatch.setattr("app.orchestration.agent_runner.publish_canvas_event", _pub)
     monkeypatch.setattr("app.api.v1.runs.publish_canvas_event", _pub)
+    monkeypatch.setattr("app.core.redis.publish_canvas_event", _pub)
     monkeypatch.setattr("app.orchestration.agent_runner.acquire_run_lease", lambda *_a, **_k: _async_val(True))
     monkeypatch.setattr("app.orchestration.agent_runner.renew_run_lease", lambda *_a, **_k: _async_val(True))
     monkeypatch.setattr("app.orchestration.agent_runner.release_run_lease", lambda *_a, **_k: _async_val(None))

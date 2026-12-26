@@ -13,13 +13,9 @@ from app.agents.ops.batch_rules import (
 )
 from app.agents.ops.media_graph import MediaPlan, clone_spec
 from app.agents.ops.ops_catalog import VALID_IMAGE_PROCESS_MODES
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _check_node_writable,
-    _safe_float,
-    _safe_int,
-    normalize_node_model_spec,
-)
+from app.agents.ops.serializers import _check_node_writable
+from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
+from app.core.model_catalog import normalize_node_model_spec
 
 
 async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: str) -> None:

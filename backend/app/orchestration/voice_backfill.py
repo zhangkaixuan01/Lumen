@@ -424,7 +424,7 @@ async def stage_voice_backfill(
         fresh_folder: CanvasFolder | None = None
         can_edit_folder = False
         if fresh_canvas is not None and fresh_canvas.folder_id:
-            from app.api.deps import resolve_folder_access
+            from app.services.canvas_access import resolve_folder_access
 
             fresh_folder = await db.scalar(
                 select(CanvasFolder)

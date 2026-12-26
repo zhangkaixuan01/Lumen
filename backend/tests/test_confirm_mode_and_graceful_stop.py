@@ -252,7 +252,6 @@ async def test_manual_stop_gracefully_lands_in_flight_vendor_image_without_runni
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
     monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", _pub)
-    monkeypatch.setattr("app.api.deps._safe_set_task_cancelled", _set_task_cancelled)
 
     async def _none_async() -> None:
         return None
@@ -524,7 +523,6 @@ async def test_manual_stop_before_vendor_call_aborts_with_zero_spend(
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
     monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", _pub)
     monkeypatch.setattr("app.orchestration.direct_runner.begin_audit", _counting_begin_audit)
-    monkeypatch.setattr("app.api.deps._safe_set_task_cancelled", _set_task_cancelled)
 
     class _CountingImageProvider:
         provider_name = "volcengine"
@@ -665,7 +663,6 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
     monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", _pub)
-    monkeypatch.setattr("app.api.deps._safe_set_task_cancelled", _set_task_cancelled)
 
     vendor_started = asyncio.Event()
     allow_vendor_finish = asyncio.Event()
@@ -1085,7 +1082,6 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
     monkeypatch.setattr("app.orchestration.direct_runner.release_node_lock", _release_lock)
     monkeypatch.setattr("app.orchestration.direct_runner.renew_node_lock", _renew_lock)
     monkeypatch.setattr("app.orchestration.direct_runner._safe_publish", _pub)
-    monkeypatch.setattr("app.api.deps._safe_set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.api.v1.runs._safe_publish", _pub)
 
     poll_started = asyncio.Event()
@@ -1404,7 +1400,6 @@ async def test_stop_commits_stop_after_land_before_redis_flag_and_never_regresse
     monkeypatch.setattr("app.core.redis.is_run_cancelled", _is_run_cancelled)
     monkeypatch.setattr("app.core.redis.set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.core.redis.is_task_cancelled", _is_task_cancelled)
-    monkeypatch.setattr("app.api.deps._safe_set_task_cancelled", _set_task_cancelled)
     monkeypatch.setattr("app.api.v1.runs._safe_publish", _pub)
 
     async with maker() as db:

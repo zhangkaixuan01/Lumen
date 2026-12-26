@@ -1,7 +1,10 @@
+import { type AudioPurpose } from '@/config/models/catalog';
 import {
-  type AudioPurpose, isMiniMaxMusicModel, isMiniMaxSpeechModel, isSeedAudio15Model,
+  isMiniMaxMusicModel,
+  isMiniMaxSpeechModel,
+  isSeedAudio15Model,
   isVoiceCloneAudioModel,
-} from '@/config/models';
+} from '@/config/models/names';
 import { isDerivedEdge } from '@/lib/edgeMetadata';
 import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE, MAX_AUDIO_REFS_FOR_VOICE_CLONE } from '@/lib/mediaParams';
 import type { LumenEdge, LumenNode } from '@/types/canvas';

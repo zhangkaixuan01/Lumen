@@ -5,10 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from app.agents.ops.serializers import (
-    normalize_node_model_spec,
-    resolve_smart_default_node_model,
-)
+from app.agents.model_selection import resolve_smart_default_node_model
+from app.core.model_catalog import normalize_node_model_spec
 from app.core.user_credentials import assert_registry_can_generate
 from app.orchestration.generation_rules import (
     _SEED_AUDIO_1_5_TASK_GATE_ERROR,

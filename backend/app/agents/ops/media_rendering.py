@@ -15,9 +15,6 @@ from PIL import Image
 
 from app.agents.deps import AgentDeps
 from app.agents.ops.batch_rules import _cleanup_uploaded_keys, _infer_video_mime_type
-from app.agents.ops.serializers import (
-    _safe_float,
-)
 from app.agents.ops.timeline_rules import (
     _align_script_cues_sync,
     _extract_script_from_media_spec,
@@ -25,6 +22,7 @@ from app.agents.ops.timeline_rules import (
     _make_sfx_resolver,
     _vspec_to_media_ref_info,
 )
+from app.core.canvas_values import _safe_float
 from app.services.usage_audit import audit_scope
 from app.storage.auth import (
     is_internal_storage_url,

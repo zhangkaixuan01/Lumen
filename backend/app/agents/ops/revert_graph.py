@@ -10,10 +10,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
 from app.agents.ops.revert_plan import RevertBatch
-from app.agents.ops.serializers import (
-    VERSIONED_MEDIA_OUTPUT_KEYS,
-    _safe_int,
-)
+from app.agents.ops.serializers import VERSIONED_MEDIA_OUTPUT_KEYS
+from app.core.canvas_values import _safe_int
 from app.models.canvas import CanvasEdge, CanvasNode
 
 

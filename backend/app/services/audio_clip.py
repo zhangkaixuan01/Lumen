@@ -1634,12 +1634,12 @@ async def execute_node_audio_clip(
 
         if commit and new_node is not None:
             try:
-                import app.api.v1.canvases as _canvases_api
+                from app.core.redis import publish_canvas_event
 
                 patch_nodes = [serialize_node_for_sse(new_node)]
                 if updated_grp is not None:
                     patch_nodes.append(serialize_node_for_sse(updated_grp))
-                await _canvases_api.publish_canvas_event(
+                await publish_canvas_event(
                     canvas_id,
                     CanvasEvent(
                         type="canvas.patch",
@@ -1793,12 +1793,12 @@ async def execute_node_audio_clip(
 
         if commit and sub_node is not None:
             try:
-                import app.api.v1.canvases as _canvases_api
+                from app.core.redis import publish_canvas_event
 
                 patch_nodes = [serialize_node_for_sse(sub_node)]
                 if updated_sub_grp is not None:
                     patch_nodes.append(serialize_node_for_sse(updated_sub_grp))
-                await _canvases_api.publish_canvas_event(
+                await publish_canvas_event(
                     canvas_id,
                     CanvasEvent(
                         type="canvas.patch",

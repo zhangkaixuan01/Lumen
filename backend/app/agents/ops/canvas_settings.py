@@ -32,8 +32,8 @@ def dispatch_rename_canvas(batch: BatchContext, idx: int, raw_op: dict[str, Any]
 
 
 async def dispatch_upsert_production_bible(batch: BatchContext, idx: int, raw_op: dict[str, Any]) -> None:
-    from app.api.deps import resolve_folder_access
     from app.models.folder import CanvasFolder
+    from app.services.canvas_access import resolve_folder_access
 
     raw_pb_scope = str(raw_op.get("scope") or "").strip().lower()
     if raw_pb_scope not in ("", "canvas", "project", "folder"):

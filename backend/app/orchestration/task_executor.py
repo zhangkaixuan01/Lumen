@@ -18,12 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
-from app.agents.ops.serializers import (
-    DEFAULT_NODE_MODELS,
-    normalize_node_model_spec,
-    resolve_seed_audio_1_5_task,
-)
+from app.agents.model_policy import resolve_seed_audio_1_5_task
 from app.core.events import CanvasEvent
+from app.core.model_catalog import DEFAULT_NODE_MODELS, normalize_node_model_spec
 from app.core.pricing import (
     HIGH_COST_APPROVAL_THRESHOLD_CNY,
     estimate_generation_cost_cny,

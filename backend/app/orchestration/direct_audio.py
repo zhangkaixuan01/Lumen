@@ -15,7 +15,7 @@ from app.agents.character_cards import (
     VOICE_PRESET_MAP,
     resolve_voice_preset,
 )
-from app.agents.ops.serializers import is_voice_clone_audio_model
+from app.agents.model_policy import is_voice_clone_audio_model
 from app.agents.perception import _is_local_storage_backed
 from app.core.database import release_readonly_tx
 from app.core.user_credentials import assert_registry_can_generate

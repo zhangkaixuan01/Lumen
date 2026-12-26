@@ -11,10 +11,8 @@ from app.agents.character_cards import (
     normalize_ark_asset_id,
     resolve_voice_preset,
 )
-from app.agents.ops.serializers import (
-    is_voice_clone_audio_model,
-    normalize_edge_slot,
-)
+from app.agents.model_policy import is_voice_clone_audio_model
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.orchestration.audio_subtitles import _SA15_QUOTED_DIALOGUE_RE
 from app.orchestration.generation_rules import (

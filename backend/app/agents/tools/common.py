@@ -334,7 +334,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
         txt = str(s.get("content") or "").strip()
         if txt:
-            from app.agents.ops.serializers import append_user_turn_text
+            from app.agents.model_hints import append_user_turn_text
 
             steer_texts.append(txt)
             deps.latest_user_text = append_user_turn_text(deps.latest_user_text, txt)

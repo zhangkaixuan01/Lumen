@@ -9,9 +9,7 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.ops.batch_context import BatchContext
-from app.agents.ops.serializers import (
-    _safe_float,
-)
+from app.core.canvas_values import _safe_float
 from app.models.base import generate_id
 
 

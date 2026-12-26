@@ -23,7 +23,6 @@ from app.api.deps import (
     can_manage_folder,
     cleanup_resource_permissions,
     flush_pending_user_revocations,
-    has_folder_access,
     populate_folders_access_metadata,
     require_folder_edit,
     resolve_folder_access,
@@ -38,6 +37,7 @@ from app.models.canvas import Canvas
 from app.models.folder import CanvasFolder
 from app.models.user import User
 from app.schemas.canvas import FolderCreate, FolderRead, FolderUpdate, SpaceType
+from app.services.canvas_access import find_accessible_folder
 
 router = APIRouter(prefix="/folders", tags=["folders"])
 
@@ -49,13 +49,9 @@ async def _get_accessible_folder(
     *,
     for_update: bool = False,
 ) -> CanvasFolder:
-    stmt = select(CanvasFolder).where(CanvasFolder.id == folder_id).execution_options(populate_existing=True)
-    if for_update and db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
-        stmt = stmt.with_for_update()
-    folder = await db.scalar(stmt)
-    if not await has_folder_access(db, folder, current_user.id):
+    folder = await find_accessible_folder(db, folder_id, current_user.id, for_update=for_update)
+    if folder is None:
         raise HTTPException(status_code=404, detail="文件夹不存在")
-    assert folder is not None
     return folder
 
 

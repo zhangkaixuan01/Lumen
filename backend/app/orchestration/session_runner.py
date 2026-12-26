@@ -46,7 +46,7 @@ from app.agents.context import (
     resolve_compact_spec,
 )
 from app.agents.deps import AgentDeps, RunCostTracker, normalize_generation_mode
-from app.agents.ops.serializers import append_user_turn_text
+from app.agents.model_hints import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
     perceive_media_nodes_for_agent,

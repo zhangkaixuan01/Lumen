@@ -27,6 +27,7 @@ from app.agents.ops.canvas_settings import (
 from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.comments import dispatch_add_comment, dispatch_reply_comment, dispatch_resolve_comment
 from app.agents.ops.edge_edits import dispatch_connect, dispatch_disconnect
+from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.groups import dispatch_auto_layout, dispatch_group, dispatch_ungroup, dispatch_update_group
 from app.agents.ops.image_edits import dispatch_image_process, dispatch_image_studio_prompt
 from app.agents.ops.library_handlers import (
@@ -50,12 +51,7 @@ from app.agents.ops.ops_catalog import (
     MEDIA_STUDIO_OPS,
 )
 from app.agents.ops.production_bible import _sanitize_production_bible_merge as _sanitize_production_bible_merge
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _safe_publish,
-    serialize_edge_for_sse,
-    serialize_node_for_sse,
-)
+from app.agents.ops.serializers import _safe_publish
 from app.agents.ops.source_urls import (
     _check_safe_remote_url,
     _extract_create_node_raw_url,
@@ -69,6 +65,7 @@ from app.agents.ops.timeline_rules import _orm_node_to_media_ref_info as _orm_no
 from app.agents.ops.timeline_rules import _vspec_to_media_ref_info as _vspec_to_media_ref_info
 from app.agents.ops.versions import dispatch_lock, dispatch_pin, dispatch_set_active_version, dispatch_split_version
 from app.agents.ops.video_edits import dispatch_extend_video, dispatch_extract_video_frame, dispatch_video_clip
+from app.core.canvas_values import _as_str_list
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode

@@ -9,6 +9,8 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.model_policy import enforce_economy_tier_model_guard
+from app.agents.model_selection import resolve_smart_default_node_model
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import (
     _format_missing_node_hint,
@@ -16,19 +18,11 @@ from app.agents.ops.batch_rules import (
     _resolve_split_grid_refs,
     _stamp_upload_provenance,
 )
+from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.ops_catalog import (
     IMAGE_STUDIO_PROMPT_MODES,
 )
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _as_str_list,
-    _check_node_writable,
-    _node_snapshot,
-    _safe_int,
-    enforce_economy_tier_model_guard,
-    normalize_node_model_spec,
-    resolve_smart_default_node_model,
-)
+from app.agents.ops.serializers import MODALITY_BADGES, _check_node_writable
 from app.agents.ops.spatial import (
     GAP_X,
     GAP_Y,
@@ -45,6 +39,8 @@ from app.agents.ops.spatial import (
     get_node_dimensions,
 )
 from app.agents.ops.studio_prompts import _build_image_studio_prompt_spec
+from app.core.canvas_values import _as_str_list, _safe_int
+from app.core.model_catalog import normalize_node_model_spec
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode

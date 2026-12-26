@@ -9,18 +9,15 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.aliases import is_group_node
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import _delete_or_expunge, _format_missing_node_hint
-from app.agents.ops.serializers import (
-    VALID_GROUP_COLORS,
-    _as_str_list,
-    _check_node_writable,
-    _node_snapshot,
-)
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.serializers import VALID_GROUP_COLORS, _check_node_writable
 from app.agents.ops.spatial import (
     GROUP_PAD_TOP,
     GROUP_PAD_X,
     _recompute_group_bounds,
     apply_auto_layout,
 )
+from app.core.canvas_values import _as_str_list
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode
 

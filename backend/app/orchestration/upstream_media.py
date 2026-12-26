@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry
 from app.agents.character_cards import _is_video_url_or_same_as_video, normalize_ark_asset_id
-from app.agents.ops.serializers import normalize_edge_slot
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.perception import (
     MAX_MEDIA_INLINE_BYTES,
     _extract_storage_object_key,

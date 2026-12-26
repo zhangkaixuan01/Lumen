@@ -16,12 +16,8 @@ from app.agents.ops.batch_rules import (
     _format_missing_node_hint,
     _sort_storyboard_video_nodes,
 )
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _as_str_list,
-    _check_node_writable,
-    _node_snapshot,
-)
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.serializers import MODALITY_BADGES, _check_node_writable
 from app.agents.ops.spatial import (
     GROUP_GUTTER,
     _compute_semantic_position,
@@ -35,6 +31,7 @@ from app.agents.ops.timeline_rules import (
     _format_timeline_qc_for_agent,
     _orm_node_to_media_ref_info,
 )
+from app.core.canvas_values import _as_str_list
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode

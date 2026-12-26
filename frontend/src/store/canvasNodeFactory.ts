@@ -1,10 +1,7 @@
-import {
-  getAudioModelCapabilities,
-  isSeedAudio15Model,
-  resolveDefaultModelForTier,
-  resolveSmartDefaultNodeModel,
-  tryNormalizeNodeModel,
-} from '@/config/models';
+import { getAudioModelCapabilities } from '@/config/models/audio';
+import { isSeedAudio15Model } from '@/config/models/names';
+import { tryNormalizeNodeModel } from '@/config/models/normalization';
+import { resolveDefaultModelForTier, resolveSmartDefaultNodeModel } from '@/config/models/selection';
 import { createCanvasNodeApi } from '@/lib/api';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';

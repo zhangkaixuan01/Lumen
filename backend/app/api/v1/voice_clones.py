@@ -15,10 +15,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.ops.serializers import is_voice_clone_audio_model, normalize_node_model_spec
+from app.agents.model_policy import is_voice_clone_audio_model
 from app.agents.perception import _extract_storage_object_key, load_node_media
 from app.api.deps import get_accessible_node
 from app.core.database import get_db, release_readonly_tx
+from app.core.model_catalog import normalize_node_model_spec
 from app.core.security import get_current_user
 from app.core.user_credentials import (
     registry_for_user,

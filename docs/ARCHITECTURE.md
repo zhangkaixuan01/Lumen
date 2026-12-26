@@ -2,6 +2,28 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 8E 权限、事务与模型规则
+
+### 权限与协作
+
+- [画布和文件夹权限](../backend/app/services/canvas_access.py) 先判定资源可见性，再判定管理权与编辑权。退出团队后，旧的创建者身份或文件夹授权不能恢复团队访问权。[HTTP 适配器](../backend/app/api/deps.py) 保留原接口与错误详情，资源不可见返回 404，已可见但只读返回 403。后台查询从服务模块直接引入。
+- [列表元数据](../backend/app/services/access_metadata.py) 批量查询拥有者、团队与成员、关联文件夹、授权和待处理申请，随后复用详情页的角色判断。同一会话中既缓存命中也缓存缺失。画布与文件夹加锁读取、手动作业复核会刷新权限缓存及 ORM 对象。调用方暂缓自动写入时，保留已修改字段并重新读取其他字段。事务结束或关闭会话都会清除权限缓存。新增角色时在 [画布回归](../backend/tests/test_canvas_stability.py) 对照列表与单条读取，并核对查询次数。
+- [权限清理](../backend/app/services/permission_cleanup.py) 和 [运行取消](../backend/app/services/run_cancellation.py) 只修改外层事务内的记录并登记待处理动作。提交成功后，由调用方执行 [flush_pending_user_revocations](../backend/app/services/post_commit.py)。保存点提交只合并到父事务，回滚或关闭丢弃本层动作。手动停止保留原有的显式运行取消信号，先提交已付费结果的收尾状态。通知、Redis 标记与检查点清理依旧尽力投递，进程崩溃后不会从数据库重放这份内存队列。
+- 剪辑、视频拆解与自动标题通过 [事件发布接口](../backend/app/core/redis.py) 发送画布事件。写集成测试时在真实调用点替换发布函数，核对事件内容、事务顺序与失败路径。
+
+### 模型与估价
+
+| 改动 | 后端入口 | 前端入口 |
+| --- | --- | --- |
+| 增加模型或兼容旧名称 | [目录与别名](../backend/app/core/model_catalog.py) | [目录](../frontend/src/config/models/catalog.ts)、[名称识别](../frontend/src/config/models/names.ts)、[归一化](../frontend/src/config/models/normalization.ts) |
+| 选择默认模型或限制降档 | [选择线索](../backend/app/agents/model_hints.py)、[档位约束](../backend/app/agents/model_policy.py)、[智能选择](../backend/app/agents/model_selection.py) | [选型](../frontend/src/config/models/selection.ts) 与 [音频](../frontend/src/config/models/audio.ts)、[视频](../frontend/src/config/models/video.ts)、[图像](../frontend/src/config/models/image.ts) 能力 |
+| 展示价格与校验开关 | [权威估价](../backend/app/core/pricing.py)、[参数解释](../backend/app/core/model_params.py) | [展示估价](../frontend/src/config/models/pricing.ts)、[跨语言对照](../frontend/tests/pricing.test.js) |
+| 节点与连线事件、撤销快照 | [事件快照](../backend/app/agents/ops/event_snapshots.py) | [流式节点事件](../frontend/src/hooks/canvasStream/nodeEvents.ts) |
+
+[serializers.py](../backend/app/agents/ops/serializers.py) 和 [models.ts](../frontend/src/config/models.ts) 兼容旧导入。新规则直接引用所属模块，避免通过展示入口引入图标和状态库。DeepSeek TTS 仅在后端兼容目录保留。前端经济档与质量档默认值对照图像和视频，自动档继续交由选型逻辑判断。
+
+估价读取保存时的参数。举例来说，音频驱动视频可能按小数秒估价，旧分辨率需要按模型查找适用档位，不能先套用当前控件选项。通用估价开关识别明确开启的值，未提供开关时沿用模型默认值，部分供应商请求仍兼容历史非空字符串。合成语音缺少正文时按模型选择备用文本或最低估价。图片序列与分层参数、音轨数和时长依照后端字段优先级读取。展示估价按后端规则舍入到四位小数，不参与审批与费用结算。
+
 ## 8D 画布事件与媒体编辑
 
 [画布订阅入口](../frontend/src/hooks/useCanvasStream.ts) 随当前画布和登录会话创建与清理。即使一次渲染内离开后又打开同一画布，旧回调也会失效。[事件传输层](../frontend/src/api/agentRuns.ts) 继续处理带编号事件去重、重连和 `Last-Event-ID`。新增业务事件时，先检查它会改变哪些状态，再为对应的合并规则补回归。
@@ -113,7 +135,7 @@
 
 - **媒体保存与生成**。在异步操作前用 `shared/mediaTarget` 记录会话、画布和节点。上传结束时合并节点的最新字段。提交生成前等待 `save` 成功，它通过 `rethrow` 传递保存错误，并复核编辑权限。节点由其他任务接管时，旧请求不能覆盖当前任务的状态。
 - **音色列表**。`audioVoiceClones` 按会话隔离列表和请求。打开菜单或需要查找音色时刷新，列表更新本身不触发请求。
-- **模型和计价**。调整收费相关开关时，先检查 [model_params.py](../backend/app/core/model_params.py)。估价与操作校验仅接受明确开启的参数，部分供应商仍兼容历史非空值。保留两者的差异。涉及报价时同步核对 [后端估价](../backend/app/core/pricing.py)、[前端模型表](../frontend/src/config/models.ts) 和 [报价对照测试](../frontend/tests/pricing.test.js)。
+- **模型和计价**。调整收费相关开关时，先检查 [model_params.py](../backend/app/core/model_params.py)。估价与操作校验仅接受明确开启的参数，部分供应商仍兼容历史非空值。保留两者的差异。涉及报价时同步核对 [后端估价](../backend/app/core/pricing.py)、[前端展示估价](../frontend/src/config/models/pricing.ts) 和 [报价对照测试](../frontend/tests/pricing.test.js)。
 - **账号和异步响应**。从 `authAccess` 按需读取当前会话。收到响应后校验用户或会话代次，涉及画布时再确认画布和节点仍有效。切回同一账号也应丢弃退出前的响应。连接器的刷新请求还要比较请求序号。
 - **画布和连线**。视口尺寸、中心点、时间戳由 [canvas_values.py](../backend/app/core/canvas_values.py) 规范化。连线元数据通过 [edgeMetadata.ts](../frontend/src/lib/edgeMetadata.ts) 创建副本，保留本地创建时间，避免回传服务器字段。
 - **错误处理**。供应商原始错误和已翻译的错误分别测试。普通输入敏感提示不能直接判定为真人肖像拒审。新增错误类型时检查重试、提示和恢复逻辑是否需要同时调整。
@@ -127,8 +149,8 @@
 (cd frontend && npm test -- architecture.test.ts)
 ```
 
-- [后端脚本](../backend/scripts/lumen_architecture.py) 扫描前后端文件规模和整个后端应用的顶层静态导入环。新文件默认上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。保留画布操作与编排入口的依赖约束及分派函数的事务检查。服务层禁止新增对路由的引用，既有的三条画布路由延迟引用按模块列出，移除依赖时同步删除对应例外。
-- [前端检查](../frontend/tests/architecture.test.ts) 递归解析源码目录下的导入和再导出，包括别名与目录入口。Store 禁止依赖视图，画布事件和音视频规则模块还检查间接依赖。显式纯类型依赖不参与运行时检查，字面量动态导入检查方向但不参与静态环判定。间接调用和事务顺序仍需行为测试。
+- [后端脚本](../backend/scripts/lumen_architecture.py) 扫描前后端文件规模和整个后端应用的顶层静态导入环。新文件默认上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。保留画布操作与编排入口的依赖约束及分派函数的事务检查。服务、存储、Agent、编排与 Worker 禁止反向导入 API，包括函数内导入。权限服务由调用者控制事务，模型目录与意图线索仅依赖标准库。
+- [前端检查](../frontend/tests/architecture.test.ts) 递归解析源码目录下的导入和再导出，包括别名与目录入口。Store 禁止依赖视图，画布事件、模型与音视频规则模块还检查对状态库、组件和图标库的间接依赖。显式纯类型依赖不参与运行时检查，字面量动态导入检查方向但不参与静态环判定。间接调用和事务顺序仍需行为测试。
 - 新增操作在 [操作目录](../backend/app/agents/ops/ops_catalog.py) 和分派入口同步登记。先验证同批创建与连线，再模拟中途失败并用相同引用重试。检查提交后的消息、别名和跨会话状态。
 - 本轮没有新增表、迁移、依赖或环境变量。回退时将对应入口、依赖模块、测试与构建产物按版本一起恢复，避免只替换入口。发布后核对运行中的 API 和 worker 版本，检查任务的恢复与去重。
 

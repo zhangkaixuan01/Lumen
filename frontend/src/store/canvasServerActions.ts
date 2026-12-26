@@ -1,6 +1,6 @@
 import { observeNode } from '@/api/editBaselines';
 import { isJsonValueEqual } from './canvasHistory';
-import { tryNormalizeNodeModel } from '@/config/models';
+import { tryNormalizeNodeModel } from '@/config/models/normalization';
 import { abortGroupWave } from '@/lib/groupWaveManager';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';

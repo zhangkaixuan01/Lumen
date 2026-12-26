@@ -17,20 +17,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.ops.event_snapshots import (
+    _edge_snapshot,
+    _node_snapshot,
+    serialize_edge_for_sse,
+    serialize_node_for_sse,
+)
 from app.agents.ops.revert_graph import restore_deleted, undo_edge, undo_generation, undo_layout, undo_node
 from app.agents.ops.revert_library import undo_asset, undo_asset_folder, undo_template
 from app.agents.ops.revert_plan import RevertBatch, claimed_nodes, entry_key, find_conflicts
 from app.agents.ops.revert_settings import _revert_character_cards_diff as _revert_character_cards_diff
 from app.agents.ops.revert_settings import undo_cards, undo_settings
-from app.agents.ops.serializers import (
-    _edge_snapshot,
-    _node_snapshot,
-    _safe_publish,
-    serialize_edge_for_sse,
-    serialize_node_for_sse,
-)
+from app.agents.ops.serializers import _safe_publish
 from app.agents.ops.spatial import _recompute_group_bounds
-from app.api.deps import resolve_folder_access
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_tokens_from_text
@@ -44,6 +43,7 @@ from app.models.user import User
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.services.canvas_access import resolve_folder_access
 from app.services.library_ops import (
     can_modify_template,
     get_user_team_ids,

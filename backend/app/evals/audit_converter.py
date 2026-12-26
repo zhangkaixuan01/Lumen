@@ -19,7 +19,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
-from app.agents.ops.serializers import VALID_EDGE_SLOTS, normalize_edge_slot
+from app.agents.ops.edge_rules import VALID_EDGE_SLOTS, normalize_edge_slot
 from app.evals.dataset_loader import EvalCaseYamlModel
 from app.models.audit import UsageAuditLog
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode

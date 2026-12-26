@@ -19,19 +19,15 @@ from app.agents.character_cards import (
     merge_production_bible,
 )
 from app.agents.context import _escape_memory_guidance_tags
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _coerce_param_bool,
-    _is_derived_provenance_edge,
-    normalize_edge_slot,
-    normalize_node_model_spec,
-    resolve_audio_smart_default_with_cards,
-    resolve_smart_default_node_model,
-    sync_video_mode_params,
-)
+from app.agents.model_policy import sync_video_mode_params
+from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
 from app.api.deps import get_accessible_node, get_editable_node
+from app.core.canvas_values import _as_str_list
 from app.core.client_ip import get_current_client_ip
 from app.core.database import get_db, release_readonly_tx
+from app.core.model_catalog import normalize_node_model_spec
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.core.redis import get_arq_pool, is_node_locked
 from app.core.security import get_current_user
 from app.core.user_credentials import (

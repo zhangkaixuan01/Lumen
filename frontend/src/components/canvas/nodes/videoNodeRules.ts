@@ -1,9 +1,18 @@
+import { type VideoMode, type VideoRatio, type VideoResolution } from '@/config/models/catalog';
 import {
-  clampVideoDurationForModel, clampVideoRatioForModel, clampVideoResolutionForModel,
-  getVideoModelCapabilities, isKeyframeOnlyVideoModel, isKling45VideoModel, isKlingVideoModel,
-  isMiniMaxH3Model, isMiniMaxHailuo23Model, isWan22S2vModel,
-  type VideoMode, type VideoRatio, type VideoResolution,
-} from '@/config/models';
+  isKling45VideoModel,
+  isKlingVideoModel,
+  isMiniMaxH3Model,
+  isMiniMaxHailuo23Model,
+  isWan22S2vModel,
+} from '@/config/models/names';
+import {
+  clampVideoDurationForModel,
+  clampVideoRatioForModel,
+  clampVideoResolutionForModel,
+  getVideoModelCapabilities,
+  isKeyframeOnlyVideoModel,
+} from '@/config/models/video';
 import { isDerivedEdge } from '@/lib/edgeMetadata';
 import type { LumenEdge } from '@/types/canvas';
 

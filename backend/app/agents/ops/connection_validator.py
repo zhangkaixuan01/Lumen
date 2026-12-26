@@ -16,15 +16,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agents.aliases import is_group_node
+from app.agents.model_hints import _extract_duration_int
+from app.agents.model_policy import is_voice_clone_audio_model
 from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
-from app.agents.ops.serializers import (
-    DEFAULT_NODE_MODELS,
-    _coerce_param_bool,
-    _extract_duration_int,
-    format_node_model_label,
-    is_voice_clone_audio_model,
-    normalize_node_model_spec,
-)
+from app.core.model_catalog import DEFAULT_NODE_MODELS, format_node_model_label, normalize_node_model_spec
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
 

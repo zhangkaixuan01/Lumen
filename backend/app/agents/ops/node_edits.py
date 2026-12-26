@@ -12,6 +12,12 @@ from app.agents.aliases import is_group_node
 from app.agents.character_cards import (
     match_character_cards_in_prompt,
 )
+from app.agents.model_policy import (
+    clamp_video_params_for_model,
+    enforce_economy_tier_model_guard,
+    sync_video_mode_params,
+)
+from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import (
     _DAG_COL_GAP_X,
@@ -23,6 +29,8 @@ from app.agents.ops.batch_rules import (
     _short_step_title,
     _stamp_upload_provenance,
 )
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
+from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.library_handlers import (
     _infer_attachment_media_type,
     _parse_attachment_index,
@@ -31,23 +39,10 @@ from app.agents.ops.library_handlers import (
 from app.agents.ops.serializers import (
     MODALITY_BADGES,
     VALID_MODALITIES,
-    _as_str_list,
     _check_node_writable,
-    _coerce_param_bool,
     _is_asset_authorized,
-    _is_derived_provenance_edge,
     _node_has_content,
-    _node_snapshot,
-    clamp_video_params_for_model,
-    enforce_economy_tier_model_guard,
-    format_node_model_label,
-    get_default_node_model_spec,
-    normalize_edge_slot,
-    normalize_node_model_spec,
     normalize_pin_colors,
-    resolve_audio_smart_default_with_cards,
-    resolve_smart_default_node_model,
-    sync_video_mode_params,
 )
 from app.agents.ops.source_urls import _infer_direct_url_mime_type, _validate_create_node_direct_url
 from app.agents.ops.spatial import (
@@ -56,6 +51,9 @@ from app.agents.ops.spatial import (
     compute_downstream_stage_x,
     get_node_dimensions,
 )
+from app.core.canvas_values import _as_str_list
+from app.core.model_catalog import format_node_model_label, get_default_node_model_spec, normalize_node_model_spec
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
@@ -490,7 +488,7 @@ async def dispatch_create_node(batch: BatchContext, idx: int, raw_op: dict[str, 
                     and cand_att_canvas.id != batch.canvas.id
                     and batch.deps.requester_user_id
                 ):
-                    from app.api.deps import has_canvas_access
+                    from app.services.canvas_access import has_canvas_access
 
                     if await has_canvas_access(batch.db, cand_att_canvas, batch.deps.requester_user_id):
                         cand_auth_cids.add(cand_att_canvas.id)
@@ -556,7 +554,7 @@ async def dispatch_create_node(batch: BatchContext, idx: int, raw_op: dict[str, 
 
     asset_id = str(raw_op.get("asset_id") or "").strip()
     if asset_id and not out:
-        from app.api.deps import has_canvas_access
+        from app.services.canvas_access import has_canvas_access
 
         ast = await batch.db.get(Asset, asset_id)
         ast_canvas = (

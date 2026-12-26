@@ -8,6 +8,8 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.model_policy import clamp_video_params_for_model
+from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import (
     _DAG_COL_GAP_X,
@@ -18,15 +20,8 @@ from app.agents.ops.batch_rules import (
 )
 from app.agents.ops.connection_validator import validate_agent_connection
 from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
-from app.agents.ops.serializers import (
-    _check_node_writable,
-    _edge_snapshot,
-    _node_has_content,
-    _node_snapshot,
-    clamp_video_params_for_model,
-    resolve_audio_smart_default_with_cards,
-    resolve_smart_default_node_model,
-)
+from app.agents.ops.event_snapshots import _edge_snapshot, _node_snapshot
+from app.agents.ops.serializers import _check_node_writable, _node_has_content
 from app.agents.ops.spatial import (
     _find_containing_group,
     compute_downstream_stage_x,

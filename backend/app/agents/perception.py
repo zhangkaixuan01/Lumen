@@ -37,11 +37,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry
-from app.api.deps import has_canvas_access
 from app.core.database import release_readonly_tx
 from app.core.pricing import deepseek_image_tokens, deepseek_request_image_dimensions
 from app.models.canvas import Canvas, CanvasNode
 from app.providers import ModelRegistry, TextGenerationRequest
+from app.services.canvas_access import has_canvas_access
 from app.services.usage_audit import begin_audit, record_completed_audit
 from app.storage import StorageProvider
 from app.storage.auth import (

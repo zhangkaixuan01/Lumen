@@ -461,6 +461,9 @@ async def test_revert_never_releases_another_runs_node(sessions, monkeypatch, ha
                 assigned_agent="image_agent",
                 status=status,
                 target_node_id=node.id,
+                # A deliberately running test job must never consume the anonymous
+                # concurrency budget of a later test on the same PostgreSQL DB.
+                result_payload={"requester_user_id": f"revert-{canvas.id}"},
             )
 
         prior = make_task(old, "pending")
@@ -485,6 +488,7 @@ async def test_generation_worker_respects_approval_changes_before_claim(sessions
         c = Canvas(title="worker")
         db.add(c)
         await db.flush()
+        requester = {"requester_user_id": f"approval-{c.id}"}
         nd = CanvasNode(canvas_id=c.id, node_type="image", status="queued")
         run = AgentRun(canvas_id=c.id, goal="worker", status="waiting_generation", state={})
         db.add_all([nd, run])
@@ -497,7 +501,7 @@ async def test_generation_worker_respects_approval_changes_before_claim(sessions
             assigned_agent="image_agent",
             instruction="go",
             status="ready",
-            result_payload={"estimated_cny": 100 if already_approved else 1},
+            result_payload={**requester, "estimated_cny": 100 if already_approved else 1},
         )
         db.add(task)
         await db.commit()
@@ -517,10 +521,10 @@ async def test_generation_worker_respects_approval_changes_before_claim(sessions
             fresh = await other.get(TaskItem, task_id)
             parent = await other.get(AgentRun, run_id)
             if already_approved:
-                fresh.result_payload = {"estimated_cny": 100, "explicitly_approved": True}
+                fresh.result_payload = {**requester, "estimated_cny": 100, "explicitly_approved": True}
             else:
                 fresh.status = "pending"
-                fresh.result_payload = {"awaiting_approval": True}
+                fresh.result_payload = {**requester, "awaiting_approval": True}
                 parent.status = "waiting_approval"
             await other.commit()
 

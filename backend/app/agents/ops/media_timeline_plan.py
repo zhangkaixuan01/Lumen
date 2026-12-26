@@ -11,13 +11,9 @@ from app.agents.ops.batch_rules import (
     _extract_audio_purpose_from_spec,
     _sort_storyboard_video_specs,
 )
+from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.ops.media_graph import MediaPlan, clone_spec
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _check_node_writable,
-    _safe_float,
-    normalize_edge_slot,
-)
+from app.agents.ops.serializers import _check_node_writable
 from app.agents.ops.timeline_rules import (
     _enrich_timeline_ops_for_sim,
     _infer_rough_cut_default_sub_style,
@@ -25,6 +21,7 @@ from app.agents.ops.timeline_rules import (
     _normalize_rough_cut_explicit_cues,
     _vspec_to_media_ref_info,
 )
+from app.core.canvas_values import _as_str_list, _safe_float
 
 
 async def plan_rough_cut(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: str) -> None:

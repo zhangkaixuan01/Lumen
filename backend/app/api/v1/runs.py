@@ -22,19 +22,15 @@ from app.agents.character_cards import (
 )
 from app.agents.context import compact_thread_history
 from app.agents.deps import RunCostTracker, normalize_generation_mode
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _is_derived_provenance_edge,
+from app.agents.model_policy import (
     can_downgrade_audio_model,
     can_downgrade_image_model,
     can_downgrade_video_model,
     clamp_video_params_for_model,
-    format_node_model_label,
     is_voice_clone_audio_model,
-    normalize_edge_slot,
-    normalize_node_model_spec,
     vcl_row_matches_target_audio_model,
 )
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
 from app.agents.title_generator import (
     is_untitled_canvas_name,
     schedule_auto_title_generation,
@@ -47,11 +43,13 @@ from app.api.deps import (
     get_accessible_canvas,
     get_editable_canvas,
 )
+from app.core.canvas_values import _as_str_list
 from app.core.canvas_values import sanitize_viewport_rect as _sanitize_viewport_rect
 from app.core.client_ip import get_current_client_ip
 from app.core.config import get_settings
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
+from app.core.model_catalog import format_node_model_label, normalize_node_model_spec
 from app.core.redis import (
     clear_run_cancelled,
     get_arq_pool,

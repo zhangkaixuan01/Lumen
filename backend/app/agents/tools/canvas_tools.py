@@ -64,11 +64,11 @@ from app.agents.tools.common import (
     check_mid_turn_probe_write_block,
     emit_step,
 )
-from app.api.deps import has_canvas_access
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
+from app.services.canvas_access import has_canvas_access
 from app.storage.auth import is_storage_object_key_authorized, normalize_storage_object_key
 
 _CLOSING_EXT_TAG_RE = re.compile(
@@ -341,7 +341,7 @@ def _format_timeline_mapped_anchors_for_agent(
 
 
 def _format_node_color_meta(cfg: dict[str, Any], node_type: str = "") -> str:
-    from app.agents.ops.serializers import get_default_node_model_spec, normalize_node_model_spec
+    from app.core.model_catalog import get_default_node_model_spec, normalize_node_model_spec
 
     pins = extract_node_pin_colors(cfg)
     card_c = str(cfg.get("card_color") or "").strip()

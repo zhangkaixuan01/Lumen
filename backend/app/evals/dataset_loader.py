@@ -15,8 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.ops.edge_rules import VALID_EDGE_SLOTS
 from app.agents.ops.ops_catalog import CANVAS_OPS_SET
-from app.agents.ops.serializers import VALID_EDGE_SLOTS
 from app.agents.skills import SKILL_CARDS
 from app.core.database import get_session_factory
 from app.models.evals import EvalCase

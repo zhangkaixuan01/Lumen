@@ -1,5 +1,5 @@
 import type { ApiNodeRecord } from '@/types/canvas';
-import { tryNormalizeNodeModel } from '@/config/models';
+import { tryNormalizeNodeModel } from '@/config/models/normalization';
 
 // Drag and resize handlers run after React Flow has mutated the local coordinates.
 // Track just the confirmed values, never a second copy of node output or history.

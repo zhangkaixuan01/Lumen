@@ -1,6 +1,7 @@
-"""Canvas coordinate and timestamp normalization shared by API and agent sessions."""
+"""Normalize canvas coordinates, timestamps and loosely typed model parameters."""
 
 import math
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -74,3 +75,55 @@ def sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
     else:
         cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y + clamped_h / 2.0))
     return {"x": x, "y": y, "w": clamped_w, "h": clamped_h, "cx": cx, "cy": cy}
+
+
+def _as_str_list(val: Any) -> list[str]:
+    """Normalize scalar string or iterable to a clean `list[str]` (never iterating string chars!)."""
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        out: list[str] = []
+        for item in val:
+            if item is None:
+                continue
+            s = str(item).strip()
+            if s:
+                out.append(s)
+        return out
+    s = str(val).strip()
+    return [s] if s else []
+
+
+_safe_float = finite_coordinate
+
+
+def _safe_int(val: Any, default: int = 1) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        m = re.search(r"-?\d+", val)
+        if m:
+            try:
+                return int(m.group(0))
+            except (ValueError, TypeError):
+                return default
+    return default
+
+
+def _safe_opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (ValueError, TypeError, OverflowError):
+        return None

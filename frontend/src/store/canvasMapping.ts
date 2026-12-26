@@ -1,5 +1,5 @@
 import { observeNode } from '@/api/editBaselines';
-import { tryNormalizeNodeModel } from '@/config/models';
+import { tryNormalizeNodeModel } from '@/config/models/normalization';
 import type {
   ApiEdgeRecord,
   ApiNodeRecord,

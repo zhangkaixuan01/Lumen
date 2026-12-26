@@ -22,7 +22,12 @@ LIMITS = {
     "backend/app/agents/ops/changeset.py": 1950,
     "backend/app/agents/ops/media_planning.py": 120,
     "backend/app/services/timeline_spec.py": 3450,
-    "backend/app/agents/ops/serializers.py": 3350,
+    "backend/app/agents/ops/serializers.py": 400,
+    "backend/app/api/deps.py": 240,
+    "backend/app/services/canvas_access.py": 350,
+    "backend/app/services/access_metadata.py": 260,
+    "backend/app/agents/model_policy.py": 1100,
+    "backend/app/agents/model_selection.py": 1170,
     "backend/app/agents/ops/library_handlers.py": 3300,
     "frontend/src/store/useCanvasStore.ts": 1650,
     "frontend/src/store/useRuntimeStore.ts": 1200,
@@ -35,7 +40,7 @@ LIMITS = {
     "frontend/src/components/canvas/BottomTaskComposer.tsx": 4100,
     "frontend/src/components/chat/ApprovalCards.tsx": 3850,
     "frontend/src/components/workspace/WorkspacePage.tsx": 3700,
-    "frontend/src/config/models.ts": 3450,
+    "frontend/src/config/models.ts": 80,
     "frontend/src/components/canvas/InfiniteCanvas.tsx": 3400,
     "frontend/src/components/chat/MainChatDrawer.tsx": 3350,
     "frontend/src/components/overlays/AssetLibraryDrawer.tsx": 3200,
@@ -50,11 +55,13 @@ ENTRY_CLIENTS = {
 }
 
 
-# Existing late references to canvas route helpers. Move these to services in 8E.
-LEGACY_ROUTES = {
-    ("app.services.audio_clip", "app.api.v1.canvases"),
-    ("app.services.video_clip", "app.api.v1.canvases"),
-    ("app.services.video_breakdown", "app.api.v1.canvases"),
+APPLICATION_LAYERS = ("app.services.", "app.agents.", "app.orchestration.", "app.storage.", "app.workers.")
+ACCESS_SERVICES = {
+    "app.services.canvas_access",
+    "app.services.access_metadata",
+    "app.services.permission_cleanup",
+    "app.services.run_cancellation",
+    "app.services.post_commit",
 }
 
 
@@ -68,10 +75,19 @@ def imports(node: ast.AST, package: str, modules: set[str]) -> set[str]:
             child if (child := f"{base}.{item.name}") in modules or base == "app.api.v1" else base
             for item in node.names
         }
-    if isinstance(node, ast.Call) and node.args:
+    if isinstance(node, ast.Call):
         method = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
-        name = node.args[0]
-        if method in ("import_module", "__import__") and isinstance(name, ast.Constant) and isinstance(name.value, str):
+        if method not in ("import_module", "__import__"):
+            return set()
+        keywords = {kw.arg: kw.value for kw in node.keywords}
+        name = node.args[0] if node.args else keywords.get("name")
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            if name.value.startswith(".") and method == "import_module":
+                target = node.args[1] if len(node.args) > 1 else keywords.get("package")
+                if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                    return {resolve_name(name.value, target.value)}
+                if isinstance(target, ast.Name) and target.id == "__package__":
+                    return {resolve_name(name.value, package)}
             return {name.value}
     return set()
 
@@ -95,15 +111,13 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
     errors = []
     graph = {}
     modules = {name.removesuffix(".__init__") for name in sources}
-    used_routes = set()
-    known = modules | ENTRY_CLIENTS.keys() | {"app.api.v1"}
+    known = modules | ENTRY_CLIENTS.keys() | {"app.api", "app.api.v1", "app.api.deps"}
     for module, source in sources.items():
         package = module.rpartition(".")[0]
         tree = ast.parse(source, filename=module)
         key = module.removesuffix(".__init__")
         # Only static top-level links participate in cycle detection. Direction
         # rules also apply to imports deferred to a function or request.
-        top_level = {n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
         graph[key] = set()
         transaction_owner = None
         if module.startswith(f"{OPS}.revert_"):
@@ -122,26 +136,31 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
         direct_stage = module.startswith(f"{ORCHESTRATION}.direct_") and module != f"{ORCHESTRATION}.direct_runner"
         if direct_stage:
             transaction_owner = "direct_runner"
+        if module in ACCESS_SERVICES:
+            transaction_owner = "caller"
         for node, deferred in runtime_nodes(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
                 for target in imports(node, package, known):
-                    if node in top_level and target in modules and target != key:
+                    if not deferred and target in modules and target != key:
                         graph[key].add(target)
                     forbidden = False
                     if module.startswith((OPS + ".", ORCHESTRATION + ".")) and target in ENTRY_CLIENTS:
                         forbidden = module not in ENTRY_CLIENTS[target]
-                    if module == f"{OPS}.edge_rules" and target.partition(".")[0] not in sys.stdlib_module_names:
-                        forbidden = True
-                    if module == "app.services.team_access" and (target == "app.api" or target.startswith("app.api.")):
-                        forbidden = True
-                    if module.startswith("app.services.") and (
-                        target == "app.api.v1" or target.startswith("app.api.v1.")
-                    ):
-                        edge = (module, target)
-                        if deferred and edge in LEGACY_ROUTES:
-                            used_routes.add(edge)
-                        else:
+                    if module in {f"{OPS}.edge_rules", "app.core.model_catalog", "app.agents.model_hints"}:
+                        if target.partition(".")[0] not in sys.stdlib_module_names:
                             forbidden = True
+                    if module.startswith(APPLICATION_LAYERS) and (target == "app.api" or target.startswith("app.api.")):
+                        forbidden = True
+                    if module in ACCESS_SERVICES and (
+                        target.partition(".")[0] == "fastapi"
+                        or target.endswith((".agent_runner", ".direct_runner", ".session_runner"))
+                    ):
+                        forbidden = True
+                    if (
+                        module in {"app.agents.model_policy", "app.agents.model_selection", f"{OPS}.event_snapshots"}
+                        and target == f"{OPS}.serializers"
+                    ):
+                        forbidden = True
                     if module == f"{ORCHESTRATION}.direct_inputs" and target.startswith(("app.models", "sqlalchemy")):
                         forbidden = True
                     if module in {f"{ORCHESTRATION}.session_policy", f"{ORCHESTRATION}.session_usage"}:
@@ -184,9 +203,6 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
                 method = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
                 if method in {"commit", "rollback", "_safe_publish", "publish_canvas_event"}:
                     errors.append(f"{module}:{call.lineno} {method} belongs to batch_executor")
-    for module, target in sorted(LEGACY_ROUTES - used_routes):
-        if module in modules:
-            errors.append(f"Remove unused route exception: {module} -> {target}")
     try:
         tuple(TopologicalSorter(graph).static_order())
     except CycleError as exc:

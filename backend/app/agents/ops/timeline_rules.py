@@ -15,11 +15,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
 from app.agents.ops.batch_rules import _coerce_timeline_bool, _extract_positive_duration_sec, _is_svg_url_or_output
-from app.agents.ops.serializers import (
-    MODALITY_BADGES,
-    _safe_float,
-    _safe_int,
-)
+from app.agents.ops.serializers import MODALITY_BADGES
+from app.core.canvas_values import _safe_float, _safe_int
 from app.models.canvas import CanvasNode
 
 

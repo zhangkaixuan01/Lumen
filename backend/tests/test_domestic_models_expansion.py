@@ -2,8 +2,8 @@
 
 Covers:
 1. All 18 new canonical `<provider>:<model_id>` specs in `NODE_MODEL_CATALOG`, `ModelRegistry`,
-   case-insensitive alias normalization, and Frontend (`frontend/src/config/models.ts`) <-> Backend
-   (`serializers.py` / `connection_validator.py`) capability table parity.
+   case-insensitive alias normalization, and Frontend (`frontend/src/config/models/catalog.ts`) <-> Backend
+   (`model_catalog.py` / `connection_validator.py`) capability table parity.
 2. CNY pricing estimation (`estimate_generation_cost_cny`) & exact post-completion billing
    (`calculate_actual_cost_cny`), including `doubao-seed-evolving` audio/cache token tariffs,
    `wan3.0-video-prime` `served_model` downgrade billing, and `HIGH_COST_APPROVAL_THRESHOLD_CNY` (>¥10) guard.
@@ -125,10 +125,10 @@ def _tiny_png_bytes() -> bytes:
 
 
 def test_18_specs_catalog_frontend_backend_parity_and_multibrain_contracts() -> None:
-    """Verify all 18 specs exist in both Backend `NODE_MODEL_CATALOG` and Frontend `models.ts` with matching caps."""
-    frontend_models_ts = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "models.ts").read_text(
-        encoding="utf-8"
-    )
+    """Verify all 18 specs exist in both Backend `NODE_MODEL_CATALOG` and Frontend model catalog with matching caps."""
+    models_dir = Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "models"
+    frontend_models_ts = (models_dir / "catalog.ts").read_text(encoding="utf-8")
+    image_caps = (models_dir / "image.ts").read_text(encoding="utf-8")
     frontend_agent_prefs_ts = (
         Path(__file__).resolve().parents[2] / "frontend" / "src" / "config" / "agentPreferences.ts"
     ).read_text(encoding="utf-8")
@@ -148,7 +148,7 @@ def test_18_specs_catalog_frontend_backend_parity_and_multibrain_contracts() -> 
     for modality, spec in NEW_18_CANONICAL_SPECS:
         catalog_ids = [item[0] for item in NODE_MODEL_CATALOG[modality]]
         assert spec in catalog_ids, f"Missing {spec} in backend NODE_MODEL_CATALOG[{modality!r}]"
-        assert f"'{spec}'" in frontend_models_ts, f"Missing {spec} in frontend/src/config/models.ts"
+        assert f"'{spec}'" in frontend_models_ts, f"Missing {spec} in frontend/src/config/models/catalog.ts"
         # Case-insensitive normalization restores exact canonical casing (critical for `MiniMax-*`)
         norm_low, err_low = normalize_node_model_spec(modality, spec.lower())
         assert err_low is None
@@ -166,11 +166,11 @@ def test_18_specs_catalog_frontend_backend_parity_and_multibrain_contracts() -> 
             prov, _ = full_reg.resolve_llm(spec)
             assert prov is not None
 
-    # Capability parity checklist across Frontend `models.ts` & Backend `connection_validator.py`
+    # Capability parity checklist across Frontend model catalog & Backend `connection_validator.py`
     assert _classify_image_model_limits("dashscope:qwen-image-3.0-pro")[1] == 3
     assert _classify_image_model_limits("dashscope:wan2.7-image-pro")[1] == 4
-    assert "maxImages: 3" in frontend_models_ts
-    assert "maxImages: 4" in frontend_models_ts
+    assert "maxImages: 3" in image_caps
+    assert "maxImages: 4" in image_caps
 
     expected_video_caps = {
         "dashscope:wan2.2-s2v": (1, 0, 1, 2),

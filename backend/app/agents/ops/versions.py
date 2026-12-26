@@ -10,13 +10,11 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.aliases import is_group_node
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import _format_missing_node_hint
+from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.serializers import (
     VALID_PIN_COLORS,
     VERSIONED_MEDIA_OUTPUT_KEYS,
-    _as_str_list,
     _check_node_writable,
-    _node_snapshot,
-    _safe_int,
     normalize_pin_colors,
 )
 from app.agents.ops.spatial import (
@@ -24,6 +22,7 @@ from app.agents.ops.spatial import (
     get_node_dimensions,
 )
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
+from app.core.canvas_values import _as_str_list, _safe_int
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode
 

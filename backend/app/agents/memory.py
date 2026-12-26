@@ -54,7 +54,7 @@ async def _can_edit_folder_memories(
     requester_user_id: str | None,
 ) -> bool:
     """Verify edit permission on `folder` via `resolve_folder_access` (fail-closed)."""
-    from app.api.deps import resolve_folder_access
+    from app.services.canvas_access import resolve_folder_access
 
     if requester_user_id:
         can_edit, _ = await resolve_folder_access(db, folder, requester_user_id)

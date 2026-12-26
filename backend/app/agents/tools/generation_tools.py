@@ -28,30 +28,25 @@ from app.agents.character_cards import (
     merge_character_cards,
 )
 from app.agents.deps import AgentDeps, normalize_generation_mode
-from app.agents.ops.changeset import new_changeset_entry_id
-from app.agents.ops.connection_validator import validate_agent_connection
-from app.agents.ops.serializers import (
+from app.agents.model_hints import (
     _NEGATED_SPOKEN_DIALOGUE_RE,
     _PURE_MUSIC_SFX_NODE_KEYWORDS,
     _QUOTED_DIALOGUE_RE,
     _SPOKEN_DIALOGUE_CUES,
-    _coerce_param_bool,
-    _is_derived_provenance_edge,
-    _node_snapshot,
-    _safe_float,
-    _safe_int,
+)
+from app.agents.model_policy import (
     clamp_video_params_for_model,
     enforce_economy_tier_model_guard,
-    format_node_model_label,
     is_voice_clone_audio_model,
-    normalize_edge_slot,
-    normalize_node_model_spec,
-    resolve_audio_smart_default_with_cards,
     resolve_seed_audio_1_5_task,
-    resolve_smart_default_node_model,
     sync_video_mode_params,
     vcl_row_matches_target_audio_model,
 )
+from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
+from app.agents.ops.changeset import new_changeset_entry_id
+from app.agents.ops.connection_validator import validate_agent_connection
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
+from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.spatial import _infer_ratio_bucket
 from app.agents.perception import load_node_media, perceive_media_nodes_for_agent
 from app.agents.prompt import MAX_NODE_AUTO_RETRIES
@@ -65,7 +60,10 @@ from app.agents.tools.common import (
     emit_step,
     reset_loop_breaker,
 )
+from app.core.canvas_values import _safe_float, _safe_int
 from app.core.events import CanvasEvent
+from app.core.model_catalog import format_node_model_label, normalize_node_model_spec
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import (
     get_arq_pool,

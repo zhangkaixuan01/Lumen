@@ -223,7 +223,7 @@ async def run_auto_title_task(
         if not generated:
             return
 
-        import app.api.v1.runs as _runs_api
+        from app.core.redis import publish_canvas_event
 
         async with session_factory() as db:
             is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -278,7 +278,7 @@ async def run_auto_title_task(
             updated_canvas_title = fresh_canvas.title
             updated_thread_title = fresh_thread.title if fresh_thread is not None else None
 
-        await _runs_api._safe_publish(
+        await publish_canvas_event(
             canvas_id,
             CanvasEvent(
                 type="canvas.renamed",

@@ -44,7 +44,6 @@ from app.agents.knowledge.schema import (
     StyleKind,
     normalize_style_category,
 )
-from app.api.deps import has_canvas_access
 from app.core.client_ip import get_current_client_ip
 from app.core.database import release_readonly_tx
 from app.core.user_credentials import resolve_user_registry
@@ -53,6 +52,7 @@ from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.user import User
 from app.providers.base import TextGenerationRequest
+from app.services.canvas_access import has_canvas_access
 from app.services.library_ops import (
     get_user_team_ids,
     is_asset_owner,

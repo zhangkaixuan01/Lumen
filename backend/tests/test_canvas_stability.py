@@ -1537,3 +1537,240 @@ async def test_dubbed_output_updates_only_current_available_video(manual, target
             assert (await db.get(CanvasNode, updated)).output["url"] == "new.mp4"
             if target_state == "queued":
                 assert video.status == "queued"
+
+
+async def test_fresh_access_after_canvas_relocation_ignores_identity_map(graph):
+    from fastapi import HTTPException
+
+    from app.api.deps import get_editable_canvas, invalidate_perm_cache
+
+    client, base, factory, _, user_id = graph
+    cid = base.split("/")[-1]
+    new_owner, _ = await _canvas(client)
+    async with factory() as reader:
+        old = await get_editable_canvas(reader, cid, user_id)
+        await reader.commit()
+        async with factory() as writer:
+            (await writer.get(Canvas, cid)).user_id = new_owner
+            await writer.commit()
+        invalidate_perm_cache(reader)
+        with pytest.raises(HTTPException) as denied:
+            await get_editable_canvas(reader, cid, user_id, for_update=True)
+        assert denied.value.status_code == 404
+        assert old.user_id == new_owner
+
+
+async def test_post_commit_work_respects_savepoints_and_early_flush(graph, monkeypatch):
+    from app.api.deps import (
+        flush_pending_user_revocations,
+        queue_run_checkpoint_cleanup,
+        queue_user_notification_event,
+        queue_user_revocation,
+    )
+    from app.core import redis
+    from app.orchestration import lease
+
+    _, _, factory, _, user_id = graph
+    calls = []
+
+    async def record(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(redis, "publish_user_revocation", record)
+    monkeypatch.setattr(redis, "publish_user_notification_event", record)
+    monkeypatch.setattr(lease, "cleanup_run_messages_checkpoints", record)
+    async with factory() as db:
+        async with db.begin():
+            queue_user_revocation(db, user_id, "outer")
+            async with db.begin_nested():
+                queue_user_notification_event(db, user_id, {"id": "A"})
+                queue_run_checkpoint_cleanup(db, "run", [(1, "one")])
+            await flush_pending_user_revocations(db)
+            assert calls == []
+            nested = await db.begin_nested()
+            queue_user_revocation(db, user_id, "discard")
+            queue_run_checkpoint_cleanup(db, "run", [(2, "discard")])
+            await nested.rollback()
+            queue_user_notification_event(db, user_id, {"id": "A"})
+            queue_run_checkpoint_cleanup(db, "run", [(1, "one"), (3, None)])
+        await flush_pending_user_revocations(db)
+        await flush_pending_user_revocations(db)
+        assert calls == [(user_id, "outer"), (user_id, {"id": "A"}), ("run", [(1, "one"), (3, None)])]
+        calls.clear()
+        async with db.begin_nested():
+            queue_user_revocation(db, user_id, "rolled_back")
+        await db.rollback()
+        await db.commit()
+        await flush_pending_user_revocations(db)
+        assert not calls
+
+
+@pytest.mark.parametrize("commit", [False, True])
+async def test_cancel_markers_follow_database_commit(graph, monkeypatch, commit):
+    from app.api.deps import cancel_agent_run_in_tx, flush_pending_user_revocations
+    from app.core import redis
+    from app.models.task import TaskItem
+
+    _, base, factory, _, _ = graph
+    calls = []
+
+    async def record(key):
+        calls.append(key)
+
+    monkeypatch.setattr(redis, "set_run_cancelled", record)
+    monkeypatch.setattr(redis, "set_task_cancelled", record)
+    async with factory() as db:
+        run = AgentRun(canvas_id=base.split("/")[-1], goal="test", status="running")
+        db.add(run)
+        await db.flush()
+        task = TaskItem(run_id=run.id, canvas_id=run.canvas_id, title="test", instruction="", assigned_agent="video")
+        db.add(task)
+        await db.commit()
+        expected = [run.id, task.id]
+        await cancel_agent_run_in_tx(db, run, reason="access_revoked")
+        assert not calls
+        if commit:
+            await db.commit()
+        else:
+            await db.rollback()
+        await flush_pending_user_revocations(db)
+        assert calls == (expected if commit else [])
+
+
+async def test_access_lists_match_single_item_roles_without_per_row_queries(graph):
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
+
+    from app.models.collaboration import EditPermissionGrant, EditPermissionRequest
+    from app.models.folder import CanvasFolder
+    from app.models.team import Team, TeamMember
+    from app.services.access_metadata import (
+        populate_canvases_access_metadata,
+        populate_folders_access_metadata,
+        resolve_canvas_permission_metadata,
+    )
+    from app.services.canvas_access import invalidate_perm_cache, resolve_folder_access
+
+    client, _, factory, _, owner = graph
+    member, _ = await _canvas(client)
+    outsider, _ = await _canvas(client)
+    async with factory() as db:
+        team = Team(name="Read roles", owner_id=owner)
+        db.add(team)
+        await db.flush()
+        db.add(TeamMember(team_id=team.id, user_id=member, role="member"))
+        folders = [
+            CanvasFolder(user_id=member if i == 0 else owner, space_type="team", team_id=team.id, name=str(i))
+            for i in range(18)
+        ]
+        db.add_all(folders)
+        await db.flush()
+        canvases = [
+            Canvas(user_id=owner, space_type="team", team_id=team.id, folder_id=f.id, title=f.name) for f in folders
+        ]
+        db.add_all(canvases)
+        await db.flush()
+        db.add(
+            EditPermissionGrant(
+                resource_type="folder", resource_id=folders[1].id, grantee_user_id=member, granted_by_user_id=owner
+            )
+        )
+        db.add(
+            EditPermissionGrant(
+                resource_type="canvas", resource_id=canvases[2].id, grantee_user_id=member, granted_by_user_id=owner
+            )
+        )
+        requests = [
+            EditPermissionRequest(resource_type=kind, resource_id=res.id, requester_user_id=member, owner_user_id=owner)
+            for kind, res in [("canvas", canvases[3]), ("folder", folders[3])]
+        ]
+        db.add_all(requests)
+        await db.commit()
+        queries = []
+
+        def count(*args):
+            queries.append(args[2])
+
+        engine = db.bind.sync_engine
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            for uid in (owner, member, outsider):
+                invalidate_perm_cache(db)
+                queries.clear()
+                items = [SimpleNamespace() for _ in canvases]
+                rows = [SimpleNamespace() for _ in folders]
+                await populate_canvases_access_metadata(db, canvases, items, uid)
+                assert len(queries) <= 5
+                invalidate_perm_cache(db)
+                queries.clear()
+                await populate_folders_access_metadata(db, folders, rows, uid)
+                assert len(queries) <= 4
+                if uid == member:
+                    assert [item.access_role for item in items[:4]] == ["owner", "editor", "editor", "viewer"]
+                    assert items[3].pending_request_id == requests[0].id
+                    assert rows[3].pending_request_id == requests[1].id
+                if uid == outsider:
+                    assert all(not r.can_edit and not r.pending_request_id for r in items + rows)
+                invalidate_perm_cache(db)
+                for canvas, item, folder, row in zip(canvases, items, folders, rows, strict=True):
+                    assert vars(item) == await resolve_canvas_permission_metadata(db, canvas, uid)
+                    assert (row.can_edit, row.access_role) == await resolve_folder_access(db, folder, uid)
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+
+
+async def test_locked_access_preserves_pending_edits_without_flushing(graph):
+    from app.api.deps import get_editable_canvas
+    from app.services.canvas_access import find_accessible_node
+
+    client, base, factory, _, uid = graph
+    cid = base.split("/")[-1]
+    node_id = (await _node(client, base))["id"]
+    async with factory() as db:
+        canvas = await get_editable_canvas(db, cid, uid, load_graph=True)
+        node = canvas.nodes[0]
+        canvas.title = "edited"
+        node.config = {"prompt": "edited"}
+        with db.no_autoflush:
+            assert await get_editable_canvas(db, cid, uid, for_update=True, load_graph=True) is canvas
+            assert await find_accessible_node(db, node_id, uid, fresh=True) == (node, canvas)
+            assert await db.scalar(select(Canvas.title).where(Canvas.id == cid)) == "old"
+            assert canvas.title == "edited" and node.config == {"prompt": "edited"}
+            assert db.is_modified(canvas) and db.is_modified(node)
+        await db.commit()
+    async with factory() as db:
+        assert (await db.get(Canvas, cid)).title == "edited"
+        assert (await db.get(CanvasNode, node_id)).config == {"prompt": "edited"}
+
+
+@pytest.mark.parametrize("reuse_after_close", [False, True])
+async def test_folder_lock_rechecks_membership_after_another_session_revokes_it(graph, reuse_after_close):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api.v1.folders import _get_accessible_folder
+    from app.models.folder import CanvasFolder
+    from app.models.team import Team, TeamMember
+
+    client, _, factory, _, owner = graph
+    member, _ = await _canvas(client)
+    user = SimpleNamespace(id=member)
+    async with factory() as db:
+        team = Team(name="Team", owner_id=owner)
+        db.add(team)
+        await db.flush()
+        membership = TeamMember(team_id=team.id, user_id=member, role="member")
+        folder = CanvasFolder(user_id=owner, space_type="team", team_id=team.id, name="Project")
+        db.add_all([membership, folder])
+        await db.commit()
+        assert await _get_accessible_folder(db, folder.id, user) is folder
+        if reuse_after_close:
+            await db.close()
+        async with factory() as other:
+            await other.delete(await other.get(TeamMember, membership.id))
+            await other.commit()
+        with pytest.raises(HTTPException) as denied:
+            await _get_accessible_folder(db, folder.id, user, for_update=not reuse_after_close)
+        assert denied.value.status_code == 404

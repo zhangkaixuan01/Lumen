@@ -19,24 +19,18 @@ from app.agents.ops.batch_rules import (
     _has_non_scratch_media_or_asset,
     _is_node_upload_sourced,
 )
+from app.agents.ops.event_snapshots import _edge_snapshot, _node_snapshot
 from app.agents.ops.library_handlers import (
     HITL_PENDING_DELETE_GUARDRAIL,
 )
-from app.agents.ops.serializers import (
-    _as_str_list,
-    _check_node_writable,
-    _edge_snapshot,
-    _node_has_content,
-    _node_snapshot,
-    _safe_float,
-    _safe_int,
-)
+from app.agents.ops.serializers import _check_node_writable, _node_has_content
 from app.agents.ops.spatial import (
     _compute_semantic_position,
     _find_containing_group,
     _recompute_group_bounds,
     get_node_dimensions,
 )
+from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode
 from app.models.task import TaskItem
