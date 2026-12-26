@@ -625,7 +625,11 @@ test('swapping video keyframes commits both links and URLs once and supports und
   const writes: string[] = [];
   page.on('request', req => {
     if (req.method() !== 'PATCH') return;
-    if (req.url().includes(base + '/edges/')) writes.push('edge');
+    if (req.url().includes(base + '/edges/')) {
+      const sibling = req.postDataJSON()?.slot_changes?.[0];
+      writes.push(sibling?.expected?.target_node_id === target &&
+        sources.includes(sibling?.expected?.source_node_id) ? 'edge' : 'unguarded');
+    }
     if (req.url().endsWith('/nodes/' + target) && req.postDataJSON()?.config?.params) writes.push('params');
   });
   try {
@@ -645,6 +649,12 @@ test('swapping video keyframes commits both links and URLs once and supports und
   await expect(swap).toBeFocused();
   await page.keyboard.press('Control+z');
   await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
+  expect(writes).toEqual(['edge', 'edge']);
+  await page.keyboard.press('Control+Shift+z');
+  await expect.poll(saved).toEqual([urls[1], urls[0], 'last_frame', 'first_frame']);
+  await page.keyboard.press('Control+z');
+  await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
+  expect(writes).toEqual(['edge', 'edge', 'edge', 'edge']);
   await page.keyboard.press('/');
   await expect(composer).toBeFocused();
   await page.reload();

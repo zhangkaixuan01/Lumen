@@ -1,7 +1,7 @@
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { recordsWithId } from './canvasStream/snapshotRules';
-import { planNodeOutput, planNodeStatus } from './canvasStream/nodeEvents';
+import { createManualEventGuard, planNodeOutput, planNodeStatus } from './canvasStream/nodeEvents';
 import { createThreadDeltas } from './canvasStream/threadDeltas';
 import { createReconciler } from './canvasStream/reconcile';
 import { canvasOrigin } from '@/api/canvasElements';
@@ -395,6 +395,7 @@ export function useCanvasStream(canvasId: string) {
       () => { permissionSeq++; },
     );
     const { scheduleReconcile, runReconcile } = reconcile;
+    const acceptManualEvent = createManualEventGuard(() => scheduleReconcile(150));
 
     let unsubscribe: (() => void) | null = null;
     let connectDelayTimer: number | null = null;
@@ -1296,6 +1297,8 @@ export function useCanvasStream(canvasId: string) {
           // progress event must not lock the card again for a terminated run.
           if (plan.runtime.lockedByAgent && !plan.runtime.gracefulLanding &&
               isRunTerminated(extractExplicitRunId(evt))) return;
+          if (!acceptManualEvent(evt.node_id, evt.data, !plan.runtime.lockedByAgent,
+              runtime.nodeRuntime[evt.node_id]?.status)) return;
           runtime.setNodeRuntime(evt.node_id, plan.runtime);
           for (const update of plan.updates) runtime.updateTaskBoardItem(update.id, update.patch);
         } else if (evt.type === 'node.output' && evt.node_id) {
@@ -1305,7 +1308,7 @@ export function useCanvasStream(canvasId: string) {
             current?.type === 'mediaNode' ? current.data : undefined,
             runtime.localEditingNodeId === evt.node_id || canvasStore.hasPendingNodeMutation(evt.node_id),
           );
-          if (!plan) return;
+          if (!plan || !acceptManualEvent(evt.node_id, evt.data, true)) return;
           canvasStore.updateNodeData(evt.node_id, plan.patch, false);
           if (plan.toast) runtime.showToast(plan.toast, 'success');
           runtime.setNodeRuntime(evt.node_id, plan.runtime);

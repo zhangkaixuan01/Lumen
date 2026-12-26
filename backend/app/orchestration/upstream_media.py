@@ -35,6 +35,7 @@ from app.orchestration.generation_rules import (
     sort_incoming_edges_deterministically,
 )
 from app.orchestration.input_references import _is_derived_provenance_edge
+from app.orchestration.upstream_text import _has_valid_media_caption, context_line
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
 from app.storage import StorageProvider
 from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
@@ -419,16 +420,6 @@ def _is_uploaded_media_node(nd: CanvasNode) -> bool:
     )
 
 
-def _has_valid_media_caption(out: dict[str, Any]) -> bool:
-    if not out.get("media_caption"):
-        return False
-    cur_url = str(out.get("url") or "").strip()
-    cap_url = str(out.get("media_caption_url") or "").strip()
-    if cur_url:
-        return bool(cur_url and cap_url == cur_url)
-    return True
-
-
 @dataclass
 class _SlottedUpstreamContext:
     upstream_text: str = ""
@@ -528,16 +519,8 @@ async def _collect_slotted_upstream_context(
 
         if sn.id not in seen_text_nids:
             seen_text_nids.add(sn.id)
-            if sn.node_type == "text":
-                if out.get("text"):
-                    texts.append(f"[{sn.title or '文本'}]: {str(out['text'])[:600]}")
-                elif sn.summary:
-                    texts.append(f"[{sn.title or '文本'}]: {sn.summary}")
-            else:
-                if _has_valid_media_caption(out):
-                    media_captions.append(f"[{sn.title or sn.node_type} 多模态解析]: {str(out['media_caption'])[:700]}")
-                elif sn.summary:
-                    media_captions.append(f"[{sn.title or sn.node_type}]: {sn.summary}")
+            if line := context_line(sn):
+                (texts if sn.node_type == "text" else media_captions).append(line)
 
         if sn.node_type == "video" and raw_slot in ("first_frame", "last_frame"):
             # Portrait 30-day trust fingerprint hygiene: NEVER fall back to TOS/OSS processed thumbnails

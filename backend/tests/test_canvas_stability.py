@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.database import get_db
@@ -34,6 +34,11 @@ async def graph(tmp_path, monkeypatch):
         engine = create_async_engine(get_settings().database_url)
     else:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/edits.db")
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def enable_foreign_keys(conn, _):
+            conn.execute("PRAGMA foreign_keys=ON")
+
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -390,6 +395,9 @@ async def test_reconnect_and_slot_swap_rollback_on_conflict(graph):
         assert (await db.get(CanvasEdge, first)).source_node_id == a
         assert not (await db.get(CanvasNode, target)).config.get("params")
     patch["slot_changes"][0]["expected_slot"] = "last_frame"
+    patch["slot_changes"][0]["expected"] = {"source_node_id": a}
+    assert (await c.patch(path, json=patch)).status_code == 409
+    patch["slot_changes"][0]["expected"] = {"source_node_id": b}
     (await c.patch(path, json=patch)).raise_for_status()
     assert {e["id"] for e in events[-1].data["edges"]} == {first, second}
     assert events[-1].data["nodes"][0]["config"]["params"] == {"ratio": "1:1"}
@@ -657,15 +665,20 @@ async def test_manual_ambiguous_queue_does_not_spend_or_cancel_next(manual):
 
 
 async def test_manual_cancel_survives_redis_loss_and_redelivery(manual, monkeypatch):
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
     from app.api.v1 import runs
 
     m = manual
     assert (await m.submit()).status_code == 202
+    publish = AsyncMock()
+    monkeypatch.setattr(runs, "_safe_publish", publish)
     monkeypatch.setattr(runs, "get_redis", Mock(side_effect=ConnectionError))
     cancel = await m.c.post(f"{m.base}/nodes/{m.node}/cancel-generation")
     assert cancel.raise_for_status().json()["status"] == "cancelled"
+    data = publish.await_args.args[1].data
+    assert data["direct_job_id"] == (await m.statuses())["first"]["job_id"]
+    assert data["direct_job_created_us"] > 0
     assert (await m.run())["status"] == "skipped"
     assert (await m.statuses())["first"]["status"] == "cancelled"
 
@@ -728,7 +741,7 @@ async def test_manual_racing_queues_and_worker_claims(manual):
 
     async def attempt():
         async with m.factory() as db:
-            return await direct_jobs.claim(db, job_id, m.node, m.user)
+            return await direct_jobs.claim(db, job_id, m.node, m.user) is not None
 
     assert sum(await asyncio.gather(*(attempt() for _ in range(4)))) == 1
 
@@ -1774,3 +1787,362 @@ async def test_folder_lock_rechecks_membership_after_another_session_revokes_it(
         with pytest.raises(HTTPException) as denied:
             await _get_accessible_folder(db, folder.id, user, for_update=not reuse_after_close)
         assert denied.value.status_code == 404
+
+
+@pytest.mark.parametrize("stage", ["queued", "running", "done"])
+async def test_cross_stage_restore_retains_request_without_reviving_job(manual, stage):
+    from app.models.direct_job import DirectJob
+    from app.services import direct_jobs
+
+    m = manual
+    job_id = (await m.submit()).raise_for_status().json()["job_id"]
+    if stage == "done":
+        assert (await m.run())["status"] == "done"
+    elif stage == "running":
+        async with m.factory() as db:
+            assert await direct_jobs.claim(db, job_id, m.node, m.user)
+    op = uuid.uuid4().hex
+    (await m.c.delete(f"{m.base}/nodes/{m.node}", params={"operation_id": op})).raise_for_status()
+    (await m.c.post(m.base + "/nodes/restore", json={"operation_ids": [op]})).raise_for_status()
+    assert (await m.submit()).status_code == 409
+    assert m.pool.enqueue_job.await_count == 1
+    assert await m.statuses() == {}
+    assert (await m.run())["status"] == "skipped"
+    assert (await m.submit("next")).status_code == 202
+    async with m.factory() as db:
+        assert not await direct_jobs.finish(db, await db.get(CanvasNode, m.node), job_id)
+        await direct_jobs.recover(db)
+        prior = await db.get(DirectJob, job_id)
+        assert prior.node_id is None and prior.status == ("done" if stage == "done" else "cancelled")
+        prior.updated_at = datetime.now(UTC) - timedelta(days=8)
+        await db.commit()
+        await direct_jobs.recover(db)
+        assert await db.get(DirectJob, job_id, populate_existing=True) is None
+    assert (await m.run(1))["status"] == "done"
+
+
+@pytest.mark.parametrize(
+    "slot,second,conflict",
+    [
+        ("first_frame", "start_frame", True),
+        ("end_frame", "last_frame", True),
+        ("first_frame", "last_frame", False),
+        ("reference", "reference", False),
+        ("audio_drive", "audio_drive", False),
+        ("first_frame", "derived", False),
+    ],
+)
+async def test_cross_stage_restore_frame_conflict_is_atomic_and_retryable(graph, slot, second, conflict):
+    from app.models.canvas import CanvasEdge
+
+    c, base, factory, events, _ = graph
+    kind = "audio" if slot == "audio_drive" else "image"
+    a, b = [(await _node(c, base, node_type=kind))["id"] for _ in range(2)]
+    video = (await _node(c, base, node_type="video"))["id"]
+
+    async def link(src, name):
+        meta = {"slot": name} if name != "derived" else {"slot": "first_frame", "relation": "derived"}
+        return (
+            (await c.post(base + "/edges", json={"source_node_id": src, "target_node_id": video, "edge_meta": meta}))
+            .raise_for_status()
+            .json()["id"]
+        )
+
+    old = await link(a, slot)
+    op = uuid.uuid4().hex
+    (await c.delete(base + f"/nodes/{a}", params={"operation_id": op})).raise_for_status()
+    new = await link(b, second)
+    payload = {"operation_ids": [op]}
+    if conflict:
+        count = len(events)
+        assert (await c.post(base + "/nodes/restore", json=payload)).status_code == 409
+        assert len(events) == count
+        async with factory() as db:
+            assert await db.get(CanvasNode, a) is None
+            assert await db.get(CanvasEdge, old) is None
+            assert await db.get(CanvasEdge, new)
+            assert not (await db.get(CanvasDeletion, op)).restored
+        (await c.delete(base + f"/edges/{new}")).raise_for_status()
+    restored = (await c.post(base + "/nodes/restore", json=payload)).raise_for_status().json()
+    assert restored["edge_ids"] == [old]
+    if conflict:
+        # The undo can also win the canvas lock before a stale collaborator.
+        stale = {"source_node_id": b, "target_node_id": video, "edge_meta": {"slot": second}}
+        assert (await c.post(base + "/edges", json=stale)).status_code == 409
+        ref = await link(b, "reference")
+        assert (await c.patch(base + "/edges/" + ref, json={"edge_meta": stale["edge_meta"]})).status_code == 409
+
+
+async def test_cross_stage_two_snapshots_cannot_restore_the_same_frame(graph):
+    c, base, factory, _, _ = graph
+    target = (await _node(c, base, node_type="video"))["id"]
+    operations = []
+    for _ in range(2):
+        src = (await _node(c, base, node_type="image"))["id"]
+        link = {"source_node_id": src, "target_node_id": target, "edge_meta": {"slot": "first_frame"}}
+        (await c.post(base + "/edges", json=link)).raise_for_status()
+        operations.append(uuid.uuid4().hex)
+        (await c.delete(base + "/nodes/" + src, params={"operation_id": operations[-1]})).raise_for_status()
+    assert (await c.post(base + "/nodes/restore", json={"operation_ids": operations})).status_code == 409
+    async with factory() as db:
+        for op in operations:
+            assert not (await db.get(CanvasDeletion, op)).restored
+
+
+@pytest.mark.skipif(os.getenv("LUMEN_TEST_POSTGRES") != "1", reason="requires real row locks")
+async def test_cross_stage_revoke_waits_for_completed_run(graph, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.models.task import TaskItem
+
+    c, _, factory, _, _ = graph
+    username = "member" + uuid.uuid4().hex[:10]
+    member = (
+        (await c.post("auth/register", json={"username": username, "nickname": "editor", "password": "test-12345678"}))
+        .raise_for_status()
+        .json()
+    )
+    team = (await c.post("teams", json={"name": "Team"})).raise_for_status().json()["id"]
+    (await c.post(f"teams/{team}/members", json={"identifier": username})).raise_for_status()
+    cid = (
+        (await c.post("canvases", json={"title": "Shared", "space_type": "team", "team_id": team}))
+        .raise_for_status()
+        .json()["id"]
+    )
+    grant = (
+        (
+            await c.post(
+                "permissions/grants",
+                json={"resource_type": "canvas", "resource_id": cid, "user_id": member["user"]["id"]},
+            )
+        )
+        .raise_for_status()
+        .json()["grant_id"]
+    )
+    marker = AsyncMock()
+    monkeypatch.setattr("app.core.redis.set_run_cancelled", marker)
+    state = {"run_config": {"requester_user_id": member["user"]["id"]}, "lease_epoch": 1}
+    async with factory() as worker:
+        run = AgentRun(canvas_id=cid, goal="test", status="running", state=state)
+        worker.add(run)
+        await worker.flush()
+        item = TaskItem(
+            run_id=run.id, canvas_id=cid, title="test", instruction="", assigned_agent="video", status="running"
+        )
+        worker.add(item)
+        await worker.commit()
+        await worker.get(AgentRun, run.id, with_for_update=True)
+        await worker.get(TaskItem, item.id, with_for_update=True)
+        observed = asyncio.Event()
+
+        def before_sql(_conn, _cursor, sql, *_):
+            if "FOR UPDATE" in sql and ("FROM task_items" in sql or "FROM agent_runs" in sql):
+                observed.set()
+
+        event.listen(worker.bind.sync_engine, "before_cursor_execute", before_sql)
+        pending = asyncio.create_task(c.delete("permissions/grants/" + grant))
+        try:
+            await asyncio.wait_for(observed.wait(), 5)
+            run.status = item.status = "completed"
+            run.state = {**state, "lease_epoch": 3, "result_saved": True, "cost": {"generation_cny": 2.5}}
+            await worker.commit()
+        finally:
+            event.remove(worker.bind.sync_engine, "before_cursor_execute", before_sql)
+        (await asyncio.wait_for(pending, 5)).raise_for_status()
+    async with factory() as db:
+        latest = await db.get(AgentRun, run.id)
+        assert latest.status == "completed" and latest.state == run.state
+        assert (await db.get(TaskItem, item.id)).status == "completed"
+    marker.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "field,progress,blocked",
+    [
+        ("title", 15, True),
+        ("summary", 15, True),
+        ("text", 15, True),
+        ("unused_summary", 15, False),
+        ("position_x", 15, False),
+        ("summary", 55, False),
+        ("title", 55, False),
+        ("title", 0, True),
+    ],
+)
+async def test_cross_stage_manual_context_before_dispatch(manual, monkeypatch, field, progress, blocked):
+    from unittest.mock import Mock
+
+    from app.orchestration import direct_runner
+
+    m = manual
+    parent = (
+        await _node(
+            m.c, m.base, title="before", summary="summary before", output={} if field == "summary" else {"text": "body"}
+        )
+    )["id"]
+    (await m.c.post(m.base + "/edges", json={"source_node_id": parent, "target_node_id": m.node})).raise_for_status()
+    patch = {
+        "unused_summary": {"summary": "unused"},
+        "text": {"output": {"text": "changed"}},
+        "position_x": {"position_x": 78},
+    }.get(field, {field: "changed"})
+    changed = []
+
+    async def edit():
+        (await m.c.patch(m.base + "/nodes/" + parent, json=patch)).raise_for_status()
+        changed.append(True)
+
+    async def publish(canvas_id, event):
+        if event.type == "node.status" and event.data.get("progress") == progress:
+            await edit()
+        return True
+
+    generate = Mock(return_value="new output")
+    monkeypatch.setattr(direct_runner, "_safe_publish", publish)
+    monkeypatch.setattr(direct_runner, "synthesize_sandbox_text", generate)
+    (await m.submit()).raise_for_status()
+    if not progress:
+        await edit()
+    result = await m.run()
+    assert changed == [True]
+    assert result["status"] == ("failed" if blocked else "done")
+    assert generate.call_count == int(not blocked)
+
+
+async def test_cross_stage_late_failure_and_retry_have_ordered_receipts(manual, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.orchestration import direct_runner
+    from app.workers import arq_worker
+
+    m = manual
+    events = []
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def capture(canvas_id, event):
+        if event.data.get("status") == "failed":
+            waiting.set()
+            await release.wait()
+        if event.type in ("node.status", "node.output"):
+            events.append(event.data)
+        return "1-0"
+
+    monkeypatch.setattr(arq_worker, "publish_canvas_event", capture)
+    monkeypatch.setattr(direct_runner, "publish_canvas_event", capture)
+    old = (await m.submit()).raise_for_status().json()["job_id"]
+    with monkeypatch.context() as fail:
+        fail.setattr(arq_worker, "execute_node_directly", AsyncMock(side_effect=RuntimeError("first failed")))
+        pending = asyncio.create_task(m.run())
+        await asyncio.wait_for(waiting.wait(), 5)
+    try:
+        new = (await m.submit("next")).raise_for_status().json()["job_id"]
+        assert (await m.run(1))["status"] == "done"
+    finally:
+        release.set()
+    assert (await pending)["status"] == "failed"
+    assert (await m.statuses("next"))["next"]["status"] == "done"
+    assert [e["status"] for e in events] == ["generating", "generating", "done", "failed"]
+    assert [e["direct_job_id"] for e in events] == [new, new, new, old]
+    assert len({e["direct_job_created_us"] for e in events[:-1]}) == 1
+    assert events[-1]["direct_job_created_us"] < events[0]["direct_job_created_us"]
+
+
+async def test_cross_stage_dispatch_checks_only_consumed_media_descriptions(graph):
+    from app.models.canvas import CanvasEdge
+    from app.services.direct_jobs import input_key
+
+    c, base, factory, _, _ = graph
+    image = (await _node(c, base, node_type="image", summary="fallback"))["id"]
+    target = (await _node(c, base))["id"]
+    edge = (
+        (await c.post(base + "/edges", json={"source_node_id": image, "target_node_id": target}))
+        .raise_for_status()
+        .json()
+    )
+    async with factory() as db:
+        node = await db.get(CanvasNode, target)
+        media = await db.get(CanvasNode, image)
+        media.output = {"url": "img", "media_caption": "description", "media_caption_url": "img"}
+        before = await input_key(db, node)
+        media.summary = "unused"
+        assert await input_key(db, node) == before
+        media.output = {**media.output, "media_caption": "updated"}
+        after = await input_key(db, node)
+        assert before.context != after.context and before.sources == after.sources
+        media.output = {**media.output, "media_caption_url": "obsolete"}
+        fallback = await input_key(db, node)
+        media.summary = "changed"
+        assert (await input_key(db, node)).context != fallback.context
+        node.node_type = "video"
+        video = await input_key(db, node)
+        media.summary = "ignored by video"
+        assert await input_key(db, node) == video
+        link = await db.get(CanvasEdge, edge["id"])
+        link.edge_meta = {"relation": "derived"}
+        derived = await input_key(db, node)
+        media.title = "provenance only"
+        assert await input_key(db, node) == derived
+
+
+async def test_detached_receipt_is_not_reported_queued_after_transport_timeout(manual):
+    m = manual
+
+    async def delete_during_enqueue(*args, **kwargs):
+        op = uuid.uuid4().hex
+        (await m.c.delete(f"{m.base}/nodes/{m.node}", params={"operation_id": op})).raise_for_status()
+        (await m.c.post(m.base + "/nodes/restore", json={"operation_ids": [op]})).raise_for_status()
+        raise TimeoutError
+
+    m.pool.enqueue_job.side_effect = delete_during_enqueue
+    assert (await m.submit()).status_code == 409
+    assert (await m.submit()).status_code == 409
+    m.pool.enqueue_job.assert_awaited_once()
+    assert (await m.run())["status"] == "skipped"
+
+
+async def test_frame_restore_and_concurrent_link_serialize_after_slot_check(graph, monkeypatch):
+    from app.models.canvas import CanvasEdge
+
+    c, base, factory, _, _ = graph
+    target = (await _node(c, base, node_type="video"))["id"]
+    a, b = [(await _node(c, base, node_type="image"))["id"] for _ in range(2)]
+    link = {"source_node_id": a, "target_node_id": target, "edge_meta": {"slot": "first_frame"}}
+    (await c.post(base + "/edges", json=link)).raise_for_status()
+    op = uuid.uuid4().hex
+    (await c.delete(base + "/nodes/" + a, params={"operation_id": op})).raise_for_status()
+    checked = asyncio.Event()
+    release = asyncio.Event()
+    started = asyncio.Event()
+    check = canvas_edits.check_frame_slots
+
+    async def pause_after_check(db, canvas_id, edges):
+        await check(db, canvas_id, edges)
+        checked.set()
+        await release.wait()
+
+    monkeypatch.setattr(canvas_edits, "check_frame_slots", pause_after_check)
+    undo = asyncio.create_task(c.post(base + "/nodes/restore", json={"operation_ids": [op]}))
+    await asyncio.wait_for(checked.wait(), 5)
+
+    def writer_started(_conn, _cursor, sql, *_):
+        if sql.startswith(("UPDATE canvases", "INSERT INTO canvas_edges")) or (
+            "FROM canvases" in sql and "FOR UPDATE" in sql
+        ):
+            started.set()
+
+    engine = factory.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", writer_started)
+    other = asyncio.create_task(c.post(base + "/edges", json={**link, "source_node_id": b}))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        # A serialized writer waits here. On the old SQLite path the second
+        # connection can commit after validation but before the undo insert.
+        await asyncio.wait([other], timeout=0.4)
+    finally:
+        event.remove(engine, "before_cursor_execute", writer_started)
+        release.set()
+    restored, created = await asyncio.gather(undo, other)
+    assert (restored.status_code, created.status_code) == (200, 409)
+    async with factory() as db:
+        edges = await db.scalars(select(CanvasEdge.source_node_id).where(CanvasEdge.target_node_id == target))
+        assert edges.all() == [a]

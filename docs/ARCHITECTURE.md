@@ -2,6 +2,13 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 跨阶段回归约束
+
+- [手动作业](../backend/app/services/direct_jobs.py) 的去重键在节点删除时保留，已置空的外键不能在撤销时重新关联。入队、准备和调用前使用[上下文格式规则](../backend/app/orchestration/upstream_text.py)校验文案。发送后仍按原有素材、权限和任务归属校验结果。
+- [画布编辑](../backend/app/services/canvas_edits.py) 在持有画布锁时检查创建、重接和整批恢复后的首尾帧占用情况。[画布历史](../frontend/src/store/canvasHistory.ts) 将首尾帧互换的撤销和重做合并为一次条件写入。运行取消先按编号锁定并刷新运行，核对发起人后按编号锁定任务。提交成功后再通知后台。
+- [补读](../frontend/src/hooks/canvasStream/reconcile.ts) 跟踪请求期间的本地写入，跳过受影响的节点和边，队列结束后合并补读。切换会话、画布或卸载订阅会使旧回调失效。
+- 手动生成的进度、结果、失败和取消事件附带 `direct_job_id` 与 `direct_job_created_us`。后者是作业受理时的 UTC 微秒时间。[订阅端](../frontend/src/hooks/canvasStream/nodeEvents.ts) 按节点区分作业。不同作业无法比较先后时只读核对，不能依赖 Redis 发布顺序，也不重发生成请求。
+
 ## 8E 权限、事务与模型规则
 
 ### 权限与协作

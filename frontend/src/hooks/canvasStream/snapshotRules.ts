@@ -13,9 +13,9 @@ interface Graph {
 
 // A write may already have settled by the time bootstrap resolves. Remember both
 // the outstanding writes and the immutable records at the start of the request.
-export function captureSnapshotGuard(before: Graph, pendingIds: Iterable<string>) {
+export function captureSnapshotGuard(before: Graph, writes: ReadonlySet<string>) {
   // Optimistically deleted nodes are already absent from before.nodes.
-  const blockedNodes = new Set(pendingIds);
+  const blockedNodes = new Set<string>();
   const blockedEdges = new Set<string>();
   const events = new Set<string>();
 
@@ -58,7 +58,14 @@ export function captureSnapshotGuard(before: Graph, pendingIds: Iterable<string>
     const concurrent = streamAdvanced || [...events].some(type =>
       /^(node|agent|reception|run|task|thread)\./.test(type) ||
       type === 'canvas.patch' || type === 'canvas.remove');
-    const safe = (id: string) => !blockedNodes.has(id) && !current.hasPendingNodeMutation(id);
+    const skippedWrites = new Set<string>();
+    const safe = (id: string) => {
+      if (writes.has(id) || current.hasPendingNodeMutation(id)) {
+        skippedWrites.add(id);
+        return false;
+      }
+      return !blockedNodes.has(id);
+    };
     const safeEdge = (id: string, source: string, target: string) =>
       !blockedEdges.has(id) && safe(source) && safe(target);
     const nodes = detail.nodes ?? [];
@@ -66,7 +73,7 @@ export function captureSnapshotGuard(before: Graph, pendingIds: Iterable<string>
     const serverNodes = new Set(nodes.map(n => n.id));
     const serverEdges = new Set(edges.map(e => e.id));
     return {
-      concurrent,
+      concurrent, skippedWrites,
       nodes: nodes.filter(n => safe(n.id)),
       edges: edges.filter(e => safeEdge(e.id, e.source_node_id, e.target_node_id)),
       removeNodes: concurrent ? [] : current.nodes

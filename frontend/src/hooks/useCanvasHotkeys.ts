@@ -1,5 +1,5 @@
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
-import { prepareHistoryStep, changedConfig, versionBaseline } from '@/store/canvasHistory';
+import { prepareHistoryStep, changedConfig, groupFrameEdits, versionBaseline } from '@/store/canvasHistory';
 import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import { buildUploadedNodeOutput } from '@/api/library';
@@ -514,20 +514,23 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
               });
               if (hadSyncError || isSessionStale()) return;
             }
+            const edits = groupFrameEdits(
+              changedEdges.filter(item => !restoredEdges.has(item.id)), modifiedNodePatches,
+            );
             // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
-            if (modifiedNodePatches.length === 1) {
-              const modItem = modifiedNodePatches[0];
+            if (edits.nodes.length === 1) {
+              const modItem = edits.nodes[0];
               if (
                 !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
               ) {
                 return;
               }
-            } else if (modifiedNodePatches.length > 1) {
+            } else if (edits.nodes.length > 1) {
               if (
                 !(await runSyncStep(() =>
                   batchUpdateCanvasNodesApi(
                     cid,
-                    modifiedNodePatches.map((m) => ({ id: m.id, ...m.payload })),
+                    edits.nodes.map((m) => ({ id: m.id, ...m.payload })),
                   ),
                 ))
               ) {
@@ -535,13 +538,13 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
               }
             }
             // 5. Create / update restored or modified edges
-            for (const item of changedEdges) {
-              if (restoredEdges.has(item.id)) continue;
+            for (const item of edits.edges) {
               if (!item.prevEd) {
                 if (
                   !(await runSyncStep(() =>
                     createCanvasEdgeApi(cid, {
                       id: item.id,
+                      ...edits.linked.get(item.id),
                       source_node_id: item.source,
                       target_node_id: item.target,
                       source_handle: item.sourceHandle,
@@ -557,6 +560,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                 if (
                   !(await runSyncStep(() =>
                     updateCanvasEdgeApi(cid, item.id, {
+                      ...edits.linked.get(item.id),
                       source_node_id: item.source,
                       target_node_id: item.target,
                       source_handle: item.sourceHandle,

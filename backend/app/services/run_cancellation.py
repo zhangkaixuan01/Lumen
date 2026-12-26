@@ -19,6 +19,21 @@ from app.services.canvas_access import invalidate_perm_cache
 from app.services.post_commit import queue_cancellation, queue_run_checkpoint_cleanup, queue_user_revocation
 
 
+async def lock_active_runs(
+    db: AsyncSession, canvas_ids: Sequence[str], *, thread_id: str | None = None
+) -> Sequence[AgentRun]:
+    """Lock runs before reading ownership or locking tasks, even for cached instances."""
+    stmt = select(AgentRun).where(
+        AgentRun.canvas_id.in_(canvas_ids),
+        AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
+    )
+    if thread_id is not None:
+        stmt = stmt.where(AgentRun.thread_id == thread_id)
+    return (
+        await db.scalars(stmt.order_by(AgentRun.id).with_for_update().execution_options(populate_existing=True))
+    ).all()
+
+
 async def cancel_agent_run_in_tx(
     db: AsyncSession,
     run: AgentRun,
@@ -30,6 +45,9 @@ async def cancel_agent_run_in_tx(
     defer_run_cancel_redis: bool = False,
 ) -> list[CanvasEvent]:
     """Completely cancel an active AgentRun inside the caller's DB transaction.
+
+    The caller holds the run lock from lock_active_runs or the manual stop
+    query through commit. Check the requester only after acquiring that lock.
 
     Cancels pending/ready TaskItems (and running TaskItems unless `graceful_land_running=True`,
     in which case already-dispatched running vendor calls are marked `stop_after_land=True` so
@@ -338,16 +356,7 @@ async def cancel_user_runs_on_canvases(
     if not user_id or not cids:
         return []
 
-    active_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun).where(
-                    AgentRun.canvas_id.in_(cids),
-                    AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
-                )
-            )
-        ).all()
-    )
+    active_runs = await lock_active_runs(db, cids)
     events: list[CanvasEvent] = []
     for run in active_runs:
         req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")

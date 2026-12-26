@@ -7,6 +7,7 @@ import examples from '../../backend/tests/fixtures/canvas_events.json';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { fetchCanvasDetail, fetchCanvasBootstrap, subscribeCanvasEvents } from '@/lib/api';
 import { createThreadDeltas } from '@/hooks/canvasStream/threadDeltas';
+import { queueNodeWrites } from '@/store/canvasMutationQueue';
 import { getCanvasEpoch, nodePatchQueue } from '@/store/canvasSession';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -357,4 +358,140 @@ it('still applies a read-only snapshot when the concurrent permission event targ
 it('does not let a malformed history entry break media rendering', () => {
   emit('node.output', { version: 7, output: { url: 'bad', versions: [null] } });
   expect(node().data.output?.url).toBe('new');
+});
+
+function pendingSave() {
+  let finish!: () => void;
+  const task = queueNodeWrites(['n'], () => new Promise<void>(resolve => { finish = resolve; }), vi.fn());
+  return async () => {
+    finish();
+    await task;
+  };
+}
+
+function connectedSnapshot() {
+  const result = snapshot();
+  const original = result.canvas.nodes![0];
+  result.canvas.nodes = [
+    { ...original, title: 'video', config: { prompt: 'draft' }, output: { ...fixture().data.output } },
+    { ...original, id: 'b', title: 'other', node_type: 'image', status: 'done' },
+  ];
+  result.canvas.edges = [{ id: 'e', canvas_id: 'c', source_node_id: 'b', target_node_id: 'n', edge_meta: { slot: 'first_frame' } }];
+  return result;
+}
+
+it.each(['before', 'during', 'chained'])('rereads skipped edges after a save started %s bootstrap', async (when) => {
+  let finish = when === 'during' ? undefined : pendingSave();
+  boot.mockImplementationOnce(async () => {
+    if (when === 'during') finish = pendingSave();
+    await Promise.resolve();
+    if (when !== 'chained') await finish!();
+    const stale = connectedSnapshot();
+    stale.canvas.nodes![0].config.prompt = 'stale';
+    return stale;
+  }).mockImplementation(async () => connectedSnapshot());
+  reconnect();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(node().data.prompt).toBe('draft');
+  expect(useCanvasStore.getState().edges).toEqual([]);
+  if (when === 'chained') {
+    const last = pendingSave();
+    await finish!();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(boot).toHaveBeenCalledTimes(1);
+    await last();
+  }
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(useCanvasStore.getState().edges.map(e => e.id)).toEqual(['e']);
+  expect(node().data.prompt).toBe('draft');
+  expect(boot).toHaveBeenCalledTimes(2);
+});
+
+it.each(['account', 'canvas', 'unmount'])('drops a deferred read on %s change', async (kind) => {
+  const finish = pendingSave();
+  boot.mockImplementation(async () => connectedSnapshot());
+  reconnect();
+  await vi.advanceTimersByTimeAsync(300);
+  if (kind === 'account') bumpSessionGeneration();
+  if (kind === 'canvas') await act(async () => { useCanvasStore.setState({ activeCanvasId: 'other' }); });
+  if (kind === 'unmount') await act(async () => root.render(null));
+  await finish();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(boot).toHaveBeenCalledTimes(1);
+  expect(useCanvasStore.getState().edges).toEqual([]);
+});
+
+it('keeps retry output when older manual progress, failure, cancellation and output arrive late', () => {
+  const old = { direct_job_id: 'old', direct_job_created_us: 10 };
+  const latest = { direct_job_id: 'new', direct_job_created_us: 20 };
+  emit('node.status', { ...latest, status: 'generating', progress: 55 });
+  emit('node.status', { ...old, status: 'failed', error: 'late' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('generating');
+  emit('node.output', { ...latest, version: 6, output: { url: 'kept', active_version: 6 } });
+  emit('node.status', { ...old, status: 'failed', error: 'late' });
+  emit('node.status', { ...old, status: 'idle' });
+  emit('node.status', { ...latest, status: 'generating' });
+  emit('node.output', { ...old, output: { url: 'wrong' } });
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('done');
+  expect(node().data.output?.url).toBe('kept');
+  emit('node.status', { direct_job_id: 'third', direct_job_created_us: 30, status: 'generating' });
+  emit('node.status', { direct_job_id: 'third', direct_job_created_us: 30, status: 'failed', error: 'new failure' });
+  expect(useRuntimeStore.getState().nodeRuntime.n).toMatchObject({ status: 'failed', message: 'new failure' });
+});
+
+it('rechecks ambiguous manual failure without overwriting a newer success', async () => {
+  const fresh = connectedSnapshot();
+  fresh.canvas.nodes![0].status = 'done';
+  boot.mockResolvedValue(fresh);
+  emit('node.output', { direct_job_id: 'new', version: 6, output: { url: 'kept', active_version: 6 } });
+  emit('node.status', { direct_job_id: 'old', status: 'failed', error: 'late' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('done');
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(boot).toHaveBeenCalledTimes(1);
+});
+
+it('protects a completion hydrated after an earlier attempt lost its connection', async () => {
+  const old = { direct_job_id: 'old', direct_job_created_us: 1 };
+  emit('node.status', { ...old, status: 'generating', progress: 15 });
+  const fresh = connectedSnapshot();
+  fresh.canvas.nodes![0].status = 'done';
+  boot.mockResolvedValue(fresh);
+  reconnect();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('done');
+  emit('node.status', { ...old, status: 'failed' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('done');
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(boot).toHaveBeenCalledTimes(2);
+});
+
+it('does not resurrect an optimistic removal when the follow-up snapshot confirms deletion', async () => {
+  useCanvasStore.setState({ nodes: [] });
+  const finish = pendingSave();
+  const deleted = snapshot();
+  deleted.canvas.nodes = [];
+  boot.mockResolvedValueOnce(snapshot()).mockResolvedValue(deleted);
+  reconnect();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(boot).toHaveBeenCalledTimes(1);
+  expect(useCanvasStore.getState().nodes).toEqual([]);
+  await finish();
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(boot).toHaveBeenCalledTimes(2);
+  expect(useCanvasStore.getState().nodes).toEqual([]);
+  expect(useRuntimeStore.getState().nodeRuntime.n).toBeUndefined();
+});
+
+it('keeps a completed bootstrap when a missed manual attempt sends progress and failure late', async () => {
+  const fresh = connectedSnapshot();
+  fresh.canvas.nodes![0].status = 'done';
+  boot.mockResolvedValue(fresh);
+  reconnect();
+  await vi.advanceTimersByTimeAsync(300);
+  const old = { direct_job_id: 'old', direct_job_created_us: 100 };
+  emit('node.status', { ...old, status: 'generating', progress: 15 });
+  emit('node.status', { ...old, status: 'failed', error: 'late' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.status).toBe('done');
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(boot).toHaveBeenCalledTimes(2);
 });

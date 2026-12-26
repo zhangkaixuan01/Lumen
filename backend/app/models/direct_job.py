@@ -23,7 +23,10 @@ class DirectJob(TimestampMixin, Base):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("ndir"))
-    node_id: Mapped[str] = mapped_column(String(64), ForeignKey("canvas_nodes.id", ondelete="CASCADE"), index=True)
+    # A deleted node invalidates ownership forever, including after undo.
+    node_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("canvas_nodes.id", ondelete="SET NULL"), index=True
+    )
     user_id: Mapped[str] = mapped_column(String(64))
     request_id: Mapped[str] = mapped_column(String(96))
     payload_hash: Mapped[str] = mapped_column(String(64))

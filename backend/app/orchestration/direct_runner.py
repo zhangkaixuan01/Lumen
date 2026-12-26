@@ -9,6 +9,7 @@ import logging
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +195,7 @@ async def _publish_result(
     run_id: str | None,
     execution_mode: str,
     graceful_landing_active: bool,
+    owner: dict[str, str | int] | None = None,
 ) -> bool:
     changes = staged.changes
     delivered = await _safe_publish(
@@ -205,6 +207,7 @@ async def _publish_result(
             data={
                 "status": "done",
                 "progress": 100,
+                **(owner or {}),
                 "output": staged.output,
                 "summary": staged.summary,
                 "version": staged.version,
@@ -570,6 +573,7 @@ async def execute_node_directly(
     run_id: str | None = None,
     task_id: str | None = None,
     direct_job_id: str | None = None,
+    direct_job_created_at: datetime | None = None,
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
@@ -595,6 +599,7 @@ async def execute_node_directly(
     lease = NodeLease(node_id, lock_token, renew_node_lock, release_node_lock)
     audit_stack = contextlib.ExitStack()
 
+    owner = direct_jobs.event_owner(direct_job_id, direct_job_created_at)
     prepared: str | None = None
     graceful_landing_active = False
     graceful_landing_last_checked_mono: float = 0.0
@@ -716,6 +721,7 @@ async def execute_node_directly(
                 node_id=node_id,
                 data={
                     "status": "generating",
+                    **owner,
                     "progress": pct,
                     "message": eff_msg,
                     **({"graceful_landing": True} if is_gl else {}),
@@ -1116,6 +1122,7 @@ async def execute_node_directly(
             delivered = await _publish_result(
                 db=db,
                 staged=staged,
+                owner=owner,
                 canvas_id=canvas_id,
                 node_id=node_id,
                 run_id=run_id,

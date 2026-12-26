@@ -1865,6 +1865,10 @@ async def execute_node_direct_endpoint(
     key = direct_jobs.digest(payload.model_dump(exclude={"request_id"}))
 
     def receipt(job: DirectJob) -> NodeExecuteResponse:
+        # An ambiguous enqueue can race deletion and undo. A detached
+        # receipt still reserves the request ID but no longer owns a node.
+        if job.node_id != node_id:
+            raise HTTPException(409, "原生成请求对应的节点已删除，请核对后使用新请求编号")
         return NodeExecuteResponse(node_id=node_id, job_id=job.id, mode="manual", status=job.status)
 
     if payload.request_id:

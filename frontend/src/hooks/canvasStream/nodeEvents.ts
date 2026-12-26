@@ -16,6 +16,41 @@ export function maxOutputVersion(output: Output): number {
   return max;
 }
 
+// Keep one cursor per node for the lifetime of this subscription. Redis stream
+// order is publication order, which can differ from the order of SQL commits.
+export function createManualEventGuard(resync: () => void) {
+  const latest = new Map<string, { id: string; created?: number; terminal: boolean }>();
+  return (nodeId: string, data: CanvasEventPayload['data'], terminal: boolean, prior?: NodeStatus) => {
+    const id = data.direct_job_id;
+    if (typeof id !== 'string' || !id) return true;
+    const raw = data.direct_job_created_us;
+    const created = typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
+    const prev = latest.get(nodeId);
+    if (prev?.id === id) {
+      if (prev.terminal) return false;
+      if (prior === 'done' && !data.output) {
+        // A newer result may have landed through bootstrap while this
+        // subscription still remembers progress from an earlier attempt.
+        resync();
+        return false;
+      }
+    } else if (prev) {
+      if (!created || !prev.created || created === prev.created) {
+        resync();
+        return false;
+      }
+      if (created < prev.created) return false;
+    } else if (!data.output && prior && prior !== data.status && (terminal || prior === 'done')) {
+      // A cold subscription has no owner for a completed snapshot. Even
+      // the first progress event could belong to an older attempt.
+      resync();
+      return false;
+    }
+    latest.set(nodeId, { id, created: created ?? prev?.created, terminal });
+    return true;
+  };
+}
+
 export function planNodeOutput(
   data: CanvasEventPayload['data'],
   current: MediaNodeData | undefined,

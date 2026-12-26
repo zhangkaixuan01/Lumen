@@ -234,3 +234,76 @@ export function mediaEdit(
     ...(patch.output ? { output: data.output as Record<string, unknown> } : {}),
   };
 }
+
+interface HistoryEdgeChange {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle: string | null;
+  targetHandle: string | null;
+  prevEd?: LumenEdge;
+  slot: string | null;
+  curMeta: Record<string, unknown>;
+}
+
+type HistoryNodePatch = {
+  id: string;
+  payload: { config?: Record<string, unknown>; expected?: Record<string, unknown> };
+};
+
+// Undo/redo must use the same atomic slot exchange as the original edit.
+// Only fold a sibling into slot_changes if nothing else about it changed.
+export function groupFrameEdits<T extends HistoryEdgeChange, P extends HistoryNodePatch>(
+  edges: T[], nodes: P[],
+) {
+  const byTarget = new Map<string, T[]>();
+  const isFrame = (slot?: string | null) => slot === 'first_frame' || slot === 'last_frame';
+  for (const item of edges) {
+    if (!isFrame(item.slot) && !isFrame(item.prevEd?.data?.slot)) continue;
+    const group = byTarget.get(item.target) ?? [];
+    group.push(item);
+    byTarget.set(item.target, group);
+  }
+  function slotOnly(item: T) {
+    const prev = item.prevEd;
+    return prev && item.slot && prev.data?.slot !== item.slot &&
+      prev.source === item.source && prev.target === item.target &&
+      (prev.sourceHandle ?? null) === item.sourceHandle && (prev.targetHandle ?? null) === item.targetHandle &&
+      isJsonValueEqual({ ...prev.data, created_at: undefined, slot: item.slot }, item.curMeta);
+  }
+  const linked = new Map<string, {
+    slot_changes: { id: string; slot: string; expected_slot: string | null; expected: Record<string, unknown> }[];
+    node_changes?: { id: string; config: Record<string, unknown>; expected: Record<string, unknown> }[];
+  }>();
+  const siblings = new Set<string>();
+  const merged = new Set<string>();
+  const patches = new Map(nodes.map(n => [n.id, n.payload]));
+  for (const [target, pair] of byTarget) {
+    if (pair.length !== 2) continue;
+    const [primary, sibling] = slotOnly(pair[1]) ? pair : [pair[1], pair[0]];
+    if (!slotOnly(sibling) || !sibling.slot) continue;
+    const payload = patches.get(target);
+    const config = payload?.config;
+    const expected = payload?.expected?.config;
+    const includeConfig = config && expected && typeof expected === 'object' &&
+      Object.keys(payload).every(k => k === 'config' || k === 'expected') &&
+      Object.keys(config).every(k => k === 'params' || k === 'model');
+    if (includeConfig) merged.add(target);
+    siblings.add(sibling.id);
+    linked.set(primary.id, {
+      slot_changes: [{
+        id: sibling.id, slot: sibling.slot, expected_slot: sibling.prevEd?.data?.slot ?? null,
+        expected: {
+          source_node_id: sibling.source, target_node_id: sibling.target,
+          source_handle: sibling.sourceHandle, target_handle: sibling.targetHandle,
+        },
+      }],
+      ...(includeConfig ? { node_changes: [{ id: target, config, expected: expected as Record<string, unknown> }] } : {}),
+    });
+  }
+  return {
+    edges: edges.filter(e => !siblings.has(e.id)),
+    nodes: nodes.filter(n => !merged.has(n.id)),
+    linked,
+  };
+}

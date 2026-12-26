@@ -1,3 +1,4 @@
+import { trackNodeWrites } from '@/store/canvasMutationQueue';
 import { nodePatchQueue } from '@/store/canvasSession';
 import { fetchCanvasBootstrap } from '@/lib/api';
 import {
@@ -21,6 +22,7 @@ export function createReconciler(
   flushBufferedDeltas: () => void,
   onPermissionsApplied: () => void,
 ) {
+  let read: ReturnType<typeof trackNodeWrites> | undefined;
   let guard: ReturnType<typeof captureSnapshotGuard> | undefined;
   let reconcileTimer: number | null = null;
   let reconcileInFlight = false;
@@ -34,6 +36,33 @@ export function createReconciler(
     if (reconcileTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(reconcileTimer);
       reconcileTimer = null;
+    }
+  };
+
+  // Coalesce overlapping reads, including writes chained onto a pending tail.
+  // Re-read from the server after settlement. Never reapply a skipped snapshot.
+  let waiting = false;
+  const deferred = new Set<string>();
+  const afterWrites = async (ids: Set<string>) => {
+    for (const id of ids) deferred.add(id);
+    if (waiting) return;
+    waiting = true;
+    try {
+      while (isCanvasStillActive() && !signal.aborted) {
+        const tails = new Set<Promise<void>>();
+        for (const id of deferred) {
+          const tail = nodePatchQueue.get(id);
+          if (tail) tails.add(tail);
+        }
+        if (!tails.size) {
+          scheduleReconcile(150);
+          break;
+        }
+        await Promise.allSettled(tails);
+      }
+    } finally {
+      waiting = false;
+      deferred.clear();
     }
   };
 
@@ -54,7 +83,8 @@ export function createReconciler(
     const streamIdBefore = getLatestStreamId();
     try {
       flushBufferedDeltas();
-      guard = captureSnapshotGuard(useCanvasStore.getState(), nodePatchQueue.keys());
+      read = trackNodeWrites();
+      guard = captureSnapshotGuard(useCanvasStore.getState(), read.ids);
       const previousRuntime = useRuntimeStore.getState().nodeRuntime;
       const boot = await fetchCanvasBootstrap(originCanvasId, {
         messagesLimit: 50,
@@ -88,6 +118,7 @@ export function createReconciler(
       }
       if (detail.id !== originCanvasId) return;
       const plan = guard.select(detail, latestCanvas, currentStreamId !== streamIdBefore);
+      if (plan.skippedWrites.size) void afterWrites(plan.skippedWrites);
       if (plan.removeNodes.length || plan.removeEdges.length) {
         latestCanvas.applyServerRemovals(plan.removeNodes, plan.removeEdges);
       }
@@ -221,6 +252,8 @@ export function createReconciler(
       }
     } finally {
       reconcileInFlight = false;
+      read?.stop();
+      read = undefined;
       guard = undefined;
       if (pendingReconcile && isCanvasStillActive()) {
         pendingReconcile = false;
@@ -250,6 +283,8 @@ export function createReconciler(
     observe: (event: CanvasEventPayload) => guard?.observe(event),
     resetFailures() { failedReads = 0; },
     dispose() {
+      read?.stop();
+      read = undefined;
       guard = undefined;
       clearReconcileTimer();
     },

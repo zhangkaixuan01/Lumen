@@ -41,6 +41,7 @@ from app.api.deps import (
     invalidate_perm_cache,
     is_team_member_or_owner,
     populate_canvases_access_metadata,
+    queue_user_revocation,
     require_canvas_edit,
     require_canvas_owner,
     require_folder_edit,
@@ -66,7 +67,6 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.collaboration import EditPermissionGrant
 from app.models.folder import CanvasFolder
-from app.models.task import AgentRun
 from app.models.team import Team, TeamMember
 from app.models.thread import Thread
 from app.models.user import User
@@ -82,6 +82,7 @@ from app.schemas.canvas import (
 )
 from app.services.canvas_edits import trim_output_versions
 from app.services.rough_cut import RoughCutExportRequest, export_storyboard_rough_cut
+from app.services.run_cancellation import lock_active_runs
 from app.services.runtime_snapshot import build_canvas_runtime_snapshot
 from app.services.timeline_spec import strip_timeline_snapshots
 from app.storage import get_storage_provider
@@ -298,36 +299,22 @@ async def cancel_runs_for_revoked_access(
     if not cids:
         return []
 
-    active_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun).where(
-                    AgentRun.canvas_id.in_(cids),
-                    AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
-                )
-            )
-        ).all()
-    )
+    active_runs = await lock_active_runs(db, cids)
     if not active_runs:
         return []
 
     events: list[CanvasEvent] = []
-    uids_to_cancel: set[str] = set()
-    unattributed_runs: list[AgentRun] = []
-
+    revoked: set[str] = set()
     for run in active_runs:
         req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
-        if isinstance(req_uid, str) and req_uid:
-            if keep_user_ids is None or req_uid not in keep_user_ids:
-                uids_to_cancel.add(req_uid)
-        elif keep_user_ids is None:
-            unattributed_runs.append(run)
-
-    for uid in uids_to_cancel:
-        events.extend(await cancel_user_runs_on_canvases(db, user_id=uid, canvas_ids=cids))
-
-    for run in unattributed_runs:
-        events.extend(await cancel_agent_run_in_tx(db, run, reason="access_revoked"))
+        uid = req_uid if isinstance(req_uid, str) and req_uid else None
+        if keep_user_ids is not None and (not uid or uid in keep_user_ids):
+            continue
+        events.extend(await cancel_agent_run_in_tx(db, run, reason="access_revoked", actor_user_id=uid))
+        if uid:
+            revoked.add(uid)
+    for uid in sorted(revoked):
+        queue_user_revocation(db, uid, "access_revoked")
 
     invalidate_perm_cache(db)
     return events

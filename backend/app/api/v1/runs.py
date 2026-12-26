@@ -1779,7 +1779,12 @@ async def cancel_node_generation(
                 type="node.status",
                 canvas_id=canvas_id,
                 node_id=node_id,
-                data={"status": final, "progress": 0, "message": "已取消生成", "direct_job_id": manual.id},
+                data={
+                    "status": final,
+                    "progress": 0,
+                    "message": "已取消生成",
+                    **direct_jobs.event_owner(manual.id, manual.created_at),
+                },
             ),
         )
         return {

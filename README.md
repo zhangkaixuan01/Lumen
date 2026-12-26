@@ -118,7 +118,7 @@ npm run dev -- --host localhost
 
 ## 升级与维护
 
-**从 `0013_canvas_recovery` 升级时**，先暂停新任务，待在途任务结束，停止旧 Worker 并备份数据库和媒体。迁移到 `0014_direct_jobs` 后使用同一版本的 Worker、API 和前端。旧 Worker 无法处理新的手动生成消息。详见[升级与回退步骤](./docs/STABILITY.md#升级顺序)。
+**升级到 `0015_detach_receipts` 时**，先暂停新任务，待在途任务结束，停止旧 Worker 并备份数据库和媒体。迁移后使用同一版本的 Worker、API 和前端。删除节点会保留用于去重的请求编号，旧编号在保留期内无法重新提交。详见[升级与回退步骤](./docs/STABILITY.md#升级顺序)。
 
 | 入口 | 内容 |
 | --- | --- |

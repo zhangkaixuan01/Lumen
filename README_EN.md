@@ -118,7 +118,7 @@ Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `databas
 
 ## Upgrades and maintenance
 
-**When upgrading from `0013_canvas_recovery`**, pause submissions, drain outstanding jobs, stop old workers, and back up the database and media. After migrating to `0014_direct_jobs`, run the worker, API, and frontend from the same revision. Old workers cannot process the new manual generation messages. See the [upgrade and rollback notes (ZH)](./docs/STABILITY.md#升级顺序).
+**Before upgrading to `0015_detach_receipts`**, pause submissions, drain outstanding jobs, stop old workers, and back up the database and media. Run the worker, API, and frontend from the same revision after migration. Deleting a node now invalidates its manual generation requests while preserving their request IDs for deduplication throughout the retention period. See the [upgrade and rollback notes (ZH)](./docs/STABILITY.md#升级顺序).
 
 | Resource | Contents |
 | --- | --- |

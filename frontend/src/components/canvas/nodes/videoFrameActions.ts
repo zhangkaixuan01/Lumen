@@ -52,6 +52,7 @@ export function saveFrameSwap(
     edge_meta: { slot: primary.slot },
     ...(sibling?.slot ? { slot_changes: [{
       id: sibling.edge.id, slot: sibling.slot, expected_slot: sibling.edge.data?.slot ?? null,
+      expected: edgeExpected(sibling.edge),
     }] } : {}),
     node_changes: [{ id, config: { params }, expected: { params: origin.params ?? {} } }],
   }));

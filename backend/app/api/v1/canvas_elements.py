@@ -49,12 +49,19 @@ from app.schemas.canvas import (
     ThreadRead,
     ThreadUpdate,
 )
-from app.services.canvas_edits import archive_deletion, assert_expected_fields, commit_edit, restore_deletions
+from app.services.canvas_edits import (
+    archive_deletion,
+    assert_expected_fields,
+    check_frame_slots,
+    commit_edit,
+    restore_deletions,
+)
 from app.services.library_ops import (
     get_user_team_ids,
     is_asset_owner,
     is_team_asset_visible,
 )
+from app.services.run_cancellation import lock_active_runs
 from app.services.timeline_spec import (
     normalize_timeline_spec,
     resolve_timeline_anchors,
@@ -676,16 +683,7 @@ async def delete_canvas_thread(
     if thread.role == "reception_desk":
         raise HTTPException(status_code=400, detail="默认主对话不可删除")
 
-    active_runs = list(
-        (
-            await db.scalars(
-                select(AgentRun).where(
-                    AgentRun.thread_id == thread_id,
-                    AgentRun.status.in_(("planning", "running", "waiting_generation", "waiting_approval")),
-                )
-            )
-        ).all()
-    )
+    active_runs = await lock_active_runs(db, [canvas_id], thread_id=thread_id)
     if active_runs:
         has_foreign_run = any(
             ((ar.state or {}).get("run_config") or {}).get("requester_user_id") not in (None, "", current_user.id)
@@ -1184,6 +1182,18 @@ async def restore_nodes(
     return await restore_deletions(db, canvas, current_user.id, payload.operation_ids)
 
 
+def _assert_edge_expected(edge: CanvasEdge, expected: dict[str, Any] | None) -> None:
+    for key, old in (expected or {}).items():
+        if key == "edge_meta" and isinstance(old, dict):
+            if all((edge.edge_meta or {}).get(k) == v for k, v in old.items()):
+                continue
+        elif (
+            key in {"source_node_id", "target_node_id", "source_handle", "target_handle"} and getattr(edge, key) == old
+        ):
+            continue
+        raise HTTPException(409, "连线已被其他编辑修改，请同步后重试")
+
+
 async def _commit_connection(
     db: AsyncSession, canvas_id: str, edge: CanvasEdge, payload: ConnectionChanges, old_target: str | None = None
 ) -> None:
@@ -1210,11 +1220,13 @@ async def _commit_connection(
             or (other.edge_meta or {}).get("slot") != item.expected_slot
         ):
             raise HTTPException(409, "关联连线已变更，请同步后重试")
+        _assert_edge_expected(other, item.expected)
         slot, error = normalize_edge_slot(item.slot)
         if error or not slot:
             raise HTTPException(400, "无效的连线槽位")
         other.edge_meta = {**(other.edge_meta or {}), "slot": slot}
         edges.append(other)
+    await check_frame_slots(db, canvas_id, edges)
     await commit_edit(db, canvas_id, nodes=nodes, edges=edges)
 
 
@@ -1285,15 +1297,7 @@ async def update_edge(
 
     old_target = edge.target_node_id
     updates = payload.model_dump(exclude_unset=True, exclude={"node_changes", "slot_changes"})
-    for key, old in (updates.pop("expected", None) or {}).items():
-        if key == "edge_meta" and isinstance(old, dict):
-            if all((edge.edge_meta or {}).get(k) == v for k, v in old.items()):
-                continue
-        elif (
-            key in {"source_node_id", "target_node_id", "source_handle", "target_handle"} and getattr(edge, key) == old
-        ):
-            continue
-        raise HTTPException(409, "连线已被其他编辑修改，请同步后重试")
+    _assert_edge_expected(edge, updates.pop("expected", None))
     if {"source_node_id", "target_node_id"} & updates.keys():
         endpoints = {
             updates.get("source_node_id", edge.source_node_id),

@@ -6,6 +6,7 @@ import {
   confirmVersionSelection,
   versionBaseline,
   finishGraphDrag,
+  groupFrameEdits,
   mediaEdit,
   prepareHistoryStep,
   rememberGraphEdit,
@@ -153,4 +154,30 @@ describe('compound history entries', () => {
     );
     await expect(restoreCanvasNodes('c', ['test'])).rejects.toThrow('缺少删除记录');
   });
+});
+
+it('groups frame exchanges while preserving unrelated node and endpoint edits', () => {
+  function move(id: string, from: string, slot: string) {
+    const edge = { id, source: id + '-src', target: 'video', sourceHandle: null, targetHandle: null };
+    return { ...edge, prevEd: { ...edge, data: { slot: from, created_at: 'date' } }, slot, curMeta: { slot } };
+  }
+  const a = move('a', 'first_frame', 'last_frame');
+  const b = move('b', 'last_frame', 'first_frame');
+  const config = { params: { ratio: '1:1' } };
+  const expected = { config: { params: {} } };
+  const patch = { id: 'video', payload: { config, expected } };
+  const other = { ...patch, id: 'other' };
+  const pair = groupFrameEdits([a, b], [patch, other]);
+  expect(pair.edges).toEqual([a]);
+  expect(pair.nodes).toEqual([other]);
+  expect(pair.linked.get('a')).toMatchObject({
+    slot_changes: [{ id: 'b', slot: 'first_frame', expected_slot: 'last_frame', expected: { source_node_id: 'b-src' } }],
+    node_changes: [{ id: 'video', config, expected: expected.config }],
+  });
+  const rename = { ...patch, payload: { ...patch.payload, title: 'keep' } };
+  const reconnect = { ...b, source: 'third' };
+  const edit = groupFrameEdits([a, reconnect], [rename]);
+  expect(edit.edges).toEqual([reconnect]);
+  expect(edit.nodes).toEqual([rename]);
+  expect(edit.linked.get('b')?.node_changes).toBeUndefined();
 });

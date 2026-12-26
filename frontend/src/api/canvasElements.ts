@@ -287,7 +287,7 @@ function sanitizeEdgeMetaForApi(
 }
 
 interface ConnectionChanges {
-  slot_changes?: { id: string; slot: string; expected_slot: string | null }[];
+  slot_changes?: { id: string; slot: string; expected_slot: string | null; expected?: Record<string, unknown> }[];
   node_changes?: {
     id: string;
     config: Record<string, unknown>;

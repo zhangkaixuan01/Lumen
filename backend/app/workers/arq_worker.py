@@ -476,9 +476,11 @@ async def job_execute_node_direct(
     direct_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Manual fast-path execution ('自己写提示词') — executes prompt verbatim without Agent rewrite."""
+    created_at = None
     if direct_job_id:
         async with get_session_factory()() as db:
-            if not await direct_jobs.claim(db, direct_job_id, node_id, user_id):
+            created_at = await direct_jobs.claim(db, direct_job_id, node_id, user_id)
+            if created_at is None:
                 return {"status": "skipped", "node_id": node_id}
     clean_nonce = (exec_nonce or "").strip() or None
     nonce_key = f"lumen:node_direct_nonce:{node_id}"
@@ -488,7 +490,12 @@ async def job_execute_node_direct(
     async def _direct_cancel_check() -> bool:
         if direct_job_id:
             async with get_session_factory()() as check_db:
-                return await check_db.scalar(select(DirectJob.status).where(DirectJob.id == direct_job_id)) != "running"
+                return (
+                    await check_db.scalar(
+                        select(DirectJob.status).where(DirectJob.id == direct_job_id, DirectJob.node_id == node_id)
+                    )
+                    != "running"
+                )
         try:
             rds = get_redis()
             if nonce_cancel_key is not None:
@@ -545,6 +552,7 @@ async def job_execute_node_direct(
                         inject_upstream_text=True,
                         cancel_check=_direct_cancel_check,
                         direct_job_id=direct_job_id,
+                        direct_job_created_at=created_at,
                         client_ip=client_ip,
                     )
                 if direct_job_id and output.get("deleted") and output.get("status") == "cancelled":
@@ -587,7 +595,11 @@ async def job_execute_node_direct(
                                     type="node.status",
                                     canvas_id=canvas_id,
                                     node_id=node_id,
-                                    data={"status": failed, "error": str(exc), "direct_job_id": direct_job_id},
+                                    data={
+                                        "status": failed,
+                                        "error": str(exc),
+                                        **direct_jobs.event_owner(direct_job_id, created_at),
+                                    },
                                 ),
                             )
                         return {"status": "failed", "node_id": node_id}

@@ -53,11 +53,15 @@ export function createCanvasConnectionActions(context: CanvasActionContext): Act
           { id, config: edit.config, expected: edit.expected.config as Record<string, unknown> },
         ];
       });
-      const slot_changes = slots.map(({ id, meta }) => ({
-        id,
-        slot: String(meta.slot),
-        expected_slot: edges.find((e) => e.id === id)?.data?.slot ?? null,
-      }));
+      const slot_changes = slots.map(({ id, meta }) => {
+        const prior = edges.find((e) => e.id === id);
+        return {
+          id,
+          slot: String(meta.slot),
+          expected_slot: prior?.data?.slot ?? null,
+          ...(prior ? { expected: edgeExpected(prior) } : {}),
+        };
+      });
       return {
         ...(node_changes.length ? { node_changes } : {}),
         ...(slot_changes.length ? { slot_changes } : {}),

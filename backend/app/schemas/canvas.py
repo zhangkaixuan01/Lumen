@@ -172,6 +172,7 @@ class NodeRead(BaseModel):
 class EdgeSlotChange(BaseModel):
     id: str = Field(min_length=1, max_length=64)
     expected_slot: str | None
+    expected: dict[str, Any] | None = None
     slot: str
 
 

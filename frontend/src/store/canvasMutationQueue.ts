@@ -25,6 +25,16 @@ export function observeWriteFailures(ids: Set<string>, observer: Observer) {
   };
 }
 
+// Track the whole read interval. A save can start and finish between two
+// samples of nodePatchQueue, leaving a response stale even with no tail.
+const activeReads = new Set<Set<string>>();
+
+export function trackNodeWrites() {
+  const ids = new Set(nodePatchQueue.keys());
+  activeReads.add(ids);
+  return { ids, stop: () => activeReads.delete(ids) };
+}
+
 function pending(ids: string[]) {
   return [...new Set(ids.map((id) => nodePatchQueue.get(id)).filter(
     (item): item is Promise<void> => item !== undefined,
@@ -58,7 +68,10 @@ export function queueNodeWrites(
       if (nodePatchQueue.get(id) === tracked) nodePatchQueue.delete(id);
     }
   });
-  for (const id of ids) nodePatchQueue.set(id, tracked);
+  for (const id of ids) {
+    nodePatchQueue.set(id, tracked);
+    for (const read of activeReads) read.add(id);
+  }
   return rethrow ? requireSuccess(tracked) : tracked;
 }
 
