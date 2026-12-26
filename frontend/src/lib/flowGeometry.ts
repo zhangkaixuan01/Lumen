@@ -1,0 +1,93 @@
+import { Position } from '@xyflow/react';
+import { getImageRatioSpec, getVideoRatioSpec } from '@/config/models';
+import type { LumenNode } from '@/types/canvas';
+
+export const VIRTUALIZE_ABOVE = 55;
+
+function initialNodeSize(node: LumenNode) {
+  if (node.type === 'groupNode') {
+    return { width: Number(node.style?.width ?? 560), height: Number(node.style?.height ?? 340) };
+  }
+  const { modality, cardWidth, cardHeight, output, params } = node.data;
+  if (modality === 'audio') return { width: 336, height: 196 };
+  if (modality === 'text') return { width: cardWidth ?? 248, height: cardHeight ?? 278 };
+  const ratio = params?.ratio ?? output?.ratio;
+  const spec = modality === 'video' ? getVideoRatioSpec(ratio) : getImageRatioSpec(ratio);
+  return cardWidth && cardHeight && output?.url
+    ? { width: cardWidth, height: cardHeight }
+    : { width: spec.cardW, height: spec.cardH };
+}
+
+function validDimension(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+// Unmounted nodes have no DOM measurements. Keep layout, grouping and the viewport in sync.
+export function nodeSize(node: LumenNode) {
+  const { width, height } = node.measured ?? {};
+  if (validDimension(width) && validDimension(height)) return { width, height };
+  const estimate = initialNodeSize(node);
+  return {
+    width: validDimension(width) ? width : validDimension(estimate.width) ? estimate.width : 260,
+    height: validDimension(height) ? height : validDimension(estimate.height) ? estimate.height : 240,
+  };
+}
+
+// React Flow mounts even offscreen nodes until it has both dimensions and handles.
+// Keep the estimates in the view only. ResizeObserver owns subsequent measurements.
+// Cache by immutable store node so dragging one card never replaces its neighbours.
+const projected = new WeakMap<LumenNode, LumenNode>();
+function withGeometry(node: LumenNode): LumenNode {
+  if (validDimension(node.measured?.width) && validDimension(node.measured?.height)) return node;
+  const cached = projected.get(node);
+  if (cached) return cached;
+  const { width, height } = nodeSize(node);
+  const y = (height - 1) / 2;
+  const view: LumenNode = {
+    ...node,
+    measured: { width, height },
+    handles:
+      node.handles ??
+      (node.type === 'groupNode'
+        ? []
+        : [
+            { type: 'target', position: Position.Left, x: -0.5, y, width: 1, height: 1 },
+            { type: 'source', position: Position.Right, x: width - 0.5, y, width: 1, height: 1 },
+          ]),
+  };
+  projected.set(node, view);
+  return view;
+}
+
+export function flowNodes(nodes: LumenNode[]) {
+  return nodes.length > VIRTUALIZE_ABOVE ? nodes.map(withGeometry) : nodes;
+}
+
+// Resolve the latest positions once for a multi-selection, including group members.
+// Do not persist items deleted remotely while dragging.
+export function draggedPositions(nodes: LumenNode[], moved: LumenNode[]) {
+  if (moved.length === 1) {
+    const current = nodes.find((node) => node.id === moved[0].id);
+    if (!current) return [];
+    if (current.type !== 'groupNode') {
+      return [{ id: current.id, position_x: current.position.x, position_y: current.position.y }];
+    }
+  }
+  const byId = new Map<string, LumenNode>();
+  for (const node of nodes) byId.set(node.id, node);
+  const ids = new Set<string>();
+  for (const { id } of moved) {
+    const node = byId.get(id);
+    if (!node) continue;
+    ids.add(id);
+    if (node.type === 'groupNode') {
+      for (const member of node.data.memberNodeIds ?? []) {
+        if (byId.has(member)) ids.add(member);
+      }
+    }
+  }
+  return [...ids].map((id) => {
+    const { x, y } = byId.get(id)!.position;
+    return { id, position_x: x, position_y: y };
+  });
+}

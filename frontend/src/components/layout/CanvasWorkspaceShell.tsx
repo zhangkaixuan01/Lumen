@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import '@/styles/canvas-flow.css';
 import {
   Check,
@@ -15,7 +15,6 @@ import {
 import { fetchFolders } from '@/api';
 import { InfiniteCanvas } from '@/components/canvas/InfiniteCanvas';
 import { getModalityIcon } from '@/components/canvas/nodes/shared/nodeConstants';
-import { MainChatDrawer } from '@/components/chat/MainChatDrawer';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
@@ -52,6 +51,10 @@ interface DraftCandidateItem {
   reason: DraftCleanupReason;
   reasonLabel: string;
 }
+
+const MainChatDrawer = lazy(() =>
+  import('@/components/chat/MainChatDrawer').then(m => ({ default: m.MainChatDrawer })),
+);
 
 function extractTimelineReferencedNodeIds(spec: Record<string, unknown>): string[] {
   const refs: string[] = [];
@@ -1154,7 +1157,9 @@ export function CanvasWorkspaceShell() {
           className="flex h-full shrink-0"
         >
           <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
-            <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+            <Suspense fallback={<div aria-busy="true" className="h-full w-full bg-shell" />}>
+              <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+            </Suspense>
           </ErrorBoundary>
         </div>
       </div>

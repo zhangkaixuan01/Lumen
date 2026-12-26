@@ -42,6 +42,18 @@ export function scheduleIdleStudioPreload(): () => void {
   if (typeof window === 'undefined' || preloadBag.studioPreloadPromise) {
     return () => {};
   }
+  const connection = (
+    navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string };
+    }
+  ).connection;
+  if (
+    !navigator.onLine ||
+    connection?.saveData ||
+    ['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '')
+  ) {
+    return () => {};
+  }
   const win = window as Window & {
     requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
     cancelIdleCallback?: (id: number) => void;

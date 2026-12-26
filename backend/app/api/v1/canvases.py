@@ -8,13 +8,13 @@ import math
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -454,6 +454,11 @@ class CanvasCharacterCardsUpdate(BaseModel):
 
 @router.get("", response_model=list[CanvasRead])
 async def list_canvases(
+    response: Response,
+    sort: Literal["updated_desc", "created_desc", "created_asc"] = "updated_desc",
+    include_threads: bool = True,
+    include_total: bool = False,
+    before_created_at: datetime | None = Query(default=None),
     space_type: SpaceType | None = Query(default=None),
     team_id: str | None = Query(default=None),
     folder_id: str | None = Query(default=None),
@@ -497,27 +502,37 @@ async def list_canvases(
 
     if search and search.strip():
         stmt = stmt.where(Canvas.title.icontains(search.strip(), autoescape=True))
-    if (before_updated_at is None) != (before_id is None):
+    if include_total:
+        count = await db.scalar(stmt.with_only_columns(func.count(Canvas.id)))
+        response.headers["X-Total-Count"] = str(count or 0)
+    by_update = sort == "updated_desc"
+    if (by_update and before_created_at is not None) or (not by_update and before_updated_at is not None):
+        raise HTTPException(400, "分页游标与排序方式不匹配")
+    cursor = before_updated_at if by_update else before_created_at
+    if (cursor is None) != (before_id is None):
         raise HTTPException(400, "分页游标不完整")
-    if before_updated_at is not None:
-        cursor = before_updated_at
-        if cursor.tzinfo is None:
-            cursor = cursor.replace(tzinfo=UTC)
-        stmt = stmt.where(or_(Canvas.updated_at < cursor, and_(Canvas.updated_at == cursor, Canvas.id < before_id)))
-    stmt = stmt.order_by(Canvas.updated_at.desc(), Canvas.id.desc())
-    if limit is not None:
-        stmt = stmt.limit(limit)
+    column = Canvas.updated_at if by_update else Canvas.created_at
+    ascending = sort == "created_asc"
+    if cursor is not None and before_id is not None:
+        cursor = cursor.replace(tzinfo=UTC) if cursor.tzinfo is None else cursor.astimezone(UTC)
+        if ascending:
+            stmt = stmt.where(or_(column > cursor, and_(column == cursor, Canvas.id > before_id)))
+        else:
+            stmt = stmt.where(or_(column < cursor, and_(column == cursor, Canvas.id < before_id)))
+    stmt = stmt.order_by(column.asc(), Canvas.id.asc()) if ascending else stmt.order_by(column.desc(), Canvas.id.desc())
+    stmt = stmt.limit(limit)
 
     canvases = (await db.scalars(stmt)).all()
     if not canvases:
         return []
     cids = [c.id for c in canvases]
-    all_threads = (
-        await db.scalars(select(Thread).where(Thread.canvas_id.in_(cids)).order_by(Thread.created_at.asc()))
-    ).all()
-    threads_by_canvas: dict[str, list[ThreadRead]] = {cid: [] for cid in cids}
-    for t in all_threads:
-        threads_by_canvas.setdefault(t.canvas_id, []).append(ThreadRead.model_validate(t))
+    threads_by_canvas: dict[str, list[ThreadRead]] = {}
+    if include_threads:
+        all_threads = await db.scalars(
+            select(Thread).where(Thread.canvas_id.in_(cids)).order_by(Thread.created_at.asc())
+        )
+        for t in all_threads:
+            threads_by_canvas.setdefault(t.canvas_id, []).append(ThreadRead.model_validate(t))
 
     results: list[CanvasRead] = []
     for c in canvases:

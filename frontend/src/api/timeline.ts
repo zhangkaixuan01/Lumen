@@ -246,6 +246,7 @@ export class TimelineApiError extends Error {
   /** Present on 409 revision conflicts. */
   currentRevision: number | null;
   currentTitle?: string;
+  draftNodeId?: string;
   constructor(message: string, status: number, currentRevision: number | null = null) {
     super(message);
     this.name = 'TimelineApiError';
@@ -262,11 +263,13 @@ async function throwTimelineError(res: Response, fallback: string): Promise<neve
   let message = fallback;
   let currentRevision: number | null = null;
   let currentTitle: string | undefined;
+  let draftNodeId: string | undefined;
   if (res.status === 409) {
     // FastAPI may return either `{detail, current_revision}` or `{detail: {detail|message, current_revision}}`
     try {
       const body = (await res.clone().json()) as Record<string, unknown>;
       const detail = body?.detail;
+      if (typeof body?.draft_node_id === 'string') draftNodeId = body.draft_node_id;
       if (typeof body?.current_title === 'string') currentTitle = body.current_title;
       const rawRev =
         body?.current_revision ??
@@ -287,6 +290,7 @@ async function throwTimelineError(res: Response, fallback: string): Promise<neve
     if (message === fallback) message = '时间轴已被他人或 Agent 更新';
     const error = new TimelineApiError(message, res.status, currentRevision);
     error.currentTitle = currentTitle;
+    error.draftNodeId = draftNodeId;
     throw error;
   }
   message = await parseErrorMessage(res, fallback);
@@ -367,6 +371,7 @@ export async function saveTimelineDraftApi(
     `${canvasPath(canvasId)}/nodes/${encodeURIComponent(nodeId)}/timeline-draft`,
     {
       method: 'PUT',
+      signal: AbortSignal.timeout?.(30_000),
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     },
@@ -377,10 +382,11 @@ export async function saveTimelineDraftApi(
 
 export async function createTimelineDraftApi(
   canvasId: string,
-  body: { timeline_spec: TimelineSpec; title?: string },
+  body: { timeline_spec: TimelineSpec; title?: string; operation_id?: string },
 ): Promise<TimelineDraftResponse> {
   const res = await fetch(`${canvasPath(canvasId)}/timeline-draft`, {
     method: 'POST',
+    signal: AbortSignal.timeout?.(30_000),
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
   });

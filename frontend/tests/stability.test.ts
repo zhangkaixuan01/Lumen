@@ -168,6 +168,86 @@ it('keeps an untouched title out of autosave and only overwrites a confirmed con
       title: 'final',
     });
     expect(title).toBe('final');
+    vi.useFakeTimers();
+    try {
+      send.mockRejectedValueOnce(new TypeError('offline'));
+      await act(async () => rename('unsaved'));
+      await act(async () => {
+        expect(await state.saveNow()).toBe(false);
+      });
+      expect(state.saveState).toBe('error');
+      expect(state.dirty).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15000);
+      });
+      expect(send).toHaveBeenCalledTimes(7);
+      send.mockResolvedValueOnce(
+        Response.json({ node: { id: 'cut', title: 'unsaved' }, revision: 7 }),
+      );
+      await act(async () => {
+        expect(await state.saveNow()).toBe(true);
+      });
+      expect(state.dirty).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await act(async () => state.load(spec, { nodeId: null, title: 'new draft' }));
+    send
+      .mockRejectedValueOnce(new TypeError('response lost'))
+      .mockResolvedValueOnce(
+        Response.json({ node: { id: 'created-once', title: 'new draft' }, revision: 1 }),
+      );
+    await act(async () => {
+      expect(await state.saveNow()).toBe(false);
+    });
+    await act(async () => {
+      expect(await state.saveNow()).toBe(true);
+    });
+    const [lost, retried] = send.mock.calls.slice(-2).map((call) => JSON.parse(call[1].body));
+    expect(lost.operation_id).toMatch(/^[a-f0-9]{32}$/);
+    expect(retried.operation_id).toBe(lost.operation_id);
+    expect(state.nodeId).toBe('created-once');
+
+    // The first create reached the server, but the retry now contains further edits.
+    await act(async () => state.load(spec, { nodeId: null, title: 'another draft' }));
+    send
+      .mockRejectedValueOnce(new TypeError('response lost'))
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            detail: 'conflict',
+            draft_node_id: 'existing',
+            current_title: 'another draft',
+            current_revision: 2,
+          },
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json({ node: { id: 'existing', title: 'edited' }, revision: 3 }));
+    await act(async () => {
+      expect(await state.saveNow()).toBe(false);
+    });
+    await act(async () => rename('edited'));
+    await act(async () => {
+      expect(await state.saveNow()).toBe(false);
+    });
+    expect(state.nodeId).toBe('existing');
+    expect(state.saveState).toBe('conflict');
+    expect(state.dirty).toBe(true);
+    const [original, changed] = send.mock.calls.slice(-2).map((call) => JSON.parse(call[1].body));
+    expect(original.operation_id).not.toBe(lost.operation_id);
+    expect(changed.operation_id).toBe(original.operation_id);
+    await act(async () => state.resolveConflict('overwrite'));
+    const [url, init] = send.mock.calls.at(-1)!;
+    expect(url).toContain('existing');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toMatchObject({
+      expected_revision: 2,
+      expected_title: 'another draft',
+      title: 'edited',
+    });
+    expect(state.dirty).toBe(false);
   } finally {
     await act(async () => root.unmount());
   }

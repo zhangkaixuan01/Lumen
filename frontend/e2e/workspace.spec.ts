@@ -1,0 +1,217 @@
+import { expect, test, type Page, type APIRequestContext } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+
+async function login(page: Page, request: APIRequestContext) {
+  const signup = await request.post('/api/v1/auth/register', {
+    data: {
+      username: 'pager' + Date.now(),
+      nickname: '工作区回归',
+      password: 'sample-local-password',
+    },
+  });
+  expect(signup.ok()).toBeTruthy();
+  const { access_token, user } = await signup.json();
+  await page.addInitScript(
+    ({ access_token, user }) => {
+      localStorage.setItem('lumen_access_token', access_token);
+      localStorage.setItem('lumen_auth_user', JSON.stringify(user));
+    },
+    { access_token, user },
+  );
+  return { headers: { Authorization: 'Bearer ' + access_token }, user };
+}
+
+test('workspace pages, failure recovery, search, sorting and cross-page selection', async ({
+  page,
+  request,
+}) => {
+  const { user } = await login(page, request);
+  execFileSync(
+    '.venv/bin/python',
+    [
+      '-c',
+      `
+import asyncio, sys
+from datetime import UTC, datetime, timedelta
+from app.core.database import get_session_factory
+from app.models.canvas import Canvas
+async def seed():
+    async with get_session_factory()() as db:
+        now = datetime.now(UTC)
+        for i in range(1200):
+            t = now - timedelta(minutes=i)
+            db.add(Canvas(user_id=sys.argv[1], title=("Match-" if i < 101 else "Project-")+str(i),
+                          created_at=t, updated_at=t, space_type="personal"))
+        await db.commit()
+asyncio.run(seed())
+`,
+      user.id,
+    ],
+    { cwd: '../backend' },
+  );
+  const urls: URL[] = [];
+  let failOnce = true;
+  await page.route('**/api/v1/canvases?*', async (route) => {
+    const u = new URL(route.request().url());
+    urls.push(u);
+    if (failOnce && u.searchParams.has('before_id')) {
+      failOnce = false;
+      return route.fulfill({ status: 503, json: { detail: 'busy' } });
+    }
+    return route.continue();
+  });
+  await page.goto('/#workspace');
+  const named = (s: string) => page.getByText(s, { exact: true }).first();
+  await expect(named('Match-0')).toBeVisible();
+  await expect(named('Match-48')).toHaveCount(0);
+  expect(urls.filter((u) => u.searchParams.has('before_id'))).toHaveLength(0);
+  expect(urls.at(-1)?.searchParams.get('limit')).toBe('49');
+  await named('加载更多').click();
+  await expect(named('重试')).toBeVisible();
+  await expect(named('Match-0')).toBeVisible();
+  await named('重试').click();
+  await expect(named('Match-48')).toBeVisible();
+  expect(urls.at(-1)?.search).toBe(urls.at(-2)?.search);
+  const input = page.getByPlaceholder('搜索项目或画布…');
+  await input.fill('Project-1199');
+  await expect(named('Project-1199')).toBeVisible();
+  expect(urls.at(-1)?.searchParams.get('search')).toBe('Project-1199');
+  await input.fill('');
+  await expect(named('Match-0')).toBeVisible();
+  await named('最近更新').click();
+  await named('最早创建').click();
+  await expect(named('Project-1199')).toBeVisible();
+  expect(urls.at(-1)?.searchParams.get('sort')).toBe('created_asc');
+  await input.fill('Match-');
+  await expect(named('Match-100')).toBeVisible();
+  await named('批量选择').click();
+  await named('全选').click();
+  await expect(named('已选 101 项')).toBeVisible();
+  expect(urls.at(-1)?.searchParams.has('before_created_at')).toBe(true);
+  await input.fill('Project-');
+  await expect(named('Project-1199')).toBeVisible();
+  await named('批量选择').click();
+  await named('全选').click();
+  await expect(page.getByText(/每次最多操作 200 个画布/).first()).toBeVisible();
+  await expect(named('已选 0 项')).toBeVisible();
+});
+
+test('layout worker runs on demand and writes back new positions', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const create = await request.post('/api/v1/canvases', { headers, data: { title: 'Layout' } });
+  const { id } = await create.json();
+  for (let i = 0; i < 3; i++) {
+    const r = await request.post('/api/v1/canvases/' + id + '/nodes', {
+      headers,
+      data: {
+        node_type: 'text',
+        title: 'Layout' + i,
+        position_x: i * 340,
+        position_y: 50,
+      },
+    });
+    expect(r.ok()).toBeTruthy();
+  }
+  const workers: string[] = [];
+  page.on('worker', (worker) => workers.push(worker.url()));
+  await page.goto('/#canvas/' + id);
+  await expect(page.locator('.react-flow__node:visible')).toHaveCount(3);
+  const layout = page.getByRole('button', { name: '整理排版' });
+  await expect(layout).toBeVisible();
+  expect(workers.some((w) => w.includes('elk-worker'))).toBe(false);
+  // Pause one outgoing job, independent of the browser's worker script cache.
+  // The worker still loads and computes the actual layout.
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (message?.cmd !== 'layout') return Reflect.apply(post, this, [message, ...args]);
+      Worker.prototype.postMessage = post;
+      Object.assign(window, { resumeLayout: () => Reflect.apply(post, this, [message, ...args]) });
+    };
+  });
+  await layout.press('Enter');
+  await page.waitForFunction(() => 'resumeLayout' in window, undefined, { timeout: 8000 });
+  const card = page.locator('.react-flow__node').filter({ hasText: 'Layout0' }).first();
+  await card.getByText('Layout0', { exact: true }).dblclick();
+  const title = page.locator('.react-flow__node input:focus');
+  await title.fill('DuringLayout');
+  const committed = page.waitForResponse(
+    (r) => r.request().method() === 'PATCH' && r.url().includes('/nodes/'),
+  );
+  await title.press('Enter');
+  expect((await committed).ok()).toBeTruthy();
+  await page.evaluate(() => (window as Window & { resumeLayout: () => void }).resumeLayout());
+  await expect(page.getByText(/排版期间画布发生变化/).first()).toBeVisible();
+  await expect(page.getByText('DuringLayout', { exact: true }).first()).toBeVisible();
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === 'PATCH' && r.url().endsWith('/nodes/batch'),
+    { timeout: 15000 },
+  );
+  await layout.press('Enter');
+  expect((await saved).ok()).toBeTruthy();
+  expect(workers.some((w) => w.includes('elk-worker'))).toBe(true);
+});
+
+test('a transient read error after reconnect retries the snapshot without another edit', async ({
+  page,
+  request,
+}) => {
+  const { headers } = await login(page, request);
+  const create = await request.post('/api/v1/canvases', { headers, data: { title: 'Reconnect' } });
+  const { id } = await create.json();
+  const base = '/api/v1/canvases/' + id;
+  const make = await request.post(base + '/nodes', {
+    headers,
+    data: { node_type: 'text', title: 'ReconnectCard', position_x: 80, position_y: 100 },
+  });
+  expect(make.ok()).toBeTruthy();
+  await page.goto('/#canvas/' + id);
+  await expect(page.getByText('ReconnectCard', { exact: true }).first()).toBeVisible();
+  let probes = 0;
+  await page.route('**/canvases/' + id + '/bootstrap*', async (route) => {
+    probes++;
+    if (probes === 1) return route.fulfill({ status: 503, json: { detail: 'temporary' } });
+    return route.continue();
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => probes, { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.getByText('ReconnectCard', { exact: true }).first()).toBeVisible();
+});
+
+test('root filters do not hide project contents and failed folder reads stay in place', async ({
+  page,
+  request,
+}) => {
+  const { headers } = await login(page, request);
+  const project = await request.post('/api/v1/folders', {
+    headers,
+    data: { name: 'FolderTest', space_type: 'personal' },
+  });
+  expect(project.ok()).toBeTruthy();
+  const { id } = await project.json();
+  const create = await request.post('/api/v1/canvases', {
+    headers,
+    data: { title: 'InsideProject', folder_id: id },
+  });
+  expect(create.ok()).toBeTruthy();
+  await page.goto('/#workspace');
+  const named = (s: string) => page.getByText(s, { exact: true }).first();
+  await page.locator('main').getByText('全部内容', { exact: true }).click();
+  await named('仅看项目').click();
+  await page.getByPlaceholder('搜索项目或画布…').fill('FolderTest');
+  let folderReads = 0;
+  await page.route('**/api/v1/folders/' + id, (route) => {
+    folderReads++;
+    if (folderReads === 1) return route.fulfill({ status: 503, json: { detail: 'busy' } });
+    return route.continue();
+  });
+  await page.locator('main').getByText('FolderTest', { exact: true }).first().click();
+  await expect(named('重试')).toBeVisible();
+  const newCanvas = page.getByRole('button', { name: '新建画布', exact: true });
+  await expect(newCanvas).toBeDisabled();
+  await named('重试').click();
+  await expect(named('InsideProject')).toBeVisible();
+  await expect(newCanvas).toBeEnabled();
+  expect(folderReads).toBe(2);
+  await expect(page.getByPlaceholder('搜索项目或画布…')).toHaveValue('');
+});

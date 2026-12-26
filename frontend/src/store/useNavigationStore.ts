@@ -174,13 +174,8 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
       workspaceFolderCanEdit:
         opts && 'folder' in opts ? true : state.workspaceFolderCanEdit,
     }));
-    const cs = getCanvasStoreState();
-    if (cs) {
-      cs.syncActiveFolderMemoriesView();
-      if (opts?.folder?.id) {
-        void cs.loadFolderMemories(opts.folder.id).catch(() => {});
-      }
-    }
+    // WorkspacePage shares its cancellable folder read with the memory store.
+    getCanvasStoreState()?.syncActiveFolderMemoriesView();
     if (typeof window !== 'undefined' && window.location.hash !== '#workspace') {
       window.history.pushState(null, '', '#workspace');
     }
@@ -287,13 +282,8 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
       workspaceFolder: folder,
       workspaceFolderCanEdit: true,
     });
-    const cs = getCanvasStoreState();
-    if (cs) {
-      cs.syncActiveFolderMemoriesView();
-      if (folder?.id) {
-        void cs.loadFolderMemories(folder.id).catch(() => {});
-      }
-    }
+    // WorkspacePage shares its cancellable folder read with the memory store.
+    getCanvasStoreState()?.syncActiveFolderMemoriesView();
   },
 
   setWorkspaceFolderCanEdit: (canEdit) => {

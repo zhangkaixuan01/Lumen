@@ -365,6 +365,8 @@ export function useCanvasStream(canvasId: string) {
     let pendingRetryReconcile = false;
     let reconcileRetryUsed = false;
     let lastReconcileAt = 0;
+    const lifetime = new AbortController();
+    let failedReads = 0;
     const sseTouchedNodeIds = new Set<string>();
     const sseTouchedEdgeIds = new Set<string>();
 
@@ -549,6 +551,8 @@ export function useCanvasStream(canvasId: string) {
         reconcileRetryUsed = false;
       }
       lastReconcileAt = Date.now();
+      let retryDelay = 0;
+      let receivedSnapshot = false;
       const streamIdBefore = getLatestStreamId();
       sseTouchedNodeIds.clear();
       sseTouchedEdgeIds.clear();
@@ -556,9 +560,12 @@ export function useCanvasStream(canvasId: string) {
         const boot = await fetchCanvasBootstrap(originCanvasId, {
           messagesLimit: 50,
           includeVersions: false,
+          signal: lifetime.signal,
         });
         if (!isCanvasStillActive()) return;
 
+        receivedSnapshot = true;
+        failedReads = 0;
         const detail = boot.canvas;
         const snapshot = boot.runtime;
         const latestCanvas = useCanvasStore.getState();
@@ -734,6 +741,14 @@ export function useCanvasStream(canvasId: string) {
           const latestCanvas = useCanvasStore.getState();
           latestCanvas.setWorkspaceFolder(null);
           latestCanvas.enterWorkspace({ space: 'personal', folder: null });
+        } else if (!receivedSnapshot && navigator.onLine !== false && (!status || status === 408 || status === 429 || status >= 500)) {
+          // Only retry the read. Never replay an edit or a paid generation after a lost response.
+          failedReads++;
+          if (failedReads <= 3) {
+            retryDelay = 1500 * 2 ** (failedReads - 1);
+          } else if (failedReads === 4) {
+            useRuntimeStore.getState().showToast('暂时无法同步画布，当前内容可能不是最新版本，请检查网络', 'warning');
+          }
         }
       } finally {
         reconcileInFlight = false;
@@ -746,6 +761,8 @@ export function useCanvasStream(canvasId: string) {
         } else if (pendingRetryReconcile && isCanvasStillActive()) {
           pendingRetryReconcile = false;
           scheduleReconcile(450, true);
+        } else if (retryDelay && isCanvasStillActive()) {
+          scheduleReconcile(retryDelay, true);
         }
       }
     };
@@ -2543,15 +2560,24 @@ export function useCanvasStream(canvasId: string) {
       }
     };
 
+    const handleOffline = () => {
+      if (!isCanvasStillActive()) return;
+      streamDisconnected = true;
+      useRuntimeStore.getState().showToast('网络已断开，未确认的修改可能未保存，联网后将重新同步画布', 'warning');
+    };
     const handleOnline = () => {
+      failedReads = 0;
       if (isCanvasStillActive()) {
         scheduleReconcile(400);
       }
     };
 
     const handleReconcileRequest = (ev: Event) => {
-      const targetCid = (ev as CustomEvent<{ canvasId?: string }>).detail?.canvasId;
+      const { canvasId: targetCid, nodeId } = (ev as CustomEvent<{
+        canvasId?: string; nodeId?: string;
+      }>).detail ?? {};
       if (targetCid && targetCid !== originCanvasId) return;
+      if (nodeId && !useCanvasStore.getState().nodes.some(n => n.id === nodeId)) return;
       if (isCanvasStillActive()) {
         scheduleReconcile(150);
       }
@@ -2562,11 +2588,13 @@ export function useCanvasStream(canvasId: string) {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
       window.addEventListener('lumen:canvas-reconcile', handleReconcileRequest);
     }
 
     return () => {
       disposed = true;
+      lifetime.abort();
       if (connectDelayTimer !== null && typeof window !== 'undefined') {
         window.clearTimeout(connectDelayTimer);
         connectDelayTimer = null;
@@ -2579,6 +2607,7 @@ export function useCanvasStream(canvasId: string) {
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
         window.removeEventListener('lumen:canvas-reconcile', handleReconcileRequest);
       }
       unsubscribe?.();

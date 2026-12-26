@@ -1,4 +1,6 @@
-import { getOrCreateDevSingleton } from '@/store/devSingleton';
+import ELK, { type ElkNode } from 'elkjs/lib/elk-api.js';
+import LayoutWorker from 'elkjs/lib/elk-worker.min.js?worker';
+import { nodeSize } from './flowGeometry';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 
@@ -6,76 +8,35 @@ const DEFAULT_WIDTH = 260;
 const DEFAULT_HEIGHT = 240;
 const HEADER_CLEARANCE_PX = 48;
 
-type ElkConstructor = typeof import('elkjs/lib/elk.bundled.js').default;
-const elkBag = getOrCreateDevSingleton<{ instance: InstanceType<ElkConstructor> | null }>(
-  'elkLayout:bag',
-  () => ({ instance: null }),
-);
-
-async function getElk() {
-  if (!elkBag.instance) {
-    const mod = await import('elkjs/lib/elk.bundled.js');
-    const ELK = mod.default;
-    elkBag.instance = new ELK();
+// Run the large layout algorithm off the UI thread and release its heap after each job.
+async function runLayout<T extends ElkNode>(graph: T, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const worker = new LayoutWorker();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  try {
+    const elk = new ELK({ workerFactory: () => worker });
+    const failure = new Promise<never>((_, reject) => {
+      cancel = () => reject(new DOMException('Layout canceled', 'AbortError'));
+      signal?.addEventListener('abort', cancel, { once: true });
+      worker.addEventListener('error', () => reject(new Error('Layout worker failed')));
+      worker.addEventListener('messageerror', () => reject(new Error('Invalid layout response')));
+      timeout = setTimeout(() => reject(new Error('Layout timed out')), 60_000);
+    });
+    return await Promise.race([elk.layout(graph), failure]);
+  } finally {
+    clearTimeout(timeout);
+    if (cancel) signal?.removeEventListener('abort', cancel);
+    worker.terminate();
   }
-  return elkBag.instance;
 }
 
 function safeFinite(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
 
-function inferUnmeasuredMediaCardHeight(node: LumenNode, width: number): number {
-  if (node.type !== 'mediaNode') return DEFAULT_HEIGHT;
-  if (node.data.modality === 'audio') return 196;
-  if (node.data.modality === 'text') return 278;
-
-  const ratioStr = String(node.data.output?.ratio || node.data.params?.ratio || '').trim();
-  if (ratioStr === '9:16') return 460;
-  if (ratioStr === '16:9') return 230;
-  if (ratioStr === '21:9') return 185;
-  if (ratioStr === '1:1') return 260;
-  if (ratioStr === '4:3') return 235;
-  if (ratioStr === '3:4') return 360;
-  if (ratioStr === '2:3') return 395;
-  if (ratioStr === '3:2') return 220;
-
-  const ratioMatch = ratioStr.match(/^(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)$/);
-  if (ratioMatch) {
-    const rw = Number(ratioMatch[1]);
-    const rh = Number(ratioMatch[2]);
-    if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0) {
-      return Math.max(180, Math.min(500, Math.round(width * (rh / rw))));
-    }
-  }
-
-  const outW = Number(node.data.output?.width ?? 0);
-  const outH = Number(node.data.output?.height ?? 0);
-  if (Number.isFinite(outW) && Number.isFinite(outH) && outW > 0 && outH > 0) {
-    return Math.max(180, Math.min(500, Math.round(width * (outH / outW))));
-  }
-
-  return DEFAULT_HEIGHT;
-}
-
-function getMediaNodeCardDims(node: LumenNode): { w: number; cardH: number } {
-  const rawW =
-    node.measured?.width ??
-    (node.type === 'mediaNode' ? node.data.cardWidth : undefined) ??
-    DEFAULT_WIDTH;
-  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_WIDTH;
-  const rawH =
-    node.measured?.height ??
-    (node.type === 'mediaNode' ? node.data.cardHeight : undefined);
-  const cardH =
-    typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0
-      ? rawH
-      : inferUnmeasuredMediaCardHeight(node, w);
-  return { w, cardH };
-}
-
 function getMediaNodeDims(node: LumenNode): { w: number; h: number } {
-  const { w, cardH } = getMediaNodeCardDims(node);
+  const { width: w, height: cardH } = nodeSize(node);
   return { w, h: cardH + HEADER_CLEARANCE_PX };
 }
 
@@ -83,6 +44,7 @@ export async function layoutGraphWithElk(
   nodes: LumenNode[],
   edges: LumenEdge[],
   direction: 'RIGHT' | 'DOWN' = 'RIGHT',
+  signal?: AbortSignal,
 ): Promise<LumenNode[]> {
   if (nodes.length === 0) return nodes;
 
@@ -110,7 +72,6 @@ export async function layoutGraphWithElk(
   }
 
   if (lockedIds.size < mediaNodes.length) {
-    const elk = await getElk();
     const validEdges = edges.filter(
       (e) => mediaIdSet.has(e.source) && mediaIdSet.has(e.target) && e.source !== e.target,
     );
@@ -137,7 +98,7 @@ export async function layoutGraphWithElk(
       })),
     };
 
-    const laidOut = await elk.layout(graph);
+    const laidOut = await runLayout(graph, signal);
     const finiteXs = mediaNodes
       .map((n) => n.position.x)
       .filter((v) => typeof v === 'number' && Number.isFinite(v));
@@ -218,11 +179,11 @@ export async function layoutGraphWithElk(
     const minY = Math.min(...members.map((m) => safeFinite(m.position.y, 0))) - PAD_TOP;
     const maxX =
       Math.max(
-        ...members.map((m) => safeFinite(m.position.x, 0) + getMediaNodeCardDims(m).w),
+        ...members.map((m) => safeFinite(m.position.x, 0) + nodeSize(m).width),
       ) + PAD_X;
     const maxY =
       Math.max(
-        ...members.map((m) => safeFinite(m.position.y, 0) + getMediaNodeCardDims(m).cardH),
+        ...members.map((m) => safeFinite(m.position.y, 0) + nodeSize(m).height),
       ) + PAD_BOTTOM;
     const width = Math.max(360, Math.round(safeFinite(maxX - minX, 360)));
     const height = Math.max(290, Math.round(safeFinite(maxY - minY, 290)));

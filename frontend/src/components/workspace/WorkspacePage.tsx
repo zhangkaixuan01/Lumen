@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { BATCH_LIMIT, useWorkspacePages } from './useWorkspacePages';
+import type { CanvasSort } from '@/api/workspace';
 import { createPortal } from 'react-dom';
 import {
   ArrowUpRight,
@@ -57,14 +59,13 @@ import {
   deleteFolderApi,
   disableCanvasShareApi,
   enableCanvasShareApi,
-  fetchCanvases,
   fetchFolderDetailApi,
   fetchFolders,
   renameFolderApi,
   updateCanvasApi,
   uploadAssetFile,
 } from '@/lib/api';
-import { formatRelativeTime, getCanvasCoverGradient, parseUtcMs } from '@/lib/formatTime';
+import { formatRelativeTime, getCanvasCoverGradient } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
@@ -87,7 +88,7 @@ function isAbortError(err: unknown): boolean {
   return Boolean((err as { aborted?: boolean }).aborted);
 }
 type ViewMode = 'grid' | 'list';
-type SortKey = 'updated_desc' | 'created_desc' | 'created_asc';
+
 
 interface RenameModalState {
   kind: 'folder' | 'canvas';
@@ -184,17 +185,39 @@ export function WorkspacePage() {
   const activeTeamMemberCount = Math.max(1, activeTeam?.member_count ?? 1);
 
   const [folders, setFolders] = useState<FolderItem[]>([]);
-  const [canvases, setCanvases] = useState<CanvasSummary[]>([]);
   const [activeFolderDetail, setActiveFolderDetail] = useState<FolderItem | null>(null);
   const [teamModalMode, setTeamModalMode] = useState<'manage' | 'join' | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [foldersLoading, setFoldersLoading] = useState(true);
+  const [folderError, setFolderError] = useState(false);
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [filterKind, setFilterKind] = useState<FilterKind>('all');
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<SortKey>('updated_desc');
+  const [sortBy, setSortBy] = useState<CanvasSort>('updated_desc');
+  const folderId = workspaceFolder?.id;
+  const teamId = workspaceSpace === 'team' ? effectiveTeamId : null;
+  const pages = useWorkspacePages({
+    spaceType: workspaceSpace,
+    folderId,
+    teamId,
+    userId: currentUser?.id,
+    search: searchQuery.trim(),
+    sort: sortBy,
+    enabled: filterKind !== 'folders',
+  });
+  const { canvases, setCanvases, reload: reloadCanvases } = pages;
+  const loading = foldersLoading || pages.loading;
+  const selectingAll = pages.busy === 'all';
+  // Project filters apply only at the root. Carrying a project name or "folders
+  // only" into the project itself would hide every canvas and the filter control.
+  const openProject = (folder: { id: string; name: string }) => {
+    setFilterKind('all');
+    setSearchQuery('');
+    setWorkspaceFolder(folder);
+  };
+
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
@@ -207,6 +230,9 @@ export function WorkspacePage() {
 
   // Multi-select mode (supports both owned canvases & owned project folders)
   const [selectionMode, setSelectionMode] = useState(false);
+  useEffect(() => {
+    if (!selectionMode) pages.cancelBatch();
+  }, [selectionMode, pages.cancelBatch]);
   const [selectedCanvasIds, setSelectedCanvasIds] = useState<Set<string>>(new Set());
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(new Set());
 
@@ -240,7 +266,9 @@ export function WorkspacePage() {
 
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const loadSeqRef = useRef(0);
+  const folderRequest = useRef<AbortController | null>(null);
+  const currentScope = useRef('');
+  const folderScope = JSON.stringify([currentUser?.id, workspaceSpace, teamId, folderId]);
   const creatingFolderRef = useRef(false);
   const creatingProjectRef = useRef(false);
   const inlineRenameSubmittingRef = useRef(false);
@@ -260,109 +288,87 @@ export function WorkspacePage() {
     }
   }, [isAuthenticated, loadTeams]);
 
-  const loadWorkspaceData = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    let redirectingToRoot = false;
-    setLoading(true);
+  const loadFolders = useCallback(async () => {
+    if (currentScope.current !== folderScope) return;
+    folderRequest.current?.abort();
+    const controller = new AbortController();
+    folderRequest.current = controller;
+    const { signal } = controller;
+    setFoldersLoading(true);
+    setFolderError(false);
+    if (folderId) useNavigationStore.getState().setWorkspaceFolderCanEdit(false);
     try {
-      const teamParam = workspaceSpace === 'team' ? effectiveTeamId : null;
-      if (workspaceFolder) {
-        const [folderDetail, initialFolderCanvases, spaceFolders] = await Promise.all([
-          fetchFolderDetailApi(workspaceFolder.id).catch(() => null),
-          fetchCanvases({
-            spaceType: workspaceSpace,
-            teamId: teamParam,
-            folderId: workspaceFolder.id,
-          }).catch(() => [] as CanvasSummary[]),
-          fetchFolders(workspaceSpace, teamParam).catch(() => [] as FolderItem[]),
-        ]);
-        if (seq !== loadSeqRef.current) return;
-        if (folderDetail === null) {
-          redirectingToRoot = true;
-          setActiveFolderDetail(null);
-          setFolders([]);
-          setCanvases([]);
-          if (workspaceSpace === 'team') {
-            void useTeamStore.getState().loadTeams().catch(() => {});
-          }
-          setWorkspaceFolder(null);
-          return;
+      const read = folderId ? fetchFolderDetailApi(folderId, signal) : null;
+      const [detail, list, syncedMemories] = await Promise.all([
+        read,
+        fetchFolders(workspaceSpace, teamId, signal),
+        folderId && read ? getCanvasStoreState()?.loadFolderMemories(folderId, read) : null,
+      ]);
+      if (signal.aborted) return;
+      if (detail && detail.space_type !== workspaceSpace) {
+        if (detail.team_id) useTeamStore.getState().setActiveTeamId(detail.team_id);
+        useNavigationStore.getState().enterWorkspace({
+          space: detail.space_type,
+          folder: { id: detail.id, name: detail.name },
+        });
+        return;
+      }
+      if (detail?.space_type === 'team' && detail.team_id && detail.team_id !== teamId) {
+        useTeamStore.getState().setActiveTeamId(detail.team_id);
+        return;
+      }
+      setFolders(list);
+      setActiveFolderDetail(detail);
+      if (detail) {
+        const memories = syncedMemories ?? detail.settings?.memories;
+        if (Array.isArray(memories)) {
+          setFolderMemoriesById((prev) => ({ ...prev, [detail.id]: memories }));
         }
-        let resolvedCanvases = initialFolderCanvases;
-        let resolvedFolders = spaceFolders;
-        if (
-          folderDetail.space_type === 'team' &&
-          folderDetail.team_id &&
-          folderDetail.team_id !== effectiveTeamId
-        ) {
-          useTeamStore.getState().setActiveTeamId(folderDetail.team_id);
-          const [teamCanvases, teamFolders] = await Promise.all([
-            fetchCanvases({
-              spaceType: 'team',
-              teamId: folderDetail.team_id,
-              folderId: folderDetail.id,
-            }).catch(() => initialFolderCanvases),
-            fetchFolders('team', folderDetail.team_id).catch(() => spaceFolders),
-          ]);
-          if (seq !== loadSeqRef.current) return;
-          resolvedCanvases = teamCanvases;
-          resolvedFolders = teamFolders;
-        }
-        setFolders(resolvedFolders);
-        setCanvases(resolvedCanvases);
-        setActiveFolderDetail(folderDetail);
-        if (Array.isArray(folderDetail.settings?.memories)) {
-          const detailMems = folderDetail.settings.memories;
-          setFolderMemoriesById((prev) => ({ ...prev, [folderDetail.id]: detailMems }));
-        }
-        useNavigationStore
-          .getState()
-          .setWorkspaceFolderCanEdit(folderDetail.can_edit !== false);
-        getCanvasStoreState()?.syncActiveFolderFromWorkspace(folderDetail);
-      } else {
-        const [fldList, cvsList] = await Promise.all([
-          fetchFolders(workspaceSpace, teamParam),
-          fetchCanvases({ spaceType: workspaceSpace, teamId: teamParam, rootOnly: true }),
-        ]);
-        if (seq !== loadSeqRef.current) return;
-        setActiveFolderDetail(null);
-        setFolders(fldList);
-        setCanvases(cvsList);
+        useNavigationStore.getState().setWorkspaceFolderCanEdit(detail.can_edit !== false);
+        getCanvasStoreState()?.syncActiveFolderFromWorkspace(detail);
       }
     } catch (err) {
-      if (seq !== loadSeqRef.current || isAbortError(err)) return;
-      if (workspaceSpace === 'team') {
-        void useTeamStore.getState().loadTeams().catch(() => {});
-        if (workspaceFolder) {
-          redirectingToRoot = true;
-          setWorkspaceFolder(null);
-        }
-      } else if (workspaceFolder) {
-        redirectingToRoot = true;
+      if (signal.aborted) return;
+      // Only a confirmed permission loss / deletion should navigate away from a project.
+      const status = (err as { status?: number }).status;
+      if (folderId && (status === 403 || status === 404)) {
         setWorkspaceFolder(null);
+        if (workspaceSpace === 'team')
+          void useTeamStore
+            .getState()
+            .loadTeams()
+            .catch(() => {});
+      } else {
+        setFolderError(true);
       }
-      showToast(err instanceof Error ? err.message : t.workspace.toastLoadFailed, 'warning');
     } finally {
-      if (seq === loadSeqRef.current && !redirectingToRoot) {
-        setLoading(false);
-      }
+      if (!signal.aborted) setFoldersLoading(false);
     }
-  }, [
-    workspaceSpace,
-    effectiveTeamId,
-    workspaceFolder,
-    setWorkspaceFolder,
-    showToast,
-    t.workspace.toastLoadFailed,
-  ]);
+  }, [folderScope, workspaceSpace, teamId, folderId, setWorkspaceFolder]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    await Promise.all([loadFolders(), reloadCanvases()]);
+  }, [loadFolders, reloadCanvases]);
+
+  useEffect(() => {
+    currentScope.current = folderScope;
+    setFolders([]);
+    setActiveFolderDetail(null);
+    void loadFolders();
+    return () => {
+      currentScope.current = '';
+      folderRequest.current?.abort();
+    };
+  }, [folderScope, loadFolders]);
 
   useEffect(() => {
     setSelectionMode(false);
     setSelectedCanvasIds(new Set());
     setSelectedFolderIds(new Set());
     setOpenMenu(null);
-    void loadWorkspaceData();
-  }, [loadWorkspaceData]);
+    setShareDialogCanvasId(null);
+    setDeleteConfirm(null);
+  }, [folderScope, sortBy, filterKind, searchQuery]);
 
   useEffect(() => {
     const onPermUpdated = () => {
@@ -467,9 +473,12 @@ export function WorkspacePage() {
     [currentUser?.id, workspaceSpace],
   );
 
-  const activeFolderCanEdit = workspaceFolder
-    ? activeFolderDetail?.can_edit !== false
-    : true;
+  const folderUnavailable = foldersLoading || folderError;
+  const folderAccessPending =
+    !!workspaceFolder && (folderUnavailable || activeFolderDetail?.id !== workspaceFolder.id);
+  const activeFolderReadOnly =
+    !!workspaceFolder && !folderAccessPending && activeFolderDetail?.can_edit === false;
+  const activeFolderCanEdit = !folderAccessPending && !activeFolderReadOnly;
   const activeFolderPendingReqId = workspaceFolder
     ? (activeFolderDetail?.pending_request_id ?? null)
     : null;
@@ -480,7 +489,7 @@ export function WorkspacePage() {
   /* --- Handlers --- */
 
   const handleCreateProject = async () => {
-    if (creatingProjectRef.current) return;
+    if (creatingProjectRef.current || !activeFolderCanEdit) return;
     creatingProjectRef.current = true;
     try {
       if (workspaceSpace === 'team' && effectiveTeamId && activeTeamId !== effectiveTeamId) {
@@ -566,7 +575,7 @@ export function WorkspacePage() {
       setInlineRenameValue(created.name);
       if (workspaceFolder) {
         setActiveFolderDetail(created);
-        setWorkspaceFolder({ id: created.id, name: created.name });
+        openProject({ id: created.id, name: created.name });
       } else {
         void fetchFolders(workspaceSpace, teamParam)
           .then((list) => {
@@ -692,6 +701,11 @@ export function WorkspacePage() {
   };
 
   const toggleCanvasSelection = (canvasId: string) => {
+    if (selectingAll) return;
+    if (!selectedCanvasIds.has(canvasId) && selectedCanvasIds.size >= BATCH_LIMIT) {
+      showToast(batchLimitMessage, 'warning');
+      return;
+    }
     setSelectedCanvasIds((prev) => {
       const next = new Set(prev);
       if (next.has(canvasId)) {
@@ -704,6 +718,7 @@ export function WorkspacePage() {
   };
 
   const toggleFolderSelection = (folderId: string) => {
+    if (selectingAll) return;
     setSelectedFolderIds((prev) => {
       const next = new Set(prev);
       if (next.has(folderId)) {
@@ -1243,20 +1258,7 @@ export function WorkspacePage() {
     workspaceFolder || filterKind === 'canvases'
       ? []
       : folders.filter((f) => !q || f.name.toLowerCase().includes(q));
-  const visibleCanvases =
-    filterKind === 'folders'
-      ? []
-      : [...canvases]
-          .filter((c) => !q || c.title.toLowerCase().includes(q))
-          .sort((a, b) => {
-            if (sortBy === 'created_asc') {
-              return parseUtcMs(a.created_at) - parseUtcMs(b.created_at);
-            }
-            if (sortBy === 'created_desc') {
-              return parseUtcMs(b.created_at) - parseUtcMs(a.created_at);
-            }
-            return parseUtcMs(b.updated_at) - parseUtcMs(a.updated_at);
-          });
+  const visibleCanvases = filterKind === 'folders' || pages.loading ? [] : canvases;
 
   const ownedVisibleFolders = visibleFolders.filter((f) => isItemOwned(f));
   const ownedVisibleCanvases = visibleCanvases.filter((c) => isItemOwned(c));
@@ -1270,7 +1272,7 @@ export function WorkspacePage() {
   const totalOwnedSelectableCount = ownedVisibleFolders.length + ownedVisibleCanvases.length;
   const canMoveToOtherSpace = workspaceSpace === 'team' || Boolean(effectiveTeamId);
   const allOwnedSelected =
-    totalOwnedSelectableCount > 0 &&
+    !pages.more && totalOwnedSelectableCount > 0 &&
     ownedVisibleFolders.every((f) => selectedFolderIds.has(f.id)) &&
     ownedVisibleCanvases.every((c) => selectedCanvasIds.has(c.id));
 
@@ -1280,7 +1282,7 @@ export function WorkspacePage() {
     const allowedCanvasSet = new Set(
       (filterKind === 'folders'
         ? []
-        : canvases.filter((c) => (!q || c.title.toLowerCase().includes(q)) && isItemOwned(c))
+        : canvases.filter(isItemOwned)
       ).map((c) => c.id),
     );
     setSelectedCanvasIds((prev) => {
@@ -1322,7 +1324,10 @@ export function WorkspacePage() {
     });
   }, [selectionMode, workspaceFolder, filterKind, q, canvases, folders, isItemOwned]);
 
-  const handleToggleSelectAll = () => {
+  const batchLimitMessage = locale === 'zh-CN'
+    ? '每次最多操作 200 个画布，请缩小搜索范围或分批选择'
+    : 'Select at most 200 canvases per batch. Narrow your search or select fewer items.';
+  const handleToggleSelectAll = async () => {
     if (allOwnedSelected) {
       setSelectedFolderIds((prev) => {
         const next = new Set(prev);
@@ -1335,16 +1340,15 @@ export function WorkspacePage() {
         return next;
       });
     } else {
-      setSelectedFolderIds((prev) => {
-        const next = new Set(prev);
-        for (const f of ownedVisibleFolders) next.add(f.id);
-        return next;
-      });
-      setSelectedCanvasIds((prev) => {
-        const next = new Set(prev);
-        for (const c of ownedVisibleCanvases) next.add(c.id);
-        return next;
-      });
+      const rest = pages.more ? await pages.fetchPages('all', isItemOwned) : [];
+      if (!rest) return;
+      const ids = new Set([...ownedVisibleCanvases, ...rest.filter(isItemOwned)].map(c => c.id));
+      if (ids.size > BATCH_LIMIT) {
+        showToast(batchLimitMessage, 'warning');
+        return;
+      }
+      setSelectedFolderIds(new Set(ownedVisibleFolders.map(f => f.id)));
+      setSelectedCanvasIds(ids);
     }
   };
 
@@ -1356,7 +1360,7 @@ export function WorkspacePage() {
     canvases: t.workspace.filterCanvases,
   };
 
-  const sortLabelMap: Record<SortKey, string> = {
+  const sortLabelMap: Record<CanvasSort, string> = {
     updated_desc: t.workspace.sortRecentUpdated,
     created_desc: t.workspace.sortNewestCreated,
     created_asc: t.workspace.sortOldestCreated,
@@ -1544,7 +1548,7 @@ export function WorkspacePage() {
                 tabIndex={0}
                 onClick={() => {
                   setActiveFolderDetail(fld);
-                  setWorkspaceFolder({ id: fld.id, name: fld.name });
+                  openProject({ id: fld.id, name: fld.name });
                   setMobileRailOpen(false);
                 }}
                 onDoubleClick={(e) => {
@@ -1565,7 +1569,7 @@ export function WorkspacePage() {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     setActiveFolderDetail(fld);
-                    setWorkspaceFolder({ id: fld.id, name: fld.name });
+                    openProject({ id: fld.id, name: fld.name });
                     setMobileRailOpen(false);
                   }
                 }}
@@ -1716,7 +1720,7 @@ export function WorkspacePage() {
             onClick={() => {
               setOpenMenu(null);
               setActiveFolderDetail(folder);
-              setWorkspaceFolder({ id: folder.id, name: folder.name });
+              openProject({ id: folder.id, name: folder.name });
             }}
             className={menuItemCls}
           >
@@ -2092,10 +2096,10 @@ export function WorkspacePage() {
                       </h1>
                     )}
                     <span className="shrink-0 text-[12px] text-fg-faint tabular-nums">
-                      ({canvases.length})
+                      ({pages.total ?? canvases.length})
                     </span>
 
-                    {!activeFolderCanEdit && (
+                    {activeFolderReadOnly && (
                       <Badge tone="warn" className="shrink-0">
                         <Lock className="h-3 w-3 shrink-0" />
                         <span>
@@ -2115,6 +2119,7 @@ export function WorkspacePage() {
                         <Button
                           variant="secondary"
                           size="sm"
+                          disabled={folderAccessPending}
                           onClick={() => openSettingsModal(true, 'memory', 'project')}
                           title={t.workspace.projectMemoryTip}
                           icon={<Brain className="h-3.5 w-3.5 shrink-0 text-accent" />}
@@ -2159,6 +2164,7 @@ export function WorkspacePage() {
                     ref={searchInputRef}
                     type="text"
                     value={searchQuery}
+                    maxLength={200}
                     onFocus={() => setSearchFocused(true)}
                     onBlur={() => setSearchFocused(false)}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -2330,7 +2336,10 @@ export function WorkspacePage() {
                 <Button
                   variant="secondary"
                   size="md"
-                  disabled={!selectionMode && totalOwnedSelectableCount === 0}
+                  disabled={
+                    !selectionMode &&
+                    (loading || folderError || (totalOwnedSelectableCount === 0 && !pages.more))
+                  }
                   icon={<CheckSquare className="h-3.5 w-3.5" />}
                   onClick={() => {
                     setOpenMenu(null);
@@ -2367,7 +2376,7 @@ export function WorkspacePage() {
                 )}
 
                 {/* Primary + New Canvas Button (or Read-Only Folder Request Action) */}
-                {workspaceFolder && !activeFolderCanEdit ? (
+                {workspaceFolder && activeFolderReadOnly ? (
                   activeFolderPendingReqId ? (
                     <Badge tone="warn" className="h-8 shrink-0 whitespace-nowrap px-3 text-[12px]">
                       <Clock className="h-3.5 w-3.5 shrink-0" />
@@ -2397,6 +2406,7 @@ export function WorkspacePage() {
                     data-card-btn="true"
                     icon={<Plus className="h-4 w-4" />}
                     className="shrink-0 whitespace-nowrap"
+                    disabled={!activeFolderCanEdit}
                     onClick={() => void handleCreateProject()}
                   >
                     {locale === 'zh-CN' ? '新建画布' : t.workspace.newProject}
@@ -2406,18 +2416,20 @@ export function WorkspacePage() {
             </div>
 
             {/* Top Slide-In Batch Selection Bar */}
-            {selectionMode && (
+            {selectionMode && !folderUnavailable && (
               <div className="lumen-anim-popover mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-accent/30 bg-elevated px-3.5 py-2 shadow-lm-sm">
                 <div className="flex items-center gap-2.5">
                   <Badge tone="accent" className="px-2.5 py-1 text-[12px]">
                     {t.workspace.selectedCount(totalSelectedCount)}
                   </Badge>
-                  {totalOwnedSelectableCount > 0 && (
+                  {(totalOwnedSelectableCount > 0 || pages.more) && (
                     <Button
                       variant="ghost"
                       size="sm"
                       icon={<CheckSquare className="h-3.5 w-3.5" />}
-                      onClick={handleToggleSelectAll}
+                      loading={selectingAll}
+                      disabled={loading || !!pages.busy}
+                      onClick={() => void handleToggleSelectAll()}
                     >
                       {allOwnedSelected ? t.workspace.deselectAll : t.workspace.selectAll}
                     </Button>
@@ -2428,7 +2440,7 @@ export function WorkspacePage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={scopedSelectedIds.length === 0 || scopedSelectedFolderIds.length > 0}
+                    disabled={selectingAll || scopedSelectedIds.length === 0 || scopedSelectedFolderIds.length > 0}
                     icon={<FolderInput className="h-3.5 w-3.5" />}
                     onClick={() => void handleOpenMoveToFolderModal(scopedSelectedIds)}
                   >
@@ -2439,7 +2451,7 @@ export function WorkspacePage() {
                       variant="secondary"
                       size="sm"
                       disabled={
-                        scopedSelectedIds.length === 0 ||
+                        selectingAll || scopedSelectedIds.length === 0 ||
                         scopedSelectedFolderIds.length > 0 ||
                         !canMoveToOtherSpace
                       }
@@ -2457,7 +2469,7 @@ export function WorkspacePage() {
                   <Button
                     variant="danger"
                     size="sm"
-                    disabled={totalSelectedCount === 0}
+                    disabled={selectingAll || totalSelectedCount === 0}
                     icon={<Trash2 className="h-3.5 w-3.5" />}
                     onClick={() =>
                       setDeleteConfirm({
@@ -2514,6 +2526,13 @@ export function WorkspacePage() {
                   ))}
                 </div>
               )
+            ) : folderError || (pages.failed && !pages.more) ? (
+              <div role="alert" className="flex items-center justify-center gap-3 py-12 text-sm text-fg-muted">
+                {t.workspace.toastLoadFailed}
+                <Button variant="secondary" size="sm" onClick={() => void loadWorkspaceData()}>
+                  {locale === 'zh-CN' ? '重试' : 'Retry'}
+                </Button>
+              </div>
             ) : visibleFolders.length === 0 && visibleCanvases.length === 0 ? (
               <div className="rounded-[12px] border border-line bg-panel py-8">
                 {hasActiveSearchOrFilter ? (
@@ -2625,7 +2644,7 @@ export function WorkspacePage() {
                           if (folderOwned) toggleFolderSelection(folder.id);
                         } else {
                           setActiveFolderDetail(folder);
-                          setWorkspaceFolder({ id: folder.id, name: folder.name });
+                          openProject({ id: folder.id, name: folder.name });
                         }
                       }}
                       className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
@@ -2996,7 +3015,7 @@ export function WorkspacePage() {
                           if (folderOwned) toggleFolderSelection(folder.id);
                         } else {
                           setActiveFolderDetail(folder);
-                          setWorkspaceFolder({ id: folder.id, name: folder.name });
+                          openProject({ id: folder.id, name: folder.name });
                         }
                       }}
                       className={`group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors first:rounded-t-[12px] last:rounded-b-[12px] select-none ${
@@ -3313,6 +3332,17 @@ export function WorkspacePage() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {!loading && !folderError && pages.more && (
+              <div className="mt-5 flex items-center justify-center gap-3 text-sm text-fg-muted">
+                {pages.failed && <span role="alert">{t.workspace.toastLoadFailed}</span>}
+                <Button variant="secondary" size="sm" loading={!!pages.busy}
+                  onClick={() => void pages.fetchPages('next')}>
+                  {pages.failed
+                    ? (locale === 'zh-CN' ? '重试' : 'Retry')
+                    : (locale === 'zh-CN' ? '加载更多' : 'Load more')}
+                </Button>
               </div>
             )}
           </div>

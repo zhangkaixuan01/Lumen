@@ -560,7 +560,7 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             r_draft = await client.post(
                 f"/api/v1/canvases/{cid}/timeline-draft",
                 headers=h_owner,
-                json={"timeline_spec": base_spec, "title": "第1集精剪草稿"},
+                json={"timeline_spec": base_spec, "title": "第1集精剪草稿", "operation_id": "retry-draft-00000001"},
             )
             assert r_draft.status_code == 200, r_draft.text
             draft_node = r_draft.json()["node"]
@@ -569,6 +569,19 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             assert draft_node["status"] == "idle"
             assert not draft_node["output"].get("url")
             assert r_draft.json()["revision"] == 1
+            retry = await client.post(
+                f"/api/v1/canvases/{cid}/timeline-draft",
+                headers=h_owner,
+                json={"timeline_spec": base_spec, "title": "第1集精剪草稿", "operation_id": "retry-draft-00000001"},
+            )
+            assert retry.status_code == 200 and retry.json()["node"]["id"] == tl_nid
+            stale = await client.post(
+                f"/api/v1/canvases/{cid}/timeline-draft",
+                headers=h_owner,
+                json={"timeline_spec": base_spec, "title": "修改后重试", "operation_id": "retry-draft-00000001"},
+            )
+            assert stale.status_code == 409 and stale.json()["draft_node_id"] == tl_nid
+            assert stale.json()["current_title"] == "第1集精剪草稿"
 
             # Update draft r1 -> r2
             spec_r2 = {**base_spec, "fps": 30}

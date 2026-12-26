@@ -1,3 +1,4 @@
+import { draggedPositions, flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
   type DragEvent,
   lazy,
@@ -26,7 +27,6 @@ import {
   PanOnScrollMode,
   ReactFlow,
   ReactFlowProvider,
-  type SelectionDragHandler,
   SelectionMode,
   useReactFlow,
   useStore,
@@ -542,8 +542,6 @@ interface FlowStageProps {
   onNodeClick?: (e: MouseEvent, node: LumenNode) => void;
   onNodeDragStart: OnNodeDrag<LumenNode>;
   onNodeDragStop: OnNodeDrag<LumenNode>;
-  onSelectionDragStart: SelectionDragHandler<LumenNode>;
-  onSelectionDragStop: SelectionDragHandler<LumenNode>;
   onSelectionContextMenu: (e: MouseEvent, nodes: LumenNode[]) => void;
   onNodeEditorFocusChange?: () => void;
 }
@@ -1213,12 +1211,11 @@ const FlowStage = memo(function FlowStage({
   onNodeClick,
   onNodeDragStart,
   onNodeDragStop,
-  onSelectionDragStart,
-  onSelectionDragStop,
   onSelectionContextMenu,
   onNodeEditorFocusChange,
 }: FlowStageProps) {
   const nodes = useCanvasStore((s) => s.nodes);
+  const displayNodes = useMemo(() => flowNodes(nodes), [nodes]);
   const edges = useCanvasStore((s) => s.edges);
   const onNodesChange = useCanvasStore((s) => s.onNodesChange);
   const onEdgesChange = useCanvasStore((s) => s.onEdgesChange);
@@ -1277,7 +1274,7 @@ const FlowStage = memo(function FlowStage({
       }`}
     >
       <ReactFlow
-        nodes={nodes}
+        nodes={displayNodes}
         edges={edges}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
@@ -1304,8 +1301,6 @@ const FlowStage = memo(function FlowStage({
         }}
         onNodeDragStart={onNodeDragStart}
         onNodeDragStop={onNodeDragStop}
-        onSelectionDragStart={onSelectionDragStart}
-        onSelectionDragStop={onSelectionDragStop}
         onSelectionContextMenu={onSelectionContextMenu}
         snapToGrid={snapToGrid}
         snapGrid={[20, 20]}
@@ -1325,7 +1320,7 @@ const FlowStage = memo(function FlowStage({
         selectionOnDrag={!spacePanning && effectiveSelectionOnDrag}
         selectionMode={SelectionMode.Partial}
         colorMode={resolvedTheme}
-        onlyRenderVisibleElements={nodes.length > 55}
+        onlyRenderVisibleElements={nodes.length > VIRTUALIZE_ABOVE}
         defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }}
         fitView
         fitViewOptions={DEFAULT_FIT_VIEW_OPTIONS}
@@ -1963,17 +1958,65 @@ function CanvasInner() {
     getViewportCenter,
   });
 
+  const layoutTask = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      layoutTask.current?.abort();
+      layoutTask.current = null;
+    },
+    [activeCanvasId],
+  );
+
   const handleAutoLayout = useCallback(async () => {
-    const stateBefore = useCanvasStore.getState();
-    if (!stateBefore.canEditActiveCanvas) return;
-    const originCanvasId = stateBefore.activeCanvasId;
-    const { nodes: curNodes, edges: curEdges } = stateBefore;
-    const laidOut = await layoutGraphWithElk(curNodes, curEdges, 'RIGHT');
-    if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-    setGraph(laidOut, curEdges);
-    requestAnimationFrame(() =>
-      void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 }),
-    );
+    const before = useCanvasStore.getState();
+    if (
+      !before.canEditActiveCanvas ||
+      !before.activeCanvasId ||
+      !before.nodes.length ||
+      layoutTask.current
+    )
+      return;
+    const controller = new AbortController();
+    layoutTask.current = controller;
+    const runtime = useRuntimeStore.getState();
+    try {
+      const laidOut = await layoutGraphWithElk(
+        before.nodes,
+        before.edges,
+        'RIGHT',
+        controller.signal,
+      );
+      const current = useCanvasStore.getState();
+      if (
+        controller.signal.aborted ||
+        current.activeCanvasId !== before.activeCanvasId ||
+        !current.canEditActiveCanvas
+      )
+        return;
+      const rt = useRuntimeStore.getState();
+      if (
+        current.nodes !== before.nodes ||
+        current.edges !== before.edges ||
+        current.nodes.some(
+          (n) =>
+            n.dragging ||
+            !!runtime.nodeRuntime[n.id]?.lockedByAgent !== !!rt.nodeRuntime[n.id]?.lockedByAgent,
+        )
+      ) {
+        rt.showToast('排版期间画布发生变化，已保留最新编辑，请重新整理', 'info');
+        return;
+      }
+      setGraph(laidOut, before.edges);
+      requestAnimationFrame(() => {
+        if (useCanvasStore.getState().activeCanvasId === before.activeCanvasId) {
+          void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 });
+        }
+      });
+    } catch {
+      if (!controller.signal.aborted) runtime.showToast('整理排版未完成，请稍后重试', 'warning');
+    } finally {
+      if (layoutTask.current === controller) layoutTask.current = null;
+    }
   }, [setGraph, fitView]);
 
   const isValidCanvasConnection: IsValidConnection<LumenEdge> = useCallback((edgeOrConn) => {
@@ -2273,13 +2316,14 @@ function CanvasInner() {
     [screenToFlowPosition],
   );
 
+  // React Flow calls the node handlers for selection-rectangle drags too.
+  // Register only one pair so a gesture cannot enqueue duplicate geometry writes.
   const handleNodeDragStart: OnNodeDrag<LumenNode> = useCallback(
     (_e, draggedNode, draggedNodes) => {
+      if (!draggedNode && !draggedNodes.length) return;
       markCanvasInteraction();
       setIsDragging(true);
-      const ids = Array.from(
-        new Set([draggedNode.id, ...(draggedNodes ?? []).map((n) => n.id)]),
-      );
+      const ids = (draggedNodes.length ? draggedNodes : [draggedNode]).map((n) => n.id);
       draggingNodeIdsRef.current = ids;
       if (activeCanvasId) {
         sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: ids });
@@ -2296,94 +2340,9 @@ function CanvasInner() {
       if (activeCanvasId) {
         sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: [] });
       }
-      const curNodes = useCanvasStore.getState().nodes;
-      const effectiveDragged = curNodes.find((n) => n.id === draggedNode.id) ?? draggedNode;
-      const geometryUpdates: Array<{ id: string; position_x: number; position_y: number }> = [];
-      const persisted = new Set<string>();
-
-      const queuePosition = (nd: LumenNode) => {
-        if (persisted.has(nd.id)) return;
-        persisted.add(nd.id);
-        geometryUpdates.push({
-          id: nd.id,
-          position_x: nd.position.x,
-          position_y: nd.position.y,
-        });
-      };
-
-      if (draggedNode.type === 'groupNode') {
-        queuePosition(effectiveDragged);
-        for (const mid of draggedNode.data.memberNodeIds ?? []) {
-          const mn = curNodes.find((n) => n.id === mid);
-          if (mn) queuePosition(mn);
-        }
-        if (geometryUpdates.length > 0) {
-          batchPersistNodeGeometry(geometryUpdates);
-        }
-        return;
-      }
-
-      const list = draggedNodes.length > 0 ? draggedNodes : [draggedNode];
-      for (const dn of list) {
-        const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
-        queuePosition(latest);
-        if (latest.type === 'groupNode') {
-          for (const mid of latest.data.memberNodeIds ?? []) {
-            const mn = curNodes.find((n) => n.id === mid);
-            if (mn) queuePosition(mn);
-          }
-        }
-      }
-      if (geometryUpdates.length > 0) {
-        batchPersistNodeGeometry(geometryUpdates);
-      }
-    },
-    [activeCanvasId, sendTeamPresenceHeartbeat, batchPersistNodeGeometry],
-  );
-
-  const handleSelectionDragStart: SelectionDragHandler<LumenNode> = useCallback(
-    (_e, draggedNodes) => {
-      markCanvasInteraction();
-      setIsDragging(true);
-      const ids = (draggedNodes ?? []).map((n) => n.id);
-      draggingNodeIdsRef.current = ids;
-      if (activeCanvasId) {
-        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: ids });
-      }
-    },
-    [activeCanvasId, sendTeamPresenceHeartbeat],
-  );
-
-  const handleSelectionDragStop: SelectionDragHandler<LumenNode> = useCallback(
-    (_e, draggedNodes) => {
-      markCanvasInteraction();
-      setIsDragging(false);
-      draggingNodeIdsRef.current = [];
-      if (activeCanvasId) {
-        sendTeamPresenceHeartbeat(activeCanvasId, { activeNodeIdsOverride: [] });
-      }
-      const curNodes = useCanvasStore.getState().nodes;
-      const geometryUpdates: Array<{ id: string; position_x: number; position_y: number }> = [];
-      const persisted = new Set<string>();
-      const queuePosition = (nd: LumenNode) => {
-        if (persisted.has(nd.id)) return;
-        persisted.add(nd.id);
-        geometryUpdates.push({
-          id: nd.id,
-          position_x: nd.position.x,
-          position_y: nd.position.y,
-        });
-      };
-      for (const dn of draggedNodes) {
-        const latest = curNodes.find((n) => n.id === dn.id) ?? dn;
-        queuePosition(latest);
-        if (latest.type === 'groupNode') {
-          for (const mid of latest.data.memberNodeIds ?? []) {
-            const mn = curNodes.find((n) => n.id === mid);
-            if (mn) queuePosition(mn);
-          }
-        }
-      }
+      if (!draggedNodes.length && !draggedNode) return;
+      const moved = draggedNodes.length ? draggedNodes : [draggedNode];
+      const geometryUpdates = draggedPositions(useCanvasStore.getState().nodes, moved);
       if (geometryUpdates.length > 0) {
         batchPersistNodeGeometry(geometryUpdates);
       }
@@ -2802,8 +2761,6 @@ function CanvasInner() {
         onNodeClick={handleNodeClick}
         onNodeDragStart={handleNodeDragStart}
         onNodeDragStop={handleNodeDragStop}
-        onSelectionDragStart={handleSelectionDragStart}
-        onSelectionDragStop={handleSelectionDragStop}
         onSelectionContextMenu={handleSelectionContextMenu}
         onNodeEditorFocusChange={handleNodeEditorFocusChange}
       />

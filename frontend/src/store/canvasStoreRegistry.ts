@@ -1,5 +1,6 @@
 import type {
   AccessRole,
+  CanvasMemoryItem,
   CanvasSettingsData,
   CanvasSummary,
   FolderItem,
@@ -38,7 +39,7 @@ export interface CanvasStoreAccessor {
   syncCanvasSharedPublic: (canvasId: string) => void;
   syncRenamedFolderCanvasOnly: (folderId: string, newName: string) => void;
   cleanupDeletedFolderCanvasOnly: (folderId: string) => void;
-  loadFolderMemories: (folderId: string) => Promise<unknown>;
+  loadFolderMemories: (folderId: string, read?: Promise<FolderItem>) => Promise<CanvasMemoryItem[]>;
   syncActiveFolderMemoriesView: () => void;
   openCanvasInWorkspace: (
     canvasId: string,

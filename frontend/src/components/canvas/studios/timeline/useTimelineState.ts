@@ -211,6 +211,7 @@ export function useTimelineState({
   dirtyRef.current = dirty;
   const loadedRef = useRef(false);
   const sessionEpochRef = useRef(0);
+  const createOperation = useRef<string | undefined>(undefined);
   const loadedCanvasIdRef = useRef<string | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const inflightSavePromiseRef = useRef<Promise<boolean> | null>(null);
@@ -268,6 +269,7 @@ export function useTimelineState({
     (next: TimelineSpec, opts: { nodeId: string | null; markClean?: boolean; title?: string }) => {
       clearRetryTimer();
       sessionEpochRef.current += 1;
+      createOperation.current = undefined;
       loadedRef.current = true;
       loadedCanvasIdRef.current = canvasIdRef.current;
       savingRef.current = false;
@@ -412,7 +414,7 @@ export function useTimelineState({
     const saveToken = ++inflightSaveTokenRef.current;
     savingRef.current = true;
     inflightSaveKeyRef.current = `${seqAtStart}:${trimmedTitle}`;
-    let conflicted = false;
+    let savedSuccessfully = false;
     saveStateRef.current = 'saving';
     setSaveState('saving');
     setSaveError(null);
@@ -420,6 +422,10 @@ export function useTimelineState({
     const runPromise = (async (): Promise<boolean> => {
       try {
         const targetId = nodeIdRef.current;
+        if (!targetId && !createOperation.current) {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          createOperation.current = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        }
         const res = targetId
           ? await saveTimelineDraftApi(cid, targetId, {
               timeline_spec: payload,
@@ -429,6 +435,7 @@ export function useTimelineState({
                 : {}),
             })
           : await createTimelineDraftApi(cid, {
+              operation_id: createOperation.current,
               timeline_spec: payload,
               title: trimmedTitle || '成片工程',
             });
@@ -462,6 +469,7 @@ export function useTimelineState({
         dispatch({ type: 'markSaved', seq: seqAtStart });
         saveStateRef.current = 'saved';
         setSaveState('saved');
+        savedSuccessfully = true;
         return true;
       } catch (err) {
         if (
@@ -473,7 +481,10 @@ export function useTimelineState({
           return false;
         }
         if (isTimelineConflictError(err)) {
-          conflicted = true;
+          if (!nodeIdRef.current && err.draftNodeId) {
+            setNodeId(err.draftNodeId);
+            onNodeCreatedRef.current?.(err.draftNodeId);
+          }
           saveStateRef.current = 'conflict';
           conflictTitle.current = err.currentTitle;
           setConflictRevision(err.currentRevision);
@@ -499,7 +510,7 @@ export function useTimelineState({
             epoch === sessionEpochRef.current &&
             loadedCanvasIdRef.current === cid &&
             dirtyRef.current &&
-            !conflicted
+            savedSuccessfully
           ) {
             clearRetryTimer();
             retryTimerRef.current = window.setTimeout(() => {
@@ -527,7 +538,9 @@ export function useTimelineState({
   useEffect(() => {
     if (!loaded || !dirty || !canEdit || !canvasId) return;
     if (!nodeId && suppressAutoCreateDraft) return;
-    if (saveState === 'conflict' || saveState === 'saving') return;
+    // A response may be lost after a successful POST. Do not keep creating
+    // duplicate drafts every three seconds. Leave the dirty editor and retry action visible.
+    if (saveState === 'conflict' || saveState === 'saving' || saveState === 'error') return;
     if (spec.video_clips.length === 0) return;
     const timer = window.setTimeout(() => void saveNowRef.current(), AUTOSAVE_IDLE_MS);
     return () => window.clearTimeout(timer);

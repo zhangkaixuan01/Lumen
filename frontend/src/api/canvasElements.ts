@@ -393,19 +393,64 @@ export async function deleteCanvasThreadApi(canvasId: string, threadId: string):
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除会话失败'));
 }
 
+type DirectSubmission = {
+  node_id: string;
+  job_id: string;
+  mode: string;
+  status: string;
+};
+const submitting = new Map<
+  string,
+  {
+    session?: string;
+    body: string;
+    result: Promise<DirectSubmission>;
+  }
+>();
+
+// This POST only queues work. A lost acknowledgement is not evidence that the
+// provider was never called. Refresh the node instead of retrying the POST.
 export async function executeNodeDirect(
   nodeId: string,
   prompt: string,
   model?: string,
   params?: Record<string, unknown>,
-) {
-  const res = await fetch(`${API_BASE}/nodes/${nodeId}/execute-direct`, {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ prompt, model, params: params ?? {} }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '节点直接生成失败'));
-  return res.json();
+): Promise<DirectSubmission> {
+  const body = JSON.stringify({ prompt, model, params: params ?? {} });
+  const headers = authHeaders({ 'Content-Type': 'application/json' });
+  const current = submitting.get(nodeId);
+  if (current && current.session === headers.Authorization) {
+    if (current.body === body) return current.result;
+    throw new Error('该节点正在提交生成任务，请稍后再试');
+  }
+  const reconcile = () => {
+    if (typeof window !== 'undefined' && authHeaders().Authorization === headers.Authorization) {
+      window.dispatchEvent(new CustomEvent('lumen:canvas-reconcile', { detail: { nodeId } }));
+    }
+  };
+  const result = (async () => {
+    let response: Response | undefined;
+    try {
+      response = await fetch(`${API_BASE}/nodes/${nodeId}/execute-direct`, {
+        method: 'POST',
+        headers,
+        body,
+        signal: AbortSignal.timeout?.(30_000),
+      });
+      if (response.ok) return (await response.json()) as DirectSubmission;
+    } catch {
+      reconcile();
+      throw new Error('未收到生成确认，请先核对任务状态，避免重复提交');
+    }
+    if (response.status === 409 || response.status === 408 || response.status >= 500) reconcile();
+    throw new Error(await parseErrorMessage(response, '节点直接生成失败'));
+  })();
+  submitting.set(nodeId, { session: headers.Authorization, body, result });
+  try {
+    return await result;
+  } finally {
+    if (submitting.get(nodeId)?.result === result) submitting.delete(nodeId);
+  }
 }
 
 export interface RoughCutExportPayload {

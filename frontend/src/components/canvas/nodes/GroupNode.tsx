@@ -15,6 +15,7 @@ import { Button } from '@/components/ui';
 import { isSeedAudio15Model } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { createTemplateApi, executeNodeDirect } from '@/lib/api';
+import { nodeSize } from '@/lib/flowGeometry';
 import {
   abortGroupWave,
   finishGroupWave,
@@ -1033,12 +1034,11 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           shouldResize={(_e, params) => {
             const memberIds = data.memberNodeIds;
             if (!memberIds || memberIds.length === 0) return true;
-            const allNodes = useCanvasStore.getState().nodes;
+            const byId = new Map(useCanvasStore.getState().nodes.map((n) => [n.id, n]));
             for (const mid of memberIds) {
-              const mn = allNodes.find((n) => n.id === mid);
+              const mn = byId.get(mid);
               if (!mn || mn.hidden) continue;
-              const nw = mn.measured?.width ?? 260;
-              const nh = mn.measured?.height ?? 240;
+              const { width: nw, height: nh } = nodeSize(mn);
               if (
                 params.x > mn.position.x - 14 ||
                 params.y > mn.position.y - 34 ||

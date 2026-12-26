@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import mimetypes
 import tempfile
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -108,6 +109,7 @@ class TimelineDraftUpdateRequest(BaseModel):
 class TimelineDraftCreateRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
+    operation_id: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     timeline_spec: dict[str, Any]
     title: str | None = Field(default=None, max_length=200)
 
@@ -526,7 +528,7 @@ async def create_canvas_timeline_draft_node(
     payload: TimelineDraftCreateRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> Any:
     canvas = await get_editable_canvas(db, canvas_id, current_user.id, for_update=True)
     spec = _parse_and_resolve_spec(payload.timeline_spec)
     saved_spec = (
@@ -534,6 +536,31 @@ async def create_canvas_timeline_draft_node(
         if int(spec.revision) == 0
         else spec.model_copy(update={"revision": max(1, int(spec.revision))}, deep=True)
     )
+
+    clean_title = (payload.title or "").strip()[:200] or "分镜成片草稿"
+    # The canvas row is locked above. Resolve a lost creation response under the
+    # same lock, without duplicating the node, its edges or collaboration events.
+    if payload.operation_id:
+        operation = f"lumen/draft/{canvas_id}/{current_user.id}/{payload.operation_id}"
+        new_nid = "nod_" + uuid.uuid5(uuid.NAMESPACE_URL, operation).hex
+        existing = await db.get(CanvasNode, new_nid)
+        if existing is not None:
+            if existing.canvas_id != canvas_id or existing.node_type != "video":
+                raise HTTPException(400, "草稿标识不可用")
+            cfg = existing.config or {}
+            if existing.title != clean_title or cfg.get("timeline_spec") != spec_to_storage_dict(saved_spec):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": "草稿已创建，当前内容有变化，请核对后再保存",
+                        "draft_node_id": existing.id,
+                        "current_title": existing.title,
+                        "current_revision": _extract_node_timeline_revision(cfg) or 0,
+                    },
+                )
+            return {"node": serialize_node_for_sse(existing), "revision": int(saved_spec.revision)}
+    else:
+        new_nid = generate_id("nod")
 
     candidate_src_ids: list[str] = []
     video_src_ids: list[str] = []
@@ -576,9 +603,7 @@ async def create_canvas_timeline_draft_node(
     layout = compute_timeline_layout(saved_spec)
     eff_ratio = saved_spec.canvas_ratio if saved_spec.canvas_ratio in SUPPORTED_CANVAS_RATIOS else "16:9"
     card_w, card_h = _estimate_node_dimensions("video", {"ratio": eff_ratio})
-    clean_title = (payload.title or "").strip()[:200] or "分镜成片草稿"
     prompt_desc = f"时间轴成片工程草稿（共 {len(saved_spec.video_clips)} 镜）"
-    new_nid = generate_id("nod")
 
     node = CanvasNode(
         id=new_nid,

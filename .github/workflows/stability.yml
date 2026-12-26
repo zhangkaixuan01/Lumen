@@ -74,7 +74,8 @@ jobs:
         working-directory: frontend
         env:
           REDIS_URL: redis://127.0.0.1:6379/11
+          LUMEN_BENCH: "1"
         run: |
           npm run build
           npm test
-          npm run test:e2e
+          npm run test:e2e -- --workers=1

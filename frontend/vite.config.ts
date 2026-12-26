@@ -83,7 +83,6 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
           const pkgName = getNodeModulePackageName(id);
-          if (id.includes('elkjs')) return 'elk';
           if (id.includes('@xyflow')) return 'xyflow';
           if (id.includes('lucide-react')) return 'icons';
           if (pkgName && isMarkdownEcosystemPkg(pkgName)) return 'markdown';

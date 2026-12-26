@@ -537,3 +537,47 @@ async def test_render_recovery_keeps_referenced_and_unrelated_files(graph, monke
     assert not (root / orphan).exists()
     assert all((root / key).is_file() for key in (recent, saved, unrelated))
     assert list(files) == [recent]
+
+
+@pytest.mark.parametrize("sort", ["created_desc", "created_asc", "updated_desc"])
+async def test_workspace_order_and_cursor_scope(graph, sort):
+    c, base, factory, _, uid = graph
+    now = datetime.now(UTC)
+    async with factory() as db:
+        for i in range(7):
+            db.add(
+                Canvas(
+                    user_id=uid,
+                    title=f"Group%_{i}",
+                    space_type="personal",
+                    created_at=now - timedelta(days=i // 2),
+                    updated_at=now + timedelta(days=i // 2),
+                )
+            )
+        db.add(Canvas(user_id=uid, title="GroupXX", space_type="personal"))
+        await db.commit()
+    params = dict(
+        space_type="personal",
+        sort=sort,
+        limit=3,
+        include_total=True,
+        include_threads=False,
+        root_only=True,
+        search="gRoUp%_",
+    )
+    col = "updated_at" if sort == "updated_desc" else "created_at"
+    rows = []
+    for length in [3, 3, 1]:
+        result = (await c.get("canvases", params=params)).raise_for_status()
+        assert result.headers["X-Total-Count"] == "7"
+        page = result.json()
+        assert len(page) == length and all(not r["threads"] for r in page)
+        rows.extend((r[col], r["id"]) for r in page)
+        params["before_" + col] = page[-1][col]
+        params["before_id"] = page[-1]["id"]
+    assert len(set(rows)) == 7
+    assert rows == sorted(rows, reverse=sort != "created_asc")
+    params["sort"] = "created_desc" if col == "updated_at" else "updated_desc"
+    assert (await c.get("canvases", params=params)).status_code == 400
+    del params["before_" + col]
+    assert (await c.get("canvases", params=params)).status_code == 400

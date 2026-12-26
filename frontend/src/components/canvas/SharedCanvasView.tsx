@@ -1,3 +1,4 @@
+import { flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
   type CSSProperties,
   lazy,
@@ -421,6 +422,7 @@ export function SharedCanvasView() {
   }
 
   const effectiveNodes = storeNodes.length > 0 ? storeNodes : roNodes;
+  const displayNodes = useMemo(() => flowNodes(effectiveNodes), [effectiveNodes]);
   const effectiveEdges = storeEdges.length > 0 ? storeEdges : roEdges;
 
   return (
@@ -494,7 +496,7 @@ export function SharedCanvasView() {
       >
         <ReactFlowProvider>
           <ReactFlow
-            nodes={effectiveNodes}
+            nodes={displayNodes}
             edges={effectiveEdges}
             onNodesChange={onNodesChange}
             onNodeDoubleClick={(_e, nd) => {
@@ -515,7 +517,7 @@ export function SharedCanvasView() {
             zoomActivationKeyCode={['Control', 'Meta']}
             zoomOnDoubleClick={false}
             colorMode={resolvedTheme}
-            onlyRenderVisibleElements={effectiveNodes.length > 55}
+            onlyRenderVisibleElements={effectiveNodes.length > VIRTUALIZE_ABOVE}
             defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_SHARED_ZOOM }}
             fitView
             fitViewOptions={SHARED_FIT_VIEW_OPTIONS}

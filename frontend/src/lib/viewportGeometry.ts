@@ -1,4 +1,5 @@
 import type { WheelEvent as ReactWheelEvent } from 'react';
+import { nodeSize } from './flowGeometry';
 import type { LumenNode } from '@/types/canvas';
 
 /**
@@ -121,48 +122,8 @@ const FOOTER_BELOW_CLEARANCE = 22;
 const AABB_GAP_X = 22;
 const AABB_GAP_Y = 20;
 
-function inferMediaCardHeight(node: LumenNode, width: number): number {
-  const measuredH = node.measured?.height;
-  if (typeof measuredH === 'number' && Number.isFinite(measuredH) && measuredH > 0) {
-    return measuredH;
-  }
-  if (node.type !== 'mediaNode') {
-    const styleH = typeof node.style?.height === 'number' ? node.style.height : Number.NaN;
-    return Number.isFinite(styleH) && styleH > 0 ? styleH : DEFAULT_NODE_CARD_HEIGHT;
-  }
-  const explicitCardH = node.data.cardHeight;
-  if (typeof explicitCardH === 'number' && Number.isFinite(explicitCardH) && explicitCardH > 0) {
-    return explicitCardH;
-  }
-  if (node.data.modality === 'audio') return 196;
-  if (node.data.modality === 'text') return 278;
-
-  const ratioStr = String(node.data.output?.ratio ?? node.data.params?.ratio ?? '').trim();
-  const ratioMatch = ratioStr.match(/^(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)$/);
-  if (ratioMatch) {
-    const rw = Number(ratioMatch[1]);
-    const rh = Number(ratioMatch[2]);
-    if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0) {
-      return Math.max(168, Math.min(520, Math.round(width * (rh / rw))));
-    }
-  }
-
-  const outW = Number(node.data.output?.width ?? 0);
-  const outH = Number(node.data.output?.height ?? 0);
-  if (Number.isFinite(outW) && Number.isFinite(outH) && outW > 0 && outH > 0) {
-    return Math.max(168, Math.min(520, Math.round(width * (outH / outW))));
-  }
-
-  return DEFAULT_NODE_CARD_HEIGHT;
-}
-
 function getNodeAabb(node: LumenNode): { left: number; right: number; top: number; bottom: number } {
-  const rawW =
-    node.measured?.width ??
-    (node.type === 'mediaNode' ? node.data.cardWidth : undefined) ??
-    DEFAULT_NODE_WIDTH;
-  const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : DEFAULT_NODE_WIDTH;
-  const cardH = inferMediaCardHeight(node, w);
+  const { width: w, height: cardH } = nodeSize(node);
   const x = Number.isFinite(node.position.x) ? node.position.x : 0;
   const y = Number.isFinite(node.position.y) ? node.position.y : 0;
   return {
@@ -254,8 +215,13 @@ export function findNonOverlappingPosition(
     }
   }
 
-  return {
-    x: Math.round(startX + stepX),
-    y: Math.round(startY + stepY),
-  };
+  // The bounded ring search may be full on a dense canvas. Place below this column
+  // instead of reusing a position already known to overlap.
+  let bottom = startY;
+  for (const box of boxes) {
+    if (startX - AABB_GAP_X < box.right && startX + targetW + AABB_GAP_X > box.left) {
+      bottom = Math.max(bottom, box.bottom + HEADER_ABOVE_CLEARANCE + AABB_GAP_Y);
+    }
+  }
+  return { x: startX, y: Math.ceil(bottom) };
 }

@@ -234,27 +234,14 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         const prevGroupIds = new Set<string>(
           beforeCanvas.nodes.filter((n) => n.type === 'groupNode').map((n) => n.id),
         );
-        const prevNodes = new Map<string, PersistedNodeSnapshot>(
-          beforeCanvas.nodes.map((n) => [n.id, snapshotPersistedNode(n)]),
-        );
+        const prevNodes = new Map(beforeCanvas.nodes.map(n => [n.id, n]));
         const stripEdgeCreatedAt = (raw?: unknown): Record<string, unknown> => {
           const next =
             raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
           delete next.created_at;
           return next;
         };
-        const prevEdges = new Map(
-          beforeCanvas.edges.map((ed) => [
-            ed.id,
-            {
-              source: ed.source,
-              target: ed.target,
-              sourceHandle: ed.sourceHandle ?? null,
-              targetHandle: ed.targetHandle ?? null,
-              metaJson: JSON.stringify(stripEdgeCreatedAt(ed.data)),
-            },
-          ]),
-        );
+        const prevEdges = new Map(beforeCanvas.edges.map(ed => [ed.id, ed]));
 
         const temporalState = useCanvasStore.temporal.getState();
         const history = mode === 'redo' ? temporalState.futureStates : temporalState.pastStates;
@@ -289,8 +276,9 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         }[] = [];
 
         for (const n of afterState.nodes) {
-          const prev = prevNodes.get(n.id);
-          if (!prev) continue;
+          const old = prevNodes.get(n.id);
+          if (!old || old === n) continue;
+          const prev = snapshotPersistedNode(old);
           const next = snapshotPersistedNode(n);
 
           if (prev.kind === 'group' && next.kind === 'group' && n.type === 'groupNode') {
@@ -389,7 +377,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
           }
         }
         const edgesSnapshot = afterState.edges
-          .filter((ed) => afterNodeIds.has(ed.source) && afterNodeIds.has(ed.target))
+          .filter((ed) => prevEdges.get(ed.id) !== ed && afterNodeIds.has(ed.source) && afterNodeIds.has(ed.target))
           .map((ed) => {
             const curMeta = stripEdgeCreatedAt(ed.data);
             return {
@@ -410,9 +398,9 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
             !item.prevEd ||
             item.prevEd.source !== item.source ||
             item.prevEd.target !== item.target ||
-            item.prevEd.sourceHandle !== item.sourceHandle ||
-            item.prevEd.targetHandle !== item.targetHandle ||
-            item.prevEd.metaJson !== item.curMetaJson,
+            (item.prevEd.sourceHandle ?? null) !== item.sourceHandle ||
+            (item.prevEd.targetHandle ?? null) !== item.targetHandle ||
+            JSON.stringify(stripEdgeCreatedAt(item.prevEd.data)) !== item.curMetaJson,
         );
 
         if (
@@ -582,9 +570,9 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                       expected: {
                         source_node_id: prev.source,
                         target_node_id: prev.target,
-                        source_handle: prev.sourceHandle,
-                        target_handle: prev.targetHandle,
-                        edge_meta: { slot: JSON.parse(prev.metaJson).slot ?? null },
+                        source_handle: prev.sourceHandle ?? null,
+                        target_handle: prev.targetHandle ?? null,
+                        edge_meta: { slot: prev.data?.slot ?? null },
                       },
                     }),
                   ))

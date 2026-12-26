@@ -47,15 +47,25 @@ export async function deleteTeamApi(teamId: string): Promise<void> {
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除团队失败'));
 }
 
+// Bound read requests including response body transfer. Navigation still cancels them immediately.
+function readSignal(signal?: AbortSignal) {
+  if (typeof AbortSignal.timeout !== 'function') return signal;
+  const timeout = AbortSignal.timeout(30_000);
+  if (!signal) return timeout;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal;
+}
+
 export async function fetchFolders(
   spaceType: SpaceType,
   teamId?: string | null,
+  signal?: AbortSignal,
 ): Promise<FolderItem[]> {
   const qs = new URLSearchParams({ space_type: spaceType });
   if (spaceType === 'team' && teamId) {
     qs.set('team_id', teamId);
   }
   const res = await fetch(`${API_BASE}/folders?${qs.toString()}`, {
+    signal: readSignal(signal),
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '加载文件夹失败'));
@@ -80,11 +90,12 @@ export async function createFolderApi(
   return res.json();
 }
 
-export async function fetchFolderDetailApi(folderId: string): Promise<FolderItem> {
+export async function fetchFolderDetailApi(folderId: string, signal?: AbortSignal): Promise<FolderItem> {
   const res = await fetch(`${API_BASE}/folders/${folderId}`, {
+    signal: readSignal(signal),
     headers: authHeaders(),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载项目详情失败'));
+  if (!res.ok) throw Object.assign(new Error(await parseErrorMessage(res, '加载项目详情失败')), { status: res.status });
   return res.json();
 }
 
@@ -119,7 +130,10 @@ export async function deleteFolderApi(folderId: string): Promise<void> {
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除文件夹失败'));
 }
 
-export async function fetchCanvases(params?: {
+export type CanvasSort = 'updated_desc' | 'created_desc' | 'created_asc';
+export type CanvasCursor = { id: string; timestamp: string };
+
+interface CanvasQuery {
   spaceType?: SpaceType;
   teamId?: string | null;
   folderId?: string | null;
@@ -127,7 +141,11 @@ export async function fetchCanvases(params?: {
   limit?: number;
   includeGraph?: boolean;
   search?: string;
-}): Promise<CanvasSummary[]> {
+  sort?: CanvasSort;
+  signal?: AbortSignal;
+}
+
+function listQuery(params?: CanvasQuery) {
   const qs = new URLSearchParams();
   if (params?.spaceType) qs.set('space_type', params.spaceType);
   if (params?.spaceType === 'team' && params?.teamId) qs.set('team_id', params.teamId);
@@ -137,11 +155,52 @@ export async function fetchCanvases(params?: {
   qs.set('include_graph', params?.includeGraph ? 'true' : 'false');
 
   if (params?.search) qs.set('search', params.search);
-  // Keep explicit limits (home recents). Workspaces need every page for local sort and selection.
+  if (params?.sort) qs.set('sort', params.sort);
+  return qs;
+}
+
+export const WORKSPACE_PAGE_SIZE = 48;
+
+export async function fetchWorkspacePage(
+  params: CanvasQuery,
+  cursor?: CanvasCursor,
+) {
+  const qs = listQuery(params);
+  const recent = !params.sort || params.sort === 'updated_desc';
+  qs.set('include_threads', 'false');
+  qs.set('limit', String(WORKSPACE_PAGE_SIZE + 1));
+  if (cursor) {
+    qs.set(recent ? 'before_updated_at' : 'before_created_at', cursor.timestamp);
+    qs.set('before_id', cursor.id);
+  } else if (params.folderId) {
+    qs.set('include_total', 'true');
+  }
+  const res = await fetch(`${API_BASE}/canvases?${qs}`, {
+    headers: authHeaders(), signal: readSignal(params.signal),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载画布列表失败'));
+  const data: CanvasSummary[] = await res.json();
+  const items = data.slice(0, WORKSPACE_PAGE_SIZE);
+  const last = items.at(-1);
+  const timestamp = recent ? last?.updated_at : last?.created_at;
+  let next: CanvasCursor | undefined;
+  if (last && data.length > items.length) {
+    if (!timestamp || (cursor?.id === last.id && cursor.timestamp === timestamp)) {
+      throw new Error('分页游标无效，请刷新重试');
+    }
+    next = { timestamp, id: last.id };
+  }
+  const total = res.headers.get('X-Total-Count');
+  return { items, next, total: total === null ? undefined : Number(total) };
+}
+
+// Consumers such as the project switcher still need a complete list.
+export async function fetchCanvases(params?: Omit<CanvasQuery, 'sort'>): Promise<CanvasSummary[]> {
+  const qs = listQuery(params);
   const pageSize = params?.limit ?? 100;
   const all = new Map<string, CanvasSummary>();
   while (true) {
-    const res = await fetch(`${API_BASE}/canvases?${qs}`, { headers: authHeaders() });
+    const res = await fetch(`${API_BASE}/canvases?${qs}`, { headers: authHeaders(), signal: readSignal(params?.signal) });
     if (!res.ok) throw new Error(await parseErrorMessage(res, '加载画布列表失败'));
     const page: CanvasSummary[] = await res.json();
     for (const row of page) all.set(row.id, row);
@@ -160,7 +219,7 @@ export interface CanvasBootstrapResponse {
 
 export async function fetchCanvasBootstrap(
   canvasId: string,
-  opts?: { messagesLimit?: number; includeVersions?: boolean },
+  opts?: { messagesLimit?: number; includeVersions?: boolean; signal?: AbortSignal },
 ): Promise<CanvasBootstrapResponse> {
   const qs = new URLSearchParams();
   if (
@@ -178,6 +237,7 @@ export async function fetchCanvasBootstrap(
     `${API_BASE}/canvases/${encodeURIComponent(canvasId)}/bootstrap${suffix}`,
     {
       headers: authHeaders(),
+      signal: readSignal(opts?.signal),
     },
   );
   if (!res.ok) {

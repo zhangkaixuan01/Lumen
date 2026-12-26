@@ -68,6 +68,7 @@ import {
   sanitizeTemplateCharacterCard,
   sanitizeTemplateNodeParams,
 } from '@/lib/templateSerializer';
+import { nodeSize } from '@/lib/flowGeometry';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { addEdge, applyEdgeChanges, applyNodeChanges } from '@/lib/xyflowChanges';
 import { registerCanvasStoreAccessor } from '@/store/canvasStoreRegistry';
@@ -184,12 +185,6 @@ function dispatchFolderMemoriesUpdated(folderId: string, memories: CanvasMemoryI
   );
 }
 
-function defaultModalityCardWidth(modality: NodeModality): number {
-  if (modality === 'video' || modality === 'audio') return 336;
-  if (modality === 'image') return 256;
-  return 248;
-}
-
 function parseAspectRatioValue(rawRatio?: unknown): number | null {
   if (typeof rawRatio !== 'string') return null;
   const trimmed = rawRatio.trim();
@@ -229,7 +224,7 @@ function resolveAspectAwareTargetDimensions(
   aspectHint: number | null,
 ): { width: number; height: number } {
   if (modality === 'text') {
-    return { width: 248, height: 240 };
+    return { width: 248, height: 278 };
   }
   if (modality === 'audio') {
     return { width: 336, height: 232 };
@@ -250,56 +245,6 @@ function resolveAspectAwareTargetDimensions(
   const chromeHeight = 88;
   const height = Math.min(540, Math.max(210, mediaHeight + chromeHeight));
   return { width, height };
-}
-
-type FindNonOverlappingWithSize = (
-  basePos: { x: number; y: number },
-  existingNodes: LumenNode[],
-  indexOffset?: number,
-  targetSize?: { width?: number; height?: number },
-) => { x: number; y: number };
-
-function findAspectAwareBranchPosition(
-  basePos: { x: number; y: number },
-  existingNodes: LumenNode[],
-  targetSize: { width: number; height: number },
-): { x: number; y: number } {
-  const initial = (findNonOverlappingPosition as FindNonOverlappingWithSize)(
-    basePos,
-    existingNodes,
-    0,
-    targetSize,
-  );
-  if (findNonOverlappingPosition.length >= 4) {
-    return initial;
-  }
-  const contentNodes = existingNodes.filter((n) => !n.hidden && n.type !== 'groupNode');
-  const pad = 24;
-  let candidate = initial;
-  for (let attempt = 0; attempt < 18; attempt += 1) {
-    const overlaps = contentNodes.some((n) => {
-      const nw =
-        n.measured?.width ??
-        (n.type === 'mediaNode'
-          ? (n.data.cardWidth ?? defaultModalityCardWidth(n.data.modality))
-          : 280);
-      const nh =
-        n.measured?.height ??
-        (n.type === 'mediaNode' ? (n.data.cardHeight ?? 250) : 250);
-      return (
-        candidate.x < n.position.x + nw + pad &&
-        candidate.x + targetSize.width + pad > n.position.x &&
-        candidate.y < n.position.y + nh + pad &&
-        candidate.y + targetSize.height + pad > n.position.y
-      );
-    });
-    if (!overlaps) return candidate;
-    candidate = {
-      x: candidate.x,
-      y: Math.round(candidate.y + Math.max(80, Math.round(targetSize.height * 0.45))),
-    };
-  }
-  return candidate;
 }
 
 // Connecting, reconnecting and swapping frame slots can change model capabilities.
@@ -729,7 +674,7 @@ interface CanvasStoreState {
     nextOrUpdater: MemoryListUpdater,
     targetCanvasId?: string,
   ) => Promise<void>;
-  loadFolderMemories: (folderId: string) => Promise<CanvasMemoryItem[]>;
+  loadFolderMemories: (folderId: string, read?: Promise<FolderItem>) => Promise<CanvasMemoryItem[]>;
   updateActiveFolderMemories: (
     folderId: string,
     nextOrUpdater: MemoryListUpdater,
@@ -2200,6 +2145,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           spaceType,
           teamId: spaceType === 'team' ? useTeamStore.getState().activeTeamId : null,
           folderId: project.id,
+          limit: 1,
         });
         if (navSeq !== getNavigationSeq() || sessionGen !== getSessionGeneration()) return;
         if (list.length > 0) {
@@ -2579,14 +2525,14 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         }));
       },
 
-      loadFolderMemories: async (folderId) => {
+      loadFolderMemories: async (folderId, read) => {
         if (!folderId) return [];
         const gen = getSessionGeneration();
         const mutSeqAtStart = folderMemSeq[folderId] ?? 0;
         touchFolderCacheLru(folderId);
         const loadSeq = (folderLoadSeq[folderId] ?? 0) + 1;
         folderLoadSeq[folderId] = loadSeq;
-        const detail = await fetchFolderDetailApi(folderId);
+        const detail = await (read ?? fetchFolderDetailApi(folderId));
         if (gen !== getSessionGeneration()) return [];
         const mems = Array.isArray(detail.settings?.memories) ? detail.settings.memories : [];
         if (folderLoadSeq[folderId] !== loadSeq) {
@@ -3092,16 +3038,25 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           !canEdit ||
           changes.some((ch) => ch.type === 'remove' || ch.type === 'position');
         const rtMap = hasGuardedChange ? useRuntimeStore.getState().nodeRuntime : {};
-        const curNodeById = hasGuardedChange
-          ? new Map<string, LumenNode>(curNodes.map((n) => [n.id, n]))
-          : null;
+        // A single-card drag needs only one lookup. Materialize an index for
+        // multi-node changes and groups, where member lock checks need random access.
+        const first = changes[0];
+        const single = canEdit && changes.length === 1 && first.type === 'position'
+          ? curNodes.find(n => n.id === first.id)
+          : undefined;
+        const curNodeById = new Map<string, LumenNode>();
+        if (single?.type === 'mediaNode') {
+          curNodeById.set(single.id, single);
+        } else if (hasGuardedChange && canEdit) {
+          for (const n of curNodes) curNodeById.set(n.id, n);
+        }
         const safeChanges = hasGuardedChange
           ? changes.filter((ch) => {
               if (!canEdit && (ch.type === 'remove' || ch.type === 'position')) {
                 return false;
               }
               if (ch.type === 'remove') {
-                const target = curNodeById?.get(ch.id);
+                const target = curNodeById.get(ch.id);
                 if (
                   (target && 'locked' in target.data && target.data.locked) ||
                   Boolean(rtMap[ch.id]?.lockedByAgent)
@@ -3109,7 +3064,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   return false;
                 }
               } else if (ch.type === 'position') {
-                const target = curNodeById?.get(ch.id);
+                const target = curNodeById.get(ch.id);
                 if (
                   target &&
                   target.type === 'mediaNode' &&
@@ -3121,7 +3076,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   target &&
                   target.type === 'groupNode' &&
                   (target.data.memberNodeIds ?? []).some((mid) => {
-                    const mn = curNodeById?.get(mid);
+                    const mn = curNodeById.get(mid);
                     return Boolean(
                       mn &&
                         mn.type === 'mediaNode' &&
@@ -3203,8 +3158,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
           const deltaByMember = new Map<string, { dx: number; dy: number }>();
           // 1. When a groupNode is dragged (not resized), translate all its member nodes together
           if (hasPositionChange && movedIdsInChanges.size > 0) {
-            const lookupCur =
-              curNodeById ?? new Map<string, LumenNode>(curNodes.map((n) => [n.id, n]));
+            const lookupCur = curNodeById;
             for (const ch of safeChanges) {
               if (ch.type === 'position' && ch.position && !resizingIds.has(ch.id)) {
                 const prevGrp = lookupCur.get(ch.id);
@@ -3239,17 +3193,15 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             }
           }
 
-          // 2. O(K) boundary clamp: build nodeById once and ONLY clamp affected groups
+          // 2. Build the membership index only when at least one group needs clamping.
           if (movedIdsInChanges.size > 0 || resizingIds.size > 0 || deltaByMember.size > 0) {
             const affectedIds = new Set<string>(movedIdsInChanges);
             for (const id of resizingIds) affectedIds.add(id);
             for (const id of deltaByMember.keys()) affectedIds.add(id);
 
-            const nextNodeById = new Map<string, LumenNode>();
             const affectedGroups: LumenGroupNode[] = [];
             for (let i = 0; i < nextNodes.length; i += 1) {
               const nd = nextNodes[i];
-              nextNodeById.set(nd.id, nd);
               if (nd.type === 'groupNode') {
                 const memberIds = nd.data.memberNodeIds;
                 if (!memberIds || memberIds.length === 0) continue;
@@ -3263,6 +3215,8 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
             }
 
             if (affectedGroups.length > 0) {
+              const nextNodeById = new Map<string, LumenNode>();
+              for (const nd of nextNodes) nextNodeById.set(nd.id, nd);
               const PAD_X = 16;
               const PAD_TOP = 36;
               const PAD_BOTTOM = 16;
@@ -3278,8 +3232,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                 for (const mid of memberIds) {
                   const mn = nextNodeById.get(mid);
                   if (!mn || mn.hidden) continue;
-                  const nw = mn.measured?.width ?? 260;
-                  const nh = mn.measured?.height ?? 240;
+                  const { width: nw, height: nh } = nodeSize(mn);
 
                   if (nw + PAD_X * 2 > gw || nh + PAD_TOP + PAD_BOTTOM > gh) {
                     gw = Math.max(gw, nw + PAD_X * 2);
@@ -4058,17 +4011,14 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const aspectHint =
           explicitPatchRatio ?? resolveNodeAspectRatioHint(src, bibleDefaultRatio);
         const targetDims = resolveAspectAwareTargetDimensions(modality, aspectHint);
-        const srcW = src
-          ? (src.measured?.width ??
-              (src.type === 'mediaNode'
-                ? (src.data.cardWidth ?? defaultModalityCardWidth(src.data.modality))
-                : undefined) ??
-              280)
-          : 280;
+        const srcW = src ? nodeSize(src).width : 280;
         const rawPos = src
           ? { x: src.position.x + srcW + 64, y: src.position.y }
           : { x: 420, y: 200 };
-        const pos = findAspectAwareBranchPosition(rawPos, curNodes, targetDims);
+        const pos = findNonOverlappingPosition(rawPos, curNodes, {
+          w: targetDims.width,
+          h: targetDims.height,
+        });
         let initialPatch: Partial<MediaNodeData> | undefined;
         if (
           modality === 'video' &&
@@ -4210,7 +4160,10 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const rawPos = tgt
           ? { x: tgt.position.x - newW - 64, y: tgt.position.y }
           : { x: 120, y: 200 };
-        const pos = findAspectAwareBranchPosition(rawPos, curNodes, targetDims);
+        const pos = findNonOverlappingPosition(rawPos, curNodes, {
+          w: targetDims.width,
+          h: targetDims.height,
+        });
         const newNodeId = get().addNode(modality, pos);
         connectBranch(() => {
           get().onConnect({
@@ -5528,9 +5481,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         const minX = Math.min(...targets.map((n) => n.position.x)) - 20;
         const minY = Math.min(...targets.map((n) => n.position.y)) - 38;
         const maxX =
-          Math.max(...targets.map((n) => n.position.x + (n.measured?.width ?? 272))) + 20;
+          Math.max(...targets.map((n) => n.position.x + nodeSize(n).width)) + 20;
         const maxY =
-          Math.max(...targets.map((n) => n.position.y + (n.measured?.height ?? 255))) + 20;
+          Math.max(...targets.map((n) => n.position.y + nodeSize(n).height)) + 20;
         const width = Math.max(360, maxX - minX);
         const height = Math.max(290, maxY - minY);
         const groupId = makeId('nod_grp');
@@ -5713,8 +5666,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
         movableMembers.forEach((m, idx) => {
           const c = idx % cols;
           const r = Math.floor(idx / cols);
-          const mw = m.measured?.width ?? 272;
-          const mh = m.measured?.height ?? 255;
+          const { width: mw, height: mh } = nodeSize(m);
           if (mw > colWidths[c]) colWidths[c] = mw;
           if (mh > rowHeights[r]) rowHeights[r] = mh;
         });
@@ -5746,8 +5698,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
 
         for (const m of members) {
           const finalPos = nextPosById.get(m.id) ?? m.position;
-          const mw = m.measured?.width ?? 272;
-          const mh = m.measured?.height ?? 255;
+          const { width: mw, height: mh } = nodeSize(m);
           newGrpX = Math.min(newGrpX, finalPos.x - PAD_X);
           newGrpY = Math.min(newGrpY, finalPos.y - PAD_TOP);
           maxRight = Math.max(maxRight, finalPos.x + mw + PAD_X);
