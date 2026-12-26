@@ -1,4 +1,4 @@
-import { registerKnownStyleMeta } from './styleReferences';
+import { registerKnownStyleMeta, resetKnownStyleMeta } from './styleReferences';
 import { create } from 'zustand';
 import type { TimelineRenderJob } from '@/api/timeline';
 import { registerAgentProviderStatusGetter } from '@/config/agentPreferences';
@@ -1104,6 +1104,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       },
 
       resetRuntimeSession: () => {
+        resetKnownStyleMeta();
         clearTerminatedRunIds();
         runtimeBag.pendingLaunchCancellations.clear();
         get().resetRuntime();

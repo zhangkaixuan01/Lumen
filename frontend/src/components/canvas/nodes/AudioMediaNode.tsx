@@ -114,6 +114,7 @@ import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CharacterCardItem, LumenEdge, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import { planAudioParams, type AudioChange } from './audioParams';
 import { useVoiceCloneList } from './audioVoiceClones';
 import {
   resolveAudioVoiceFromParams,
@@ -1042,308 +1043,22 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const upstreamRefs = useUpstreamNodeRefs(id, isSingleSelected);
 
-  const buildCleanAudioParams = (opts: {
-    base?: Record<string, unknown>;
-    nextModel?: string;
-    nextPurpose?: AudioPurpose;
-    nextVoice?: string;
-    nextVoiceCloneId?: string | null;
-    nextVoiceRefAudioUrl?: string | null;
-    nextSpeakerId?: string | null;
-    nextFormat?: AudioFormat;
-    nextSpeed?: number;
-    nextPitch?: number;
-    nextVolume?: number;
-    nextSubtitles?: boolean;
-    nextLang?: string;
-    nextEnh?: AudioDialogueEnhancement;
-    nextIncludeVideo?: boolean;
-    nextEmotion?: MinimaxSpeechEmotion;
-    nextIsInstrumental?: boolean;
-    nextLyrics?: string;
-    isRun?: boolean;
-    liveHasVideoRef?: boolean;
-    liveHasImageRef?: boolean;
-  }): Record<string, unknown> => {
-    const targetModel = opts.nextModel ?? selectedModel;
-    const nextCaps = getAudioModelCapabilities(targetModel);
-    const isNext15 = isSeedAudio15Model(targetModel);
-    const isNextVoiceClone = isVoiceCloneAudioModel(targetModel);
-    const isNextMiniMaxSpeech = isMiniMaxSpeechModel(targetModel);
-    const isNextMiniMaxMusic = isMiniMaxMusicModel(targetModel);
-    const rawNextPurpose = opts.nextPurpose ?? purpose;
-    const effPurpose: AudioPurpose = isNextVoiceClone
-      ? 'voice'
-      : isPurposeSupportedByAudioCaps(rawNextPurpose, nextCaps)
-        ? rawNextPurpose
-        : pickDefaultPurposeForAudioCaps(nextCaps, isNext15);
-    const effTaskType: 'dubbing' | 'separate' | 'generate' =
-      isNext15 && effPurpose === 'dubbing'
-        ? 'dubbing'
-        : isNext15 && effPurpose === 'separate'
-          ? 'separate'
-          : 'generate';
-    const rawEffVoice = opts.nextVoice ?? voiceId;
-    const effVoiceProvider =
-      rawEffVoice && rawEffVoice !== 'auto' ? getVoicePresetProvider(rawEffVoice) : null;
-    const effVoice =
-      !isNextVoiceClone && effVoiceProvider && effVoiceProvider !== nextCaps.provider
-        ? 'auto'
-        : rawEffVoice;
-    const effVoiceCloneId =
-      opts.nextVoiceCloneId !== undefined ? (opts.nextVoiceCloneId ?? '') : voiceCloneId;
-    const effSpeakerId =
-      opts.nextSpeakerId !== undefined ? (opts.nextSpeakerId ?? '') : speakerSlotId;
-    const rawEffFormat = opts.nextFormat ?? audioFormat;
-    const effFormat: AudioFormat = isQwen3TtsVcModel(targetModel)
-      ? 'wav'
-      : isNextMiniMaxMusic
-        ? 'mp3'
-        : (isCosyVoiceAudioModel(targetModel) || isNextMiniMaxSpeech) && rawEffFormat === 'ogg_opus'
-          ? 'wav'
-          : rawEffFormat;
-    const effIncludeVideo = opts.nextIncludeVideo ?? includeVideo;
-    const lockSpeed =
-      opts.isRun &&
-      isNext15 &&
-      effTaskType === 'generate' &&
-      Boolean(opts.liveHasVideoRef) &&
-      effIncludeVideo;
-    const effSpeed = lockSpeed ? 1.0 : (opts.nextSpeed ?? speedRatio);
-    const effPitch = opts.nextPitch ?? pitch;
-    const effVolume = opts.nextVolume ?? volumeRatio;
-    const effSubtitles =
-      effTaskType === 'separate' ? false : (opts.nextSubtitles ?? subtitlesOn);
-    const effLang = opts.nextLang ?? targetLanguage;
-    const effEnh = opts.nextEnh ?? dialogueEnhancement;
-    const effEmotion = opts.nextEmotion ?? emotion;
-    const effIsInstrumental = opts.nextIsInstrumental ?? isInstrumental;
-    const effLyrics = opts.nextLyrics !== undefined ? opts.nextLyrics : localLyricsRef.current;
-
-    const baseDubbingCfg =
-      opts.base?.dubbing_config &&
-      typeof opts.base.dubbing_config === 'object' &&
-      !Array.isArray(opts.base.dubbing_config)
-        ? (opts.base.dubbing_config as Record<string, unknown>)
-        : null;
-    if (baseDubbingCfg && Object.keys(baseDubbingCfg).length > 0) {
-      preservedDubbingCfgRef.current = { ...baseDubbingCfg };
+  const buildCleanAudioParams = (change: AudioChange, mode: 'edit' | 'run' = 'edit') => {
+    const plan = planAudioParams(
+      {
+        selectedModel, purpose, voiceId, voiceCloneId, speakerSlotId, audioFormat,
+        includeVideo, speedRatio, pitch, volumeRatio, subtitlesOn, targetLanguage,
+        dialogueEnhancement, emotion, isInstrumental, isVoiceLockedByImage, hasUpstreamVideoRef,
+        lyrics: localLyricsRef.current,
+        dubbingConfig: preservedDubbingCfgRef.current,
+      },
+      change,
+      mode,
+    );
+    if (plan.dubbingCache.kind === 'replace') {
+      preservedDubbingCfgRef.current = plan.dubbingCache.value;
     }
-    const prevDubbingCfg = baseDubbingCfg ?? preservedDubbingCfgRef.current;
-
-    const nextParams: Record<string, unknown> = { ...(opts.base ?? {}) };
-    delete nextParams.target_language;
-    delete nextParams.dialogue_enhancement;
-    delete nextParams.dubbing_config;
-    delete nextParams.include_video;
-    delete nextParams.audio_task_type;
-    delete nextParams.confirm_overwrite;
-    if (opts.isRun) {
-      delete nextParams.voice_id;
-      delete nextParams.voice_type;
-      delete nextParams.speaker;
-      delete nextParams.voice;
-    }
-
-    nextParams.purpose = effPurpose;
-    nextParams.audio_task_type = effTaskType;
-    nextParams.format = effFormat;
-    nextParams.speed_ratio = effSpeed;
-    nextParams.pitch = effPitch;
-    nextParams.volume_ratio = effVolume;
-    nextParams.subtitles = effSubtitles;
-
-    if (isNextVoiceClone || !isNext15 || effTaskType === 'separate') {
-      delete nextParams.reference_videos;
-      delete nextParams.reference_video_url;
-    } else if (
-      effTaskType === 'dubbing' &&
-      Array.isArray(nextParams.reference_videos) &&
-      nextParams.reference_videos.length > 1
-    ) {
-      nextParams.reference_videos = nextParams.reference_videos.slice(0, 1);
-    }
-
-    if (
-      isNextVoiceClone ||
-      isNextMiniMaxSpeech ||
-      isNextMiniMaxMusic ||
-      (!isNext15 && effPurpose === 'voice') ||
-      effTaskType === 'separate' ||
-      effTaskType === 'dubbing'
-    ) {
-      delete nextParams.reference_images;
-      delete nextParams.reference_image_url;
-      delete nextParams.image_url;
-    }
-
-    if (
-      effTaskType === 'dubbing' ||
-      isNextMiniMaxSpeech ||
-      isNextMiniMaxMusic ||
-      (!isNext15 && !isNextVoiceClone && effPurpose !== 'voice')
-    ) {
-      delete nextParams.reference_audios;
-      delete nextParams.reference_audio_urls;
-      delete nextParams.reference_audio_url;
-    } else if (isNextVoiceClone || effTaskType === 'separate') {
-      if (
-        Array.isArray(nextParams.reference_audios) &&
-        nextParams.reference_audios.length > MAX_AUDIO_REFS_FOR_VOICE_CLONE
-      ) {
-        nextParams.reference_audios = nextParams.reference_audios.slice(
-          0,
-          MAX_AUDIO_REFS_FOR_VOICE_CLONE,
-        );
-      }
-      if (
-        Array.isArray(nextParams.reference_audio_urls) &&
-        nextParams.reference_audio_urls.length > MAX_AUDIO_REFS_FOR_VOICE_CLONE
-      ) {
-        nextParams.reference_audio_urls = nextParams.reference_audio_urls.slice(
-          0,
-          MAX_AUDIO_REFS_FOR_VOICE_CLONE,
-        );
-      }
-    } else if (!isNext15 && effPurpose === 'voice') {
-      if (
-        Array.isArray(nextParams.reference_audios) &&
-        nextParams.reference_audios.length > MAX_AUDIO_REFS_FOR_AUDIO_CLONE
-      ) {
-        nextParams.reference_audios = nextParams.reference_audios.slice(
-          0,
-          MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
-        );
-      }
-      if (
-        Array.isArray(nextParams.reference_audio_urls) &&
-        nextParams.reference_audio_urls.length > MAX_AUDIO_REFS_FOR_AUDIO_CLONE
-      ) {
-        nextParams.reference_audio_urls = nextParams.reference_audio_urls.slice(
-          0,
-          MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
-        );
-      }
-    }
-
-    if (isNextVoiceClone) {
-      delete nextParams.voice_type;
-      delete nextParams.speaker;
-      delete nextParams.voice;
-      if (effVoiceCloneId) {
-        nextParams.voice_clone_id = effVoiceCloneId;
-        delete nextParams.speaker_id;
-        delete nextParams.voice_id;
-      } else {
-        delete nextParams.voice_clone_id;
-        if (isVolcengineIcl20Model(targetModel) && effSpeakerId) {
-          nextParams.speaker_id = effSpeakerId;
-          delete nextParams.voice_id;
-        } else {
-          delete nextParams.speaker_id;
-          const isBuiltinPreset = ALL_AUDIO_VOICE_OPTIONS.some((o) => o.id === effVoice);
-          if (effVoice && !isBuiltinPreset && effVoice !== 'auto') {
-            nextParams.voice_id = effVoice;
-          } else {
-            delete nextParams.voice_id;
-          }
-        }
-      }
-      if (opts.nextVoiceRefAudioUrl !== undefined) {
-        if (opts.nextVoiceRefAudioUrl) {
-          nextParams.voice_reference_audio_url = opts.nextVoiceRefAudioUrl;
-        } else {
-          delete nextParams.voice_reference_audio_url;
-        }
-      }
-    } else {
-      delete nextParams.voice_clone_id;
-      delete nextParams.speaker_id;
-      delete nextParams.voice_reference_audio_url;
-      const suppressVoiceForTi2a = Boolean(
-        opts.isRun && isNext15 && effTaskType === 'generate' && opts.liveHasImageRef,
-      );
-      const isPureMusicOrSfx = effPurpose === 'music' || effPurpose === 'sfx';
-      if (opts.isRun) {
-        nextParams.is_uploaded = false;
-        if (
-          !suppressVoiceForTi2a &&
-          !isPureMusicOrSfx &&
-          effPurpose === 'voice' &&
-          effVoice &&
-          effVoice !== 'auto'
-        ) {
-          nextParams.voice_id = effVoice;
-        }
-      } else {
-        if (
-          isPureMusicOrSfx ||
-          !effVoice ||
-          effVoice === 'auto' ||
-          isVoiceLockedByImage ||
-          opts.liveHasImageRef ||
-          opts.nextVoice !== undefined
-        ) {
-          delete nextParams.voice_type;
-          delete nextParams.speaker;
-          delete nextParams.voice;
-        }
-        if (isPureMusicOrSfx) {
-          delete nextParams.voice_id;
-        } else {
-          nextParams.voice_id = effVoice;
-        }
-      }
-    }
-
-    if (opts.isRun) {
-      nextParams.is_uploaded = false;
-    }
-
-    const effectiveHasVideoRef =
-      opts.liveHasVideoRef !== undefined ? opts.liveHasVideoRef : hasUpstreamVideoRef;
-    if (
-      isNext15 &&
-      (effTaskType === 'dubbing' || (effTaskType !== 'separate' && effectiveHasVideoRef))
-    ) {
-      nextParams.include_video = effIncludeVideo;
-    }
-
-    if (effTaskType === 'dubbing') {
-      nextParams.target_language = effLang;
-      nextParams.dialogue_enhancement = effEnh;
-      const mergedDubCfg = {
-        ...(prevDubbingCfg ?? {}),
-        target_language: effLang,
-        dialogue_enhancement: effEnh,
-      };
-      preservedDubbingCfgRef.current = mergedDubCfg;
-      nextParams.dubbing_config = mergedDubCfg;
-    }
-
-    if (isNextMiniMaxSpeech) {
-      if (effEmotion && effEmotion !== 'auto') {
-        nextParams.emotion = effEmotion;
-      } else {
-        delete nextParams.emotion;
-      }
-    } else {
-      delete nextParams.emotion;
-    }
-
-    if (isNextMiniMaxMusic) {
-      nextParams.is_instrumental = Boolean(effIsInstrumental);
-      if (!effIsInstrumental && effLyrics.trim()) {
-        nextParams.lyrics = effLyrics;
-      } else {
-        delete nextParams.lyrics;
-      }
-    } else {
-      delete nextParams.is_instrumental;
-      delete nextParams.lyrics;
-    }
-
-    return nextParams;
+    return plan.params;
   };
 
   const cleanupIncompatibleIncomingEdges = (
@@ -1665,10 +1380,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       nextLyrics: localLyricsRef.current,
       nextIsInstrumental: isInstrumental,
       nextEmotion: emotion,
-      isRun: true,
       liveHasVideoRef,
       liveHasImageRef,
-    });
+    }, 'run');
     const execParams: Record<string, unknown> = runOpts?.confirmOverwrite
       ? { ...cleanParams, confirm_overwrite: true }
       : cleanParams;

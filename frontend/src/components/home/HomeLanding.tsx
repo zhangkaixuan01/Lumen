@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -46,8 +47,8 @@ import {
   spliceHashStyleQuery,
   StyleMentionMenu,
   type StyleMentionMenuHandle,
-  warmStyleMentionCache,
 } from '@/components/common/StyleMentionMenu';
+import { warmStyleMentionCache } from '@/store/styleMentionCache';
 import { TopNavBar } from '@/components/common/TopNavBar';
 import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
@@ -262,16 +263,18 @@ export function HomeLanding() {
     };
   }, [isAuthenticated, currentUserId]);
 
-  // Warm CanvasWorkspaceShell + InfiniteCanvas + Style cards during idle time once logged in
+  // Hydration can replace a cached identity without leaving the home view.
+  // Clear the old selection before paint, without discarding typed text.
+  useLayoutEffect(() => {
+    setSelectedStyleRefs((refs) => refs.length ? [] : refs);
+    setHashMatch(null);
+  }, [isAuthenticated, currentUserId]);
+
   useEffect(() => {
-    if (!isAuthenticated) {
-      setSelectedStyleRefs([]);
-      setHashMatch(null);
-      return;
-    }
+    if (!isAuthenticated) return;
     warmStyleMentionCache();
     return scheduleIdleStudioPreload();
-  }, [isAuthenticated]);
+  }, [isAuthenticated, currentUserId]);
 
   useEffect(() => {
     if (previewIdx === null) return;

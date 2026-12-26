@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { invalidateStyleMentionCache } from '@/components/common/StyleMentionMenu';
+import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
 import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
 import { clearVideoPosterLruCache } from '@/lib/mediaTools';
 import {
@@ -160,6 +160,8 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
     const isAccountSwitch = Boolean(prevUser && prevUser.id !== user.id);
     if (isAccountSwitch) {
       resetAllUserSessionStores({ preserveView: true });
+    } else if (!prevUser || get().token !== token) {
+      invalidateStyleMentionCache();
     }
     safeStorageSet(TOKEN_STORAGE_KEY, token);
     safeStorageSet(USER_STORAGE_KEY, JSON.stringify(user));
@@ -203,6 +205,8 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
         const isAccountSwitch = Boolean(prevUser && prevUser.id !== freshUser.id);
         if (isAccountSwitch) {
           resetAllUserSessionStores();
+        } else if (!prevUser) {
+          invalidateStyleMentionCache();
         }
         safeStorageSet(USER_STORAGE_KEY, JSON.stringify(freshUser));
         if (freshUser?.preferences?.media_tier) {

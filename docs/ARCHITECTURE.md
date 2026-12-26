@@ -2,6 +2,15 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 8A 共享规则与会话缓存
+
+- [styleMentionCache.ts](../frontend/src/store/styleMentionCache.ts) 管理风格卡列表、预热请求和订阅。只复用同一用户范围与刷新计数下仍有效的请求。清空缓存会废弃请求并通知打开的菜单。菜单从同一份快照读取数据，刷新失败不能重新启用旧版本。首页在登录身份变化时清空已选风格卡，保留正在编辑的正文。[styleReferences.ts](../frontend/src/store/styleReferences.ts) 保存历史消息回填所需的标题和画幅，退出或切换账号后只保留内置默认值。
+- [edge_rules.py](../backend/app/agents/ops/edge_rules.py) 统一连线槽位、别名和派生关系判断。新增别名时同步检查错误提示和连线校验。旧的序列化模块继续转出同一实现。
+- [team_access.py](../backend/app/services/team_access.py) 只查询拥有和加入的团队 ID，不提交事务。资源库入口先去除用户 ID 两端空白，团队路由和视频拆解沿用原值。具体资源的授权仍由各调用方校验。
+- [audioParams.ts](../frontend/src/components/canvas/nodes/audioParams.ts) 根据表单快照和本次变更生成编辑或运行参数，显式返回配音缓存的变化。音频节点读取最新歌词、应用缓存、清理连线、保存并发起请求。确认覆盖只对当次运行生效。参考音频数量上限由 [mediaParams.ts](../frontend/src/lib/mediaParams.ts) 提供。
+
+针对性回归见[样式请求乱序](../frontend/tests/styleMentionCache.test.ts)、[切换账号](../frontend/tests/styleSession.test.ts)、[音频参数](../frontend/tests/audioParams.test.ts)和[连线与团队查询](../backend/tests/test_shared_rules.py)。修改组件时还需运行[工作区浏览器用例](../frontend/e2e/workspace.spec.ts)，核对首页重复打开风格菜单的请求数和音频格式保存次数。
+
 ## 第七轮维护边界
 
 [第七轮设计与验收](ROUND7.md)记录手动任务、分组和编辑的并发约束。以下模块延续原有入口，架构脚本同步收紧生成入口、会话入口、音频节点和视频节点的行数上限。
@@ -68,8 +77,8 @@
 (cd frontend && npm test -- architecture.test.ts)
 ```
 
-- [后端脚本](../backend/scripts/lumen_architecture.py) 扫描后端应用及前端源码的文件规模。新文件上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。检查画布操作、编排包的顶层导入环，以及处理器反向导入入口、直接提交、回滚或发事件的情况。
-- [前端检查](../frontend/tests/architecture.test.ts) 解析状态、设置和节点目录的静态导入与再导出。纯类型依赖不计入运行时路径。延迟加载、间接调用、事务执行顺序仍需行为测试。
+- [后端脚本](../backend/scripts/lumen_architecture.py) 扫描前后端文件规模和整个后端应用的顶层静态导入环。新文件默认上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。保留画布操作与编排入口的依赖约束及分派函数的事务检查。服务层禁止新增对路由的引用，既有的三条画布路由延迟引用按模块列出，移除依赖时同步删除对应例外。
+- [前端检查](../frontend/tests/architecture.test.ts) 递归解析源码目录下的导入和再导出，包括别名与目录入口。Store 禁止依赖视图，音频参数模块还检查间接依赖。显式纯类型依赖不参与运行时检查，字面量动态导入检查方向但不参与静态环判定。间接调用和事务顺序仍需行为测试。
 - 新增操作在 [操作目录](../backend/app/agents/ops/ops_catalog.py) 和分派入口同步登记。先验证同批创建与连线，再模拟中途失败并用相同引用重试。检查提交后的消息、别名和跨会话状态。
 - 本轮没有新增表、迁移、依赖或环境变量。回退时将对应入口、依赖模块、测试与构建产物按版本一起恢复，避免只替换入口。发布后核对运行中的 API 和 worker 版本，检查任务的恢复与去重。
 

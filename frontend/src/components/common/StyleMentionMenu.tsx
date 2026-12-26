@@ -6,13 +6,18 @@ import {
   useImperativeHandle,
   useMemo,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { Check, Clapperboard, Loader2, Palette, Sparkles } from 'lucide-react';
-import { fetchStyleCardsApi } from '@/api/styles';
 import { Badge, Kbd } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
-import { registerKnownStyleMeta, useRuntimeStore } from '@/store/useRuntimeStore';
+import {
+  peekStyleMentionCache,
+  subscribeStyleMentionCache,
+  warmStyleMentionCache,
+} from '@/store/styleMentionCache';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { StyleCardItem } from '@/types/canvas';
 
 export interface HashStyleMatch {
@@ -72,96 +77,11 @@ export function spliceHashStyleQuery(
   };
 }
 
-/* ---------- Module-level cache for 0ms instant open ---------- */
-
-let cachedStyleCards: StyleCardItem[] | null = null;
-let cachedAtRefreshTick = -1;
-let cachedUserScopeKey: string | null = null;
-let inflightFetchPromise: Promise<StyleCardItem[]> | null = null;
-let inflightScopeKey: string | null = null;
-const cacheSubscribers = new Set<(items: StyleCardItem[]) => void>();
-
-function readCurrentAuthScopeKey(): string {
-  try {
-    const raw =
-      typeof window !== 'undefined' ? window.localStorage.getItem('lumen_auth_user') : null;
-    if (!raw) return '__anon__';
-    const parsed = JSON.parse(raw) as { id?: unknown };
-    return typeof parsed?.id === 'string' && parsed.id.trim() ? parsed.id.trim() : '__anon__';
-  } catch {
-    return '__anon__';
-  }
-}
-
-function ensureStyleCacheMatchesCurrentUser(): void {
-  const curScope = readCurrentAuthScopeKey();
-  if (cachedUserScopeKey !== null && cachedUserScopeKey !== curScope) {
-    cachedStyleCards = null;
-    cachedAtRefreshTick = -1;
-    cachedUserScopeKey = null;
-    inflightFetchPromise = null;
-    inflightScopeKey = null;
-  }
-}
-
-function notifyCacheSubscribers(items: StyleCardItem[]): void {
-  for (const fn of cacheSubscribers) {
-    fn(items);
-  }
-}
-
-export function invalidateStyleMentionCache(): void {
-  cachedStyleCards = null;
-  cachedAtRefreshTick = -1;
-  cachedUserScopeKey = null;
-  inflightFetchPromise = null;
-  inflightScopeKey = null;
-}
-
-export function loadCachedStyleCards(forceRefresh = false): Promise<StyleCardItem[]> {
-  ensureStyleCacheMatchesCurrentUser();
-  const curScope = readCurrentAuthScopeKey();
-  const currentTick = useRuntimeStore.getState().libraryRefreshTicks.styles;
-  if (
-    !forceRefresh &&
-    cachedStyleCards !== null &&
-    cachedUserScopeKey === curScope &&
-    cachedAtRefreshTick === currentTick
-  ) {
-    return Promise.resolve(cachedStyleCards);
-  }
-  if (inflightFetchPromise && inflightScopeKey === curScope) {
-    return inflightFetchPromise;
-  }
-  const tickAtStart = currentTick;
-  const req = fetchStyleCardsApi({ scope: 'all' })
-    .then((res) => {
-      const items = Array.isArray(res.items) ? res.items : [];
-      if (readCurrentAuthScopeKey() === curScope) {
-        cachedStyleCards = items;
-        cachedAtRefreshTick = tickAtStart;
-        cachedUserScopeKey = curScope;
-        registerKnownStyleMeta(items);
-        notifyCacheSubscribers(items);
-      }
-      return items;
-    })
-    .finally(() => {
-      if (inflightFetchPromise === req) {
-        inflightFetchPromise = null;
-        inflightScopeKey = null;
-      }
-    });
-  inflightFetchPromise = req;
-  inflightScopeKey = curScope;
-  return req;
-}
-
-export function warmStyleMentionCache(): void {
-  ensureStyleCacheMatchesCurrentUser();
-  if (cachedStyleCards !== null) return;
-  void loadCachedStyleCards().catch(() => {});
-}
+export {
+  invalidateStyleMentionCache,
+  loadCachedStyleCards,
+  warmStyleMentionCache,
+} from '@/store/styleMentionCache';
 
 function getCardKindBadge(card: StyleCardItem): {
   label: '体裁媒介' | '导演美学' | '自定义';
@@ -253,56 +173,21 @@ export const StyleMentionMenu = forwardRef<StyleMentionMenuHandle, StyleMentionM
     ref,
   ) {
     const stylesRefreshTick = useRuntimeStore((s) => s.libraryRefreshTicks.styles);
-    ensureStyleCacheMatchesCurrentUser();
-    const [cards, setCards] = useState<StyleCardItem[]>(() => cachedStyleCards ?? []);
-    const [loading, setLoading] = useState<boolean>(() => cachedStyleCards === null);
+    const { cards, revision, failed, tick } = useSyncExternalStore(
+      subscribeStyleMentionCache, peekStyleMentionCache, peekStyleMentionCache,
+    );
+    const loading = cards === null && !(failed && tick === stylesRefreshTick);
     const [activeIndex, setActiveIndex] = useState(0);
 
     useEffect(() => {
-      const listener = (nextItems: StyleCardItem[]) => {
-        setCards(nextItems);
-        setLoading(false);
-      };
-      cacheSubscribers.add(listener);
-      return () => {
-        cacheSubscribers.delete(listener);
-      };
-    }, []);
-
-    useEffect(() => {
-      if (!open) return;
-      const needsRefresh = cachedStyleCards === null || cachedAtRefreshTick !== stylesRefreshTick;
-      if (cachedStyleCards !== null) {
-        setCards(cachedStyleCards);
-        setLoading(false);
-      } else {
-        setLoading(true);
-      }
-      if (needsRefresh) {
-        let cancelled = false;
-        void loadCachedStyleCards(cachedAtRefreshTick !== stylesRefreshTick)
-          .then((items) => {
-            if (!cancelled) {
-              setCards(items);
-              setLoading(false);
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              setLoading(false);
-            }
-          });
-        return () => {
-          cancelled = true;
-        };
-      }
-    }, [open, stylesRefreshTick]);
+      if (open) warmStyleMentionCache();
+    }, [open, stylesRefreshTick, revision]);
 
     const normQuery = query.trim().toLowerCase();
 
     const filteredCards = useMemo(() => {
       const scored: { card: StyleCardItem; score: number }[] = [];
-      for (const card of cards) {
+      for (const card of cards ?? []) {
         const score = scoreStyleCardMatch(card, normQuery);
         if (score > 0) {
           scored.push({ card, score });
@@ -396,12 +281,11 @@ export const StyleMentionMenu = forwardRef<StyleMentionMenuHandle, StyleMentionM
         <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
           <span className="inline-flex items-center gap-1.5">
             <span>挂载风格 / 体裁规范 (#)</span>
-            {loading && cards.length > 0 && <Loader2 className="h-3 w-3 animate-spin" />}
           </span>
           <Kbd>↑↓ · Enter</Kbd>
         </div>
 
-        {loading && cards.length === 0 ? (
+        {loading ? (
           <div className="flex items-center justify-center gap-2 px-3 py-5 text-[12px] text-fg-faint">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
             <span>正在加载风格库…</span>

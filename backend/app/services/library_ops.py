@@ -18,8 +18,9 @@ from app.api.deps import has_canvas_access, is_team_member_or_owner
 from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.library import WorkflowTemplate
-from app.models.team import Team, TeamMember
+from app.models.team import Team
 from app.models.user import User
+from app.services.team_access import get_user_accessible_team_ids
 
 __all__ = [
     "build_asset_meta_sql_filters",
@@ -152,12 +153,7 @@ def _sqlite_json_text_match_clause(column: Any, text: str) -> Any:
 
 async def get_user_team_ids(db: AsyncSession, user_id: str) -> set[str]:
     """Return all `Team.id`s where `user_id` is owner or active member."""
-    uid = str(user_id or "").strip()
-    if not uid:
-        return set()
-    owned_tids = set((await db.scalars(select(Team.id).where(Team.owner_id == uid))).all())
-    joined_tids = set((await db.scalars(select(TeamMember.team_id).where(TeamMember.user_id == uid))).all())
-    return owned_tids | joined_tids
+    return await get_user_accessible_team_ids(db, str(user_id or "").strip())
 
 
 def _asset_folder_pref_key(space_type: str, team_id: str | None = None) -> str:

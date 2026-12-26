@@ -17,14 +17,13 @@ from app.agents.ops.batch_rules import (
     _format_missing_node_hint,
 )
 from app.agents.ops.connection_validator import validate_agent_connection
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
 from app.agents.ops.serializers import (
     _check_node_writable,
     _edge_snapshot,
-    _is_derived_provenance_edge,
     _node_has_content,
     _node_snapshot,
     clamp_video_params_for_model,
-    normalize_edge_slot,
     resolve_audio_smart_default_with_cards,
     resolve_smart_default_node_model,
 )

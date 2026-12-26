@@ -2,6 +2,9 @@
    Zero-dependency Media Parameter & Image MIME Parsing Utilities (SSOT)
    ========================================================================== */
 
+export const MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3;
+export const MAX_AUDIO_REFS_FOR_VOICE_CLONE = 1;
+
 export function coerceParamBool(val: unknown, fallback = false): boolean {
   if (typeof val === 'boolean') return val;
   if (typeof val === 'number') return Number.isFinite(val) ? val !== 0 : fallback;

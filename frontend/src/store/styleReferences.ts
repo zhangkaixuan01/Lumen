@@ -177,17 +177,22 @@ export const OFFICIAL_FORMAT_STYLE_IDS = new Set<string>(
   SEEDED_OFFICIAL_FORMAT_CARDS.map((c) => c.style_id),
 );
 
-const knownStyleMetaCache = new Map<string, CachedStyleMeta>(
-  SEEDED_OFFICIAL_FORMAT_CARDS.map((c) => [
-    c.style_id,
-    {
-      title: c.title,
-      kind: c.kind,
-      space_type: c.space_type,
-      default_ratio: c.default_ratio ?? null,
-    },
-  ]),
-);
+const knownStyleMetaCache = new Map<string, CachedStyleMeta>();
+
+// Only the built-in defaults are shared across login sessions.
+export function resetKnownStyleMeta(): void {
+  knownStyleMetaCache.clear();
+  for (const card of SEEDED_OFFICIAL_FORMAT_CARDS) {
+    knownStyleMetaCache.set(card.style_id, {
+      title: card.title,
+      kind: card.kind,
+      space_type: card.space_type,
+      default_ratio: card.default_ratio ?? null,
+    });
+  }
+}
+
+resetKnownStyleMeta();
 
 function isGenericFallbackStyleTitle(title: string, sid: string): boolean {
   return !title || title === '已选自定义风格卡' || title === sid;

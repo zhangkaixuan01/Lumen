@@ -57,7 +57,6 @@ from app.agents.perception import (
     load_node_media,
 )
 from app.api.deps import has_canvas_access
-from app.api.v1.teams import get_user_accessible_team_ids
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.user_credentials import resolve_user_registry
@@ -72,6 +71,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.team_access import get_user_accessible_team_ids
 from app.services.usage_audit import audit_scope, begin_audit
 from app.services.video_clip import (
     VIDEO_CLIP_MAX_BYTES,

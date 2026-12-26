@@ -70,8 +70,8 @@ import {
   spliceHashStyleQuery,
   StyleMentionMenu,
   type StyleMentionMenuHandle,
-  warmStyleMentionCache,
 } from '@/components/common/StyleMentionMenu';
+import { warmStyleMentionCache } from '@/store/styleMentionCache';
 import { Button, Tooltip } from '@/components/ui';
 import {
   DEFAULT_GENERATION_MODE,

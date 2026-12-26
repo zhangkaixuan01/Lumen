@@ -94,8 +94,8 @@ import {
   spliceHashStyleQuery,
   StyleMentionMenu,
   type StyleMentionMenuHandle,
-  warmStyleMentionCache,
 } from '@/components/common/StyleMentionMenu';
+import { warmStyleMentionCache } from '@/store/styleMentionCache';
 import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
 import {
   AGENT_MODEL_OPTIONS,

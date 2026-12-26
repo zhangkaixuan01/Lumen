@@ -259,6 +259,23 @@ test('media node controls and settings sections survive switching', async ({ pag
         : '[data-lumen-popover="settings"]:visible').first();
       await panel.locator('button').first().click();
       await expect(panel).toContainText(kind === 'audio' ? '输出格式' : '生成时长');
+      if (kind === 'audio') {
+        const writes: string[] = [];
+        page.on('request', (req) => {
+          if (req.url().endsWith('/execute-direct')) writes.push('execute');
+          if (req.method() === 'PATCH' && req.url().includes('/nodes/') && req.postDataJSON()?.config?.params) {
+            writes.push(req.postDataJSON().config.params.format);
+          }
+        });
+        const saved = page.waitForResponse((r) =>
+          r.request().method() === 'PATCH' && r.url().includes('/nodes/') &&
+          r.request().postDataJSON()?.config?.params?.format === 'mp3',
+        );
+        await panel.getByRole('tab', { name: 'MP3' }).click();
+        expect((await saved).ok()).toBeTruthy();
+        await expect(panel.getByRole('tab', { name: 'MP3' })).toHaveAttribute('aria-selected', 'true');
+        expect(writes).toEqual(['mp3']);
+      }
       await panel.locator('button').first().click();
     }
   }
@@ -497,4 +514,66 @@ test('group waits for its exact upstream receipt even with a previous output and
   await expect.poll(() => submitted).toEqual([parent, child]);
   expect(reads).toBeGreaterThan(1);
   expect(dependency).toBe(keys.get(parent));
+});
+
+test('home style warmup and repeated keyboard selection share the current list', async ({ page, request }) => {
+  await login(page, request);
+  let reads = 0;
+  await page.route('**/api/v1/library/styles?scope=all', async (route) => {
+    reads++;
+    await route.fulfill({ json: {
+      total: 1,
+      items: [{
+        style_id: 'test-card', title: '低饱和胶片', kind: 'style', space_type: 'personal',
+        tags: [], aliases: [], preview_image_urls: [],
+      }],
+    } });
+  });
+  await page.goto('/');
+  const input = page.locator('textarea:visible').first();
+  await expect.poll(() => reads).toBe(1);
+  for (let i = 0; i < 2; i++) {
+    await input.fill('#');
+    await expect(page.getByRole('option').filter({ hasText: '低饱和胶片' })).toBeVisible();
+    await input.press(i === 0 ? 'Escape' : 'Enter');
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+    if (i === 0) await input.fill('');
+  }
+  await expect(page.getByRole('button', { name: 'Remove 低饱和胶片' })).toBeVisible();
+  expect(reads).toBe(1);
+});
+
+test('home drops selected style cards when hydration changes accounts', async ({ page, request }) => {
+  const { user } = await login(page, request);
+  let resume!: () => void;
+  const ready = new Promise<void>((resolve) => { resume = resolve; });
+  await page.route('**/api/v1/auth/me', async (route) => {
+    await ready;
+    await route.fulfill({ json: { ...user, id: 'other-account' } });
+  });
+  let reads = 0;
+  await page.route('**/api/v1/library/styles?scope=all', async (route) => {
+    const title = ++reads === 1 ? '原账号风格' : '新账号风格';
+    await route.fulfill({ json: {
+      total: 1,
+      items: [{
+        style_id: 'stl_' + reads, title, kind: 'style', space_type: 'personal',
+        tags: [], aliases: [], preview_image_urls: [],
+      }],
+    } });
+  });
+  await page.goto('/');
+  const input = page.locator('textarea:visible').first();
+  await input.fill('#');
+  await page.getByRole('option').filter({ hasText: '原账号风格' }).click();
+  const pill = page.getByRole('button', { name: 'Remove 原账号风格' });
+  await expect(pill).toBeVisible();
+  await input.fill('保留本次输入');
+  resume();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('lumen_auth_user')!).id === 'other-account');
+  await expect(pill).toHaveCount(0);
+  await expect(input).toHaveValue('保留本次输入');
+  await input.fill('#');
+  await expect(page.getByRole('option').filter({ hasText: '新账号风格' })).toBeVisible();
+  expect(reads).toBe(2);
 });

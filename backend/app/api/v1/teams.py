@@ -50,6 +50,7 @@ from app.services.library_ops import (
     json_text_field,
     soft_delete_asset_in_place,
 )
+from app.services.team_access import get_user_accessible_team_ids as get_user_accessible_team_ids
 from app.storage import get_storage_provider
 from app.storage.auth import extract_storage_object_key, normalize_storage_object_key
 
@@ -58,15 +59,6 @@ router = APIRouter(prefix="/teams", tags=["teams"])
 
 class TeamMemberInviteRequest(BaseModel):
     identifier: str = Field(..., min_length=1, max_length=255)
-
-
-async def get_user_accessible_team_ids(db: AsyncSession | None, user_id: str | None) -> set[str]:
-    """Return all `Team.id`s where `user_id` is owner or active member."""
-    if db is None or not user_id:
-        return set()
-    owned = set((await db.scalars(select(Team.id).where(Team.owner_id == user_id))).all())
-    joined = set((await db.scalars(select(TeamMember.team_id).where(TeamMember.user_id == user_id))).all())
-    return owned | joined
 
 
 class TeamJoinByCodeRequest(BaseModel):

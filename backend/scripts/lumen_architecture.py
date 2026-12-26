@@ -21,12 +21,12 @@ LIMITS = {
     "backend/app/agents/tools/generation_tools.py": 3650,
     "backend/app/agents/ops/changeset.py": 3500,
     "backend/app/services/timeline_spec.py": 3450,
-    "backend/app/agents/ops/serializers.py": 3400,
+    "backend/app/agents/ops/serializers.py": 3350,
     "backend/app/agents/ops/library_handlers.py": 3300,
     "frontend/src/store/useCanvasStore.ts": 1650,
     "frontend/src/store/useRuntimeStore.ts": 1200,
     "frontend/src/components/settings/SettingsModal.tsx": 400,
-    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4350,
+    "frontend/src/components/canvas/nodes/AudioMediaNode.tsx": 4060,
     "frontend/src/components/canvas/nodes/VideoMediaNode.tsx": 4050,
     "frontend/src/components/canvas/nodes/ImageMediaNode.tsx": 1900,
     "frontend/src/components/evals/AdminEvalsPage.tsx": 4200,
@@ -48,28 +48,82 @@ ENTRY_CLIENTS = {
 }
 
 
-def imports(node: ast.AST, package: str) -> set[str]:
+# Existing late references to canvas route helpers. Move these to services in 8E.
+LEGACY_ROUTES = {
+    ("app.services.audio_clip", "app.api.v1.canvases"),
+    ("app.services.video_clip", "app.api.v1.canvases"),
+    ("app.services.video_breakdown", "app.api.v1.canvases"),
+}
+
+
+def imports(node: ast.AST, package: str, modules: set[str]) -> set[str]:
     if isinstance(node, ast.Import):
         return {item.name for item in node.names}
     if isinstance(node, ast.ImportFrom):
         base = resolve_name("." * node.level + (node.module or ""), package)
-        return {base, *(f"{base}.{item.name}" for item in node.names)}
+        # A name imported from a package can itself be a module.
+        return {
+            child if (child := f"{base}.{item.name}") in modules or base == "app.api.v1" else base
+            for item in node.names
+        }
+    if isinstance(node, ast.Call) and node.args:
+        method = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        name = node.args[0]
+        if method in ("import_module", "__import__") and isinstance(name, ast.Constant) and isinstance(name.value, str):
+            return {name.value}
     return set()
+
+
+def runtime_nodes(node: ast.AST, *, deferred: bool = False):
+    yield node, deferred
+    if isinstance(node, ast.If) and (
+        getattr(node.test, "id", None) == "TYPE_CHECKING" or getattr(node.test, "attr", None) == "TYPE_CHECKING"
+    ):
+        children = node.orelse
+    else:
+        children = ast.iter_child_nodes(node)
+    for child in children:
+        # Conditional imports, decorators and default expressions at module
+        # level still run at initialization. Only the function body is delayed.
+        in_body = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and isinstance(child, ast.stmt)
+        yield from runtime_nodes(child, deferred=deferred or in_body)
 
 
 def check_boundaries(sources: dict[str, str]) -> list[str]:
     errors = []
     graph = {}
+    modules = {name.removesuffix(".__init__") for name in sources}
+    used_routes = set()
+    known = modules | ENTRY_CLIENTS.keys() | {"app.api.v1"}
     for module, source in sources.items():
         package = module.rpartition(".")[0]
         tree = ast.parse(source, filename=module)
-        # Only module initialization creates import cycles. Entry imports inside
-        # handlers are also forbidden, even if delayed until a request arrives.
-        graph[module] = set().union(*(imports(n, package) for n in tree.body)).intersection(sources)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for target in imports(node, package) & ENTRY_CLIENTS.keys():
-                    if module not in ENTRY_CLIENTS[target]:
+        key = module.removesuffix(".__init__")
+        # Only static top-level links participate in cycle detection. Direction
+        # rules also apply to imports deferred to a function or request.
+        top_level = {n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
+        graph[key] = set()
+        for node, deferred in runtime_nodes(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
+                for target in imports(node, package, known):
+                    if node in top_level and target in modules and target != key:
+                        graph[key].add(target)
+                    forbidden = False
+                    if module.startswith((OPS + ".", ORCHESTRATION + ".")) and target in ENTRY_CLIENTS:
+                        forbidden = module not in ENTRY_CLIENTS[target]
+                    if module == f"{OPS}.edge_rules" and target.partition(".")[0] not in sys.stdlib_module_names:
+                        forbidden = True
+                    if module == "app.services.team_access" and (target == "app.api" or target.startswith("app.api.")):
+                        forbidden = True
+                    if module.startswith("app.services.") and (
+                        target == "app.api.v1" or target.startswith("app.api.v1.")
+                    ):
+                        edge = (module, target)
+                        if deferred and edge in LEGACY_ROUTES:
+                            used_routes.add(edge)
+                        else:
+                            forbidden = True
+                    if forbidden:
                         errors.append(f"{module}:{node.lineno} must not import {target}")
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -81,6 +135,9 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
                 method = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
                 if method in {"commit", "rollback", "_safe_publish", "publish_canvas_event"}:
                     errors.append(f"{module}:{call.lineno} {method} belongs to batch_executor")
+    for module, target in sorted(LEGACY_ROUTES - used_routes):
+        if module in modules:
+            errors.append(f"Remove unused route exception: {module} -> {target}")
     try:
         tuple(TopologicalSorter(graph).static_order())
     except CycleError as exc:
@@ -103,8 +160,7 @@ def check(root: Path) -> list[str]:
                 errors.append(f"{rel}: {length} lines (limit {limit}). Extract a responsibility.")
             if path.suffix == ".py":
                 module = ".".join(path.relative_to(root / "backend").with_suffix("").parts)
-                if module.startswith((OPS + ".", ORCHESTRATION + ".")):
-                    sources[module] = source
+                sources[module] = source
     return errors + check_boundaries(sources)
 
 

@@ -16,13 +16,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agents.aliases import is_group_node
+from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
 from app.agents.ops.serializers import (
     DEFAULT_NODE_MODELS,
     _coerce_param_bool,
     _extract_duration_int,
     format_node_model_label,
     is_voice_clone_audio_model,
-    normalize_edge_slot,
     normalize_node_model_spec,
 )
 from app.models.canvas import CanvasEdge, CanvasNode
@@ -316,8 +316,7 @@ def validate_agent_connection(
             continue
         if e.target_node_id != target.id:
             continue
-        edge_meta = getattr(e, "edge_meta", None)
-        if isinstance(edge_meta, dict) and str(edge_meta.get("relation") or "").strip().lower() == "derived":
+        if _is_derived_provenance_edge(e):
             continue
         sn = node_by_id.get(e.source_node_id)
         if sn is not None:

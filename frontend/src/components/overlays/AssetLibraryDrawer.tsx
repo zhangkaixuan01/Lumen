@@ -46,7 +46,7 @@ import {
 } from '@/api';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
-import { invalidateStyleMentionCache } from '@/components/common/StyleMentionMenu';
+import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
 import {
   StyleCardEditorModal,
   type StyleCardEditorMode,

@@ -110,3 +110,50 @@ def test_provider_hooks_preserve_resume_contract_and_audit_duration():
     assert video_audit_duration({"usage": {"output_video_duration": "1.25"}, "duration": 2}, 3) == 1.25
     assert video_audit_duration({"usage": {"output_video_duration": True}, "duration": "nan"}, 3) == 3
     assert video_audit_duration({"duration": -4}, None) is None
+
+
+def test_recursive_service_and_rule_boundaries():
+    errors = check_boundaries(
+        {
+            "app.services.nested.video": (
+                "from ...api.v1 import teams\n"
+                "def late():\n"
+                "    from app.api.v1.teams import list_teams\n"
+                "    importlib.import_module('app.api.v1.assets')\n"
+            ),
+            "app.services.team_access": "from app.api.deps import get_cached_folder",
+            "app.agents.ops.edge_rules": "from .serializers import normalize_edge_slot",
+        }
+    )
+    assert sum("must not import app.api.v1.teams" in e for e in errors) == 2
+    assert any("must not import app.api.v1.assets" in e for e in errors)
+    assert any("team_access:1 must not import app.api.deps" in e for e in errors)
+    assert any("edge_rules:1 must not import app.agents.ops.serializers" in e for e in errors)
+    assert not check_boundaries({"app.services.nested.video": "if TYPE_CHECKING:\n    from ...api.v1 import teams\n"})
+
+
+def test_package_cycles_and_retiring_route_exceptions():
+    assert any(
+        "Import cycle" in error
+        for error in check_boundaries(
+            {
+                "app.services.rules.__init__": "from . import helper",
+                "app.services.rules.helper": "import app.services.rules",
+            }
+        )
+    )
+    module = "app.services.video_breakdown"
+    assert not check_boundaries({module: "def apply():\n    import app.api.v1.canvases"})
+    assert any("Remove unused" in e for e in check_boundaries({module: ""}))
+    assert any("must not import" in e for e in check_boundaries({module: "import app.api.v1.canvases"}))
+
+
+def test_route_exceptions_only_apply_inside_functions():
+    module = "app.services.audio_clip"
+    for initialization in (
+        "if enabled:\n    import app.api.v1.canvases",
+        "canvases = importlib.import_module('app.api.v1.canvases')",
+    ):
+        errors = check_boundaries({module: initialization})
+        assert any("must not import app.api.v1.canvases" in error for error in errors)
+    assert not check_boundaries({module: "async def render():\n    import app.api.v1.canvases"})

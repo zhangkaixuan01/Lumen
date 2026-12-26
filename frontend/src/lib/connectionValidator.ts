@@ -23,7 +23,12 @@ import {
   resolveCanonicalNodeModel,
   resolveSmartDefaultNodeModel,
 } from '@/config/models';
-import { coerceParamBool, extractMediaUrlStrings } from '@/lib/mediaParams';
+import {
+  coerceParamBool,
+  extractMediaUrlStrings,
+  MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
+  MAX_AUDIO_REFS_FOR_VOICE_CLONE,
+} from '@/lib/mediaParams';
 import { type ProviderRuntimeStatus, useRuntimeStore } from '@/store/useRuntimeStore';
 import type {
   EdgeSlotType,
@@ -33,6 +38,8 @@ import type {
   NodeModality,
   NodeStatus,
 } from '@/types/canvas';
+
+export { MAX_AUDIO_REFS_FOR_AUDIO_CLONE, MAX_AUDIO_REFS_FOR_VOICE_CLONE } from '@/lib/mediaParams';
 
 const UPLOAD_PROMPT_RE = /^(本地上传|拖入上传|粘贴上传|上传素材):/;
 
@@ -55,8 +62,6 @@ export const MAX_TOTAL_REFS_FOR_SEEDANCE_20 = 15;
 export const MAX_IMAGE_REFS_FOR_HAPPYWAN = 50;
 export const MAX_AUDIO_REFS_FOR_HAPPYWAN = 10;
 export const MAX_VIDEO_REFS_FOR_HAPPYWAN = 10;
-export const MAX_AUDIO_REFS_FOR_AUDIO_CLONE = 3;
-export const MAX_AUDIO_REFS_FOR_VOICE_CLONE = 1;
 export const MAX_AUDIO_REFS_FOR_SEED_AUDIO_1_5 = 6;
 export const SEED_AUDIO_1_5_MODEL_ID = 'volcengine:doubao-seed-audio-1-5-261128';
 
