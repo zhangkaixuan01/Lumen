@@ -1,0 +1,60 @@
+# Lumen 更新日志
+
+[项目首页](../README.md) · [创作者指南](USER_GUIDE.md) · [升级与回退](STABILITY.md#升级顺序)
+
+按提交日期倒序记录影响创作、协作和部署的变化。同一天有多轮改动时，按轮次区分。点击提交号可查看对应代码。
+
+## 2026-12-26 · 画布与生成稳定性
+
+**升级提示**　当天新增 `0013_canvas_recovery` 和 `0014_direct_jobs` 两次数据库迁移。先暂停提交、排空任务、停止旧 Worker 并备份数据库和媒体。迁移后使用同一版本的 Worker、API 和前端，刷新旧页面。降回 0013 会删除手动生成记录。详细步骤见[稳定性指南](STABILITY.md#升级顺序)。
+
+| 轮次 | 变化 | 提交 |
+| --- | --- | --- |
+| 第七轮 | 手动生成按请求编号去重，取消和超时后拦截迟到结果。分组按本次上游结果决定是否继续。全屏文本保存失败会保留草稿，音视频上传乱序完成时优先保留新选择。 | [`2e254fc`](https://github.com/zhangkaixuan01/Lumen/commit/2e254fcc63f3809dd31a2331b14bd2e6facde05a) |
+| 第六轮 | 提交生成前等待节点和引用保存完成。切换画布、关闭工坊或修改素材后，过期操作会停止写回。服务退出时主动关闭事件流。 | [`d36b00b`](https://github.com/zhangkaixuan01/Lumen/commit/d36b00be881370fa3b5524e9832888857e6ec289) |
+| 第五轮 | 拆分画布批量操作、生成编排、会话与前端状态模块。异步编辑完成时重新检查所属画布和节点。 | [`e979827`](https://github.com/zhangkaixuan01/Lumen/commit/e97982774826e64d5c06c4ca3ffad2e008bb21b2) |
+| 第四轮 | 修复评测计量、预算判定和中断恢复。供应商是否受理尚不明确时停止自动重发生成请求，已有结果的上传可单独重试。 | [`767dd7f`](https://github.com/zhangkaixuan01/Lumen/commit/767dd7f434754241d85b2000518f88bb0fa3038d) |
+| 第三轮 | 大画布按可见范围挂载节点，自动排版按需加载。工作区改进分页、搜索、排序、跨页选择和断线重连。 | [`8ba3281`](https://github.com/zhangkaixuan01/Lumen/commit/8ba328183686b356bcb47874583e0ea73b931729) |
+| 第二轮 | 加强多人编辑的冲突检查，多个 Worker 共享时间轴渲染与工程包导出的并发额度。补充备份恢复验证和运行监控。 | [`4d967a3`](https://github.com/zhangkaixuan01/Lumen/commit/4d967a3ad1568798196314f225ff86a34f7ca725) |
+| 第一轮 | 保存协作修改时校验原值。为节点删除保留限时恢复记录，协作通知投递失败后可重新同步画布。中断的媒体任务可由后台回收。 | [`eebfb07`](https://github.com/zhangkaixuan01/Lumen/commit/eebfb070a2bdb0d4cbbc5b7ff06fc6bba59eb58c) |
+
+**关于已提交的生成任务**　响应丢失时请先核对任务状态。供应商已经接收的请求仍可能执行并计费，再次点击生成可能产生新费用。详见[任务与草稿常见问题](USER_GUIDE.md#遇到问题)。
+
+## 2026-12-23 · 首页创作入口
+
+首页增加六类创作模板，可用 `Tab` 填入当前灵感示例，或键入 `#` 选择风格与体裁。同步补充创作者指南。[`d681a2c`](https://github.com/zhangkaixuan01/Lumen/commit/d681a2caa37ee0b9a5f14d569f4ed78ab39248eb)
+
+## 2026-12-20 至 22 日 · 画布基调与模型选择
+
+- 在画布中编辑画幅、风格、运镜及声音基调。支持从参考图萃取个人或团队风格卡，组合风格与媒介体裁。[`f42b7c4`](https://github.com/zhangkaixuan01/Lumen/commit/f42b7c4d6c579032cfc0f656e1512f8e7f0219af) [`869fd47`](https://github.com/zhangkaixuan01/Lumen/commit/869fd47ddf1ac249ba27b2cb8179acd619737582)
+- 图像工坊增加智能扩图，调整局部编辑蒙版的处理。修复对话插话、流式输出和个人模型密钥选择问题。[`869fd47`](https://github.com/zhangkaixuan01/Lumen/commit/869fd47ddf1ac249ba27b2cb8179acd619737582) [`b1c76ca`](https://github.com/zhangkaixuan01/Lumen/commit/b1c76ca3db459452825a0c8af46db2d567745b33)
+- 扩展图像、视频和音频模型选择，调整 DeepSeek 与 Doubao Seed 的任务路由。[`d815d30`](https://github.com/zhangkaixuan01/Lumen/commit/d815d30298d76360141f0b1f252ae8b165c5ecc0)
+
+## 2026-12-14 至 18 日 · 声音、字幕与外部工具
+
+- 支持用参考音频复刻音色，改进逐字配音、角色音色隔离、重点字幕和视频截帧。[`d5856ac`](https://github.com/zhangkaixuan01/Lumen/commit/d5856ac25f18a3909f48ce6ff4bae2fd925bda0c) [`5236eca`](https://github.com/zhangkaixuan01/Lumen/commit/5236eca7edc50fa4c4ec1e68eae237624685b604)
+- 音频剪辑支持变速、变调和拼接。节点可查看更完整的错误信息。[`f610c6d`](https://github.com/zhangkaixuan01/Lumen/commit/f610c6d085362dfea17e8bd7f0efda62095f0d89)
+- 增加个人远程 HTTP MCP 连接器和写入确认，改进画布自动布局、审批卡与任务面板。[`ce7fd69`](https://github.com/zhangkaixuan01/Lumen/commit/ce7fd6902962b71149a28f2b3379cff37a1dc9d0) [`f42302a`](https://github.com/zhangkaixuan01/Lumen/commit/f42302acc3ae6422c2f5590d6eb2ed96c0a40b37)
+- 精简重复界面文字，统一下拉选项和帮助提示。[`6ad7aa8`](https://github.com/zhangkaixuan01/Lumen/commit/6ad7aa8df3cd14ed703cc837a581edc16f247f13)
+
+## 2026-12-13 · 多轨分镜剪辑台
+
+- 加入视频、人声、音效、配乐及字幕轨。支持 FFmpeg 渲染、素材定位和 FCPXML / SRT 交付。[`1efc0b3`](https://github.com/zhangkaixuan01/Lumen/commit/1efc0b396b84dc63722fc938a1efdb6c895b763f)
+- 默认启用生成前确认。支持将画布批注交给 Agent 处理，停止后续任务时可等待已发出的生成结果。[`6ed0677`](https://github.com/zhangkaixuan01/Lumen/commit/6ed067789716d5efeaf93f1932e65d505e1322a3)
+- 优化画布加载和 Agent 执行，加入提示词历史，改进异常界面恢复。[`1b40fd2`](https://github.com/zhangkaixuan01/Lumen/commit/1b40fd228c9e922bc09ca75f8c35a35eb9847da7) [`d1037a2`](https://github.com/zhangkaixuan01/Lumen/commit/d1037a2a0babcde51755938a0fb88a242cec6dc2)
+
+## 2026-12-12 · 用量、评测与存储
+
+- 增加个人、团队和全站用量视图，支持修改密码和首次管理员初始化。[`a4ff5af`](https://github.com/zhangkaixuan01/Lumen/commit/a4ff5af30ebccf700afe53b1f9dee7fb9a135944)
+- 增加 Agent 评测与规则版本管理，可用回归用例比较不同配置。[`9a5e34c`](https://github.com/zhangkaixuan01/Lumen/commit/9a5e34cebf59b96843ef29517d1fae952eed33e4)
+- 支持向火山 TOS 直传素材，并兼容读取历史本地媒体。修复聊天回看时的滚动跳转。[`fe28162`](https://github.com/zhangkaixuan01/Lumen/commit/fe281628f1eb135e83b828d41f5427f76466e0ba) [`0d3b4d4`](https://github.com/zhangkaixuan01/Lumen/commit/0d3b4d48be2cbc9f8c1feda16697591dfd313b6a) [`558080a`](https://github.com/zhangkaixuan01/Lumen/commit/558080aa61cbd16acd323d790364cd435fbe7f08)
+
+## 2026-12-06 至 11 日 · 素材组织与镜头拆解
+
+- 支持拖动节点端口建立连线、拆解视频镜头、选择审批模型，改进 Agent 对画布布局和素材的理解。[`8c6b7a8`](https://github.com/zhangkaixuan01/Lumen/commit/8c6b7a8cc97b9828f235e24a5c8db36bee3982a5) [`04e3de8`](https://github.com/zhangkaixuan01/Lumen/commit/04e3de898f614785583ead7dc8dbff3a2c9e0011) [`8806699`](https://github.com/zhangkaixuan01/Lumen/commit/8806699dc2c5c080cb5acbaf40783bdeffbda785)
+- 改进工作区加载、头像裁剪和大图缩放。素材库支持批量删除，Agent 可协助管理素材、角色与模板。[`ac87065`](https://github.com/zhangkaixuan01/Lumen/commit/ac8706578209e7d99c042cbb70cb8680859787ae) [`c05f961`](https://github.com/zhangkaixuan01/Lumen/commit/c05f9614c2cb6b3f4d9997e7b1d85c1a56a5a020) [`e50c1c8`](https://github.com/zhangkaixuan01/Lumen/commit/e50c1c868f7eaa7d0838c4889e0791571db0d915)
+- 扩展 HappyWan、Seed Audio 和 Seedance 支持，修复角色别名绑定和模板标签问题。[`27cafa5`](https://github.com/zhangkaixuan01/Lumen/commit/27cafa5b7345170106b6721e425c622cbca79559) [`9854cc1`](https://github.com/zhangkaixuan01/Lumen/commit/9854cc16d010e5897799942445e36f6ecda07714)
+
+## 2026-12-04 · 首次提交
+
+Lumen 多模态创作画布首次入库，随后加入英文项目说明。[`bed0309`](https://github.com/zhangkaixuan01/Lumen/commit/bed03094e6b4ae6e49babb7dff0476d219ff7ad3) [`f8f02a6`](https://github.com/zhangkaixuan01/Lumen/commit/f8f02a623952e99ea3615889eb16095dcd728aa3)

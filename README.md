@@ -11,315 +11,156 @@
 
 ### 让未知，自然浮现。
 
-集 **空间导演 Agent · 多模态无限画布 · 三大精修工坊 · 多轨分镜剪辑台** 于一体的 AI 创意制作工作台
+**在一张画布上写分镜、生成素材、剪出成片。**
 
-[![Modalities](https://img.shields.io/badge/全模态协同-文本_%C2%B7_图像_%C2%B7_视频_%C2%B7_音频-6E6AF6?style=flat-square)](#多模态模型生态)
-[![StyleEngine](https://img.shields.io/badge/风格与体裁库-110%2B_专业预设_%2B_样图萃取-4EA8FE?style=flat-square)](#核心产品体验)
-[![Studios](https://img.shields.io/badge/内置后期闭环-三大工坊_%2B_多轨剪辑台-34C399?style=flat-square)](#核心产品体验)
-[![Privacy](https://img.shields.io/badge/密钥与账单-个人_BYOK_加密隔离-F26B7A?style=flat-square)](#隐私权限与成本护栏)
+[![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
-**简体中文** · [**English**](./README_EN.md) · [**创作者上手指南**](./docs/USER_GUIDE.md)
+**简体中文** · [English](./README_EN.md) · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md) · [本地启动](#本地启动)
 
-[**为什么选择 Lumen**](#为什么选择-lumen) · [**能创作什么**](#你可以用-lumen-创作什么) · [**核心体验**](#核心产品体验) · [**交互语法**](#20-秒掌握核心交互) · [**模型生态**](#多模态模型生态) · [**快速部署**](#5-分钟快速部署)
-
-<br />
-
-<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen AI 无限画布工作台预览" />
+<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen 工作台，画布中的分镜、图像和视频节点与右侧的导演对话面板" />
 
 </div>
 
----
+Lumen 是可自行部署的多模态创作工作台。你可以让导演 Agent 把想法拆成镜头，也可以从一张图或一段录音开始，手动连接节点。脚本、参考素材、生成版本和剪辑工程都保留在画布上，便于单独修改一个镜头。
 
-## 为什么选择 Lumen？
+## 先试一个镜头
 
-当下的 AI 视觉与影视创作，往往卡在两种割裂的工具形态之间：
+已有账号时，在**设置 → 模型服务**配置个人密钥。先选择对话模型，再按需接入图像、视频或音频服务。首次搭建请从[本地启动](#本地启动)开始。
 
-- **纯聊天对话框装不下空间叙事**：剧本、多版定妆照、分镜关键帧与返修记录被淹没在狭长的滚动条里，跨镜头的人物长相、光影色调极易越聊越偏。
-- **传统工作流节点图门槛过高**：创作者不得不把大量精力耗在底层连线与参数拼接上，打断了最宝贵的导演构思与审美直觉。
+> 为一家夜间营业的花店写一支 15 秒竖屏短片。分成三个镜头，分别写出景别、运镜、时长和环境音。先只写分镜，等我选定一个镜头再生成画面。
 
-**Lumen 把「懂视听语言的 AI 导演」放进了一张「随时可亲手接管的无限画布」**：
+1. 在首页输入这段话，可用 `#` 选择风格或体裁。在画布中用 `@` 指定产品图、角色或其他参考节点。
+2. 在**画布基调与记忆**中设定 `9:16`、色调和光线。保留默认的**生成前确认**，在确认卡中先勾选一个镜头，核对模型、尺寸和费用估算。
+3. 选好关键帧后，拖动节点的 `+` 端口连接视频节点，按模型支持的方式指定首帧或参考图。素材齐备后打开**分镜剪辑台**，调整节奏、配音与字幕，导出 MP4。
 
-- **一句话统筹全局**：说出你的故事或上传参考片，Agent 自动立定画布基调、建立角色与音色锚点、拆解分镜、并行生成画面与镜头，并按人声、环境音效、背景配乐三轨自动合成带字幕成片。
-- **每一处都能亲手精修**：你永远拥有最终控制权——随时点击任意节点微调画面、在画布上直接圈选局部「指哪改哪」、打开内置图像/视频/音频工坊做扩图抠图或无损修剪，或在多轨剪辑台逐帧调整节奏。
+[创作者指南](./docs/USER_GUIDE.md)还演示了如何修改局部、并行生成一组镜头，以及处理保存冲突和任务状态未确认的情况。
 
----
+## 工作台
 
-## 你可以用 Lumen 创作什么？
+| 想做的事 | 可用工具 |
+| --- | --- |
+| 让几个镜头沿用同一套设定 | 用画布基调记录画幅、光影与镜头语言，用角色卡复用外貌和音色参考，也可以从样图提取风格卡。 |
+| 保留原图，试几种改法 | 圈选画面并写批注，在图像工坊里裁剪、扩图、局部重绘、抠图或调整光线。通过版本切换对比结果。 |
+| 从现有视频或录音继续创作 | 在视频工坊里拆分镜头、截帧和修剪，在音频工坊里变速、变调、调节响度或提取字幕。 |
+| 剪出可交付的版本 | 在视频、人声、音效、配乐和字幕轨上安排素材。可导出 MP4、SRT 或包含 FCPXML 的工程包。 |
+| 邀请同事审片 | 在个人或团队空间管理项目，在画布上定点批注。对外展示前核对画布内容，再开启公开只读链接，审片结束后可关闭。 |
 
-| 创作场景 | 从灵感到成片的完整闭环 |
-| :--- | :--- |
-| **🎬 影视短片与竖屏微短剧** | 确立 `16:9` / `21:9` / `9:16` **画布基调**与主角设定 → 拆解分镜脚本与首尾关键帧 → 生成连贯动态运镜视频 → 搭配角色对白、场景拟音与配乐导出 1080p 带字幕成片 |
-| **✨ 漫剧与 2D / 3D 动画** | 锁定国漫、赛璐珞、三渲二或吉卜力等画风与角色卡 → 编排日常文戏与高燃爆发镜头 → 多角色情感配音、动作音效与主题配乐自动对轨成片 |
-| **🛍️ 商业广告与品牌海报** | 上传产品实拍图或品牌视觉参考 → 延展多组不同棚拍光影与中英排印海报主视觉 → 一键衔接制作 15 秒带口播与声效的品牌动态展示短片 |
-| **🎙️ 同款形象 + 音色复刻二创** | 上传一段参考短视频或 5~15 秒清晰干声 → 提取复刻原片角色样貌与专属原声音色 → 演绎全新台词脚本并合成口型同步的爆款二创短片 |
-| **👤 角色与音色资产沉淀** | 生成正面特写与全身多角度角色定妆照，绑定复刻或定制音色并试录代表台词；在画布或整个项目文件夹内通过 `@角色名` 跨集稳定复用 |
-| **✂️ 成片精修、扩图与多语种翻配** | 上传现有图片或音视频 → 圈选局部改画、AI 智能扩图改画幅、透明抠图、镜头原生续拍延长、多语种翻译配音（附双语时间轴字幕）或人声/伴奏/音效分轨 |
+### 模型与费用
 
----
+| 用途 | 项目已接入的模型系列举例 |
+| --- | --- |
+| 对话与镜头规划 | DeepSeek、Doubao Seed |
+| 图像生成和编辑 | Seedream、Wan Image、Qwen Image、Z-Image |
+| 视频生成 | Seedance、Kling、Hailuo、Wan |
+| 语音、声音复刻和配乐 | Seed Audio、CosyVoice、Qwen TTS、火山 ICL、MiniMax Speech / Music |
 
-## 核心产品体验
+可用模型、参考槽位与输出规格取决于账号权限和节点选项。团队画布中的成员各自配置个人密钥（BYOK）。在**设置 → 偏好**中可以切换**生成前确认**、**仅写参数**或**全自动**。仅写参数时由你手动触发素材生成，对话和分析仍可能产生费用。
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🧭 画布基调与空间导演 Agent</h3>
-      <p>支持 <code>DeepSeek Flash / V4 Pro</code> 与 <code>Doubao Seed</code> 双主脑切换。Agent 直接感知画布空间排布与真实画面内容；通过顶部<b>「画布基调」</b>可视化面板一键统管全画布的默认画幅、画面风格、色彩方案、光影氛围、运镜语言、声音节奏与全局禁令，让多镜头创作从头到尾保持统一质感。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>🎨 <code>#</code> 110+ 风格体裁库 & 样图风格萃取</h3>
-      <p>内置 <b>24 种媒介体裁</b>（竖屏短剧、院线短片、番剧动画、动态漫剧、商业 TVC、品牌海报等）与 <b>86 种导演/动漫/美术美学风格卡</b>，在输入框键入 <code>#</code> 即可自由组合挂载。还支持上传任意参考样图或品牌 Lookbook，一键萃取为<b>个人或团队专属风格卡</b>长期复用。</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🪪 <code>@</code> 角色资产卡 & 高保真声音复刻</h3>
-      <p>告别跨镜头「换脸串音」。角色资产卡同时锚定<b>多角度外貌参考图</b>与<b>专属音色</b>（支持阿里云 CosyVoice / Qwen-TTS-VC、火山 ICL 2.0 零样本声音复刻及 MiniMax / Seed Audio 丰富预设声线）。在任意提示词或对话中提及 <code>@角色名</code>，画面与配音自动锁定同一身份。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>🖊️ 画布圈选批注（指哪改哪）& 流式语音输入</h3>
-      <p>无需费力描述坐标——直接在画布图片上框选局部区域、画出动作或构图引导箭头，配合文字或 <b>16kHz 实时流式语音口述</b>（无语音密钥时自动无缝切换浏览器听写），Agent 即刻针对圈选位置精准重绘或延展。</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🛠️ 图像 · 视频 · 音频三大内置精修工坊</h3>
-      <p>无需跳出浏览器即可深加工：<br />• <b>图像工坊（10 合 1）</b>：自由/比例裁剪、<b>AI 智能扩图</b>、涂抹局部重绘、智能擦除、透明抠图、2D/AI 重打光、3D 多角度重拍、注释改图、宫格切图与尺寸缩放。<br />• <b>视频与音频工坊</b>：分镜拉片、无损裁切分段、高清截帧、局部替换移除、镜头重拍续拍、时间轴 SRT 字幕提取烧录、变速变调与响度标准化。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>🎞️ 多轨分镜剪辑台 & 双空间团队协作</h3>
-      <p>内置 <b><code>V1 视频 + A1 人声 + A2 音效 + A3 配乐 + 字幕</code></b> 多轨非线性剪辑台，支持转场、对白自动压低配乐（Ducking）、重点词高亮字幕与 1080p 成片导出。支持<b>个人与团队双空间</b>项目夹、实时协作者光标跟随、画布定点审片批注、工作流模板沉淀，以及显式开关控制的<b>公开只读分享与一键克隆</b>。</p>
-    </td>
-  </tr>
-</table>
+**提交后没有收到确认时，先核对任务状态和供应商记录。** 再点生成可能发起新的付费任务。停止等待或撤销画布编辑无法撤回供应商已受理的请求。费用估算和用量记录可用于核对，实际扣费以供应商账单为准。
 
----
+### 外部工具和用量
 
-## 20 秒掌握核心交互
+在**设置 → 连接器**中接入远程 HTTP MCP 服务，选择所需工具并设置写入确认方式。打开 `#/audit` 可核对用量，团队和全站视图按权限显示。管理员可在 `#/admin/evals` 比较 Agent 评测结果。
 
-Lumen 将复杂的影视与视觉工程浓缩为几项极易上手的直觉操作：
+## 本地启动
 
-```mermaid
-flowchart LR
-    A["💡 首页灵感 / 参考素材 / #风格挂载"] --> B["🧠 空间导演 Agent 确立画布基调"]
-    B --> C["📝 分镜脚本 & @角色资产卡"]
-    C --> D["🖼️ 连贯关键帧 & 🎬 动态镜头"]
-    C --> E["🎙️ A1角色配音 · A2环境拟音 · A3氛围配乐"]
-    D & E --> F["🎞️ 三大工坊精修 & 多轨剪辑台合成 1080p 成片"]
-```
+使用 Docker Compose 启动 PostgreSQL 16 和 Redis 7。API、ARQ Worker 和前端在本机运行。需要 Git、Python 3.12+、[uv](https://docs.astral.sh/uv/)、Node.js 和 npm。推荐使用与 CI 一致的 Node.js 24。
 
-| 快捷操作 | 使用方式与效果 |
-| :--- | :--- |
-| **`#` 挂载风格与体裁** | 在首页或画布对话框输入 `#`（如 `#王家卫`、`#竖屏短剧`、`#新海诚`），可叠加最多 3 张风格/体裁规范卡 |
-| **`@` 引用节点与角色** | 输入 `@` 快速指定画布上的某张图、某段视频/音频，或调用 `@角色名` 锁定人物长相与专属音色 |
-| **`/` 调用创作技能** | 输入 `/` 快速唤起分镜策划、批量生图、配音字幕、粗剪合成、自动排版等常用技能指令 |
-| **画布圈选局部修改** | 选中图片点击「圈选批注」，在画面上拉框或画箭头说明修改意图，精准重绘局部细节而不破坏原图主体 |
-| **审批卡直调规格与跳过** | 在「智能确认」模式下，出片前可在确认卡片内直接切换单任务模型、画幅、清晰度或时长，也可勾选部分镜头先行试拍 |
-| **端口磁吸连线与打组** | 拖拽节点两侧 `+` 端口至目标卡片即可建立首帧、尾帧、参考图或音频驱动连线；框选多节点打组后可按拓扑顺序一键批量运行 |
-
-> 更详细的分步图文操作说明，请参阅 **[《Lumen 创作者上手指南》](./docs/USER_GUIDE.md)**。
-
----
-
-## 多模态模型生态
-
-Lumen 原生适配国内外主流多模态大模型，并针对不同引擎的提示词方言、参考槽位与画幅限制做了自动转换与防呆兜底：
-
-| 创作能力 | 已接入模型与服务 | 场景专长 |
-| :--- | :--- | :--- |
-| **空间导演主脑** | `DeepSeek Flash` · `DeepSeek V4 Pro` · `Doubao Seed Evolving` | 全画布编排规划、多模态审片质检、三级记忆联动、实时联网检索与外部 MCP 工具接入 |
-| **图像生成与精修** | `Doubao Seedream 5.5 / 5.0 Pro / Flash` · `Wan 2.7 Image Pro` · `Qwen-Image 2.0 Pro` · `Z-Image Turbo` | 多参考图人物一致性、中英商业海报文字排印、`1:1`~`21:9` 全画幅、`2K / 4K` 超清、智能扩图、透明抠图与图层拆解 |
-| **动态视频生成** | `Doubao Seedance 2.6 / 2.5 / 2.0` · `Kling v3 / v3-Omni / 4.5` · `MiniMax Hailuo H3 / 2.3` · `Wan 3.0 / 2.2-S2V / HappyWan` | 首尾帧丝滑过渡、多角色参考生视频、音频口型同步驱动（S2V）、原生音画同出、镜头重拍与片尾续拍 |
-| **配音、复刻与音乐** | `Seed Audio 1.5 / 1.0` · `CosyVoice v3` · `Qwen3-TTS-VC` · `火山 ICL 2.0` · `MiniMax Speech 2.8 / Music 3.0` · `SAUC 2.0` | 5~15 秒零样本声音复刻、多说话人情感对白与自动 SRT 字幕、场景拟音音效、纯器乐/人声配乐、音频分轨与流式听写 |
-
----
-
-## 隐私、权限与成本护栏
-
-- **个人密钥严格隔离（BYOK）**：每位成员在「个人设置 → 模型服务」中配置自己的 API Key（Fernet 对称加密存储）。即使在多人共享的团队画布中协作，每次生成也严格使用当前触发者本人的密钥计费，绝不跨账号混用或泄露。
-- **预算透明与出片前确认**：支持「智能确认 / 每次确认 / 全自动执行」三档自主度与三档出片画质策略；高消耗任务执行前清晰展示预估费用，执行中支持单任务随时放弃，单轮画布操作支持**一键无损撤销**。
-- **显式可控的公开分享**：画布默认完全私密；仅画布创建者可显式开启或随时关闭「公开只读分享链接」，外部访客可在只读画布上预览成片或一键将模板结构克隆至自己的工作空间（自动剥离原画布的私有克隆音色与私密风格 ID）。
-- **三视角精细用量账单（`#/audit`）**：逐笔记录对话、看片、生图、生视频、音频与联网消耗，支持按厂商真实返回用量精确结算与 CSV 导出，严格区分**个人账单**、**团队空间账单（仅团队创建者可见）**与**全站运维审计（仅超级管理员可见）**。
-
----
-
-## 5 分钟快速部署
-
-### 环境准备
-
-- **Docker & Docker Compose**（一键启动 PostgreSQL 16 与 Redis 7）
-- **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/) 包管理器
-- **Node.js 20+**
-
-### 1. 启动数据库与缓存
+### 1. 初始化新环境
 
 ```bash
 git clone https://github.com/zhangkaixuan01/Lumen.git
 cd Lumen
 cp .env.example .env
-docker compose up -d
 ```
 
-### 2. 启动后端服务与异步任务队列
+先编辑仓库根目录的 `.env`。将 `JWT_SECRET_KEY` 改为随机生成的长密钥，给 `BOOTSTRAP_ADMIN_PASSWORD` 设置独立的初始密码。已有安装请保留原配置。示例中的数据库和 Redis 地址对应本机 Compose 服务。
+
+```bash
+docker compose up -d --wait
+(cd backend && uv sync --locked && uv run --no-sync alembic upgrade head)
+(cd frontend && npm ci)
+```
+
+### 2. 在三个终端分别启动
+
+每个终端都从仓库根目录开始，保持三个进程运行。
+
+**终端一 · API**
 
 ```bash
 cd backend
-uv sync
-uv run alembic upgrade head
-
-# 终端 1：启动 API 服务 (:8000)
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-# 终端 2：启动多模态任务队列 Worker
-uv run arq app.workers.arq_worker.WorkerSettings
+uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-### 3. 启动前端工作台
+**终端二 · 后台任务**
+
+```bash
+cd backend
+uv run --no-sync arq app.workers.arq_worker.WorkerSettings
+```
+
+**终端三 · 前端**
 
 ```bash
 cd frontend
-npm install
-npm run dev
+npm run dev -- --host localhost
 ```
 
-打开浏览器访问 **`http://localhost:5173`**：
+### 3. 检查服务并登录
 
-1. **首次登录**：全新空库启动时会自动初始化默认管理员账号 `admin`（初始密码 `admin`，可通过 `.env` 中 `BOOTSTRAP_ADMIN_PASSWORD` 修改），首次登录后按提示设置新密码即可进入。你也可以直接注册普通创作者账号。
-2. **填入模型密钥**：点击右上角头像 → **「设置 → 模型服务」**，按需填入你的模型平台 API Key（如 DeepSeek、火山方舟、阿里云百炼、MiniMax 或可灵），即可在首页或空白画布开始创作。
+打开[就绪检查](http://127.0.0.1:8000/api/v1/ready)，确认 `database`、`redis` 和 `worker` 均为 `ok`，再访问 [Lumen 工作台](http://localhost:5173)。
 
----
+- 空用户表首次启动时，若配置了初始密码，使用 `admin` 登录并按提示修改密码。显式留空会跳过自动创建。已有用户时，改这个变量不会重置密码或授予权限。
+- 首页能打开但任务排队时，先查看第二个终端和就绪检查。只有 API 存活时，[存活检查](http://127.0.0.1:8000/api/v1/health) 也可能成功。
+- 停止本地环境时，在三个终端按 `Ctrl+C`，再从仓库根目录执行 `docker compose stop`。下次启动先执行 `docker compose up -d --wait`。
+
+## 升级与维护
+
+**从 `0013_canvas_recovery` 升级时**，先暂停新任务，待在途任务结束，停止旧 Worker 并备份数据库和媒体。迁移到 `0014_direct_jobs` 后使用同一版本的 Worker、API 和前端。旧 Worker 无法处理新的手动生成消息。详见[升级与回退步骤](./docs/STABILITY.md#升级顺序)。
+
+| 入口 | 内容 |
+| --- | --- |
+| [更新日志](./docs/CHANGELOG.md) | 版本变化、兼容性和升级提示 |
+| [配置模板](./.env.example) | 数据库、存储、模型与评测配置。默认使用本地存储，TOS、OSS、S3 分别需要 `volcengine`、`oss`、`s3` 可选依赖。 |
+| [架构与维护约定](./docs/ARCHITECTURE.md) | 画布状态、Agent 编排、生成任务及媒体处理的代码入口 |
+| [稳定性与回归指南](./docs/STABILITY.md) | 备份恢复、进程退出、运行监控与隔离测试 |
+| [持续集成](./.github/workflows/stability.yml) | 后端测试、迁移检查、前端构建和双用户浏览器测试 |
 
 <details>
-<summary><b>🏗️ 展开查看系统架构与工程底座（面向开发者与私有化运维）</b></summary>
-
-<br />
+<summary>一次生成请求如何回到画布</summary>
 
 ```mermaid
-flowchart TB
-    subgraph Client["前端空间工作台 (React 19 · XYFlow v12 · Tailwind v4)"]
-        UI["极光首页 / 双空间工作台 / 无限画布 / 右侧导演面板 / 三大精修工坊 / 多轨剪辑台"]
-    end
-
-    subgraph API["FastAPI 异步网关层"]
-        Boot["单次往返 Bootstrap & REST API"]
-        SSE["Redis Streams 断线续传 SSE"]
-        WS["16kHz 流式语音识别 WebSocket"]
-    end
-
-    subgraph Runtime["Agent 编排与分布式执行层"]
-        Agent["PydanticAI 空间导演 (恒定工具前缀缓存 · 双维风格体裁引擎 · 画布基调与三级记忆)"]
-        Worker["ARQ 异步多模态 Worker (Redis 分布式租约锁 · 孤儿任务自愈 · FFmpeg 音视频管线)"]
-    end
-
-    subgraph Infra["持久化存储与多云模型底座"]
-        DB[("PostgreSQL 16 + Redis 7")]
-        Models["DeepSeek · 火山方舟 & 豆包语音 · 阿里云百炼 · MiniMax 海螺 · 快手可灵"]
-        Storage["可插拔对象存储 (Local · 火山 TOS · 阿里云 OSS · AWS S3 / Cloudflare R2)"]
-    end
-
-    UI <-->|"HTTP / Bootstrap"| Boot
-    UI <-- "Last-Event-ID 增量流" --> SSE
-    UI <-->|"PCM 音频流"| WS
-    Boot & SSE --> Agent
-    Agent <--> DB
-    Agent -->|"投递生成与渲染任务"| Worker
-    Worker <--> DB
-    Worker --> Models
-    Worker --> Storage
-    Agent --> Models
+flowchart LR
+    UI["React 画布"] -->|HTTP| API["FastAPI"]
+    API -->|记录受理| DB[("PostgreSQL")]
+    API -->|入队| Queue["Redis / ARQ"]
+    Queue --> Worker["Worker"]
+    Worker -->|生成| Models["模型服务"]
+    Worker -->|保存文件| Storage["媒体存储"]
+    Worker -->|提交结果| DB
+    Worker -->|进度| Queue
+    Queue -->|事件| API
+    API -->|SSE| UI
 ```
 
-- **极速画布加载与 60fps 交互解耦**：画布列表仅拉取轻量摘要元数据，进入画布通过单次 `/bootstrap` 聚合接口完成图谱、会话、运行态与角色卡装载；前端将可撤销的图谱拓扑态（Zustand + Zundo）与高频流式进度态彻底分离，配合宏观缩放语义标题 LOD，在数十节点并发出片时依然保持流畅缩放与纯净 `Ctrl/Cmd + Z` 撤销体验。
-- **高缓存命中率编排与断线无损恢复**：恒定系统提示词前缀与原子工具签名结合双水位渐进摘要压缩，大幅提升大模型 KV 缓存命中率并降低多轮长剧集创作延迟；基于 Redis 7 Streams 的 `Last-Event-ID` 增量流与分布式租约锁支持刷新页面零丢包续传、运行中随时排队插话（Steer）及服务重启孤儿任务自愈。
-- **内置 Agent 评测与版本治理中心（`#/admin/evals`）**：超级管理员专属质量门禁，支持不可变 Spec 版本快照与 Diff 对比、69 条黄金 YAML 回归评测集、全隔离内存沙盒 L1 代码断言 + L2 LLM 裁判双层评分，以及线上审计日志一键脱敏转回归用例。
+Worker 领取手动任务后才开始生成。输出与任务完成状态在 PostgreSQL 中一并提交。即使提交响应丢失，浏览器也能按原请求查询结果。模型适配和媒体处理分别见 [providers](./backend/app/providers/) 和 [services](./backend/app/services/)。
 
-#### 管理员与评测 CLI 工具
+</details>
+
+<details>
+<summary>常用管理与评测命令</summary>
+
+在 `backend/` 下运行。三条命令分别列出管理员、离线校验评测用例结构、查看评测命令帮助。
 
 ```bash
-cd backend
-uv run python -m app.cli admin list               # 查看当前超管列表
-uv run python -m app.cli admin grant <username>   # 授予指定用户超管权限
-uv run python -m app.cli admin revoke <username>  # 撤销指定用户超管权限
-uv run python -m app.cli eval validate | snapshot | sync-cases | run | compare | export-cases
+uv run --no-sync python -m app.cli admin list
+uv run --no-sync python -m app.cli eval validate
+uv run --no-sync python -m app.cli eval --help
 ```
 
-</details>
-
-<details>
-<summary><b>⚙️ 展开查看环境变量配置说明（.env）</b></summary>
-
-<br />
-
-| 变量名 | 默认值 / 示例 | 说明 |
-| :--- | :--- | :--- |
-| `JWT_SECRET_KEY` | `change-this-secret-...` | 生产环境请替换为 ≥ 32 位高强度随机密钥（同时用于派生个人 BYOK 存储加密密钥） |
-| `BOOTSTRAP_ADMIN_PASSWORD` | `admin` | 仅全新空库首次启动创建默认超管 `admin` 时的初始密码（首登强制改密；非空库绝不自动重建或提权） |
-| `TRUSTED_PROXY_IPS` | *(可选，逗号分隔 IP/CIDR)* | 除本地回环外额外信任的反向代理网段（如 `10.0.0.0/8`），用于安全解析真实客户端 IP |
-| `DATABASE_URL` | `postgresql+asyncpg://...` | PostgreSQL 16 异步连接地址 |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis 7 连接地址（承载实时事件流、分布式锁与异步任务队列） |
-| `STORAGE_PROVIDER` | `local` | 对象存储后端：`local` \| `tos`（火山引擎，支持大文件预签名直传）\| `oss`（阿里云）\| `s3`（S3 / R2 / MinIO） |
-| `DEEPSEEK_API_KEY` | *(可选，仅 CLI / 测试)* | Web UI 用户均在「个人设置 → 模型服务」中配置个人密钥，此处仅用于服务端 CLI 与自动化测试 |
-| `VOLCENGINE_ARK_API_KEY` / `VOLCENGINE_SPEECH_API_KEY` | *(可选，仅 CLI / 测试)* | 服务端 CLI 与测试用火山方舟 / 豆包语音密钥 |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_BASE_URL` | *(可选，仅 CLI / 测试)* | 服务端 CLI 与测试用阿里云百炼密钥与工作空间端点 |
-| `MINIMAX_API_KEY` / `KLING_API_KEY` | *(可选，仅 CLI / 测试)* | 服务端 CLI 与测试用 MiniMax 海螺 / 快手可灵密钥（可灵亦支持 `KLING_ACCESS_KEY` + `KLING_SECRET_KEY`） |
-| `EVAL_*` | *(可选，评测专用隔离)* | 超管评测沙盒专用兜底密钥与预算上限，与普通用户密钥严格隔离 |
-
-</details>
-
-<details>
-<summary><b>⌨️ 展开查看画布常用快捷键</b></summary>
-
-<br />
-
-| 快捷键 | 功能说明 |
-| :--- | :--- |
-| `#` | 在首页或画布输入框中检索挂载导演美学、媒介体裁或自定义风格卡 |
-| `@` | 在画布输入框或节点提示词中引用画布节点、`@角色` 资产卡 |
-| `/` | 在画布输入框中快速调用分镜、生图、配音、粗剪、排版等技能指令 |
-| `Tab` | 在首页空白输入框中一键填入当前轮播灵感示例 |
-| `Ctrl / Cmd + K` | 全局搜索画布节点并一键平滑定位至视野中心 |
-| `Space + 拖拽` | 临时切换手型工具平移无限画布 |
-| `框选多个节点` | 呼出多选悬浮工具条（一键打组、拓扑批量运行、自动对齐或打包导出） |
-| `Ctrl / Cmd + Z` / `Shift + Z` | 画布操作无损撤销 / 重做 |
-| `?` | 打开完整快捷键速查面板 |
-
-</details>
-
-<details>
-<summary><b>📂 展开查看仓库目录结构</b></summary>
-
-<br />
-
-```text
-Lumen/
-├── docs/
-│   ├── USER_GUIDE.md        # 创作者分步上手指南
-│   └── assets/              # 品牌标识与矢量工作台预览图
-├── frontend/src/
-│   ├── api/                 # 模块化 HTTP、Bootstrap 与断线续传 SSE 客户端
-│   ├── config/              # 多模态模型规格、画幅比例、出片档位与偏好配置
-│   ├── lib/                 # 三语国际化 (zh-CN/zh-TW/en)、画布基调工具与空闲分包预热
-│   ├── components/
-│   │   ├── home/            # 极光首页、多模态输入框、# 风格挂载与六大场景预设
-│   │   ├── workspace/       # 个人/团队双空间项目夹、画布画廊与公开分享管理
-│   │   ├── canvas/          # 无限画布、圈选批注、四模态卡片、三大精修工坊与多轨剪辑台
-│   │   ├── chat/            # 右侧导演面板、画布基调与记忆浮窗、确认审批卡与成片交付卡
-│   │   ├── overlays/        # 素材/模板/风格灵感库、样图风格萃取、角色与音色卡、审片批注弹窗
-│   │   ├── settings/        # 个人资料、三级记忆管理、MCP 连接器与模型服务密钥中心
-│   │   ├── audit/           # 个人 / 团队 / 全站三视角用量与账单中心 (#/audit)
-│   │   └── evals/           # 超管 Agent 评测与 Spec 版本治理中心 (#/admin/evals)
-│   └── store/               # 可撤销画布图谱态与高频实时流式运行态分层状态库
-└── backend/
-    ├── alembic/             # 数据库版本迁移脚本
-    └── app/
-        ├── api/             # REST / Bootstrap / SSE / WebSocket 接口与细粒度权限校验
-        ├── agents/          # 空间导演提示词、工具集、110+ 风格体裁知识库、画布基调与多模态审片感知
-        ├── orchestration/   # 分布式会话状态机、审批降级护栏与跨厂商提示词方言执行器
-        ├── services/        # 图像/视频/音频工坊管线、多轨时间轴合成、声音复刻与样图风格萃取服务
-        ├── providers/       # DeepSeek、火山方舟/豆包语音、阿里云百炼、MiniMax 海螺与快手可灵适配层
-        ├── evals/           # 不可变 Spec 快照、黄金回归评测集与隔离内存评测沙盒
-        └── storage/         # Local / TOS / OSS / S3 多云对象存储与细粒度访问鉴权层
-```
+如需为已有用户授予管理员权限，使用 `uv run --no-sync python -m app.cli admin grant USERNAME`，将 `USERNAME` 换成登录名。撤销权限时把 `grant` 换成 `revoke`。
 
 </details>
 
