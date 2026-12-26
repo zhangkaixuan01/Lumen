@@ -59,6 +59,7 @@ from app.orchestration.lease import (
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.orchestration.session_policy import dependent_scope
 from app.providers import ModelRegistry
 from app.providers.base import VendorPollingTimeoutError
 from app.storage import StorageProvider, get_storage_provider
@@ -419,7 +420,7 @@ async def _release_concurrency_claim_lock(lock_info: tuple[str, str] | None) -> 
         pass
 
 
-async def _try_wake_run_if_ready(run_id: str) -> bool:
+async def _try_wake_run_if_ready(run_id: str, *, expected_epoch: int | None = None) -> bool:
     """Atomically wake a `waiting_generation` Run once all its dispatched generation tasks are terminal."""
     import app.orchestration.agent_runner as _ar
 
@@ -431,6 +432,8 @@ async def _try_wake_run_if_ready(run_id: str) -> bool:
             r_stmt = r_stmt.with_for_update()
         run = await db.scalar(r_stmt)
         if run is None or run.status != "waiting_generation":
+            return False
+        if expected_epoch is not None and int((run.state or {}).get("lease_epoch") or 0) != expected_epoch:
             return False
         if await _ar.is_run_cancelled(run_id):
             return False
@@ -449,11 +452,10 @@ async def _try_wake_run_if_ready(run_id: str) -> bool:
 
         state["pending_wake_reason"] = "generation_done"
         state["heartbeat_at"] = datetime.now(UTC).isoformat()
-        res = await db.execute(
-            update(AgentRun)
-            .where(AgentRun.id == run_id, AgentRun.status == "waiting_generation")
-            .values(status="running", state=state)
-        )
+        wake = update(AgentRun).where(AgentRun.id == run_id, AgentRun.status == "waiting_generation")
+        if expected_epoch is not None:
+            wake = wake.where(AgentRun.state["lease_epoch"].as_integer() == expected_epoch)
+        res = await db.execute(wake.values(status="running", state=state))
         await db.commit()
         if (res.rowcount or 0) != 1:
             return False
@@ -903,6 +905,19 @@ async def execute_generation_task(
                 run_stmt_hc = run_stmt_hc.with_for_update()
             with db.no_autoflush:
                 run_row = await db.scalar(run_stmt_hc)
+                # A duplicate delivery may have read the old quote before a user
+                # approved, cancelled, or replaced the batch under this run lock.
+                task = await db.scalar(
+                    select(TaskItem)
+                    .where(TaskItem.id == task_id, TaskItem.run_id == run_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if task is None or task.status not in ("pending", "ready"):
+                    return {"status": "skipped", "task_id": task_id}
+                payload = dict(task.result_payload or {})
+                if any(payload.get(k) for k in ("awaiting_approval", "explicitly_approved", "high_cost_approved")):
+                    return {"status": "skipped", "task_id": task_id}
 
             if run_row is None or run_row.status in ("completed", "cancelled", "failed"):
                 if live_est_cny > 0:
@@ -980,22 +995,14 @@ async def execute_generation_task(
                             TaskItem.status.in_(("pending", "ready")),
                         )
                         .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                        .with_for_update()
                         .execution_options(populate_existing=True)
                     )
                 ).all()
             )
             if all(r.id != task.id for r in sib_rows_hc):
                 sib_rows_hc.insert(0, task)
-            gated_ids_hc: set[str] = {task.id}
-            changed_hc = True
-            while changed_hc:
-                changed_hc = False
-                for r_sib in sib_rows_hc:
-                    if r_sib.id not in gated_ids_hc and any(
-                        dep_id in gated_ids_hc for dep_id in list(r_sib.depends_on or [])
-                    ):
-                        gated_ids_hc.add(r_sib.id)
-                        changed_hc = True
+            gated_ids_hc = dependent_scope(sib_rows_hc, {task.id})
             gated_rows_hc = [r_sib for r_sib in sib_rows_hc if r_sib.id in gated_ids_hc]
             gated_nids_hc = list(dict.fromkeys(str(gr.target_node_id) for gr in gated_rows_hc if gr.target_node_id))
             gated_nodes_by_id_hc: dict[str, CanvasNode] = {}
@@ -1399,7 +1406,11 @@ async def execute_generation_task(
             if is_pg_claim:
                 fresh_claim_stmt = fresh_claim_stmt.with_for_update()
             fresh_claim_row = await db.scalar(fresh_claim_stmt)
-            if fresh_claim_row is None or fresh_claim_row.status not in ("pending", "ready"):
+            if (
+                fresh_claim_row is None
+                or fresh_claim_row.status not in ("pending", "ready")
+                or (fresh_claim_row.result_payload or {}).get("awaiting_approval")
+            ):
                 await db.rollback()
                 return {"status": "skipped", "task_id": task_id}
 
@@ -1414,7 +1425,11 @@ async def execute_generation_task(
             # Atomic conditional claim (`pending`/`ready` -> `running`) under lock!
             claim = await db.execute(
                 update(TaskItem)
-                .where(TaskItem.id == task_id, TaskItem.status.in_(("pending", "ready")))
+                .where(
+                    TaskItem.id == task_id,
+                    TaskItem.status.in_(("pending", "ready")),
+                    TaskItem.result_payload["awaiting_approval"].as_boolean().is_not(True),
+                )
                 .values(status="running", progress=15, result_payload=claim_payload)
             )
             await db.commit()

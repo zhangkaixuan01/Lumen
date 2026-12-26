@@ -661,8 +661,8 @@ async def test_revert_run_changeset_cancels_lingering_tasks_and_keeps_running_lo
             assert res["reverted"] == 2
             assert res["skipped"] == []
             assert cancelled_runs == ["run_rv"]
-            assert any("nd_rv_pending" in k for k in deleted_locks)
-            assert not any("nd_rv_running" in k for k in deleted_locks)
+            # A queued task has never acquired a node lock. Only its owner can release it.
+            assert deleted_locks == []
             assert await db.get(CanvasNode, "nd_rv_running") is None
             assert await db.get(CanvasNode, "nd_rv_pending") is None
     finally:

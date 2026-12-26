@@ -15,11 +15,12 @@ DEFAULT_LIMIT = 3000
 LIMITS = {
     "backend/app/agents/ops/batch_executor.py": 650,
     "backend/app/orchestration/direct_runner.py": 1250,
-    "backend/app/orchestration/session_runner.py": 4380,
+    "backend/app/orchestration/session_runner.py": 3350,
     "backend/app/agents/perception.py": 4950,
     "backend/app/agents/context.py": 3750,
     "backend/app/agents/tools/generation_tools.py": 3650,
-    "backend/app/agents/ops/changeset.py": 3500,
+    "backend/app/agents/ops/changeset.py": 1950,
+    "backend/app/agents/ops/media_planning.py": 120,
     "backend/app/services/timeline_spec.py": 3450,
     "backend/app/agents/ops/serializers.py": 3350,
     "backend/app/agents/ops/library_handlers.py": 3300,
@@ -103,7 +104,23 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
         # rules also apply to imports deferred to a function or request.
         top_level = {n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
         graph[key] = set()
+        transaction_owner = None
+        if module.startswith(f"{OPS}.revert_"):
+            transaction_owner = "changeset"
+        if module.startswith(f"{OPS}.media_") and (
+            module.endswith("_plan") or module.endswith((".media_graph", ".media_planning", ".media_rendering"))
+        ):
+            transaction_owner = "batch_executor"
+        if module in {
+            f"{ORCHESTRATION}.session_policy",
+            f"{ORCHESTRATION}.session_usage",
+            f"{ORCHESTRATION}.session_progress",
+            f"{ORCHESTRATION}.session_meter",
+        }:
+            transaction_owner = "session_runner"
         direct_stage = module.startswith(f"{ORCHESTRATION}.direct_") and module != f"{ORCHESTRATION}.direct_runner"
+        if direct_stage:
+            transaction_owner = "direct_runner"
         for node, deferred in runtime_nodes(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
                 for target in imports(node, package, known):
@@ -126,9 +143,26 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
                             forbidden = True
                     if module == f"{ORCHESTRATION}.direct_inputs" and target.startswith(("app.models", "sqlalchemy")):
                         forbidden = True
+                    if module in {f"{ORCHESTRATION}.session_policy", f"{ORCHESTRATION}.session_usage"}:
+                        if target.partition(".")[0] not in sys.stdlib_module_names and target not in (
+                            "app.core.pricing",
+                            "pydantic_ai.messages",
+                        ):
+                            forbidden = True
+                    if (
+                        module
+                        in (
+                            f"{OPS}.media_graph",
+                            f"{OPS}.media_canvas_plan",
+                            f"{OPS}.media_clip_plan",
+                            f"{OPS}.media_timeline_plan",
+                        )
+                        and target == f"{OPS}.media_rendering"
+                    ):
+                        forbidden = True
                     if forbidden:
                         errors.append(f"{module}:{node.lineno} must not import {target}")
-            if direct_stage and isinstance(node, ast.Call):
+            if transaction_owner and isinstance(node, ast.Call):
                 method = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
                 if method in {
                     "commit",
@@ -138,7 +172,7 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
                     "reserve_sync",
                     "acknowledge_sync",
                 }:
-                    errors.append(f"{module}:{node.lineno} {method} belongs to direct_runner")
+                    errors.append(f"{module}:{node.lineno} {method} belongs to {transaction_owner}")
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if not (module.startswith(OPS + ".") and node.name.startswith("dispatch_")):

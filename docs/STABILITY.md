@@ -120,7 +120,7 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
   uv run --frozen ruff format --check app tests scripts/lumen_*.py
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check
-  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py
+  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py tests/test_session_boundaries.py
   export DATABASE_URL="sqlite+aiosqlite:///$(mktemp -d)/test.db"
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check

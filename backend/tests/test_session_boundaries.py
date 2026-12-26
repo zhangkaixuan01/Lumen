@@ -1,0 +1,547 @@
+"""Turn accounting and the commit/release windows of the two wait protocols."""
+
+import asyncio
+import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic_ai.messages import ModelResponse
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.agents.deps import AgentDeps
+from app.core.config import get_settings
+from app.models import Base, Canvas
+from app.models.canvas import CanvasNode
+from app.models.task import AgentRun, TaskItem
+from app.models.thread import Thread
+from app.orchestration import agent_runner, session_steer, session_wait, task_executor
+from app.orchestration.session_policy import after_tools, high_cost_scope, needs_generation_review
+from app.orchestration.session_usage import Tokens, TurnUsage
+from app.orchestration.session_wait import SessionWait
+from app.orchestration.stream_throttler import DeltaStreamThrottler
+
+
+def test_turn_usage_handles_partial_snapshots_and_distinct_attempts():
+    meter = TurnUsage()
+    snap = SimpleNamespace(
+        input_tokens=10,
+        output_tokens=3,
+        cache_read_tokens=2,
+        details={
+            "reasoning_tokens": 2,
+            "prompt_tokens_details": {
+                "audio_tokens": 4,
+                "video_tokens": 3,
+                "cached_tokens_details": {"audio_tokens": 2, "video_tokens": 1},
+            },
+        },
+    )
+    assert meter.observe(snap) == Tokens(10, 2, 3, 2, 4, 2, 3, 1)
+    assert meter.observe(SimpleNamespace(output_tokens=4)) == Tokens(output=1)
+    assert meter.observe(snap) == Tokens()
+    meter.start_attempt()
+    assert meter.observe(snap) == Tokens(10, 2, 3, 2, 4, 2, 3, 1)
+    assert meter.total == Tokens(20, 4, 7, 4, 8, 4, 6, 2)
+    assert meter.total.payload()["details"] == {"video_tokens": 6, "cached_video_tokens": 2}
+    assert meter.total.payload()["input_audio_tokens"] == 8
+    msgs = [ModelResponse(parts=[], provider_response_id=i) for i in ("history", "a", "a", "b")]
+    meter.collect_ids(msgs, 1)
+    meter.collect_ids(msgs, 1)
+    assert meter.request_ids == ["a", "b"]
+
+
+def test_turn_decisions_respect_explicit_approval_and_perceived_results():
+    def task(tid, amount=0, parents=(), approved=False):
+        return SimpleNamespace(
+            id=tid,
+            depends_on=list(parents),
+            target_node_id=tid,
+            status="pending",
+            result_payload={"estimated_cny": amount, "explicitly_approved": approved},
+        )
+
+    rows = [
+        task("c", parents=["b"]),
+        task("b", parents=["a"]),
+        task("a", 100),
+        task("d", 100, approved=True),
+        task("e", 10),
+    ]
+    assert high_cost_scope(rows) == ({"a"}, {"a", "b", "c"})
+    rows[0].status = "completed"
+    rows[1].status = "failed"
+    steps = [{"tool": "inspect", "node_ids": ["c"]}]
+    assert needs_generation_review(rows[:2], [], steps, set())
+    assert not needs_generation_review(rows[:2], [], steps, {"b"})
+    assert needs_generation_review(rows[:3], [], steps, {"b"})
+    assert after_tools("cancelled", True) == "cancelled"
+    assert after_tools("budget_exhausted", False) == "budget_exhausted"
+    assert after_tools(None, False) == "continue"
+
+
+@pytest.fixture
+async def sessions(tmp_path, monkeypatch):
+    pg = os.environ.get("LUMEN_TEST_POSTGRES") == "1"
+    settings = get_settings()
+    if pg:
+        assert settings.app_env == "test" and settings.database_url.startswith("postgresql+asyncpg://")
+    engine = create_async_engine(settings.database_url if pg else f"sqlite+aiosqlite:///{tmp_path}/test.db")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    if not pg:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(agent_runner, "get_session_factory", lambda: factory)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["generation", "approval"])
+@pytest.mark.parametrize("arrival", ["before_save", "before_release", "after_release", "new_epoch"])
+async def test_wait_rechecks_steers_without_touching_a_new_lease(sessions, monkeypatch, kind, arrival):
+    factory = sessions
+    pool = AsyncMock()
+    events = []
+
+    async def emit(cid, event):
+        events.append(event.type)
+
+    monkeypatch.setattr(agent_runner, "publish_canvas_event", emit)
+    monkeypatch.setattr(session_steer, "set_task_cancelled", AsyncMock())
+    for module in (session_steer, session_wait):
+        monkeypatch.setattr(module, "get_arq_pool", AsyncMock(return_value=pool))
+    async with factory() as db:
+        cvs = Canvas(title="wait")
+        db.add(cvs)
+        await db.flush()
+        thread = Thread(canvas_id=cvs.id, role="reception_desk", title="test")
+        gated = kind == "approval"
+        node = CanvasNode(canvas_id=cvs.id, node_type="text", status="needs_review" if gated else "queued")
+        db.add_all([thread, node])
+        await db.flush()
+        run = AgentRun(
+            canvas_id=cvs.id, thread_id=thread.id, goal="original", status="running", state={"lease_epoch": 1}
+        )
+        db.add(run)
+        await db.flush()
+        task = TaskItem(
+            run_id=run.id,
+            canvas_id=cvs.id,
+            title="task",
+            assigned_agent="text_agent",
+            instruction="test",
+            status="pending",
+            result_payload={"awaiting_approval": gated},
+            target_node_id=node.id,
+        )
+        db.add(task)
+        await db.commit()
+        deps = AgentDeps(
+            db=db,
+            canvas_id=cvs.id,
+            run_id=run.id,
+            thread_id=thread.id,
+            lease_epoch=1,
+            models=AsyncMock(),
+            storage=AsyncMock(),
+        )
+        if gated:
+            deps.waiting_approval_task_ids = [task.id]
+        else:
+            deps.active_generation_task_ids = [task.id]
+
+        async def steer():
+            async with factory() as observer:
+                current = await observer.get(AgentRun, run.id)
+                current.state = {
+                    **current.state,
+                    "lease_epoch": 2 if arrival == "new_epoch" else 1,
+                    "queued_steers": [{"content": "new", "user_id": "editor"}],
+                }
+                await observer.commit()
+
+        async def release():
+            async with factory() as observer:
+                assert (await observer.get(AgentRun, run.id)).status == "waiting_" + kind
+            if arrival == "before_release":
+                await steer()
+            events.append("release")
+            if arrival in ("after_release", "new_epoch"):
+                await steer()
+
+        if arrival == "before_save":
+            await steer()
+        wait = SessionWait(
+            run=run,
+            deps=deps,
+            lease_epoch=1,
+            lease_lost=asyncio.Event(),
+            release=release,
+            messages=[],
+            throttler=DeltaStreamThrottler(canvas_id=cvs.id, thread_id=thread.id, run_id=run.id, aliases=deps.aliases),
+            extra_state={},
+            requester=None,
+        )
+        status = await wait.approval() if gated else await wait.generation("interim", "user_steer")
+        async with factory() as observer:
+            live = await observer.get(AgentRun, run.id)
+            pending = await observer.get(TaskItem, task.id)
+            if arrival == "new_epoch":
+                assert status == "lease_superseded"
+                assert live.status == "waiting_" + kind and pending.status == "pending"
+                assert live.state["queued_steers"] and not pool.enqueue_job.called
+                assert "run.waiting_" + kind not in events
+            else:
+                assert live.status == status == "running"
+                pool.enqueue_job.assert_awaited_once()
+                if gated:
+                    assert pending.status == "cancelled" and live.goal == "new"
+                    assert not live.state["queued_steers"]
+                    assert "run.waiting_approval" not in events
+                    assert pool.enqueue_job.await_args.args[2:] == ("editor", "approval_replaced")
+                else:
+                    assert live.state["queued_steers"] and pending.status == "pending"
+                    assert (
+                        events.index("reception.message.done")
+                        < events.index("release")
+                        < events.index("run.waiting_generation")
+                    )
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_failed_message_write_does_not_leave_a_committed_wait_or_completion(sessions, monkeypatch, terminal):
+    from sqlalchemy import event
+
+    from app.models.thread import Message
+    from app.orchestration.session_completion import conclude_run
+    from app.orchestration.session_meter import PendingMeter
+
+    factory = sessions
+    published = AsyncMock()
+    monkeypatch.setattr(agent_runner, "publish_canvas_event", published)
+
+    def reject_message(mapper, connection, target):
+        raise RuntimeError("message failed")
+
+    event.listen(Message, "before_insert", reject_message)
+    try:
+        async with factory() as db:
+            cvs = Canvas(title="commit")
+            db.add(cvs)
+            await db.flush()
+            thread = Thread(canvas_id=cvs.id, role="reception_desk", title="test")
+            db.add(thread)
+            await db.flush()
+            run = AgentRun(
+                canvas_id=cvs.id, thread_id=thread.id, goal="test", status="running", state={"lease_epoch": 1}
+            )
+            db.add(run)
+            await db.commit()
+            run_id = run.id
+            canvas_id = cvs.id
+            deps = AgentDeps(
+                db=db,
+                canvas_id=cvs.id,
+                run_id=run_id,
+                thread_id=thread.id,
+                lease_epoch=1,
+                models=AsyncMock(),
+                storage=AsyncMock(),
+            )
+            with pytest.raises(RuntimeError, match="message failed"):
+                if terminal:
+                    await conclude_run(
+                        db=db,
+                        get_session_factory=lambda: factory,
+                        run=run,
+                        deps=deps,
+                        reply_text="answer",
+                        meter=PendingMeter(lambda cur: {**cur, "last_tokens": 123}),
+                        lease_epoch=1,
+                    )
+                else:
+                    wait = SessionWait(
+                        run=run,
+                        deps=deps,
+                        lease_epoch=1,
+                        lease_lost=asyncio.Event(),
+                        release=AsyncMock(),
+                        messages=[],
+                        throttler=DeltaStreamThrottler(
+                            canvas_id=cvs.id, thread_id=thread.id, run_id=run.id, aliases=deps.aliases
+                        ),
+                        extra_state={},
+                        requester=None,
+                    )
+                    await wait.generation("answer", "user_steer")
+            await db.rollback()
+            async with factory() as other:
+                assert (await other.get(AgentRun, run_id)).status == "running"
+                assert not ((await other.get(Canvas, canvas_id)).settings or {}).get("thread_summaries")
+            published.assert_not_awaited()
+    finally:
+        event.remove(Message, "before_insert", reject_message)
+
+
+@pytest.mark.parametrize("superseded", [True, False])
+async def test_generation_done_in_release_window_uses_original_lease(sessions, monkeypatch, superseded):
+    pool = AsyncMock()
+    monkeypatch.setattr(task_executor, "get_arq_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(agent_runner, "is_run_cancelled", AsyncMock(return_value=False))
+    async with sessions() as db:
+        canvas = Canvas(title="wake")
+        db.add(canvas)
+        await db.flush()
+        run = AgentRun(canvas_id=canvas.id, status="running", goal="test", state={"lease_epoch": 1})
+        db.add(run)
+        await db.commit()
+        rid = run.id
+        deps = AgentDeps(db=db, canvas_id=canvas.id, run_id=rid, lease_epoch=1, models=AsyncMock(), storage=AsyncMock())
+        wake = task_executor._try_wake_run_if_ready
+
+        async def before_wake(*args, **kwargs):
+            if superseded:
+                async with sessions() as observer:
+                    latest = await observer.get(AgentRun, rid)
+                    latest.state = {**latest.state, "lease_epoch": 2}
+                    await observer.commit()
+            return await wake(*args, **kwargs)
+
+        monkeypatch.setattr(session_wait, "_try_wake_run_if_ready", before_wake)
+        wait = SessionWait(
+            run=run,
+            deps=deps,
+            lease_epoch=1,
+            lease_lost=asyncio.Event(),
+            release=AsyncMock(),
+            messages=[],
+            throttler=DeltaStreamThrottler(canvas_id=canvas.id, thread_id=None, run_id=rid, aliases=deps.aliases),
+            extra_state={},
+            requester=None,
+        )
+        status = await wait.generation("", None)
+        async with sessions() as observer:
+            latest = await observer.get(AgentRun, rid)
+            if superseded:
+                assert latest.status == "waiting_generation"
+                assert status == "lease_superseded"
+                pool.enqueue_job.assert_not_awaited()
+            else:
+                assert latest.status == status == "running"
+                pool.enqueue_job.assert_awaited_once_with("job_run_reception", rid, None, "generation_done")
+
+
+@pytest.mark.parametrize("expensive", [True, False])
+async def test_final_cost_check_uses_the_locked_tasks(sessions, monkeypatch, expensive):
+    from sqlalchemy import select
+
+    from app.models.thread import Message
+    from app.orchestration.session_progress import plan_wait
+
+    events = []
+
+    async def emit(cid, event):
+        events.append(event.type)
+
+    monkeypatch.setattr(agent_runner, "publish_canvas_event", emit)
+    monkeypatch.setattr(agent_runner, "is_run_cancelled", AsyncMock(return_value=False))
+    async with sessions() as db:
+        c = Canvas(title="cost")
+        db.add(c)
+        await db.flush()
+        thread = Thread(canvas_id=c.id, role="reception_desk", title="test")
+        nd = CanvasNode(canvas_id=c.id, node_type="video", status="queued")
+        db.add_all([nd, thread])
+        await db.flush()
+        run = AgentRun(canvas_id=c.id, thread_id=thread.id, goal="cost", status="running", state={"lease_epoch": 1})
+        db.add(run)
+        await db.flush()
+        task = TaskItem(
+            canvas_id=c.id,
+            run_id=run.id,
+            target_node_id=nd.id,
+            title="task",
+            instruction="go",
+            assigned_agent="video_agent",
+            status="ready",
+            result_payload={"estimated_cny": 1 if expensive else 100},
+        )
+        db.add(task)
+        await db.commit()
+        deps = AgentDeps(
+            db=db,
+            canvas_id=c.id,
+            run_id=run.id,
+            thread_id=thread.id,
+            lease_epoch=1,
+            models=AsyncMock(),
+            storage=AsyncMock(),
+            active_generation_task_ids=[task.id],
+            suspend_reason="waiting_generation",
+        )
+        deps.suggestions = ["next"]
+        await plan_wait(
+            deps,
+            resume_reason="user_steer",
+            perceived_node_ids_in_turn=set(),
+            turn_start_step_len=0,
+            bg_terminal_at_start=set(),
+        )
+        # A generation worker can refresh its quote while the run is still running.
+        async with sessions() as worker:
+            fresh = await worker.get(TaskItem, task.id)
+            fresh.result_payload = (
+                {"estimated_cny": 100, "awaiting_approval": True, "high_cost_guard": True}
+                if expensive
+                else {"estimated_cny": 1, "explicitly_approved": True}
+            )
+            if expensive:
+                fresh.status = "pending"
+            await worker.commit()
+        wait = SessionWait(
+            run=run,
+            deps=deps,
+            lease_epoch=1,
+            lease_lost=asyncio.Event(),
+            release=AsyncMock(),
+            messages=[],
+            throttler=DeltaStreamThrottler(canvas_id=c.id, thread_id=thread.id, run_id=run.id, aliases=deps.aliases),
+            extra_state={},
+            requester=None,
+        )
+        wait.throttler.accumulated_text = "answer"
+        status = (
+            await wait.approval()
+            if deps.suspend_reason == "waiting_approval"
+            else await wait.generation("answer", "user_steer")
+        )
+        async with sessions() as observer:
+            live = await observer.get(AgentRun, run.id)
+            msg = await observer.scalar(select(Message).where(Message.thread_id == thread.id))
+            assert status == live.status == ("waiting_approval" if expensive else "waiting_generation")
+            assert live.state["waiting_approval_task_ids"] == ([task.id] if expensive else [])
+            assert live.state["active_generation_task_ids"] == ([] if expensive else [task.id])
+            assert live.state["suggestions"] == (["next"] if expensive else [])
+            assert live.state["partial_text"] == ("answer" if expensive else "")
+            assert (msg is None) == expensive
+            assert events.count("run." + status) == 1
+
+
+@pytest.mark.parametrize("has_change", [False, True])
+async def test_revert_never_releases_another_runs_node(sessions, monkeypatch, has_change):
+    from app.agents.ops import changeset
+    from app.core import redis
+
+    locked = AsyncMock()
+    monkeypatch.setattr(redis, "get_redis", lambda: locked)
+    monkeypatch.setattr(redis, "set_run_cancelled", AsyncMock())
+    monkeypatch.setattr(redis, "set_task_cancelled", AsyncMock())
+    monkeypatch.setattr(changeset, "_safe_publish", AsyncMock())
+    async with sessions() as db:
+        canvas = Canvas(title="revert")
+        db.add(canvas)
+        await db.flush()
+        node = CanvasNode(canvas_id=canvas.id, node_type="image", status="generating")
+        db.add(node)
+        await db.flush()
+        edits = [{"kind": "create_node", "node_id": node.id, "after_version": node.version}] if has_change else []
+        old = AgentRun(canvas_id=canvas.id, status="completed", goal="old", state={"changeset": edits})
+        new = AgentRun(canvas_id=canvas.id, status="running", goal="new")
+        db.add_all([old, new])
+        await db.flush()
+
+        def make_task(r, status):
+            return TaskItem(
+                run_id=r.id,
+                canvas_id=canvas.id,
+                title="test",
+                instruction="test",
+                assigned_agent="image_agent",
+                status=status,
+                target_node_id=node.id,
+            )
+
+        prior = make_task(old, "pending")
+        current = make_task(new, "running")
+        db.add_all([prior, current])
+        await db.commit()
+        result = await changeset.revert_run_changeset(db=db, run=old)
+        async with sessions() as observer:
+            live = await observer.get(CanvasNode, node.id)
+            assert live and live.status == "generating"
+            assert (await observer.get(TaskItem, current.id)).target_node_id == node.id
+            assert (await observer.get(TaskItem, prior.id)).status == "cancelled"
+            assert result["reverted"] == 0
+        locked.delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("already_approved", [False, True])
+async def test_generation_worker_respects_approval_changes_before_claim(sessions, monkeypatch, already_approved):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async with sessions() as db:
+        c = Canvas(title="worker")
+        db.add(c)
+        await db.flush()
+        nd = CanvasNode(canvas_id=c.id, node_type="image", status="queued")
+        run = AgentRun(canvas_id=c.id, goal="worker", status="waiting_generation", state={})
+        db.add_all([nd, run])
+        await db.flush()
+        task = TaskItem(
+            canvas_id=c.id,
+            run_id=run.id,
+            target_node_id=nd.id,
+            title="image",
+            assigned_agent="image_agent",
+            instruction="go",
+            status="ready",
+            result_payload={"estimated_cny": 100 if already_approved else 1},
+        )
+        db.add(task)
+        await db.commit()
+        task_id, run_id = task.id, run.id
+    monkeypatch.setattr(agent_runner, "is_run_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr(task_executor, "is_task_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr(task_executor, "_safe_publish", AsyncMock())
+    monkeypatch.setattr(task_executor, "estimate_generation_cost_cny", lambda *_: (0, False))
+    dispatch = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(task_executor, "execute_node_directly", dispatch)
+    changed = False
+
+    async def change(*args, **kwargs):
+        nonlocal changed
+        changed = True
+        async with sessions() as other:
+            fresh = await other.get(TaskItem, task_id)
+            parent = await other.get(AgentRun, run_id)
+            if already_approved:
+                fresh.result_payload = {"estimated_cny": 100, "explicitly_approved": True}
+            else:
+                fresh.status = "pending"
+                fresh.result_payload = {"awaiting_approval": True}
+                parent.status = "waiting_approval"
+            await other.commit()
+
+    if already_approved:
+        scalar = AsyncSession.scalar
+
+        async def intercept(db, stmt, *a, **kw):
+            if not changed and stmt.column_descriptions[0].get("entity") is AgentRun:
+                await change()
+            return await scalar(db, stmt, *a, **kw)
+
+        monkeypatch.setattr(AsyncSession, "scalar", intercept)
+    else:
+        monkeypatch.setattr(task_executor, "_acquire_concurrency_claim_lock", change)
+
+    result = await task_executor.execute_generation_task(task_id=task_id, models=AsyncMock(), storage=AsyncMock())
+    assert changed and result["status"] == "skipped"
+    dispatch.assert_not_awaited()
+    async with sessions() as observer:
+        fresh = await observer.get(TaskItem, task_id)
+        parent = await observer.get(AgentRun, run_id)
+        assert fresh.status == ("ready" if already_approved else "pending")
+        assert parent.status == ("waiting_generation" if already_approved else "waiting_approval")
+        assert bool(fresh.result_payload.get("awaiting_approval")) != already_approved

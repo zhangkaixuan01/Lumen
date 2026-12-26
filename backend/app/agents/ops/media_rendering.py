@@ -144,7 +144,6 @@ async def render_media_jobs(
                                 aud_bytes_vc, object_key=a_key_vc, content_type=a_mime_vc
                             )
                             op_uploaded_keys.append(stored_a_vc.object_key)
-                            all_uploaded_keys.append(stored_a_vc.object_key)
                             staged_media[idx] = {
                                 "ok": True,
                                 "mode": "extract_audio",
@@ -259,7 +258,6 @@ async def render_media_jobs(
                                 mp4_bytes, object_key=v_key, content_type="video/mp4"
                             )
                             op_uploaded_keys.append(stored_v.object_key)
-                            all_uploaded_keys.append(stored_v.object_key)
                             thumb_url = stored_v.public_url
                             thumb_object_key: str | None = None
                             if thumb_bytes:
@@ -272,7 +270,6 @@ async def render_media_jobs(
                                     thumb_bytes, object_key=t_key, content_type="image/png"
                                 )
                                 op_uploaded_keys.append(stored_t.object_key)
-                                all_uploaded_keys.append(stored_t.object_key)
                                 thumb_url = stored_t.public_url
                                 thumb_object_key = stored_t.object_key
                             uploaded_segments.append(
@@ -390,7 +387,6 @@ async def render_media_jobs(
                         )
                         stored_f = await deps.storage.put_bytes(frame_bytes, object_key=f_key, content_type=fmime)
                         op_uploaded_keys.append(stored_f.object_key)
-                        all_uploaded_keys.append(stored_f.object_key)
                         staged_media[idx] = {
                             "ok": True,
                             "mode": "last_frame" if op_type == "extend_video" else None,
@@ -461,7 +457,6 @@ async def render_media_jobs(
                             )
                             stored_a = await deps.storage.put_bytes(aud_bytes, object_key=a_key, content_type=a_mime)
                             op_uploaded_keys.append(stored_a.object_key)
-                            all_uploaded_keys.append(stored_a.object_key)
                             staged_media[idx] = {
                                 "ok": True,
                                 "mode": "concat",
@@ -527,7 +522,6 @@ async def render_media_jobs(
                             )
                             stored_a = await deps.storage.put_bytes(aud_bytes, object_key=a_key, content_type=a_mime)
                             op_uploaded_keys.append(stored_a.object_key)
-                            all_uploaded_keys.append(stored_a.object_key)
                             staged_media[idx] = {
                                 "ok": True,
                                 "mode": "extract_audio",
@@ -603,7 +597,6 @@ async def render_media_jobs(
                             )
                             stored_a = await deps.storage.put_bytes(aud_bytes, object_key=a_key, content_type=a_mime)
                             op_uploaded_keys.append(stored_a.object_key)
-                            all_uploaded_keys.append(stored_a.object_key)
                             staged_media[idx] = {
                                 "ok": True,
                                 "mode": "process",
@@ -750,7 +743,6 @@ async def render_media_jobs(
                             )
                             stored_tile = await deps.storage.put_bytes(t_bytes, object_key=t_key, content_type=tmime)
                             op_uploaded_keys.append(stored_tile.object_key)
-                            all_uploaded_keys.append(stored_tile.object_key)
                             uploaded_tiles.append(
                                 {
                                     "stored": stored_tile,
@@ -1213,7 +1205,6 @@ async def render_media_jobs(
                             deps.storage, rc_path, object_key=rc_key, content_type="video/mp4"
                         )
                         op_uploaded_keys.append(stored_rc.object_key)
-                        all_uploaded_keys.append(stored_rc.object_key)
 
                         def _spec_stage_c_ref(sp_obj: dict[str, Any] | None) -> tuple[str, tuple[int, int] | None]:
                             if not sp_obj:
@@ -1370,7 +1361,6 @@ async def render_media_jobs(
                             _do_video_breakdown(),
                             timeout=STAGE_B_OP_TIMEOUT_SEC,
                         )
-                        all_uploaded_keys.extend(op_uploaded_keys)
                         staged_media[idx] = {
                             "ok": True,
                             **vb_res,
@@ -1577,7 +1567,6 @@ async def render_media_jobs(
                                 deps.storage, tl_mp4_path, object_key=tl_obj_key, content_type="video/mp4"
                             )
                             op_uploaded_keys.append(stored_tl.object_key)
-                            all_uploaded_keys.append(stored_tl.object_key)
                             first_v_nid = eff_spec_b.video_clips[0].node_id
                             first_v_sp = hydrated_media_tl.get(first_v_nid) or {}
                             first_thumb_tl = str(
@@ -1654,26 +1643,22 @@ async def render_media_jobs(
 
         except asyncio.CancelledError:
             cancel_token.cancel_and_kill_all(0.2)
-            try:
-                await asyncio.shield(
-                    asyncio.wait_for(
-                        _cleanup_uploaded_keys(deps, [*all_uploaded_keys, *op_uploaded_keys]),
-                        timeout=5.0,
-                    )
-                )
-            except BaseException:
-                pass
             raise
         except (TimeoutError, subprocess.TimeoutExpired):
             await _cleanup_uploaded_keys(deps, op_uploaded_keys)
+            op_uploaded_keys.clear()
             staged_media[idx] = {
                 "ok": False,
                 "error": f"媒体后期运算超时（>{int(STAGE_B_OP_TIMEOUT_SEC)}s），请缩小片段或分辨率后重试",
             }
         except Exception as exc:
             await _cleanup_uploaded_keys(deps, op_uploaded_keys)
+            op_uploaded_keys.clear()
             staged_media[idx] = {"ok": False, "error": str(exc)}
         finally:
+            # This includes early continues and partially uploaded, interrupted jobs.
+            # prepare_media owns batch-wide cleanup until the caller gets this list.
+            all_uploaded_keys.extend(op_uploaded_keys)
             reset_subprocess_cancel_token(ctx_tok)
 
     return staged_media, all_uploaded_keys

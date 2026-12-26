@@ -9,7 +9,7 @@ import logging
 import random
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
@@ -66,22 +66,15 @@ from app.core.client_ip import get_current_client_ip
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.pricing import (
-    HIGH_COST_APPROVAL_THRESHOLD_CNY,
     calculate_actual_cost_cny,
 )
-from app.core.redis import get_arq_pool, load_run_messages_checkpoint, set_task_cancelled
+from app.core.redis import load_run_messages_checkpoint
 from app.core.user_credentials import assert_registry_can_generate
-from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message
 from app.models.user import User
-from app.orchestration.approvals import (
-    _refresh_changeset_node_timestamps,
-    requires_high_cost_approval,
-    select_approval_scoped_tasks,
-)
 from app.orchestration.generation_review import (
     _build_generation_critique_question as _build_generation_critique_question,
 )
@@ -100,7 +93,6 @@ from app.orchestration.session_completion import (
     _get_eval_trace_collector,
     _persist_run_state,
     _sanitize_focused_node_ids,
-    _thread_still_exists,
     conclude_run,
 )
 from app.orchestration.session_completion import _set_run_status_clean as _set_run_status_clean
@@ -120,7 +112,10 @@ from app.orchestration.session_context import (
 from app.orchestration.session_context import _extract_unpruned_loaded_skills as _extract_unpruned_loaded_skills
 from app.orchestration.session_context import _format_spatial_annotations as _format_spatial_annotations
 from app.orchestration.session_context import _was_previous_turn_internal_probe as _was_previous_turn_internal_probe
+from app.orchestration.session_meter import PendingMeter
 from app.orchestration.session_meter import finalize_thread_context_meter as _finalize_thread_context_meter
+from app.orchestration.session_policy import after_tools, should_lower_effort
+from app.orchestration.session_progress import plan_wait
 from app.orchestration.session_recovery import (
     _build_configured_media_engines_line as _build_configured_media_engines_line,
 )
@@ -132,6 +127,8 @@ from app.orchestration.session_recovery import (
 from app.orchestration.session_recovery import _classify_llm_error as _classify_llm_error
 from app.orchestration.session_recovery import _is_context_overflow_error as _is_context_overflow_error
 from app.orchestration.session_recovery import _is_retryable_llm_error as _is_retryable_llm_error
+from app.orchestration.session_usage import TurnUsage, current_usage
+from app.orchestration.session_wait import SessionWait, current_wait_status
 from app.orchestration.stream_throttler import (
     DeltaStreamThrottler,
     _extract_latest_step_tokens,
@@ -318,8 +315,6 @@ async def run_canvas_agent_session(
     """Drive the Unified Canvas Agent via streaming `agent.iter()` with suspend/wake, budget & lease guard."""
     import app.orchestration.agent_runner as _ar
 
-    finish_run = partial(conclude_run, get_session_factory=_ar.get_session_factory)
-
     run_id = str(run.id)
 
     # Lightweight status check BEFORE acquiring lease so terminal runs are never resurrected
@@ -338,6 +333,21 @@ async def run_canvas_agent_session(
     stop_hb = asyncio.Event()
     lease_lost = asyncio.Event()
     hb_task: asyncio.Task[None] | None = None
+    released = False
+
+    async def release_session() -> None:
+        nonlocal released, hb_task
+        if released:
+            return
+        stop_hb.set()
+        if hb_task is not None:
+            hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb_task
+            hb_task = None
+        await _ar.release_run_lease(run_id, lease_owner)
+        released = True
+
     wall_t0 = time.perf_counter()
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
@@ -349,18 +359,17 @@ async def run_canvas_agent_session(
     turn_audit_error_code: str | None = None
     turn_audit_output_text = ""
     turn_audit_outcome = "completed"
-    audit_total_in = 0
-    audit_total_cache = 0
-    audit_total_out = 0
-    audit_total_reasoning = 0
-    audit_total_audio_in = 0
-    audit_total_audio_cache = 0
-    audit_total_video_in = 0
-    audit_total_video_cache = 0
-    audit_vendor_req_ids: list[str] = []
+    usage = TurnUsage()
     audit_called_tools: list[str] = []
     audit_step_count = 0
     audit_attempts = 0
+
+    def superseded(output: str = "") -> dict[str, Any]:
+        nonlocal turn_audit_status, turn_audit_outcome, turn_audit_output_text
+        turn_audit_status = "cancelled"
+        turn_audit_outcome = "lease_superseded"
+        turn_audit_output_text = output
+        return {"status": "lease_superseded", "run_id": run_id}
 
     try:
         # Re-read under lease & increment monotonic `lease_epoch` inside `try/finally`!
@@ -384,6 +393,16 @@ async def run_canvas_agent_session(
             locked_thread_id = locked_r.thread_id
             await init_db.commit()
 
+        meter = PendingMeter()
+        measure_context = partial(_finalize_thread_context_meter, meter=meter)
+        finish_run = partial(
+            conclude_run,
+            meter=meter,
+            get_session_factory=_ar.get_session_factory,
+            lease_lost=lease_lost,
+            lease_epoch=lease_epoch,
+            db=db,
+        )
         if is_pg:
             # Sync in-memory `run` attributes without dirtying the ORM row or issuing a 3rd full
             # `SELECT * FROM agent_runs` round-trip.
@@ -543,15 +562,14 @@ async def run_canvas_agent_session(
                 err_deps.turn_audio_voice_dispatches = int(state.get("turn_audio_voice_dispatches") or 0)
                 err_deps.approval_user_locked_models = dict(state.get("approval_user_locked_models") or {})
                 err_deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
-                await finish_run(
-                    db=db,
+                if not await finish_run(
                     run=run,
                     deps=err_deps,
                     reply_text=str(exc),
                     status="failed",
                     error_code="missing_api_key",
-                    lease_epoch=lease_epoch,
-                )
+                ):
+                    return superseded()
                 return {"status": "failed", "run_id": run_id, "error": str(exc)}
 
         hb_task = start_lease_heartbeat_task(
@@ -828,7 +846,6 @@ async def run_canvas_agent_session(
         async def _restore_empty_steer_and_release(
             messages_to_persist: list[ModelMessage] | None,
         ) -> dict[str, Any]:
-            nonlocal hb_task
             has_pending_approval = False
             if deps.waiting_approval_task_ids or prev_run_status == "waiting_approval":
                 wa_rows = list(
@@ -856,27 +873,25 @@ async def run_canvas_agent_session(
             still_owner, _ = await _persist_run_state(
                 run_id,
                 deps,
+                lease_lost=lease_lost,
                 messages=None if is_terminal_restore else messages_to_persist,
                 prune_messages=is_terminal_restore,
                 lease_epoch=lease_epoch,
                 new_status=restore_status,
             )
             if not still_owner:
-                return {"status": "lease_superseded", "run_id": run_id}
+                return superseded()
             _set_run_status_clean(run, restore_status)
 
-            stop_hb.set()
-            if hb_task is not None:
-                hb_task.cancel()
-                try:
-                    await hb_task
-                except asyncio.CancelledError:
-                    pass
-                hb_task = None
-            await _ar.release_run_lease(run_id, lease_owner)
+            await release_session()
 
             if restore_status == "waiting_generation":
-                await _try_wake_run_if_ready(run_id)
+                if await _try_wake_run_if_ready(run_id, expected_epoch=lease_epoch):
+                    _set_run_status_clean(run, "running")
+                else:
+                    restore_status = await current_wait_status(db, run_id, lease_epoch)
+                    if restore_status == "lease_superseded":
+                        return superseded()
             elif restore_status == "completed":
                 await _safe_publish(
                     run.canvas_id,
@@ -965,9 +980,7 @@ async def run_canvas_agent_session(
         }
 
         if lease_lost.is_set():
-            turn_audit_status = "cancelled"
-            turn_audit_outcome = "lease_superseded"
-            return {"status": "lease_superseded", "run_id": run_id}
+            return superseded()
         queued_steers_now = await drain_queued_steers(db, run_id, is_pg=is_pg, lease_epoch=lease_epoch)
         steer_anns_now: list[dict[str, Any]] = []
         steer_comment_ids_now: list[str] = []
@@ -2255,216 +2268,41 @@ async def run_canvas_agent_session(
         latest_cache_hit_rate: float | None = usage_meta.get("cache_hit_rate")
         compacted_count = int(usage_meta.get("compacted_count") or 0)
         can_stream = override_model is None or getattr(override_model, "stream_function", None) is not None
-        base_llm_cny = float(deps.cost.llm_cny or 0.0)
-        prev_cum_in = 0
-        prev_cum_cache = 0
-        prev_cum_out = 0
-        prev_cum_reason = 0
-        prev_cum_audio_in = 0
-        prev_cum_audio_cache = 0
-        prev_cum_video_in = 0
-        prev_cum_video_cache = 0
 
-        def _harvest_vendor_req_ids(msgs_seq: list[ModelMessage], start_idx: int) -> None:
-            for msg_item in msgs_seq[start_idx:]:
-                if isinstance(msg_item, ModelResponse):
-                    rid_val = str(getattr(msg_item, "provider_response_id", None) or "").strip()
-                    if rid_val and rid_val not in audit_vendor_req_ids:
-                        audit_vendor_req_ids.append(rid_val)
-
-        def _accumulate_usage_deltas(
-            u_obj: Any,
-        ) -> tuple[int, int, int, int, int, int, int, int]:
-            nonlocal prev_cum_in, prev_cum_cache, prev_cum_out, prev_cum_reason
-            nonlocal prev_cum_audio_in, prev_cum_audio_cache, prev_cum_video_in, prev_cum_video_cache
-            nonlocal audit_total_in, audit_total_cache, audit_total_out, audit_total_reasoning
-            nonlocal audit_total_audio_in, audit_total_audio_cache
-            nonlocal audit_total_video_in, audit_total_video_cache
-            if u_obj is None:
-                return 0, 0, 0, 0, 0, 0, 0, 0
-            cum_in = int(getattr(u_obj, "input_tokens", 0) or 0)
-            cum_cache = int(getattr(u_obj, "cache_read_tokens", 0) or 0)
-            cum_out = int(getattr(u_obj, "output_tokens", 0) or 0)
-            u_det = getattr(u_obj, "details", None)
-            det_dict = u_det if isinstance(u_det, dict) else {}
-            prompt_det = (
-                det_dict.get("prompt_tokens_details") if isinstance(det_dict.get("prompt_tokens_details"), dict) else {}
-            )
-            cached_det = (
-                prompt_det.get("cached_tokens_details")
-                if isinstance(prompt_det.get("cached_tokens_details"), dict)
-                else {}
-            )
-            raw_reason = getattr(u_obj, "output_reasoning_tokens", None)
-            if not raw_reason:
-                raw_reason = det_dict.get("reasoning_tokens")
-            cum_reason = int(raw_reason or 0)
-
-            raw_audio_in = getattr(u_obj, "input_audio_tokens", None)
-            if not raw_audio_in:
-                raw_audio_in = (
-                    det_dict.get("input_audio_tokens")
-                    or det_dict.get("audio_input_tokens")
-                    or det_dict.get("audio_tokens")
-                    or prompt_det.get("audio_tokens")
-                    or 0
-                )
-            cum_audio_in = int(raw_audio_in or 0)
-
-            raw_audio_cache = getattr(u_obj, "cache_audio_read_tokens", None)
-            if not raw_audio_cache:
-                raw_audio_cache = (
-                    det_dict.get("cache_audio_read_tokens")
-                    or det_dict.get("audio_cache_read_tokens")
-                    or det_dict.get("cached_audio_tokens")
-                    or det_dict.get("audio_cached_tokens")
-                    or prompt_det.get("cached_audio_tokens")
-                    or cached_det.get("audio_tokens")
-                    or 0
-                )
-            cum_audio_cache = int(raw_audio_cache or 0)
-
-            raw_video_in = getattr(u_obj, "input_video_tokens", None)
-            if not raw_video_in:
-                raw_video_in = (
-                    det_dict.get("video_tokens")
-                    or det_dict.get("video_input_tokens")
-                    or det_dict.get("input_video_tokens")
-                    or prompt_det.get("video_tokens")
-                    or 0
-                )
-            cum_video_in = int(raw_video_in or 0)
-
-            raw_video_cache = getattr(u_obj, "cache_video_read_tokens", None)
-            if not raw_video_cache:
-                raw_video_cache = (
-                    det_dict.get("cached_video_tokens")
-                    or det_dict.get("video_cached_tokens")
-                    or det_dict.get("video_cache_read_tokens")
-                    or det_dict.get("cache_video_read_tokens")
-                    or prompt_det.get("cached_video_tokens")
-                    or cached_det.get("video_tokens")
-                    or 0
-                )
-            cum_video_cache = int(raw_video_cache or 0)
-
-            delta_in = max(0, cum_in - prev_cum_in)
-            delta_cache = max(0, cum_cache - prev_cum_cache)
-            delta_out = max(0, cum_out - prev_cum_out)
-            delta_reason = max(0, cum_reason - prev_cum_reason)
-            delta_audio_in = max(0, cum_audio_in - prev_cum_audio_in)
-            delta_audio_cache = max(0, cum_audio_cache - prev_cum_audio_cache)
-            delta_video_in = max(0, cum_video_in - prev_cum_video_in)
-            delta_video_cache = max(0, cum_video_cache - prev_cum_video_cache)
-            (
-                prev_cum_in,
-                prev_cum_cache,
-                prev_cum_out,
-                prev_cum_reason,
-                prev_cum_audio_in,
-                prev_cum_audio_cache,
-                prev_cum_video_in,
-                prev_cum_video_cache,
-            ) = (
-                cum_in,
-                cum_cache,
-                cum_out,
-                cum_reason,
-                cum_audio_in,
-                cum_audio_cache,
-                cum_video_in,
-                cum_video_cache,
-            )
-            audit_total_in += delta_in
-            audit_total_cache += delta_cache
-            audit_total_out += delta_out
-            audit_total_reasoning += delta_reason
-            audit_total_audio_in += delta_audio_in
-            audit_total_audio_cache += delta_audio_cache
-            audit_total_video_in += delta_video_in
-            audit_total_video_cache += delta_video_cache
-            return (
-                delta_in,
-                delta_cache,
-                delta_out,
-                delta_reason,
-                delta_audio_in,
-                delta_audio_cache,
-                delta_video_in,
-                delta_video_cache,
-            )
+        def _account_usage(snapshot: Any) -> None:
+            delta = usage.observe(snapshot)
+            if delta.input or delta.output or delta.audio or delta.video:
+                step_cost = calculate_actual_cost_cny(
+                    category="agent_chat", provider=turn_provider, model_id=turn_model_id, usage=delta.payload()
+                ).cost_cny
+                deps.cost.llm_cny = round(float(deps.cost.llm_cny or 0) + step_cost, 6)
 
         def _capture_agent_run_telemetry(agent_run_obj: Any, start_idx: int) -> None:
             nonlocal all_msgs
             try:
-                raw_u = getattr(agent_run_obj, "usage", None)
-                u_val = raw_u if hasattr(raw_u, "input_tokens") else (raw_u() if callable(raw_u) else raw_u)
-                _accumulate_usage_deltas(u_val)
+                _account_usage(current_usage(agent_run_obj))
             except Exception:
                 pass
             try:
                 msgs_now = list(agent_run_obj.all_messages())
                 if len(msgs_now) > len(all_msgs):
                     all_msgs = msgs_now
-                _harvest_vendor_req_ids(msgs_now, start_idx)
+                usage.collect_ids(msgs_now, start_idx)
             except Exception:
                 pass
 
         async def _sync_usage(agent_run_obj: Any, start_idx: int = 0) -> None:
-            nonlocal latest_input_tokens, latest_cache_hit_rate, base_llm_cny
-            raw_u = getattr(agent_run_obj, "usage", None)
-            u = raw_u if hasattr(raw_u, "input_tokens") else (raw_u() if callable(raw_u) else raw_u)
+            nonlocal latest_input_tokens, latest_cache_hit_rate
+            u = current_usage(agent_run_obj)
             if u is None:
                 return
             msgs_so_far = list(agent_run_obj.all_messages())
-            _harvest_vendor_req_ids(msgs_so_far, start_idx)
+            usage.collect_ids(msgs_so_far, start_idx)
             step_in, step_cache, _ = _extract_latest_step_tokens(msgs_so_far, u)
             if step_in > 0:
                 latest_input_tokens = step_in
                 latest_cache_hit_rate = round(min(1.0, step_cache / step_in), 3)
-            (
-                delta_in,
-                delta_cache,
-                delta_out,
-                delta_reason,
-                delta_audio_in,
-                delta_audio_cache,
-                delta_video_in,
-                delta_video_cache,
-            ) = _accumulate_usage_deltas(u)
-            if delta_in > 0 or delta_out > 0 or delta_audio_in > 0 or delta_video_in > 0:
-                step_usage_dict: dict[str, Any] = {
-                    "input_tokens": delta_in,
-                    "cache_read_tokens": delta_cache,
-                    "output_tokens": delta_out,
-                }
-                if delta_reason > 0:
-                    step_usage_dict["reasoning_tokens"] = delta_reason
-                if delta_audio_in > 0:
-                    step_usage_dict["input_audio_tokens"] = delta_audio_in
-                    step_usage_dict["audio_input_tokens"] = delta_audio_in
-                if delta_audio_cache > 0:
-                    step_usage_dict["cache_audio_read_tokens"] = delta_audio_cache
-                    step_usage_dict["audio_cache_read_tokens"] = delta_audio_cache
-                if delta_video_in > 0:
-                    step_usage_dict["video_tokens"] = delta_video_in
-                if delta_video_cache > 0:
-                    step_usage_dict["cached_video_tokens"] = delta_video_cache
-                if delta_video_in > 0 or delta_video_cache > 0:
-                    step_det: dict[str, int] = {}
-                    if delta_video_in > 0:
-                        step_det["video_tokens"] = delta_video_in
-                    if delta_video_cache > 0:
-                        step_det["cached_video_tokens"] = delta_video_cache
-                    step_usage_dict["details"] = step_det
-                step_cost = calculate_actual_cost_cny(
-                    category="agent_chat",
-                    provider=turn_provider,
-                    model_id=turn_model_id,
-                    usage=step_usage_dict,
-                ).cost_cny
-                base_llm_cny = round(base_llm_cny + step_cost, 6)
-                deps.cost.llm_cny = base_llm_cny
+            _account_usage(u)
             await _safe_publish(
                 run_canvas_id,
                 CanvasEvent(
@@ -2544,10 +2382,10 @@ async def run_canvas_agent_session(
                     client_actions=list(deps.client_actions),
                     ttft_ms=ttft_ms,
                     latency_ms=latency_ms,
-                    input_tokens=audit_total_in,
-                    cache_read_tokens=audit_total_cache,
-                    output_tokens=audit_total_out,
-                    reasoning_tokens=audit_total_reasoning,
+                    input_tokens=usage.total.input,
+                    cache_read_tokens=usage.total.cache,
+                    output_tokens=usage.total.output,
+                    reasoning_tokens=usage.total.reasoning,
                     cost_cny=turn_cost_cny,
                     final_run_status=final_run_status,
                     error_code=error_code,
@@ -2561,8 +2399,7 @@ async def run_canvas_agent_session(
         while True:
             attempt += 1
             audit_attempts = attempt
-            prev_cum_in = prev_cum_cache = prev_cum_out = prev_cum_reason = 0
-            prev_cum_audio_in = prev_cum_audio_cache = prev_cum_video_in = prev_cum_video_cache = 0
+            usage.start_attempt()
             attempt_start_hist_len = len(restored_history)
             turn_usage_limits = (
                 UsageLimits(request_limit=1, tool_calls_limit=0)
@@ -2580,10 +2417,7 @@ async def run_canvas_agent_session(
                     try:
                         async for node in agent_run:
                             if lease_lost.is_set():
-                                turn_audit_status = "cancelled"
-                                turn_audit_outcome = "lease_superseded"
-                                turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                return {"status": "lease_superseded", "run_id": run_id}
+                                return superseded(final_output_text or throttler.accumulated_text)
                             if await _ar.is_run_cancelled(run_id):
                                 deps.suspend_reason = "cancelled"
                                 break
@@ -2621,10 +2455,7 @@ async def run_canvas_agent_session(
                                     wrapup_state["downgrade_next"] = False
                                     all_msgs = list(agent_run.all_messages())
                                     if lease_lost.is_set():
-                                        turn_audit_status = "cancelled"
-                                        turn_audit_outcome = "lease_superseded"
-                                        turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                        return {"status": "lease_superseded", "run_id": run_id}
+                                        return superseded(final_output_text or throttler.accumulated_text)
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
@@ -2634,6 +2465,7 @@ async def run_canvas_agent_session(
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
                                             deps,
+                                            lease_lost=lease_lost,
                                             messages=all_msgs,
                                             lease_epoch=lease_epoch,
                                             throttler=throttler,
@@ -2641,10 +2473,7 @@ async def run_canvas_agent_session(
                                         )
                                         if not still_owner:
                                             lease_lost.set()
-                                            turn_audit_status = "cancelled"
-                                            turn_audit_outcome = "lease_superseded"
-                                            turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                            return {"status": "lease_superseded", "run_id": run_id}
+                                            return superseded(final_output_text or throttler.accumulated_text)
 
                             elif Agent.is_call_tools_node(node):
                                 wrapup_state["downgrade_next"] = False
@@ -2659,10 +2488,7 @@ async def run_canvas_agent_session(
                                     await _sync_usage(agent_run, attempt_start_hist_len)
                                     all_msgs = list(agent_run.all_messages())
                                     if lease_lost.is_set():
-                                        turn_audit_status = "cancelled"
-                                        turn_audit_outcome = "lease_superseded"
-                                        turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                        return {"status": "lease_superseded", "run_id": run_id}
+                                        return superseded(final_output_text or throttler.accumulated_text)
                                     if (
                                         all_msgs
                                         and isinstance(all_msgs[-1], ModelResponse)
@@ -2672,6 +2498,7 @@ async def run_canvas_agent_session(
                                         still_owner, _ = await _persist_run_state(
                                             run_id,
                                             deps,
+                                            lease_lost=lease_lost,
                                             messages=all_msgs,
                                             lease_epoch=lease_epoch,
                                             throttler=throttler,
@@ -2679,10 +2506,7 @@ async def run_canvas_agent_session(
                                         )
                                         if not still_owner:
                                             lease_lost.set()
-                                            turn_audit_status = "cancelled"
-                                            turn_audit_outcome = "lease_superseded"
-                                            turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                            return {"status": "lease_superseded", "run_id": run_id}
+                                            return superseded(final_output_text or throttler.accumulated_text)
                                 called_tool_names: list[str] = []
                                 async with node.stream(agent_run.ctx) as _tool_stream:
                                     async for tev in _tool_stream:
@@ -2821,14 +2645,9 @@ async def run_canvas_agent_session(
                                         if latest_req is not None
                                         else []
                                     )
-                                    all_ok = bool(step_returns) and all(
-                                        not str(tr.content or "").startswith(
-                                            ("无法派发生成", "画布操作失败", "预算不足", "派发生成任务")
-                                        )
-                                        and "尚未派发" not in str(tr.content or "")
-                                        for tr in step_returns
+                                    wrapup_state["downgrade_next"] = should_lower_effort(
+                                        tr.content for tr in step_returns
                                     )
-                                    wrapup_state["downgrade_next"] = all_ok
                                 else:
                                     wrapup_state["downgrade_next"] = False
 
@@ -2836,23 +2655,15 @@ async def run_canvas_agent_session(
                                 still_owner, _ = await _persist_run_state(
                                     run_id,
                                     deps,
+                                    lease_lost=lease_lost,
                                     messages=all_msgs,
                                     lease_epoch=lease_epoch,
                                     throttler=throttler,
                                     extra_state=run_extra_state,
                                 )
                                 if not still_owner:
-                                    turn_audit_status = "cancelled"
-                                    turn_audit_outcome = "lease_superseded"
-                                    turn_audit_output_text = final_output_text or throttler.accumulated_text
-                                    return {"status": "lease_superseded", "run_id": run_id}
-                                if deps.suspend_reason in (
-                                    "waiting_generation",
-                                    "waiting_approval",
-                                    "cancelled",
-                                ):
-                                    break
-                                if deps.loop_breaker_triggered:
+                                    return superseded(final_output_text or throttler.accumulated_text)
+                                if after_tools(deps.suspend_reason, deps.loop_breaker_triggered) != "continue":
                                     break
 
                             elif Agent.is_end_node(node):
@@ -2936,7 +2747,7 @@ async def run_canvas_agent_session(
                         final_output_text = safe_refusal
                         turn_audit_error_code = "internal_probe_tool_blocked"
                         break
-                    ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                    ctx_u, _, compacted_count = await measure_context(
                         db,
                         canvas_id=run_canvas_id,
                         thread_id=run_thread_id,
@@ -2947,14 +2758,7 @@ async def run_canvas_agent_session(
                         reply_text=safe_refusal,
                         fallback_compacted_count=compacted_count,
                     )
-                    _record_eval_turn(
-                        raw_reply_text=safe_refusal,
-                        final_run_status="completed",
-                        error_code="internal_probe_tool_blocked",
-                        override_messages=probe_trace_msgs,
-                    )
-                    await finish_run(
-                        db=db,
+                    if not await finish_run(
                         run=run,
                         deps=deps,
                         reply_text=safe_refusal,
@@ -2966,8 +2770,14 @@ async def run_canvas_agent_session(
                         compacted_count=compacted_count,
                         context_usage=ctx_u,
                         user_cache_key=cache_user_tag,
-                        lease_epoch=lease_epoch,
                         extra_state=run_extra_state,
+                    ):
+                        return superseded()
+                    _record_eval_turn(
+                        raw_reply_text=safe_refusal,
+                        final_run_status="completed",
+                        error_code="internal_probe_tool_blocked",
+                        override_messages=probe_trace_msgs,
                     )
                     turn_audit_status = "success"
                     turn_audit_error_code = "internal_probe_tool_blocked"
@@ -3000,7 +2810,7 @@ async def run_canvas_agent_session(
                     f"已完成前 {_ar.MAX_AGENT_STEPS} 步画布编排与操作，已达单轮安全步数上限，"
                     "已完成的内容均保留在画布上。点击下方「继续完成剩余步骤」即可接着推进。"
                 )
-                ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+                ctx_u, _, compacted_count = await measure_context(
                     db,
                     canvas_id=run_canvas_id,
                     thread_id=run_thread_id,
@@ -3011,13 +2821,7 @@ async def run_canvas_agent_session(
                     reply_text=step_cap_reply,
                     fallback_compacted_count=compacted_count,
                 )
-                _record_eval_turn(
-                    raw_reply_text=step_cap_reply,
-                    final_run_status="completed",
-                    error_code="step_limit_reached",
-                )
-                await finish_run(
-                    db=db,
+                if not await finish_run(
                     run=run,
                     deps=deps,
                     reply_text=step_cap_reply,
@@ -3029,8 +2833,13 @@ async def run_canvas_agent_session(
                     compacted_count=compacted_count,
                     context_usage=ctx_u,
                     user_cache_key=cache_user_tag,
-                    lease_epoch=lease_epoch,
                     extra_state=run_extra_state,
+                ):
+                    return superseded()
+                _record_eval_turn(
+                    raw_reply_text=step_cap_reply,
+                    final_run_status="completed",
+                    error_code="step_limit_reached",
                 )
                 turn_audit_status = "success"
                 turn_audit_error_code = "step_limit_reached"
@@ -3078,7 +2887,6 @@ async def run_canvas_agent_session(
                     canvas = refreshed_canvas
                     if canvas is not None:
                         overflow_retried += 1
-                        base_llm_cny = deps.cost.llm_cny
                         await _cleanup_dangling_tool_steps(emit_error=False)
                         await throttler.reset_for_retry()
                         comp_res = await compact_thread_history(
@@ -3187,7 +2995,6 @@ async def run_canvas_agent_session(
                         continue
 
                 if _is_retryable_llm_error(exc) and attempt < 3:
-                    base_llm_cny = deps.cost.llm_cny
                     await _cleanup_dangling_tool_steps(emit_error=False)
                     await throttler.reset_for_retry()
                     progressed_in_turn = any(isinstance(m, ModelResponse) for m in all_msgs[attempt_start_hist_len:])
@@ -3226,13 +3033,7 @@ async def run_canvas_agent_session(
                     turn_provider=turn_provider,
                     turn_model_id=turn_model_id,
                 )
-                _record_eval_turn(
-                    raw_reply_text=friendly,
-                    final_run_status="failed",
-                    error_code=err_code,
-                )
-                await finish_run(
-                    db=db,
+                if not await finish_run(
                     run=run,
                     deps=deps,
                     reply_text=friendly,
@@ -3242,8 +3043,13 @@ async def run_canvas_agent_session(
                     cache_hit_rate=latest_cache_hit_rate,
                     compacted_count=compacted_count,
                     user_cache_key=cache_user_tag,
-                    lease_epoch=lease_epoch,
                     extra_state=run_extra_state,
+                ):
+                    return superseded()
+                _record_eval_turn(
+                    raw_reply_text=friendly,
+                    final_run_status="failed",
+                    error_code=err_code,
                 )
                 turn_audit_status = "failed"
                 turn_audit_error = exc
@@ -3275,7 +3081,7 @@ async def run_canvas_agent_session(
                 )
                 return {"status": "cancelled", "run_id": run_id}
             cancel_reply = "已停止本次执行，已完成的部分操作仍保留在画布上，可随时点击「撤销」。"
-            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+            ctx_u, _, compacted_count = await measure_context(
                 db,
                 canvas_id=run.canvas_id,
                 thread_id=run.thread_id,
@@ -3286,12 +3092,7 @@ async def run_canvas_agent_session(
                 reply_text=cancel_reply,
                 fallback_compacted_count=compacted_count,
             )
-            _record_eval_turn(
-                raw_reply_text=cancel_reply,
-                final_run_status="cancelled",
-            )
-            await finish_run(
-                db=db,
+            if not await finish_run(
                 run=run,
                 deps=deps,
                 reply_text=cancel_reply,
@@ -3301,8 +3102,12 @@ async def run_canvas_agent_session(
                 compacted_count=compacted_count,
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
-                lease_epoch=lease_epoch,
                 extra_state=run_extra_state,
+            ):
+                return superseded()
+            _record_eval_turn(
+                raw_reply_text=cancel_reply,
+                final_run_status="cancelled",
             )
             return {"status": "cancelled", "run_id": run_id}
 
@@ -3314,7 +3119,7 @@ async def run_canvas_agent_session(
                 f"已达到单次任务预算上限（¥{deps.cost.budget_cny:.2f}），"
                 "已完成的部分操作保留在画布上，你可以在「个人设置」中调高或清空预算上限后继续。"
             )
-            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+            ctx_u, _, compacted_count = await measure_context(
                 db,
                 canvas_id=run.canvas_id,
                 thread_id=run.thread_id,
@@ -3325,13 +3130,7 @@ async def run_canvas_agent_session(
                 reply_text=budget_msg,
                 fallback_compacted_count=compacted_count,
             )
-            _record_eval_turn(
-                raw_reply_text=budget_msg,
-                final_run_status="completed",
-                error_code="budget_exceeded",
-            )
-            await finish_run(
-                db=db,
+            if not await finish_run(
                 run=run,
                 deps=deps,
                 reply_text=budget_msg,
@@ -3342,8 +3141,13 @@ async def run_canvas_agent_session(
                 compacted_count=compacted_count,
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
-                lease_epoch=lease_epoch,
                 extra_state=run_extra_state,
+            ):
+                return superseded()
+            _record_eval_turn(
+                raw_reply_text=budget_msg,
+                final_run_status="completed",
+                error_code="budget_exceeded",
             )
             turn_audit_status = "success"
             turn_audit_error_code = "budget_exceeded"
@@ -3355,7 +3159,7 @@ async def run_canvas_agent_session(
             breaker_msg = (
                 "检测到连续重复相同调用已自动熔断停止，已完成的部分操作保留在画布上，你可以换一种描述方式重试。"
             )
-            ctx_u, _, compacted_count = await _finalize_thread_context_meter(
+            ctx_u, _, compacted_count = await measure_context(
                 db,
                 canvas_id=run.canvas_id,
                 thread_id=run.thread_id,
@@ -3366,13 +3170,7 @@ async def run_canvas_agent_session(
                 reply_text=breaker_msg,
                 fallback_compacted_count=compacted_count,
             )
-            _record_eval_turn(
-                raw_reply_text=breaker_msg,
-                final_run_status="completed",
-                error_code="loop_breaker",
-            )
-            await finish_run(
-                db=db,
+            if not await finish_run(
                 run=run,
                 deps=deps,
                 reply_text=breaker_msg,
@@ -3383,8 +3181,13 @@ async def run_canvas_agent_session(
                 compacted_count=compacted_count,
                 context_usage=ctx_u,
                 user_cache_key=cache_user_tag,
-                lease_epoch=lease_epoch,
                 extra_state=run_extra_state,
+            ):
+                return superseded()
+            _record_eval_turn(
+                raw_reply_text=breaker_msg,
+                final_run_status="completed",
+                error_code="loop_breaker",
             )
             turn_audit_status = "success"
             turn_audit_error_code = "loop_breaker"
@@ -3392,837 +3195,47 @@ async def run_canvas_agent_session(
             turn_audit_output_text = breaker_msg
             return {"status": "completed", "run_id": run_id}
 
-        # When woken by `user_steer` (or `approval_rejected` with live Batch 1 tasks), only re-park
-        # in `waiting_generation` if tasks are still in-flight or newly completed/failed without being
-        # perceived during this turn (preventing duplicate `generation_done` double-reviews!).
-        if (
-            resume_reason in ("user_steer", "approval_rejected")
-            and deps.suspend_reason is None
-            and deps.active_generation_task_ids
-        ):
-            bg_rows = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.id.in_(deps.active_generation_task_ids))
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            has_in_flight = any(r.status in ("pending", "ready", "running") for r in bg_rows)
-            inspected_in_turn = set(perceived_node_ids_in_turn)
-            for st_item in deps.steps[turn_start_step_len:]:
-                if st_item.get("tool") in ("inspect", "perceive"):
-                    for nid_s in list(st_item.get("node_ids") or []):
-                        if nid_s:
-                            inspected_in_turn.add(str(nid_s))
-            has_unperceived_completed = any(
-                r.status == "completed" and (not r.target_node_id or r.target_node_id not in inspected_in_turn)
-                for r in bg_rows
-            )
-            has_newly_failed = any(r.status == "failed" and r.id not in bg_terminal_at_start for r in bg_rows)
-            should_repark = has_in_flight or has_unperceived_completed or has_newly_failed
-            if should_repark:
-                deps.suspend_reason = "waiting_generation"
-            else:
-                deps.active_generation_task_ids = []
-
-        # High-cost single-task approval guard (`HIGH_COST_APPROVAL_THRESHOLD_CNY = ¥10.0`):
-        # Even in `auto` generation mode, any unapproved task exceeding ¥10.0 (and its downstream
-        # dependents) is converted into `waiting_approval` so extreme-cost tasks require confirmation.
-        if deps.active_generation_task_ids and deps.suspend_reason in (
-            None,
-            "waiting_generation",
-            "waiting_approval",
-        ):
-            cand_act_rows = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(
-                            TaskItem.run_id == run_id,
-                            TaskItem.id.in_(list(deps.active_generation_task_ids)),
-                            TaskItem.status.in_(("pending", "ready")),
-                        )
-                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            high_cost_seed_ids: set[str] = set()
-            for r_act in cand_act_rows:
-                pl_act = dict(r_act.result_payload or {})
-                if (
-                    not pl_act.get("explicitly_approved")
-                    and not pl_act.get("high_cost_approved")
-                    and (
-                        bool(pl_act.get("high_cost_guard")) or requires_high_cost_approval(pl_act.get("estimated_cny"))
-                    )
-                ):
-                    high_cost_seed_ids.add(r_act.id)
-            if high_cost_seed_ids:
-                gated_ids = set(high_cost_seed_ids)
-                changed_hc = True
-                while changed_hc:
-                    changed_hc = False
-                    for r_act in cand_act_rows:
-                        if r_act.id not in gated_ids and any(
-                            dep_id in gated_ids for dep_id in list(r_act.depends_on or [])
-                        ):
-                            gated_ids.add(r_act.id)
-                            changed_hc = True
-                gated_rows = [r_act for r_act in cand_act_rows if r_act.id in gated_ids]
-                gated_nids = [str(r.target_node_id) for r in gated_rows if r.target_node_id]
-                gated_nodes_by_id: dict[str, CanvasNode] = {}
-                if gated_nids:
-                    gn_rows = list(
-                        (
-                            await db.scalars(
-                                select(CanvasNode)
-                                .where(CanvasNode.id.in_(gated_nids))
-                                .execution_options(populate_existing=True)
-                            )
-                        ).all()
-                    )
-                    gated_nodes_by_id = {gn.id: gn for gn in gn_rows}
-                parked_nodes_sse: list[CanvasNode] = []
-                for gr in gated_rows:
-                    g_pl = dict(gr.result_payload or {})
-                    g_pl["awaiting_approval"] = True
-                    if gr.id in high_cost_seed_ids:
-                        g_pl["high_cost_guard"] = True
-                    gr.result_payload = g_pl
-                    if gr.status == "ready":
-                        gr.status = "pending"
-                    flag_modified(gr, "result_payload")
-                    if gr.target_node_id:
-                        gnd = gated_nodes_by_id.get(str(gr.target_node_id))
-                        if gnd is not None and gnd.status in ("queued", "idle"):
-                            gnd.status = "needs_review"
-                            parked_nodes_sse.append(gnd)
-                await db.flush()
-                parked_for_cs = [gnd for gnd in gated_nodes_by_id.values() if gnd.status == "needs_review"]
-                if parked_for_cs and deps.changeset:
-                    cs_holder: dict[str, Any] = {"changeset": deps.changeset}
-                    _refresh_changeset_node_timestamps(cs_holder, parked_for_cs)
-                    deps.changeset = list(cs_holder.get("changeset") or [])
-                gen_hc, res_hc = await _recompute_task_costs_ssot(db, run_id)
-                deps.cost.generation_cny = gen_hc
-                deps.cost.reserved_cny = res_hc
-                await db.commit()
-                deps.active_generation_task_ids = [
-                    tid for tid in deps.active_generation_task_ids if tid not in gated_ids
-                ]
-                for gr in gated_rows:
-                    if gr.id not in deps.waiting_approval_task_ids:
-                        deps.waiting_approval_task_ids.append(gr.id)
-                hc_titles = "、".join(
-                    f"「{gr.title}」(约 ¥{float((gr.result_payload or {}).get('estimated_cny') or 0.0):.2f})"
-                    for gr in gated_rows
-                    if gr.id in high_cost_seed_ids
-                )
-                hc_note = (
-                    f"高成本任务保护：{hc_titles} 单项预估超过 ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f}，"
-                    "已自动转为待确认，请核对时长/模型后确认执行。"
-                )
-                if not str(deps.approval_plan_note or "").strip():
-                    deps.approval_plan_note = hc_note[:240]
-                elif hc_note not in str(deps.approval_plan_note):
-                    deps.approval_plan_note = f"{hc_note}；{deps.approval_plan_note}"[:240]
-                deps.suspend_reason = "waiting_approval"
-                for pnd in parked_nodes_sse:
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=run.canvas_id,
-                            run_id=run_id,
-                            node_id=pnd.id,
-                            data={"status": "needs_review", "progress": 0},
-                        ),
-                    )
-                for gr in gated_rows:
-                    gr_pl = dict(gr.result_payload or {})
-                    await _safe_publish(
-                        gr.canvas_id,
-                        CanvasEvent(
-                            type="task.item.updated",
-                            canvas_id=gr.canvas_id,
-                            run_id=run_id,
-                            node_id=gr.target_node_id,
-                            data={
-                                "task_id": gr.id,
-                                "status": gr.status,
-                                "progress": 0,
-                                "awaiting_approval": True,
-                                "high_cost_guard": bool(gr_pl.get("high_cost_guard")),
-                                "estimated_cny": float(gr_pl.get("estimated_cny") or 0.0),
-                            },
-                        ),
-                    )
-
-        if deps.suspend_reason is None and deps.waiting_approval_task_ids:
-            live_wa_rows = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(
-                            TaskItem.run_id == run_id,
-                            TaskItem.id.in_(list(deps.waiting_approval_task_ids)),
-                            TaskItem.status.in_(("pending", "ready")),
-                        )
-                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            if live_wa_rows:
-                deps.waiting_approval_task_ids = [r.id for r in live_wa_rows]
-                deps.suspend_reason = "waiting_approval"
-            else:
-                deps.waiting_approval_task_ids = []
-                deps.approval_plan_note = ""
-
-        if deps.suspend_reason == "waiting_generation":
-            wg_raw_reply = final_output_text or throttler.accumulated_text or ""
-            pending_interim_clean = ""
-            pending_interim_links: list[dict[str, Any]] = []
-            pending_interim_steps: list[dict[str, Any]] = []
-            pending_interim_suggestions: list[str] = []
-            pending_interim_client_actions: list[dict[str, Any]] = []
-            if (
-                resume_reason in ("user_steer", "approval_rejected")
-                and run.thread_id
-                and await _thread_still_exists(db, run.thread_id)
-            ):
-                raw_interim = (final_output_text or throttler.accumulated_text or "").strip()
-                clean_interim, interim_links = _sanitize_reply_with_entity_links(raw_interim, deps.aliases)
-                if clean_interim:
-                    pending_interim_clean = clean_interim
-                    pending_interim_links = interim_links
-                    pending_interim_steps = list(deps.steps)
-                    pending_interim_suggestions = list(deps.suggestions)
-                    pending_interim_client_actions = list(deps.client_actions)
-                    deps.suggestions = []
-                    throttler.accumulated_text = ""
-                    throttler.accumulated_thinking = ""
-                    throttler.emitted_any_text = False
-
-            # ALWAYS verify lease ownership & persist `waiting_generation` WHILE holding Redis lease
-            # BEFORE inserting `interim_msg` or publishing `reception.message.done` to prevent split-brain!
-            still_owner, _merged_wg_state = await _persist_run_state(
-                run_id,
-                deps,
-                messages=all_msgs,
+        await plan_wait(
+            deps,
+            resume_reason=resume_reason,
+            perceived_node_ids_in_turn=perceived_node_ids_in_turn,
+            turn_start_step_len=turn_start_step_len,
+            bg_terminal_at_start=bg_terminal_at_start,
+        )
+        reason = deps.suspend_reason
+        if reason in ("waiting_generation", "waiting_approval"):
+            raw_reply = final_output_text or throttler.accumulated_text or ""
+            wait = SessionWait(
+                run=run,
+                deps=deps,
                 lease_epoch=lease_epoch,
-                new_status="waiting_generation",
+                lease_lost=lease_lost,
+                release=release_session,
+                messages=all_msgs,
                 throttler=throttler,
                 extra_state=run_extra_state,
+                requester=req_uid,
             )
-            if not still_owner:
+            status = (
+                await wait.generation(raw_reply, resume_reason)
+                if reason == "waiting_generation"
+                else await wait.approval()
+            )
+            reason = deps.suspend_reason
+            turn_audit_output_text = raw_reply
+            if status in ("lease_superseded", "cancelled"):
                 turn_audit_status = "cancelled"
-                turn_audit_outcome = "lease_superseded"
-                turn_audit_output_text = wg_raw_reply
-                return {"status": "lease_superseded", "run_id": run_id}
-            _set_run_status_clean(run, "waiting_generation")
-
-            if pending_interim_clean and run.thread_id:
-                interim_msg = Message(
-                    thread_id=run.thread_id,
-                    sender_role="assistant",
-                    content=pending_interim_clean,
-                    metadata_json={
-                        "run_id": run.id,
-                        "interim_steer_reply": True,
-                        "model": deps.agent_model,
-                        "steps": pending_interim_steps,
-                        "suggestions": pending_interim_suggestions,
-                        "client_actions": pending_interim_client_actions,
-                        "entity_links": pending_interim_links,
-                    },
-                )
-                db.add(interim_msg)
-                await db.commit()
-                await _safe_publish(
-                    run.canvas_id,
-                    CanvasEvent(
-                        type="reception.message.done",
-                        canvas_id=run.canvas_id,
-                        run_id=run.id,
-                        thread_id=run.thread_id,
-                        data={
-                            "id": interim_msg.id,
-                            "run_id": run.id,
-                            "requester_user_id": deps.requester_user_id,
-                            "reply": pending_interim_clean,
-                            "entity_links": pending_interim_links,
-                            "interim": True,
-                            "is_error": False,
-                            "steps": pending_interim_steps,
-                            "suggestions": pending_interim_suggestions,
-                            "client_actions": pending_interim_client_actions,
-                        },
-                    ),
-                )
-
-            stop_hb.set()
-            if hb_task is not None:
-                hb_task.cancel()
-                try:
-                    await hb_task
-                except asyncio.CancelledError:
-                    pass
-                hb_task = None
-            await _ar.release_run_lease(run_id, lease_owner)
-
-            t_rows = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.id.in_(deps.active_generation_task_ids or ["__none__"]))
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            pending_rows = [t for t in t_rows if t.status in ("pending", "ready", "running")]
-            if pending_rows:
-                await _safe_publish(
-                    run.canvas_id,
-                    CanvasEvent(
-                        type="run.waiting_generation",
-                        canvas_id=run.canvas_id,
-                        run_id=run_id,
-                        thread_id=run.thread_id,
-                        data={
-                            "run_id": run_id,
-                            "thread_id": run.thread_id,
-                            "requester_user_id": req_uid,
-                            "pending_task_ids": [t.id for t in pending_rows],
-                            "titles": [t.title for t in pending_rows],
-                        },
-                    ),
-                )
-            # Re-check DB steers AFTER releasing lease so steers arrived before/during commit->release wake!
-            woke_steer = False
-            async with _fresh_db_scope(db) as sdb:
-                wg_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-                if is_pg:
-                    wg_stmt = wg_stmt.with_for_update()
-                wg_run = await sdb.scalar(wg_stmt)
-                if (
-                    wg_run is not None
-                    and wg_run.status == "waiting_generation"
-                    and (wg_run.state or {}).get("queued_steers")
-                ):
-                    wg_st = dict(wg_run.state or {})
-                    wg_st["pending_wake_reason"] = "user_steer"
-                    wg_st["heartbeat_at"] = datetime.now(UTC).isoformat()
-                    wg_run.status = "running"
-                    wg_run.state = wg_st
-                    flag_modified(wg_run, "state")
-                    await sdb.commit()
-                    woke_steer = True
-            if woke_steer:
-                _set_run_status_clean(run, "running")
-                try:
-                    pool = await get_arq_pool()
-                    await pool.enqueue_job("job_run_reception", run_id, req_uid, "user_steer")
-                except Exception:
-                    pass
+                turn_audit_outcome = status
+            else:
                 turn_audit_status = "success"
-                turn_audit_outcome = "waiting_generation_woke_steer"
-                turn_audit_output_text = final_output_text or throttler.accumulated_text
-                _record_eval_turn(
-                    raw_reply_text=wg_raw_reply,
-                    final_run_status="running",
-                    error_code=turn_audit_error_code,
-                )
-                return {"status": "running", "run_id": run_id}
-            await _try_wake_run_if_ready(run_id)
-            turn_audit_status = "success"
-            turn_audit_outcome = "waiting_generation"
-            turn_audit_output_text = final_output_text or throttler.accumulated_text
-            _record_eval_turn(
-                raw_reply_text=wg_raw_reply,
-                final_run_status="waiting_generation",
-                error_code=turn_audit_error_code,
-            )
-            return {"status": "waiting_generation", "run_id": run_id}
-
-        if deps.suspend_reason == "waiting_approval":
-            # ALWAYS persist & commit `waiting_approval` WHILE holding Redis lease to prevent split-brain,
-            # THEN release Redis lease, THEN emit SSE / handle queued steers!
-            still_owner, _merged_wa_state = await _persist_run_state(
-                run_id,
-                deps,
-                messages=all_msgs,
-                lease_epoch=lease_epoch,
-                new_status="waiting_approval",
-                throttler=throttler,
-                extra_state=run_extra_state,
-            )
-            if not still_owner:
-                turn_audit_status = "cancelled"
-                turn_audit_outcome = "lease_superseded"
-                turn_audit_output_text = final_output_text or throttler.accumulated_text
-                return {"status": "lease_superseded", "run_id": run_id}
-            _set_run_status_clean(run, "waiting_approval")
-
-            stop_hb.set()
-            if hb_task is not None:
-                hb_task.cancel()
-                try:
-                    await hb_task
-                except asyncio.CancelledError:
-                    pass
-                hb_task = None
-            await _ar.release_run_lease(run_id, lease_owner)
-
-            # Re-check DB steers AFTER releasing lease so steers arrived before OR during commit->release
-            # cancel the unapproved batch cleanly and wake immediately instead of sleeping!
-            woke_wa_steer = False
-            wa_cancelled_tasks: list[TaskItem] = []
-            wa_reset_nodes: list[CanvasNode] = []
-            wa_removed_auto_edge_ids: list[str] = []
-            wa_cost_payload: dict[str, Any] = {}
-            wa_replaced_msg_id = ""
-            wa_replaced_msg_text = ""
-            wa_first_steer_mid = ""
-            async with _fresh_db_scope(db) as sdb:
-                wa_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-                if is_pg:
-                    wa_stmt = wa_stmt.with_for_update()
-                wa_run = await sdb.scalar(wa_stmt)
-                if (
-                    wa_run is not None
-                    and wa_run.status == "waiting_approval"
-                    and (wa_run.state or {}).get("queued_steers")
-                ):
-                    wa_pending = list(
-                        (
-                            await sdb.scalars(
-                                select(TaskItem).where(
-                                    TaskItem.run_id == run_id,
-                                    TaskItem.status.in_(("pending", "ready")),
-                                )
-                            )
-                        ).all()
-                    )
-                    wa_scoped = select_approval_scoped_tasks(wa_pending)
-                    wa_target_nids = list(
-                        dict.fromkeys(str(pt.target_node_id) for pt in wa_scoped if pt.target_node_id)
-                    )
-                    wa_nodes_by_id: dict[str, CanvasNode] = {}
-                    if wa_target_nids:
-                        wa_node_rows = (
-                            await sdb.scalars(select(CanvasNode).where(CanvasNode.id.in_(wa_target_nids)))
-                        ).all()
-                        wa_nodes_by_id = {n.id: n for n in wa_node_rows}
-                    for pt in wa_scoped:
-                        pt_pl_wa = dict(pt.result_payload or {})
-                        pt_pl_wa["superseded_unapproved"] = True
-                        pt_pl_wa["awaiting_approval"] = False
-                        pt.result_payload = pt_pl_wa
-                        flag_modified(pt, "result_payload")
-                        pt.status = "cancelled"
-                        wa_cancelled_tasks.append(pt)
-                        if pt.target_node_id:
-                            nd_r = wa_nodes_by_id.get(str(pt.target_node_id))
-                            if nd_r is not None and nd_r.status in ("needs_review", "queued"):
-                                out_r = dict(nd_r.output or {})
-                                nd_r.status = (
-                                    "done" if bool(out_r.get("url") or str(out_r.get("text") or "").strip()) else "idle"
-                                )
-                                wa_reset_nodes.append(nd_r)
-                    await sdb.flush()
-                    from app.orchestration.approvals import _rollback_rejected_auto_edges
-
-                    wa_st = dict(wa_run.state or {})
-                    _refresh_changeset_node_timestamps(wa_st, wa_reset_nodes)
-                    wa_steers_list = list(wa_st.get("queued_steers") or [])
-                    first_steer: dict[str, Any] = (
-                        dict(wa_steers_list.pop(0)) if (wa_steers_list and isinstance(wa_steers_list[0], dict)) else {}
-                    )
-                    wa_st["queued_steers"] = wa_steers_list
-                    wa_first_steer_mid = str(first_steer.get("message_id") or "").strip()
-                    first_steer_text = str(first_steer.get("content") or first_steer.get("message") or "").strip()
-                    if first_steer_text:
-                        wa_run.goal = first_steer_text
-
-                    first_steer_msg: Message | None = None
-                    if wa_first_steer_mid:
-                        first_steer_msg = await sdb.get(Message, wa_first_steer_mid)
-                    first_steer_meta: dict[str, Any] = (
-                        dict(first_steer_msg.metadata_json or {}) if first_steer_msg is not None else {}
-                    )
-                    wa_rcfg = dict(wa_st.get("run_config") or {})
-                    if wa_first_steer_mid:
-                        wa_rcfg["trigger_message_id"] = wa_first_steer_mid
-                    fs_req_uid = str(first_steer.get("requester_user_id") or "").strip()
-                    if fs_req_uid:
-                        wa_rcfg["requester_user_id"] = fs_req_uid
-                        req_uid = fs_req_uid
-                    elif str(first_steer.get("user_id") or "").strip():
-                        wa_rcfg["requester_user_id"] = str(first_steer["user_id"]).strip()
-                    fs_model = first_steer.get("model") if "model" in first_steer else first_steer_meta.get("model")
-                    if fs_model:
-                        wa_rcfg["model"] = str(fs_model).strip()
-                    fs_effort = (
-                        first_steer.get("thinking_effort")
-                        if "thinking_effort" in first_steer
-                        else first_steer_meta.get("thinking_effort")
-                    )
-                    if fs_effort:
-                        wa_rcfg["thinking_effort"] = str(fs_effort).strip()
-                    fs_ws = (
-                        first_steer.get("web_search")
-                        if "web_search" in first_steer
-                        else first_steer_meta.get("web_search")
-                    )
-                    if fs_ws is not None:
-                        wa_rcfg["web_search"] = bool(fs_ws)
-                    if "mcp_connector_ids" in first_steer or "mcp_connector_ids" in first_steer_meta:
-                        raw_fs_mcp = (
-                            first_steer.get("mcp_connector_ids")
-                            if "mcp_connector_ids" in first_steer
-                            else first_steer_meta.get("mcp_connector_ids")
-                        )
-                        if raw_fs_mcp is not None:
-                            wa_rcfg["mcp_connector_ids"] = (
-                                [str(x).strip() for x in raw_fs_mcp if str(x or "").strip()]
-                                if isinstance(raw_fs_mcp, list)
-                                else []
-                            )
-                            wa_st.pop("mcp_connector_ids", None)
-                    fs_gmode = (
-                        first_steer.get("generation_mode")
-                        if "generation_mode" in first_steer
-                        else first_steer_meta.get("generation_mode")
-                    )
-                    if fs_gmode:
-                        wa_rcfg["generation_mode"] = normalize_generation_mode(str(fs_gmode))
-                    fs_mtier = (
-                        first_steer.get("media_tier")
-                        if "media_tier" in first_steer
-                        else first_steer_meta.get("media_tier")
-                    )
-                    if fs_mtier:
-                        wa_rcfg["media_tier"] = str(fs_mtier).strip()
-                    for _list_key in (
-                        "selected_node_ids",
-                        "focused_node_ids",
-                        "character_ids",
-                        "comment_ids",
-                        "attachments",
-                        "annotations",
-                    ):
-                        if _list_key in first_steer and isinstance(first_steer.get(_list_key), list):
-                            wa_rcfg[_list_key] = list(first_steer[_list_key])
-                    if "focused_node_ids" in first_steer:
-                        wa_st.pop("focused_node_ids", None)
-                    if isinstance(first_steer.get("style_card_ids"), list) and first_steer["style_card_ids"]:
-                        wa_rcfg["style_card_ids"] = list(first_steer["style_card_ids"])
-                        wa_st.pop("explicit_style_card_ids", None)
-                    if "point_anchor" in first_steer:
-                        wa_rcfg["point_anchor"] = first_steer.get("point_anchor")
-                    if first_steer.get("viewport_rect") is not None:
-                        wa_rcfg["viewport_rect"] = first_steer["viewport_rect"]
-                    fs_cid = (
-                        first_steer.get("client_id")
-                        if "client_id" in first_steer
-                        else first_steer_meta.get("client_id")
-                    )
-                    if fs_cid:
-                        wa_rcfg["client_id"] = str(fs_cid).strip()
-                    wa_st["run_config"] = wa_rcfg
-
-                    wa_st["waiting_approval_task_ids"] = []
-                    wa_st["approval_plan_note"] = ""
-                    wa_st["unapproved_spent_cny"] = 0.0
-                    wa_st["approval_user_locked_models"] = {}
-                    wa_st["turn_audio_voice_dispatches"] = 0
-                    wa_st["partial_text"] = ""
-                    wa_st["partial_thinking"] = ""
-                    wa_st["throttler_emitted"] = False
-                    wa_st["throttler_thinking_sec"] = 0.0
-                    wa_st.pop("resume_prompt", None)
-                    wa_st["pending_wake_reason"] = "approval_replaced"
-                    wa_st["heartbeat_at"] = datetime.now(UTC).isoformat()
-
-                    def _norm_wa_utc(val: datetime | str | None) -> datetime | None:
-                        if val is None:
-                            return None
-                        if isinstance(val, str):
-                            try:
-                                val = datetime.fromisoformat(val)
-                            except ValueError:
-                                return None
-                        if not isinstance(val, datetime):
-                            return None
-                        return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
-
-                    if run.thread_id and await _thread_still_exists(sdb, run.thread_id):
-                        wa_replaced_msg_id = (
-                            f"msg_rep_{wa_first_steer_mid}"[:64] if wa_first_steer_mid else generate_id("msg")
-                        )
-                        steer_msg_ts = (
-                            _norm_wa_utc(first_steer_msg.created_at) if first_steer_msg is not None else None
-                        ) or datetime.now(UTC)
-                        prev_max_conds = [
-                            Message.thread_id == run.thread_id,
-                            Message.id != wa_replaced_msg_id,
-                        ]
-                        if wa_first_steer_mid:
-                            prev_max_conds.append(Message.id != wa_first_steer_mid)
-                        prev_max_ts = _norm_wa_utc(
-                            await sdb.scalar(select(func.max(Message.created_at)).where(*prev_max_conds))
-                        )
-                        if prev_max_ts is not None and steer_msg_ts <= prev_max_ts + timedelta(milliseconds=2):
-                            steer_msg_ts = prev_max_ts + timedelta(milliseconds=4)
-                            if first_steer_msg is not None:
-                                first_steer_msg.created_at = steer_msg_ts
-                        rep_created_at = steer_msg_ts - timedelta(milliseconds=2)
-                        wa_replaced_msg_text = (
-                            f"已取消上一版 {len(wa_cancelled_tasks)} 项待确认生成，按新指令重新调整"
-                            if wa_cancelled_tasks
-                            else "已取消上一版待确认生成，按新指令重新调整"
-                        )
-                        existing_rep = await sdb.get(Message, wa_replaced_msg_id)
-                        if existing_rep is None:
-                            sdb.add(
-                                Message(
-                                    id=wa_replaced_msg_id,
-                                    thread_id=run.thread_id,
-                                    sender_role="system_stopped",
-                                    content=wa_replaced_msg_text,
-                                    metadata_json={"run_id": run_id, "approval_replaced": True},
-                                    created_at=rep_created_at,
-                                )
-                            )
-                    c_tids = {pt.id for pt in wa_cancelled_tasks}
-                    c_nids = {str(pt.target_node_id) for pt in wa_cancelled_tasks if pt.target_node_id}
-                    if c_tids and wa_st.get("active_generation_task_ids"):
-                        wa_st["active_generation_task_ids"] = [
-                            tid for tid in list(wa_st.get("active_generation_task_ids") or []) if tid not in c_tids
-                        ]
-                    if c_tids and wa_st.get("changeset"):
-                        wa_st["changeset"] = [
-                            cs
-                            for cs in list(wa_st.get("changeset") or [])
-                            if not (
-                                cs.get("kind") == "generate"
-                                and (cs.get("task_id") in c_tids if cs.get("task_id") else cs.get("node_id") in c_nids)
-                            )
-                        ]
-                    if c_tids or c_nids:
-                        wa_removed_auto_edge_ids = await _rollback_rejected_auto_edges(
-                            sdb,
-                            canvas_id=run.canvas_id,
-                            state=wa_st,
-                            cancelled_tasks=wa_cancelled_tasks,
-                            cancelled_task_ids=c_tids,
-                            cancelled_node_ids=c_nids,
-                        )
-                    gen_wa, res_wa = await _recompute_task_costs_ssot(sdb, run_id)
-                    cost_wa = RunCostTracker.from_dict(wa_st.get("cost"))
-                    cost_wa.generation_cny = gen_wa
-                    cost_wa.reserved_cny = res_wa
-                    wa_cost_payload = cost_wa.to_dict()
-                    wa_st["cost"] = wa_cost_payload
-                    wa_run.status = "running"
-                    wa_run.state = wa_st
-                    flag_modified(wa_run, "state")
-                    await sdb.commit()
-                    woke_wa_steer = True
-            if woke_wa_steer:
-                _set_run_status_clean(run, "running")
-                if wa_removed_auto_edge_ids:
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="canvas.remove",
-                            canvas_id=run.canvas_id,
-                            run_id=run_id,
-                            thread_id=run.thread_id,
-                            data={
-                                "actor": "agent",
-                                "run_id": run_id,
-                                "node_ids": [],
-                                "edge_ids": wa_removed_auto_edge_ids,
-                            },
-                        ),
-                    )
-                for pt in wa_cancelled_tasks:
-                    try:
-                        await set_task_cancelled(pt.id)
-                    except Exception:
-                        pass
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="task.item.updated",
-                            canvas_id=run.canvas_id,
-                            run_id=run_id,
-                            node_id=pt.target_node_id,
-                            data={
-                                "task_id": pt.id,
-                                "status": "cancelled",
-                                "progress": 0,
-                                "superseded_unapproved": True,
-                            },
-                        ),
-                    )
-                for nd_r in wa_reset_nodes:
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="node.status",
-                            canvas_id=run.canvas_id,
-                            run_id=run_id,
-                            node_id=nd_r.id,
-                            data={"status": nd_r.status, "progress": 0},
-                        ),
-                    )
-                await _safe_publish(
-                    run.canvas_id,
-                    CanvasEvent(
-                        type="run.cost",
-                        canvas_id=run.canvas_id,
-                        run_id=run_id,
-                        thread_id=run.thread_id,
-                        data={"run_id": run_id, **wa_cost_payload},
-                    ),
-                )
-                if wa_first_steer_mid:
-                    await _safe_publish(
-                        run.canvas_id,
-                        CanvasEvent(
-                            type="run.steer.removed",
-                            canvas_id=run.canvas_id,
-                            run_id=run_id,
-                            thread_id=run.thread_id,
-                            data={
-                                "run_id": run_id,
-                                "thread_id": run.thread_id,
-                                "message_id": wa_first_steer_mid,
-                            },
-                        ),
-                    )
-                await _safe_publish(
-                    run.canvas_id,
-                    CanvasEvent(
-                        type="run.started",
-                        canvas_id=run.canvas_id,
-                        run_id=run_id,
-                        thread_id=run.thread_id,
-                        data={
-                            "run_id": run_id,
-                            "thread_id": run.thread_id,
-                            "requester_user_id": req_uid,
-                            "approval_replaced": True,
-                            **(
-                                {
-                                    "replaced_message_id": wa_replaced_msg_id,
-                                    "replaced_message_text": wa_replaced_msg_text,
-                                }
-                                if wa_replaced_msg_id
-                                else {}
-                            ),
-                            **({"before_user_message_id": wa_first_steer_mid} if wa_first_steer_mid else {}),
-                        },
-                    ),
-                )
-                try:
-                    pool = await get_arq_pool()
-                    await pool.enqueue_job("job_run_reception", run_id, req_uid, "approval_replaced")
-                except Exception:
-                    pass
-                turn_audit_status = "success"
-                turn_audit_outcome = "waiting_approval_woke_steer"
-                turn_audit_output_text = final_output_text or throttler.accumulated_text
-                _record_eval_turn(
-                    raw_reply_text=turn_audit_output_text,
-                    final_run_status="running",
-                )
-                return {"status": "running", "run_id": run_id}
-
-            a_rows = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.id.in_(deps.waiting_approval_task_ids or ["__none__"]))
-                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            approval_rows = [
-                t
-                for t in a_rows
-                if t.status in ("pending", "ready") and bool((t.result_payload or {}).get("awaiting_approval"))
-            ] or [t for t in a_rows if t.status in ("pending", "ready")]
-            if approval_rows:
-                await _safe_publish(
-                    run.canvas_id,
-                    CanvasEvent(
-                        type="run.waiting_approval",
-                        canvas_id=run.canvas_id,
-                        run_id=run_id,
-                        thread_id=run.thread_id,
-                        data={
-                            "run_id": run_id,
-                            "thread_id": run.thread_id,
-                            "status": "waiting_approval",
-                            "requester_user_id": req_uid,
-                            "pending_task_ids": [t.id for t in approval_rows],
-                            "pending_titles": [t.title for t in approval_rows],
-                            "waiting_titles": [t.title for t in approval_rows],
-                            "approval_plan_note": str(getattr(deps, "approval_plan_note", "") or ""),
-                            "high_cost_warning": any(
-                                requires_high_cost_approval((t.result_payload or {}).get("estimated_cny"))
-                                for t in approval_rows
-                            ),
-                            "estimated_cny": round(
-                                sum(float((t.result_payload or {}).get("estimated_cny") or 0.0) for t in approval_rows),
-                                4,
-                            ),
-                            "tasks": [
-                                {
-                                    "id": t.id,
-                                    "run_id": t.run_id,
-                                    "thread_id": (t.result_payload or {}).get("thread_id") or run.thread_id,
-                                    "title": t.title,
-                                    "target_node_id": t.target_node_id,
-                                    "status": t.status,
-                                    "estimated_cny": float((t.result_payload or {}).get("estimated_cny") or 0.0),
-                                    "high_cost_warning": requires_high_cost_approval(
-                                        (t.result_payload or {}).get("estimated_cny")
-                                    ),
-                                    "modality": (t.result_payload or {}).get("modality")
-                                    or (t.assigned_agent or "").removesuffix("_agent")
-                                    or None,
-                                    "model_spec": (t.result_payload or {}).get("model_spec"),
-                                    "params": (
-                                        (t.result_payload or {}).get("params")
-                                        if isinstance((t.result_payload or {}).get("params"), dict)
-                                        else None
-                                    ),
-                                    "depends_on": list(t.depends_on or []),
-                                    "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
-                                }
-                                for t in approval_rows
-                            ],
-                        },
-                    ),
-                )
-            turn_audit_status = "success"
-            turn_audit_outcome = "waiting_approval"
-            turn_audit_output_text = final_output_text or throttler.accumulated_text
-            _record_eval_turn(
-                raw_reply_text=turn_audit_output_text,
-                final_run_status="waiting_approval",
-            )
-            return {"status": "waiting_approval", "run_id": run_id}
+                if wait.woke_generation:
+                    # This turn suspended. The queued generation_done job owns the next turn.
+                    status = "waiting_generation"
+                    turn_audit_outcome = "waiting_generation_woke_generation_done"
+                else:
+                    turn_audit_outcome = f"{reason}_woke_steer" if status == "running" else status
+                _record_eval_turn(raw_reply_text=raw_reply, final_run_status=status, error_code=turn_audit_error_code)
+            return {"status": status, "run_id": run_id}
 
         thinking_sec = None if resolved_effort in ("none", "off") else throttler.real_thinking_seconds
         reasoning_text = extract_deepseek_response_telemetry(all_msgs)
@@ -4246,7 +3259,7 @@ async def run_canvas_agent_session(
             effective_reply = throttler.accumulated_text
 
         final_reply_str = effective_reply or throttler.accumulated_text or "已完成。"
-        ctx_usage, should_bg, compacted_count = await _finalize_thread_context_meter(
+        ctx_usage, should_bg, compacted_count = await measure_context(
             db,
             canvas_id=run.canvas_id,
             thread_id=run.thread_id,
@@ -4258,13 +3271,7 @@ async def run_canvas_agent_session(
             fallback_compacted_count=compacted_count,
         )
 
-        _record_eval_turn(
-            raw_reply_text=final_reply_str,
-            final_run_status="completed",
-            error_code="wall_clock_timeout" if wall_clock_timed_out else turn_audit_error_code,
-        )
-        await finish_run(
-            db=db,
+        if not await finish_run(
             run=run,
             deps=deps,
             reply_text=final_reply_str,
@@ -4279,8 +3286,13 @@ async def run_canvas_agent_session(
             should_bg_compact=should_bg or bool(usage_meta.get("should_bg_compact")),
             bg_compact_model_spec=agent_model,
             user_cache_key=cache_user_tag,
-            lease_epoch=lease_epoch,
             extra_state=run_extra_state,
+        ):
+            return superseded()
+        _record_eval_turn(
+            raw_reply_text=final_reply_str,
+            final_run_status="completed",
+            error_code="wall_clock_timeout" if wall_clock_timed_out else turn_audit_error_code,
         )
         turn_audit_status = "success"
         turn_audit_outcome = "wall_clock_timeout" if wall_clock_timed_out else "completed"
@@ -4304,31 +3316,8 @@ async def run_canvas_agent_session(
             try:
                 if turn_audit is not None:
                     with contextlib.suppress(Exception, asyncio.CancelledError):
-                        audit_usage_dict: dict[str, Any] = {
-                            "input_tokens": audit_total_in,
-                            "cache_read_tokens": audit_total_cache,
-                            "output_tokens": audit_total_out,
-                        }
-                        if audit_total_reasoning > 0:
-                            audit_usage_dict["reasoning_tokens"] = audit_total_reasoning
-                        if audit_total_audio_in > 0:
-                            audit_usage_dict["input_audio_tokens"] = audit_total_audio_in
-                            audit_usage_dict["audio_input_tokens"] = audit_total_audio_in
-                        if audit_total_audio_cache > 0:
-                            audit_usage_dict["cache_audio_read_tokens"] = audit_total_audio_cache
-                            audit_usage_dict["audio_cache_read_tokens"] = audit_total_audio_cache
-                        if audit_total_video_in > 0:
-                            audit_usage_dict["video_tokens"] = audit_total_video_in
-                        if audit_total_video_cache > 0:
-                            audit_usage_dict["cached_video_tokens"] = audit_total_video_cache
-                        if audit_total_video_in > 0 or audit_total_video_cache > 0:
-                            audit_det: dict[str, int] = {}
-                            if audit_total_video_in > 0:
-                                audit_det["video_tokens"] = audit_total_video_in
-                            if audit_total_video_cache > 0:
-                                audit_det["cached_video_tokens"] = audit_total_video_cache
-                            audit_usage_dict["details"] = audit_det
-                        primary_req_id = audit_vendor_req_ids[-1] if audit_vendor_req_ids else None
+                        audit_usage_dict = usage.total.payload()
+                        primary_req_id = usage.request_ids[-1] if usage.request_ids else None
                         out_sum = (turn_audit_output_text or "").strip() or None
                         await turn_audit.finish(
                             status=turn_audit_status,
@@ -4339,7 +3328,7 @@ async def run_canvas_agent_session(
                                 "step_count": audit_step_count,
                                 "tool_names": list(dict.fromkeys(audit_called_tools)),
                                 "tool_call_count": len(audit_called_tools),
-                                "vendor_request_ids": list(audit_vendor_req_ids),
+                                "vendor_request_ids": list(usage.request_ids),
                                 "attempts": audit_attempts,
                             },
                             vendor_request_id=primary_req_id,
@@ -4351,15 +3340,7 @@ async def run_canvas_agent_session(
                     audit_stack.close()
                 except BaseException:
                     pass
-                stop_hb.set()
-                if hb_task is not None:
-                    hb_task.cancel()
-                    try:
-                        await asyncio.wait_for(hb_task, timeout=2.0)
-                    except BaseException:
-                        pass
         finally:
-            try:
-                await asyncio.shield(asyncio.wait_for(_ar.release_run_lease(run_id, lease_owner), timeout=5.0))
-            except BaseException:
-                pass
+            if not released:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(asyncio.wait_for(release_session(), timeout=5.0))

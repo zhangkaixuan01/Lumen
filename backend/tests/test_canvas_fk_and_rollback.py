@@ -349,3 +349,335 @@ async def test_batch_failure_restores_aliases_and_discards_events(tmp_path: Path
             publish.assert_awaited()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("phase", ["terminal", "terminal_success", "approval", "approval_success", "lost_during_gate"])
+async def test_session_only_finalizes_and_gates_while_owner(tmp_path, monkeypatch, phase):
+    """Interrupt the last write, after the model has returned and the gate has been planned."""
+    from app.models.task import TaskItem
+    from app.orchestration import agent_runner, lease, session_runner
+
+    _patch_redis_and_sse(monkeypatch)
+    engine, maker = await _make_strict_fk_db(tmp_path, "owner.db")
+    monkeypatch.setattr(agent_runner, "get_session_factory", lambda: maker)
+    monkeypatch.setattr("app.agents.canvas_agent.get_session_factory", lambda: maker)
+    deps_seen = []
+    events = []
+    releases = []
+
+    def capture(**kw):
+        deps_seen.append(AgentDeps(**kw))
+        return deps_seen[-1]
+
+    async def release(*args):
+        releases.append(args)
+        return True
+
+    async def publish(cid, event):
+        events.append(event.type)
+        return "1-0"
+
+    save = lease._persist_run_state
+
+    async def intercept(*args, **kw):
+        if (phase == "terminal" and kw.get("new_status") == "completed") or (
+            phase == "approval" and kw.get("approval_gate")
+        ):
+            return False, {}
+        if phase == "lost_during_gate" and kw.get("approval_gate"):
+            stage = kw["approval_gate"].stage
+
+            async def interrupt(db, deps):
+                assert await stage(db, deps)
+                kw["lease_lost"].set()
+                return True
+
+            from types import SimpleNamespace
+
+            kw["approval_gate"] = SimpleNamespace(run_id=args[0], stage=interrupt)
+        return await save(*args, **kw)
+
+    monkeypatch.setattr(lease, "_persist_run_state", intercept)
+    monkeypatch.setattr(session_runner, "AgentDeps", capture)
+    monkeypatch.setattr(agent_runner, "publish_canvas_event", publish)
+    monkeypatch.setattr(agent_runner, "release_run_lease", release)
+    try:
+        async with maker() as db:
+            canvas = Canvas(title="test")
+            db.add(canvas)
+            await db.flush()
+            thread = Thread(canvas_id=canvas.id, role="reception_desk", title="test")
+            db.add(thread)
+            await db.flush()
+            thread_id = thread.id
+            run = AgentRun(
+                thread_id=thread_id,
+                canvas_id=canvas.id,
+                status="planning",
+                goal="test",
+                state={"run_config": {"model": "deepseek:deepseek-flash", "generation_mode": "auto"}},
+            )
+            node = CanvasNode(canvas_id=canvas.id, node_type="video", status="queued")
+            db.add_all([run, node])
+            await db.flush()
+            task = TaskItem(
+                run_id=run.id,
+                canvas_id=canvas.id,
+                target_node_id=node.id,
+                title="task",
+                instruction="test",
+                assigned_agent="video_agent",
+                status="ready",
+                result_payload={"estimated_cny": 100},
+            )
+            db.add(task)
+            await db.commit()
+
+            node_id, task_id, run_id = node.id, task.id, run.id
+
+            def respond(messages, info):
+                if not phase.startswith("terminal"):
+                    deps_seen[-1].suspend_reason = "waiting_generation"
+                    deps_seen[-1].active_generation_task_ids = [task.id]
+                return ModelResponse(parts=[TextPart(content="答复")])
+
+            result = await run_canvas_agent_session(
+                db=db,
+                run=run,
+                models=get_registry_for_credentials(deepseek_api_key="sk-test"),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path))),
+                override_model=FunctionModel(respond),
+            )
+            async with maker() as other:
+                live_node = await other.get(CanvasNode, node_id)
+                live_task = await other.get(TaskItem, task_id)
+                live_run = await other.get(AgentRun, run_id)
+                if phase.startswith("terminal"):
+                    saved = await other.get(Canvas, live_run.canvas_id)
+                    summary = ((saved.settings or {}).get("thread_summaries") or {}).get(thread_id, {})
+                    assert bool(summary.get("last_tokens")) == (phase == "terminal_success")
+                if phase == "terminal_success":
+                    assert result["status"] == live_run.status == "completed"
+                    assert events.count("run.completed") == 1
+                elif phase == "approval_success":
+                    assert result["status"] == live_run.status == "waiting_approval"
+                    assert live_run.state["waiting_approval_task_ids"] == [task.id]
+                    assert live_task.status == "pending" and live_task.result_payload["high_cost_guard"]
+                    assert live_node.status == "needs_review"
+                    assert events.count("run.waiting_approval") == 1
+                else:
+                    assert result["status"] == "lease_superseded"
+                    assert live_task.status == "ready" and live_node.status == "queued"
+                    assert not set(events).intersection({"run.completed", "run.waiting_approval", "node.status"})
+                assert len(releases) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("remote", [True, False])
+async def test_batch_releases_read_tx_before_probe_and_preserves_entry_aliases(tmp_path, monkeypatch, remote):
+    from app.agents.ops import batch_executor
+
+    _patch_redis_and_sse(monkeypatch)
+    engine, maker = await _make_strict_fk_db(tmp_path, "alias.db")
+    try:
+        async with maker() as db:
+            cvs = Canvas(title="test")
+            db.add(cvs)
+            await db.flush()
+            db.add(CanvasNode(canvas_id=cvs.id, node_type="text", title="unseen"))
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                canvas_id=cvs.id,
+                thread_id="",
+                run_id="",
+                goal="test",
+                models=get_registry_for_credentials(deepseek_api_key="sk-test"),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path))),
+                aliases=AliasRegistry(),
+                cost=RunCostTracker(),
+            )
+            before = deps.aliases.snapshot()
+            await db.scalar(select(Canvas.id))
+            probes = []
+
+            async def probe(url, **kwargs):
+                probes.append(db.in_transaction())
+                return False
+
+            async def fail(*args, **kw):
+                raise RuntimeError("fail at dispatch")
+
+            monkeypatch.setattr(batch_executor, "_check_safe_remote_url", probe)
+            monkeypatch.setattr(batch_executor, "dispatch_create_node", fail)
+            op = (
+                {"op": "create_node", "node_type": "image", "url": "https://example.com/photo.jpg"}
+                if remote
+                else {"op": "create_node", "node_type": "text", "text": "test"}
+            )
+            result = await execute_canvas_ops_batch(deps=deps, ops=[op])
+            assert not result["ok"]
+            assert probes == ([False] if remote else [])
+            assert deps.aliases.snapshot() == before
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_media_preflight_resolves_multiple_refs_to_latest_operation(tmp_path, monkeypatch, fail):
+    from unittest.mock import AsyncMock
+
+    from app.agents.ops import batch_executor, media_planning
+
+    _patch_redis_and_sse(monkeypatch)
+    monkeypatch.setattr("app.agents.canvas_ops.is_node_locked", AsyncMock(return_value=False))
+    engine, maker = await _make_strict_fk_db(tmp_path, "alias_chain.db")
+    try:
+        async with maker() as db:
+            canvas = Canvas(title="test")
+            db.add(canvas)
+            await db.flush()
+            image = CanvasNode(
+                canvas_id=canvas.id, node_type="image", status="done", output={"url": "https://example.com/test.png"}
+            )
+            db.add(image)
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                canvas_id=canvas.id,
+                models=AsyncMock(),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path))),
+                aliases=AliasRegistry(),
+            )
+            monkeypatch.setattr(deps.storage, "delete", AsyncMock())
+            ops = [
+                {
+                    "op": "image_process",
+                    "mode": "resize",
+                    "target": target,
+                    "ref": name,
+                    "target_size": {"width": 256, "height": 256},
+                }
+                for target, name in [(image.id, "one"), ("one", "two"), ("one", "three")]
+            ]
+            snapshots = []
+
+            async def render(deps, jobs, results, uploaded):
+                snapshots.append((db.in_transaction(), [j["target_spec"]["from_stage_b_ref"] for j in jobs.values()]))
+                if fail:
+                    uploaded.append("partial.png")
+                    raise RuntimeError("upload interrupted")
+                return {k: {"ok": False, "error": "fixture"} for k in jobs}, uploaded
+
+            monkeypatch.setattr(media_planning, "render_media_jobs", render)
+            publish = AsyncMock()
+            monkeypatch.setattr(batch_executor, "_safe_publish", publish)
+            if fail:
+                with pytest.raises(RuntimeError, match="upload interrupted"):
+                    await execute_canvas_ops_batch(deps=deps, ops=ops)
+                deps.storage.delete.assert_awaited_once_with("partial.png")
+                publish.assert_not_awaited()
+            else:
+                await execute_canvas_ops_batch(deps=deps, ops=ops)
+                assert snapshots == [(False, [None, "__inplace_0", "__inplace_1"])]
+    finally:
+        await engine.dispose()
+
+
+async def test_revert_preserves_manual_job_and_reverses_other_edits_once(tmp_path, monkeypatch):
+    from app.agents.ops.changeset import revert_run_changeset
+    from app.models.direct_job import DirectJob
+    from app.services import direct_jobs
+
+    _patch_redis_and_sse(monkeypatch)
+    engine, maker = await _make_strict_fk_db(tmp_path, "revert.db")
+    try:
+        async with maker() as db:
+            canvas = Canvas(title="undo")
+            db.add(canvas)
+            await db.flush()
+            owned = CanvasNode(canvas_id=canvas.id, node_type="image")
+            other = CanvasNode(canvas_id=canvas.id, node_type="text", title="after")
+            db.add_all([owned, other])
+            await db.flush()
+            changes = [
+                {"kind": "create_node", "node_id": owned.id, "after_version": owned.version},
+                {
+                    "kind": "update_node",
+                    "node_id": other.id,
+                    "before": {"title": "before"},
+                    "after_version": other.version,
+                },
+                {
+                    "kind": "update_node",
+                    "node_id": other.id,
+                    "before": {"title": "middle"},
+                    "after_version": other.version,
+                },
+            ]
+            run = AgentRun(canvas_id=canvas.id, status="completed", goal="test", state={"changeset": changes})
+            db.add(run)
+            await db.commit()
+            job, _ = await direct_jobs.reserve(
+                db, owned.id, "usr", "req", "hash", {}, validated_target=direct_jobs.target_key(owned), busy=False
+            )
+            result = await revert_run_changeset(db=db, run=run)
+            assert result["reverted"] == 2
+            assert [item["node_id"] for item in result["skipped"]] == [owned.id]
+            assert (await revert_run_changeset(db=db, run=run))["reverted"] == 0
+            async with maker() as observer:
+                assert (await observer.get(CanvasNode, other.id)).title == "before"
+                assert (await observer.get(CanvasNode, owned.id)).status == "queued"
+                assert (await observer.get(DirectJob, job.id)).status == "queued"
+    finally:
+        await engine.dispose()
+
+
+async def test_cancel_during_second_upload_cleans_the_first_tile(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.agents.ops import batch_executor
+    from app.services import image_studio
+
+    _patch_redis_and_sse(monkeypatch)
+    monkeypatch.setattr("app.agents.canvas_ops.is_node_locked", AsyncMock(return_value=False))
+    monkeypatch.setattr(image_studio, "load_studio_media_bytes_sync", lambda *a, **kw: (b"image", "image/png"))
+    monkeypatch.setattr(image_studio, "process_image_studio_sync", lambda *a, **kw: [(b"tile", 2, 2, "image/png")] * 4)
+    publish = AsyncMock()
+    monkeypatch.setattr(batch_executor, "_safe_publish", publish)
+    engine, maker = await _make_strict_fk_db(tmp_path, "cancel.db")
+    try:
+        async with maker() as db:
+            canvas = Canvas(title="cancel")
+            db.add(canvas)
+            await db.flush()
+            image = CanvasNode(
+                canvas_id=canvas.id, node_type="image", status="done", output={"url": "https://example.com/src.png"}
+            )
+            db.add(image)
+            await db.commit()
+            store = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
+            put = store.put_bytes
+            uploaded = []
+
+            async def interrupt(*args, **kwargs):
+                if uploaded:
+                    raise asyncio.CancelledError
+                stored = await put(*args, **kwargs)
+                uploaded.append(stored.object_key)
+                return stored
+
+            monkeypatch.setattr(store, "put_bytes", interrupt)
+            deps = AgentDeps(db=db, canvas_id=canvas.id, models=AsyncMock(), storage=store)
+            before = deps.aliases.snapshot()
+            with pytest.raises(asyncio.CancelledError):
+                await execute_canvas_ops_batch(
+                    deps=deps, ops=[{"op": "image_process", "target": image.id, "mode": "split_grid"}]
+                )
+            assert len(uploaded) == 1 and await store.get_bytes(uploaded[0]) is None
+            assert deps.aliases.snapshot() == before
+            publish.assert_not_awaited()
+    finally:
+        await engine.dispose()

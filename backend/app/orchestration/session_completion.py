@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -32,6 +33,7 @@ from app.orchestration.lease import (
     _safe_publish,
 )
 from app.orchestration.session_context import _sanitize_reply_with_entity_links, _sanitize_viewport_rect
+from app.orchestration.session_meter import PendingMeter
 
 
 def _sanitize_focused_node_ids(raw: Any) -> list[str]:
@@ -107,6 +109,8 @@ async def conclude_run(
     bg_compact_model_spec: str | None = None,
     user_cache_key: str | None = None,
     lease_epoch: int | None = None,
+    lease_lost: asyncio.Event | None = None,
+    meter: PendingMeter | None = None,
     extra_state: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically finalize an AgentRun (verifying `lease_epoch` BEFORE inserting Message or emitting SSE)."""
@@ -115,35 +119,11 @@ async def conclude_run(
     is_err = (status == "failed") or bool(error_code)
     target_run_id = str(deps.run_id or run.id)
 
-    still_owner, _ = await _persist_run_state(
-        target_run_id,
-        deps,
-        prune_messages=True,
-        lease_epoch=lease_epoch,
-        new_status=status,
-        new_summary=clean_reply[:400] or deps.goal[:200],
-        extra_state=extra_state,
-    )
-    if not still_owner:
-        return False
-
-    changeset_summary = summarize_changeset(deps.changeset)
-
-    refreshed_run = await db.scalar(
-        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
-    )
-    if refreshed_run is None:
-        return False
-    run = refreshed_run
-    latest_confirmations = list((refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations)
-    folded_log = _build_folded_action_log(
-        deps.changeset,
-        deps.steps,
-        latest_confirmations,
-    )
-    conclude_canvas_id = str(deps.canvas_id or refreshed_run.canvas_id)
-    conclude_thread_id = deps.thread_id or refreshed_run.thread_id
-
+    conclude_canvas_id = str(deps.canvas_id)
+    conclude_thread_id = deps.thread_id
+    if not conclude_thread_id:
+        conclude_thread_id = await db.scalar(select(AgentRun.thread_id).where(AgentRun.id == target_run_id))
+    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(db, conclude_thread_id)
     cur_node_ids = list(
         (
             await db.scalars(
@@ -154,10 +134,22 @@ async def conclude_run(
         ).all()
     )
 
-    msg_id = ""
-    cost_dict = deps.cost.to_dict()
-    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(db, conclude_thread_id)
-    if thread_alive and conclude_thread_id and clean_reply:
+    msg: Message | None = None
+
+    def make_reply(refreshed_run: AgentRun) -> Message | None:
+        nonlocal msg
+        if not thread_alive or not conclude_thread_id or refreshed_run.thread_id != conclude_thread_id:
+            return None
+        changeset_summary = summarize_changeset(deps.changeset)
+        cost_dict = deps.cost.to_dict()
+        latest_confirmations = list(
+            (refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations
+        )
+        folded_log = _build_folded_action_log(
+            deps.changeset,
+            deps.steps,
+            latest_confirmations,
+        )
         msg = Message(
             thread_id=conclude_thread_id,
             sender_role="assistant",
@@ -190,11 +182,32 @@ async def conclude_run(
             },
         )
         msg.metadata_json["estimated_tokens"] = estimate_tokens_from_text(_format_folded_assistant_message(msg))
-        db.add(msg)
-        await db.commit()
-        msg_id = msg.id
+        return msg
 
-    if thread_alive and conclude_thread_id and clean_reply:
+    still_owner, _ = await _persist_run_state(
+        target_run_id,
+        deps,
+        prune_messages=True,
+        lease_epoch=lease_epoch,
+        lease_lost=lease_lost,
+        new_status=status,
+        make_reply=make_reply,
+        meter=meter,
+        new_summary=clean_reply[:400] or deps.goal[:200],
+        extra_state=extra_state,
+    )
+    if not still_owner:
+        return False
+
+    refreshed_run = await db.scalar(
+        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
+    )
+    if refreshed_run is None:
+        return False
+    changeset_summary = summarize_changeset(deps.changeset)
+    cost_dict = deps.cost.to_dict()
+    msg_id = msg.id if msg is not None else ""
+    if msg is not None and conclude_thread_id:
         await _safe_publish(
             conclude_canvas_id,
             CanvasEvent(

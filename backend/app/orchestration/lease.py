@@ -7,7 +7,7 @@ import inspect
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -26,6 +26,9 @@ from app.core.redis import delete_run_messages_checkpoint, save_run_messages_che
 from app.models.task import AgentRun, TaskItem
 
 if TYPE_CHECKING:
+    from app.models.thread import Message
+    from app.orchestration.session_meter import PendingMeter
+    from app.orchestration.session_progress import ApprovalGate
     from app.orchestration.stream_throttler import DeltaStreamThrottler
 
 MAX_WALL_CLOCK_SECONDS = 600.0  # 10 minutes (excluding waiting_generation)
@@ -592,6 +595,10 @@ async def _persist_run_state(
     prune_messages: bool = False,
     lease_epoch: int | None = None,
     enforce_lease: bool = True,
+    lease_lost: asyncio.Event | None = None,
+    approval_gate: ApprovalGate | None = None,
+    meter: PendingMeter | None = None,
+    make_reply: Callable[[AgentRun], Message | None] | None = None,
     new_status: str | None = None,
     new_summary: str | None = None,
     throttler: DeltaStreamThrottler | None = None,
@@ -600,6 +607,8 @@ async def _persist_run_state(
     """Persist mutable run state via a fresh locked DB session (never stale!).
     Returns `(still_owner, merged_state)`.
     """
+    if lease_lost is not None and lease_lost.is_set():
+        return False, {}
     if lease_epoch is None and enforce_lease:
         lease_epoch = _coerce_lease_epoch(deps)
 
@@ -648,6 +657,16 @@ async def _persist_run_state(
                 return False, state
             if lease_epoch is not None and int(state.get("lease_epoch") or 0) != lease_epoch:
                 return False, state
+
+            if lease_lost is not None and lease_lost.is_set():
+                return False, state
+            # Lock order is run -> tasks -> nodes. Do not park expensive tasks
+            # separately from the approval card that can wake them.
+            if approval_gate is not None:
+                if new_status not in ("waiting_generation", "waiting_approval") or approval_gate.run_id != run_id:
+                    raise ValueError("Approval gate does not match the waiting run")
+                if await approval_gate.stage(sdb, deps):
+                    new_status = "waiting_approval"
 
             # Recompute generation_cny & reserved_cny from TaskItems SSOT!
             gen_cny, res_cny = await _recompute_task_costs_ssot(sdb, run_id)
@@ -876,6 +895,17 @@ async def _persist_run_state(
             if new_summary is not None:
                 fresh.summary = new_summary
             flag_modified(fresh, "state")
+            # Only construct a reply from merged confirmations, changeset and cost.
+            # Its FK and the state change must succeed in a single commit.
+            if make_reply is not None:
+                reply = make_reply(fresh)
+                if reply is not None:
+                    if meter is not None:
+                        await meter.stage(sdb, fresh.canvas_id, reply.thread_id)
+                    sdb.add(reply)
+            if lease_lost is not None and lease_lost.is_set():
+                await sdb.rollback()
+                return False, {}
             should_cleanup_orphan = False
             try:
                 await sdb.commit()

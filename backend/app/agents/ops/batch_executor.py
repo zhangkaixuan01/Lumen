@@ -41,7 +41,7 @@ from app.agents.ops.library_ops import (
     dispatch_update_asset,
     dispatch_update_template,
 )
-from app.agents.ops.media_planning import _stage_a_and_b_prepare_media
+from app.agents.ops.media_planning import prepare_media
 from app.agents.ops.node_edits import dispatch_create_node, dispatch_update_node
 from app.agents.ops.node_lifecycle import dispatch_delete_nodes, dispatch_duplicate_node, dispatch_move_nodes
 from app.agents.ops.ops_catalog import (
@@ -126,11 +126,11 @@ async def execute_canvas_ops_batch(
     executable_ops = raw_ops_all[:MAX_CANVAS_OPS_PER_BATCH]
     overflow_ops = raw_ops_all[MAX_CANVAS_OPS_PER_BATCH:]
 
+    await release_readonly_tx(deps.db)
     await _refresh_active_node_ids(deps)
 
     db = deps.db
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-    was_in_tx_at_entry = db.in_transaction()
 
     op_names_in_batch = {
         str(item.get("op") or item.get("type") or "").strip().lower()
@@ -176,8 +176,7 @@ async def execute_canvas_ops_batch(
 
     preflight_remote_urls: dict[str, bool] = {}
     if candidate_external_urls:
-        if not was_in_tx_at_entry:
-            await release_readonly_tx(db)
+        await release_readonly_tx(db)
         allow_mock_ext = _is_eval_offline_stub_active()
         probed_results = await asyncio.gather(
             *(_check_safe_remote_url(ext_u, allow_mock=allow_mock_ext) for ext_u in candidate_external_urls)
@@ -187,12 +186,7 @@ async def execute_canvas_ops_batch(
     staged_media: dict[int, dict[str, Any]] = {}
     stage_b_uploaded_keys: list[str] = []
     if has_media_ops:
-        staged_media, stage_b_uploaded_keys = await _stage_a_and_b_prepare_media(
-            deps=deps,
-            executable_ops=executable_ops,
-            was_in_tx_at_entry=was_in_tx_at_entry,
-            preflight_remote_urls=preflight_remote_urls,
-        )
+        staged_media, stage_b_uploaded_keys = await prepare_media(deps, executable_ops, preflight_remote_urls)
 
     alias_snap = deps.aliases.snapshot()
     try:
@@ -254,7 +248,6 @@ async def execute_canvas_ops_batch(
         edge_by_id: dict[str, CanvasEdge] = {e.id: e for e in all_edges}
         for nd in all_nodes:
             deps.aliases.register_node(nd)
-        alias_snap = deps.aliases.snapshot()
 
         batch = BatchContext(
             deps=deps,
@@ -435,9 +428,11 @@ async def execute_canvas_ops_batch(
             pass
         raise
     except Exception as exc:
-        await db.rollback()
         deps.aliases.restore(alias_snap)
-        await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
+        try:
+            await db.rollback()
+        finally:
+            await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
         return {"ok": False, "error": f"批量画布操作异常已安全回滚: {exc}"}
 
     if batch.unused_stage_b_keys:

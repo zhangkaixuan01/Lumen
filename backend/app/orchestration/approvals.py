@@ -24,8 +24,8 @@ from app.agents.ops.serializers import (
     serialize_node_for_sse,
 )
 from app.core.events import CanvasEvent
+from app.core.pricing import HIGH_COST_APPROVAL_THRESHOLD_CNY as HIGH_COST_APPROVAL_THRESHOLD_CNY
 from app.core.pricing import (
-    HIGH_COST_APPROVAL_THRESHOLD_CNY,
     estimate_generation_cost_cny,
 )
 from app.core.redis import get_arq_pool, set_task_cancelled
@@ -40,6 +40,8 @@ from app.orchestration.lease import _recompute_task_costs_ssot, _safe_publish
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.orchestration.session_policy import dependent_scope
+from app.orchestration.session_policy import requires_high_cost_approval as requires_high_cost_approval
 from app.providers.registry import get_registry_for_credentials
 from app.services.tts_prompt_sanitizer import extract_spoken_script_for_verbatim_tts
 
@@ -230,14 +232,6 @@ def stamp_node_skip_reason(
     nd.config = cfg
     flag_modified(nd, "config")
     return True
-
-
-def requires_high_cost_approval(estimated_cny: float | int | None) -> bool:
-    """Return True when a single generation task exceeds `HIGH_COST_APPROVAL_THRESHOLD_CNY` (¥10.0)."""
-    try:
-        return float(estimated_cny or 0.0) > float(HIGH_COST_APPROVAL_THRESHOLD_CNY)
-    except (TypeError, ValueError):
-        return False
 
 
 def allows_empty_generation_prompt(
@@ -1402,19 +1396,7 @@ def select_approval_scoped_tasks(tasks: list[TaskItem]) -> list[TaskItem]:
         for pt in tasks
         if pt.status in ("pending", "ready") and bool((pt.result_payload or {}).get("awaiting_approval"))
     }
-    if not cancel_ids:
-        return []
-    changed = True
-    while changed:
-        changed = False
-        for pt in tasks:
-            if (
-                pt.id not in cancel_ids
-                and pt.status in ("pending", "ready")
-                and any(dep in cancel_ids for dep in list(pt.depends_on or []))
-            ):
-                cancel_ids.add(pt.id)
-                changed = True
+    cancel_ids = dependent_scope(tasks, cancel_ids)
     return [pt for pt in tasks if pt.id in cancel_ids]
 
 

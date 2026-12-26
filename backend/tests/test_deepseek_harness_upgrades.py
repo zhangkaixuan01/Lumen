@@ -1364,7 +1364,11 @@ async def test_adversarial_review_regressions(tmp_path: Path, monkeypatch) -> No
                 override_model=FunctionModel(_finish_bg_during_steer),
             )
             assert race_res["status"] == "waiting_generation"
-            assert any(j[0] == "job_run_reception" and j[3] == "generation_done" for j in woke_jobs)
+            async with maker() as observer:
+                live_run = await observer.get(AgentRun, recalled_run.id)
+                assert live_run.status == "running"
+                assert live_run.state["pending_wake_reason"] == "generation_done"
+            assert sum(j[0] == "job_run_reception" and j[3] == "generation_done" for j in woke_jobs) == 1
 
             # P0-Cross2: Canvas-backed attachment deduplication + transient attachment perception
             att_canvas_node = CanvasNode(

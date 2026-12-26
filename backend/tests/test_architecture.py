@@ -176,3 +176,28 @@ def test_generation_modules_leave_transactions_and_events_to_the_runner():
         assert any(f"{method} belongs to direct_runner" in e for e in errors)
     assert any("must not import app.orchestration.direct_runner" in e for e in errors)
     assert any("must not import app.models.canvas" in e for e in errors)
+
+
+def test_session_and_batch_stages_keep_one_transaction_owner():
+    errors = check_boundaries(
+        {
+            "app.orchestration.session_usage": "from sqlalchemy import select",
+            "app.orchestration.session_policy": "def choose():\n    from app.core.redis import get_redis",
+            "app.orchestration.session_meter": "async def stage(db):\n    await db.rollback()",
+            "app.orchestration.session_progress": "async def stage(db):\n    await db.commit()",
+            "app.agents.ops.media_clip_plan": "async def plan():\n    from .media_rendering import render_media_jobs",
+            "app.agents.ops.media_rendering": "async def render():\n    await publish_canvas_event()",
+            "app.agents.ops.revert_graph": "async def undo(db):\n    await db.rollback()",
+            "app.agents.ops.revert_settings": "async def undo(db):\n    await db.flush()",
+        }
+    )
+    for target in ("sqlalchemy", "app.core.redis", "app.agents.ops.media_rendering"):
+        assert any(f"must not import {target}" in error for error in errors)
+    for owner, method in (
+        ("session_runner", "commit"),
+        ("session_runner", "rollback"),
+        ("batch_executor", "publish_canvas_event"),
+        ("changeset", "rollback"),
+    ):
+        assert any(f"{method} belongs to {owner}" in error for error in errors)
+    assert not any("revert_settings" in error for error in errors)

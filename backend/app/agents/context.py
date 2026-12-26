@@ -385,6 +385,8 @@ async def _atomic_update_thread_summary(
     canvas: Canvas | str,
     thread_id: str,
     updater: Any,
+    *,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Re-read fresh `Canvas.settings` (with `FOR UPDATE` on Postgres) so concurrent memories/comments never clobber."""
     from sqlalchemy import inspect as sa_inspect
@@ -404,7 +406,8 @@ async def _atomic_update_thread_summary(
     c_settings["thread_summaries"] = smap
     fresh_canvas.settings = c_settings
     flag_modified(fresh_canvas, "settings")
-    await db.commit()
+    if commit:
+        await db.commit()
     return next_entry
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.context import (
     _atomic_update_thread_summary,
+    _clamp_persisted_summary_anchor,
     _format_folded_assistant_message,
     _format_user_history_message,
     _has_renderable_history_content,
@@ -24,6 +27,17 @@ from app.models.thread import Message
 from app.providers import ModelRegistry
 
 
+@dataclass(slots=True)
+class PendingMeter:
+    """Apply only the measured fields to the latest summary under the run and canvas locks."""
+
+    update: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+
+    async def stage(self, db: AsyncSession, canvas_id: str, thread_id: str) -> None:
+        if self.update is not None:
+            await _atomic_update_thread_summary(db, canvas_id, thread_id, self.update, commit=False)
+
+
 async def finalize_thread_context_meter(
     db: AsyncSession,
     *,
@@ -35,8 +49,9 @@ async def finalize_thread_context_meter(
     latest_cache_hit_rate: float | None,
     reply_text: str,
     fallback_compacted_count: int,
+    meter: PendingMeter,
 ) -> tuple[dict[str, Any] | None, bool, int]:
-    """Record provider-anchored input/zone23 token baselines and compute `context_usage` + `should_bg`."""
+    """Estimate the reply metadata without writing before the final lease check."""
     if not canvas_id or not thread_id:
         return None, False, fallback_compacted_count
 
@@ -73,24 +88,25 @@ async def finalize_thread_context_meter(
     reply_toks = estimate_tokens_from_text((reply_text or "").strip())
     z23_after = z23_at_call + reply_toks
 
+    has_content = bool(valid_msgs or reply_toks > 0)
+
     def _upd(cur: dict[str, Any]) -> dict[str, Any]:
         nxt = dict(cur)
         nxt["last_tokens"] = z23_after
         if latest_input_tokens > 0:
             nxt["anchor_input_tokens"] = latest_input_tokens
             nxt["anchor_zone23_tokens"] = z23_at_call
-        proj, _, _ = project_thread_context_tokens(z23_after, nxt, has_messages=bool(valid_msgs or reply_toks > 0))
+        proj, _, _ = project_thread_context_tokens(z23_after, nxt, has_messages=has_content)
         nxt["last_input_tokens"] = proj
         if latest_cache_hit_rate is not None:
             nxt["last_cache_hit_rate"] = latest_cache_hit_rate
         return nxt
 
-    updated = await _atomic_update_thread_summary(db, canvas_id, thread_id, _upd)
+    meter.update = _upd
+    updated = _clamp_persisted_summary_anchor(_upd(cur_entry))
     summary_now = str(updated.get("summary") or summary_text)
     compacted_cnt = int(updated.get("compacted_count") or fallback_compacted_count)
-    proj_tokens, _, _ = project_thread_context_tokens(
-        z23_after, updated, has_messages=bool(valid_msgs or reply_toks > 0)
-    )
+    proj_tokens, _, _ = project_thread_context_tokens(z23_after, updated, has_messages=has_content)
 
     sim_msgs = list(active_msgs)
     if reply_toks > 0:

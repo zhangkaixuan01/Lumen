@@ -2,6 +2,20 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 8C 会话与批处理
+
+[会话入口](../backend/app/orchestration/session_runner.py) 持有租约、心跳、模型循环和退出清理。修改等待、计量或撤销时，先确认谁能提交状态、什么条件下可以发布事件。
+
+| 修改位置 | 需要保留的行为 |
+| --- | --- |
+| [用量](../backend/app/orchestration/session_usage.py) 和 [推进规则](../backend/app/orchestration/session_policy.py) | 每次模型尝试单独计算累计值的增量。流式快照遗漏字段时保留已记录值。请求号按出现顺序去重。停止、预算、结果审看和依赖范围判断不读写数据库。 |
+| [审批准备](../backend/app/orchestration/session_progress.py) 和 [会话持久化](../backend/app/orchestration/lease.py) | 高费用任务在加锁后重新检查，按会话、任务、节点的顺序取锁。任务、节点和等待状态一起提交。[Worker](../backend/app/orchestration/task_executor.py) 领取前再次确认任务没有转为待审批。最终回复和[上下文用量](../backend/app/orchestration/session_meter.py)在同一笔收尾事务中写入。 |
+| [等待切换](../backend/app/orchestration/session_wait.py) 和 [新指令替换审批](../backend/app/orchestration/session_steer.py) | 先保存等待状态再释放租约。等待生成时先发布已保存的中间回复。等待审批时先检查新指令，避免展示已被替换的审批卡。释放后再次核对代次。本轮返回 `waiting_generation` 时，下一轮 `generation_done` 可能已经入队。 |
+| [媒体预检](../backend/app/agents/ops/media_planning.py) 和 [虚拟图](../backend/app/agents/ops/media_graph.py) | [画布](../backend/app/agents/ops/media_canvas_plan.py)、[媒体片段](../backend/app/agents/ops/media_clip_plan.py)和[时间线](../backend/app/agents/ops/media_timeline_plan.py)按输入顺序推演。所有别名查找同一节点的最新状态。进入[渲染](../backend/app/agents/ops/media_rendering.py)前结束可安全释放的只读事务。渲染返回前由预处理代码跟踪和清理上传对象，返回后交给[批处理入口](../backend/app/agents/ops/batch_executor.py)。 |
+| [撤销入口](../backend/app/agents/ops/changeset.py) 和 [冲突检查](../backend/app/agents/ops/revert_plan.py) | 加锁后先检查版本、更新时间、时间线修订、其他会话与手动作业占用，再按原操作逆序处理[节点和边](../backend/app/agents/ops/revert_graph.py)、[设置和角色卡](../backend/app/agents/ops/revert_settings.py)、[素材和模板](../backend/app/agents/ops/revert_library.py)。节点锁由取得锁的执行进程释放。子模块不提交、不发布事件。 |
+
+[会话回归](../backend/tests/test_session_boundaries.py) 在 SQLite 和 PostgreSQL 上覆盖等待、抢占、消息写入失败与唤醒。[严格外键和回滚测试](../backend/tests/test_canvas_fk_and_rollback.py) 覆盖工具回滚、审批中断、多别名、上传清理和撤销冲突。运行方法见[稳定性指南](STABILITY.md)。
+
 ## 8B 节点生成与事务
 
 手动作业由 [direct_jobs.py](../backend/app/services/direct_jobs.py) 受理和领取。Agent 作业由 [task_executor.py](../backend/app/orchestration/task_executor.py) 领取和决定是否重试。两条路径都调用 [execute_node_directly](../backend/app/orchestration/direct_runner.py)，各自保留原有任务编号、回执和取消规则。

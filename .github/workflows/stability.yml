@@ -47,7 +47,7 @@ jobs:
         run: |
           uv run --frozen alembic upgrade head
           uv run --frozen alembic check
-          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py
+          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py tests/test_session_boundaries.py
       - name: Restore PostgreSQL backup into scratch database
         working-directory: backend
         env:
