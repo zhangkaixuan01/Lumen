@@ -55,6 +55,7 @@ import {
   createSpecSnapshotApi,
   deleteEvalCaseApi,
   estimateEvalRunApi,
+  validEvalCostLimit,
   exportEvalCasesYamlApi,
   fetchEvalCasesApi,
   fetchEvalRunApi,
@@ -522,7 +523,7 @@ function LaunchEvalModal({
   const [candidateModel, setCandidateModel] = useState('deepseek:deepseek-flash');
   const [judgeModel, setJudgeModel] = useState('deepseek:deepseek-flash');
   const [concurrency, setConcurrency] = useState('4');
-  const [maxCostCny, setMaxCostCny] = useState('20');
+  const [maxCostCny, setMaxCostCny] = useState('');
 
   const [estimate, setEstimate] = useState<EvalRunEstimateResponse | null>(null);
   const [estimating, setEstimating] = useState(false);
@@ -549,20 +550,22 @@ function LaunchEvalModal({
     setCandidateModel(evalSettings?.defaults?.default_candidate_model || 'deepseek:deepseek-flash');
     setJudgeModel(evalSettings?.defaults?.default_judge_model || 'deepseek:deepseek-flash');
     setConcurrency(String(evalSettings?.defaults?.default_concurrency ?? 4));
-    setMaxCostCny(String(evalSettings?.defaults?.max_cost_cny_per_run ?? 20));
+    setMaxCostCny(evalSettings ? String(evalSettings.defaults.max_cost_cny_per_run) : '');
     setEstimate(null);
     setEstimateError('');
   }, [open, liveVersion, evalSettings, runs]);
 
   useEffect(() => {
     if (!open || selectedSuites.length === 0) {
+      setEstimating(false);
       setEstimate(null);
       return;
     }
     const controller = new AbortController();
+    setEstimating(true);
+    setEstimateError('');
+    setEstimate(null);
     const timer = window.setTimeout(() => {
-      setEstimating(true);
-      setEstimateError('');
       estimateEvalRunApi(
         {
           suites: selectedSuites,
@@ -614,8 +617,11 @@ function LaunchEvalModal({
         ? !evalSettings.judge_ready
         : false);
   const hasActiveRun = Boolean(activeRun || estimate?.has_active_run);
+  const costLimit = Number(maxCostCny);
+  const invalidCost = !validEvalCostLimit(costLimit);
   const blocked =
     submitting ||
+    invalidCost ||
     selectedSuites.length === 0 ||
     agentNotReady ||
     judgeNotReady ||
@@ -636,7 +642,7 @@ function LaunchEvalModal({
         execution_mode: 'mock_media',
         trials_per_case: trialsPerCase,
         concurrency: Math.max(1, Math.min(16, Number(concurrency) || 4)),
-        max_cost_cny: Math.max(0.1, Number(maxCostCny) || 20),
+        max_cost_cny: costLimit,
       });
       showToast(`已启动评测任务「${created.name}」`, 'success');
       onLaunched(created);
@@ -965,13 +971,19 @@ function LaunchEvalModal({
               </label>
               <Input
                 type="number"
-                min={0.1}
+                min={0.0001}
                 max={10000}
-                step={0.5}
+                step={0.0001}
+                aria-invalid={invalidCost}
                 value={maxCostCny}
                 onChange={(e) => setMaxCostCny(e.target.value)}
                 className="font-mono text-[12px] tabular-nums"
               />
+              {invalidCost && (
+                <div role="alert" className="text-[12px] text-danger">
+                  费用上限须为 0.0001 至 10000 元，最多四位小数
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -993,7 +1005,7 @@ function LaunchEvalModal({
                   <strong className="font-mono text-fg">{estimate.total_trials}</strong> Trials
                 </span>
                 <span className="text-fg-muted">
-                  预计费用区间{' '}
+                  费用参考{' '}
                   <strong className="font-mono text-fg">
                     {formatCostCny(estimate.est_cost_cny_min)} ~{' '}
                     {formatCostCny(estimate.est_cost_cny_max)}
@@ -1003,6 +1015,9 @@ function LaunchEvalModal({
                   预计耗时 {Math.max(1, Math.round(estimate.est_duration_sec_min / 60))}~
                   {Math.max(1, Math.ceil(estimate.est_duration_sec_max / 60))} 分钟
                 </span>
+              </div>
+              <div className="text-[11.5px] text-fg-muted">
+                {estimate.cost_assumptions} 达到上限后停止发起新请求，已发出的请求仍可能产生费用。
               </div>
               {estimate.active_case_count === 0 && (
                 <div className="text-[11.5px] text-warn">
@@ -3091,8 +3106,8 @@ export function AdminEvalsPage() {
                           };
 
                 const cp =
-                  activeScorecard?.cost_and_performance ??
-                  candidateRun.summary_metrics?.scorecard?.cost_and_performance;
+                  candidateRun.summary_metrics?.scorecard?.cost_and_performance ??
+                  activeScorecard?.cost_and_performance;
                 const usedTokens = cp
                   ? (cp.total_input_tokens ?? 0) + (cp.total_output_tokens ?? 0)
                   : null;
@@ -3436,9 +3451,9 @@ export function AdminEvalsPage() {
                             成本与性能
                           </span>
                           {hasUnpricedCost && (
-                            <Tooltip label="包含外部 OpenAI 兼容模型，费用按内置参考 CNY 费率估算并用于熔断">
+                            <Tooltip label="部分费用使用参考费率，或因请求中断、模型未返回用量而无法确认。请以供应商账单为准。">
                               <span>
-                                <Badge tone="warn">含未定价估算</Badge>
+                                <Badge tone="warn">含估算或缺失用量</Badge>
                               </span>
                             </Tooltip>
                           )}

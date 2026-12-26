@@ -207,6 +207,19 @@ async def _eval_run(args: argparse.Namespace) -> int:
         max_cost = float(args.max_cost if args.max_cost is not None else resolved_settings.max_cost_cny_per_run)
         max_tokens = int(args.max_tokens if args.max_tokens is not None else resolved_settings.max_total_tokens_per_run)
 
+        cost_limit = Decimal(str(max_cost))
+        if (
+            not cost_limit.is_finite()
+            or not 0 < cost_limit <= 10000
+            or cost_limit != cost_limit.quantize(Decimal("0.0001"))
+            or not 0 < max_tokens <= 100_000_000
+        ):
+            print("Error: invalid evaluation budget or token limit.", file=sys.stderr)
+            return 1
+        if case_keys and len(matching_cases) != len(case_keys):
+            print("Error: some evaluation cases were not found.", file=sys.stderr)
+            return 1
+
         baseline_run_id: str | None = None
         if args.baseline:
             b_arg = str(args.baseline).strip()
@@ -252,14 +265,14 @@ async def _eval_run(args: argparse.Namespace) -> int:
             spec_version_id=spec_ver.id,
             baseline_run_id=baseline_run_id,
             suites_json=suites,
-            case_keys_json=case_keys,
+            case_keys_json=case_keys or sorted(c.case_key for c in matching_cases),
             candidate_model_spec=candidate_model,
             judge_model_spec=judge_model,
             enable_judge=enable_judge,
             execution_mode="mock_media",
             trials_per_case=trials_per_case,
             concurrency=concurrency,
-            max_cost_cny=Decimal(f"{max_cost:.4f}"),
+            max_cost_cny=cost_limit,
             max_total_tokens=max_tokens,
             status="queued",
             total_trials=len(matching_cases) * trials_per_case,
@@ -333,7 +346,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
                     }
                 comp = compare_eval_runs(b_run, b_trials, finished, c_trials, cases_meta=cases_meta)
                 _print_comparison_report(comp)
-    return rc
+    return rc or int(finished.status != "completed")
 
 
 def _print_comparison_report(comp: dict) -> None:

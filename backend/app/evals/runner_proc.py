@@ -9,7 +9,7 @@ Architecture guarantees:
 - Maintains a 60s Redis lease (`lumen:lease:eval_run:{run_id}`, renewed every 15s) and DB
   `heartbeat_at` updates, plus 3s cooperative cancellation polling.
 - Decrypts dedicated eval API keys directly from control-plane `eval_settings` (never argv).
-- Enforces an `asyncio.Lock`-guarded budget circuit breaker (`max_cost_cny` & `max_total_tokens`)
+- Enforces a per-response budget circuit breaker (`max_cost_cny` & `max_total_tokens`)
   marking remaining trials `skipped_budget` and finishing the run as `budget_stopped`.
 - Supports `--retry-judge-only` to re-grade only trials with `judge_status in ('error', 'unknown')`.
 """
@@ -30,17 +30,19 @@ from decimal import Decimal
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.evals.graders import compute_run_summary_metrics, evaluate_with_llm_judge
+from app.evals.metering import EvalBudget
 from app.evals.settings_service import (
     build_eval_runtime_settings_async,
     parse_eval_model_spec,
@@ -175,15 +177,49 @@ async def _sync_run_aggregates(
     compute_summary: bool = False,
 ) -> None:
     async with session_factory() as db:
-        run = await db.scalar(
-            select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
+        # Serialize progress updates with cancellation and recovery on both SQLite and PostgreSQL.
+        updated = await db.execute(
+            update(EvalRun)
+            .where(EvalRun.id == eval_run_id, EvalRun.status.in_(("running", "cancelling")))
+            .values(heartbeat_at=datetime.now(UTC))
         )
-        if run is None:
+        if not updated.rowcount:
+            return
+        run = await db.get(EvalRun, eval_run_id)
+        assert run is not None
+        if not compute_summary:
+            # Don't reload every prompt and graph on every progress tick.
+            stats = (
+                await db.execute(
+                    select(
+                        func.count(),
+                        func.count().filter(
+                            EvalTrialResult.status == "completed", EvalTrialResult.overall_passed.is_(True)
+                        ),
+                        func.count().filter(EvalTrialResult.judge_status.in_(("error", "unknown"))),
+                        func.sum(EvalTrialResult.candidate_cost_cny),
+                        func.sum(EvalTrialResult.judge_cost_cny),
+                        func.count().filter(EvalTrialResult.has_unpriced_cost.is_(True)),
+                    ).where(EvalTrialResult.eval_run_id == eval_run_id, EvalTrialResult.status != "skipped_budget")
+                )
+            ).one()
+            run.completed_trials, run.passed_trials, run.judge_error_count = stats[:3]
+            run.failed_trials = run.completed_trials - run.passed_trials
+            run.candidate_cost_cny, run.judge_cost_cny = stats[3] or Decimal(0), stats[4] or Decimal(0)
+            run.total_cost_cny = run.candidate_cost_cny + run.judge_cost_cny
+            run.has_unpriced_cost = bool(stats[5])
+            await db.commit()
             return
         trials = list(
             (
                 await db.scalars(
                     select(EvalTrialResult)
+                    .options(
+                        defer(EvalTrialResult.trajectory_json),
+                        defer(EvalTrialResult.outcome_canvas_json),
+                        defer(EvalTrialResult.raw_reply),
+                        defer(EvalTrialResult.final_reply),
+                    )
                     .where(EvalTrialResult.eval_run_id == eval_run_id)
                     .order_by(EvalTrialResult.case_key_snapshot.asc(), EvalTrialResult.trial_index.asc())
                     .execution_options(populate_existing=True)
@@ -210,15 +246,25 @@ async def _sync_run_aggregates(
         run.has_unpriced_cost = has_unpriced
         run.heartbeat_at = now
 
-        if compute_summary:
-            run.summary_metrics_json = compute_run_summary_metrics(
-                trials,
-                trials_per_case=run.trials_per_case,
-                cases_meta=cases_meta,
-            )
-            flag_modified(run, "summary_metrics_json")
+        run.summary_metrics_json = compute_run_summary_metrics(
+            trials,
+            trials_per_case=run.trials_per_case,
+            cases_meta=cases_meta,
+        )
+        flag_modified(run, "summary_metrics_json")
 
         if final_status is not None:
+            if run.status == "cancelling":
+                final_status, error_message = "cancelled", "Cancelled by operator"
+            elif final_status == "completed":
+                keys = {(t.case_key_snapshot, t.trial_index) for t in trials}
+                if len(keys) != run.total_trials or len(trials) != len(keys) or not keys:
+                    final_status, error_message = (
+                        "failed",
+                        f"Incomplete eval run ({len(keys)}/{run.total_trials} trials)",
+                    )
+                elif len(executed_trials) < len(trials):
+                    final_status, error_message = "budget_stopped", "Budget cap reached"
             run.status = final_status
             if final_status in ("completed", "budget_stopped", "failed", "cancelled"):
                 run.completed_at = now
@@ -263,6 +309,7 @@ async def execute_eval_run(
     cancel_key = eval_run_cancel_key(eval_run_id)
     lease_owner = f"pid:{os.getpid()}:{generate_id('evl')}"
 
+    claimed = False
     stop_bg = asyncio.Event()
     cancel_event = asyncio.Event()
     parent_dead_event = asyncio.Event()
@@ -273,15 +320,24 @@ async def execute_eval_run(
         while not stop_bg.is_set():
             try:
                 if control_redis is not None:
-                    await control_redis.set(lease_key, lease_owner, ex=EVAL_LEASE_TTL_SEC)
+                    await control_redis.eval(
+                        "if not redis.call('exists',KEYS[1]) or redis.call('get',KEYS[1]) == ARGV[1] then "
+                        "return redis.call('set',KEYS[1],ARGV[1],'EX',ARGV[2]) end return 0",
+                        1,
+                        lease_key,
+                        lease_owner,
+                        EVAL_LEASE_TTL_SEC,
+                    )
             except Exception as exc:
                 logger.debug("Eval lease renew failed for %s: %s", eval_run_id, exc)
             try:
                 async with control_session_factory() as db:
-                    run_row = await db.get(EvalRun, eval_run_id)
-                    if run_row is not None and run_row.status in ("running", "cancelling"):
-                        run_row.heartbeat_at = datetime.now(UTC)
-                        await db.commit()
+                    await db.execute(
+                        update(EvalRun)
+                        .where(EvalRun.id == eval_run_id, EvalRun.status.in_(("running", "cancelling")))
+                        .values(heartbeat_at=datetime.now(UTC))
+                    )
+                    await db.commit()
             except Exception as exc:
                 logger.debug("Eval DB heartbeat failed for %s: %s", eval_run_id, exc)
             with contextlib.suppress(TimeoutError):
@@ -300,15 +356,13 @@ async def execute_eval_run(
                 try:
                     async with control_session_factory() as db:
                         st_val = await db.scalar(select(EvalRun.status).where(EvalRun.id == eval_run_id))
-                        if st_val in ("cancelling", "cancelled"):
+                        if st_val != "running":
                             triggered = True
                 except Exception:
                     pass
             if triggered:
                 cancel_event.set()
-                for wt in list(worker_tasks):
-                    if not wt.done():
-                        wt.cancel()
+                budget.cancel()
                 return
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_bg.wait(), timeout=EVAL_CANCEL_POLL_INTERVAL_SEC)
@@ -320,32 +374,41 @@ async def execute_eval_run(
                 logger.warning("Parent PID %d exited; aborting eval run %s", parent_pid, eval_run_id)
                 parent_dead_event.set()
                 cancel_event.set()
-                for wt in list(worker_tasks):
-                    if not wt.done():
-                        wt.cancel()
+                budget.cancel()
                 return
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_bg.wait(), timeout=EVAL_PARENT_POLL_INTERVAL_SEC)
 
     try:
-        # Acquire initial Redis lease & load run + eval settings
-        if control_redis is not None:
-            with contextlib.suppress(Exception):
-                await control_redis.set(lease_key, lease_owner, ex=EVAL_LEASE_TTL_SEC)
-
+        # The database claim is authoritative, including CLI runs without Redis.
+        # A stale candidate job must never take a queued judge retry, or vice versa.
         async with control_session_factory() as db:
-            run = await db.scalar(
-                select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
+            now = datetime.now(UTC)
+            has_results = select(EvalTrialResult.id).where(EvalTrialResult.eval_run_id == eval_run_id).exists()
+            claim = await db.execute(
+                update(EvalRun)
+                .where(
+                    EvalRun.id == eval_run_id,
+                    EvalRun.status == "queued",
+                    has_results if retry_judge_only else ~has_results,
+                )
+                .values(
+                    status="running",
+                    started_at=func.coalesce(EvalRun.started_at, now),
+                    completed_at=None,
+                    heartbeat_at=now,
+                    error_message=None,
+                )
+                .execution_options(synchronize_session=False)
             )
-            if run is None:
-                logger.error("EvalRun %s not found in control database.", eval_run_id)
-                return 1
-            if run.status in ("cancelled", "cancelling"):
-                run.status = "cancelled"
-                run.completed_at = datetime.now(UTC)
-                await db.commit()
-                return 0
-
+            if not claim.rowcount:
+                return 0 if await db.get(EvalRun, eval_run_id) is not None else 1
+            await db.commit()
+            claimed = True
+            run = await db.get(EvalRun, eval_run_id)
+            assert run is not None
+            if not run.max_cost_cny.is_finite() or run.max_cost_cny <= 0 or run.max_total_tokens <= 0:
+                raise ValueError("Invalid evaluation budget")
             resolved_settings = await resolve_effective_eval_settings(db, settings=settings)
 
             candidate_model_spec = (run.candidate_model_spec or resolved_settings.default_candidate_model).strip()
@@ -354,7 +417,7 @@ async def execute_eval_run(
 
             required_providers: set[str] = set()
             cand_prov, _ = parse_eval_model_spec(candidate_model_spec)
-            if cand_prov:
+            if cand_prov and not retry_judge_only:
                 required_providers.add(cand_prov)
             if enable_judge or retry_judge_only:
                 judge_prov, _ = parse_eval_model_spec(judge_model_spec)
@@ -373,23 +436,15 @@ async def execute_eval_run(
                 required_providers=required_providers,
             )
             concurrency = max(1, min(16, int(run.concurrency or resolved_settings.default_concurrency or 4)))
-            max_cost_cny = float(run.max_cost_cny or resolved_settings.max_cost_cny_per_run or 20.0)
-            max_total_tokens = int(run.max_total_tokens or resolved_settings.max_total_tokens_per_run or 2_000_000)
+            budget = EvalBudget(run.max_cost_cny, run.max_total_tokens)
             trials_per_case = max(1, int(run.trials_per_case or 1))
             trial_timeout_sec = int(resolved_settings.trial_timeout_sec or 180)
             judge_timeout_sec = int(resolved_settings.judge_timeout_sec or 60)
 
-            now = datetime.now(UTC)
-            run.status = "running"
-            run.error_message = None
-            run.heartbeat_at = now
-            if run.started_at is None:
-                run.started_at = now
-            if retry_judge_only:
-                run.completed_at = None
-
             if not retry_judge_only:
                 cases = await _load_cases_for_run(db, run)
+                if not cases or run.total_trials and run.total_trials != len(cases) * trials_per_case:
+                    raise ValueError("Evaluation cases changed after enqueue, please start a new run")
                 run.total_trials = len(cases) * trials_per_case
                 await db.commit()
             else:
@@ -413,13 +468,6 @@ async def execute_eval_run(
             bg_tasks.append(asyncio.create_task(_parent_watchdog_loop()))
 
         sem = asyncio.Semaphore(concurrency)
-        budget_lock = asyncio.Lock()
-        budget_state: dict[str, Any] = {
-            "cost_cny": 0.0,
-            "tokens": 0,
-            "exceeded": False,
-            "reason": "",
-        }
 
         if retry_judge_only:
             async with control_session_factory() as db:
@@ -427,6 +475,12 @@ async def execute_eval_run(
                     (
                         await db.scalars(
                             select(EvalTrialResult)
+                            .options(
+                                defer(EvalTrialResult.trajectory_json),
+                                defer(EvalTrialResult.outcome_canvas_json),
+                                defer(EvalTrialResult.raw_reply),
+                                defer(EvalTrialResult.final_reply),
+                            )
                             .where(EvalTrialResult.eval_run_id == eval_run_id)
                             .order_by(
                                 EvalTrialResult.case_key_snapshot.asc(),
@@ -436,23 +490,14 @@ async def execute_eval_run(
                         )
                     ).all()
                 )
-            # Initialize running budget counters from existing run spend & pre-evaluate cap
-            budget_state["cost_cny"] = sum(
-                float(t.candidate_cost_cny or 0.0) + float(t.judge_cost_cny or 0.0) for t in existing_trials
-            )
-            budget_state["tokens"] = sum(
-                int(t.input_tokens or 0)
-                + int(t.output_tokens or 0)
-                + int(t.judge_input_tokens or 0)
-                + int(t.judge_output_tokens or 0)
-                for t in existing_trials
-            )
-            if budget_state["cost_cny"] >= max_cost_cny:
-                budget_state["exceeded"] = True
-                budget_state["reason"] = f"Budget cap reached: ¥{budget_state['cost_cny']:.4f} >= ¥{max_cost_cny:.4f}"
-            elif budget_state["tokens"] >= max_total_tokens:
-                budget_state["exceeded"] = True
-                budget_state["reason"] = f"Token cap reached: {budget_state['tokens']} >= {max_total_tokens}"
+            for previous in existing_trials:
+                budget.record(
+                    previous.candidate_cost_cny + previous.judge_cost_cny,
+                    previous.input_tokens
+                    + previous.output_tokens
+                    + previous.judge_input_tokens
+                    + previous.judge_output_tokens,
+                )
             retry_targets = [
                 t for t in existing_trials if t.status == "completed" and t.judge_status in ("error", "unknown")
             ]
@@ -468,9 +513,8 @@ async def execute_eval_run(
                     async with sem:
                         if cancel_event.is_set():
                             return
-                        async with budget_lock:
-                            if budget_state["exceeded"]:
-                                return
+                        if budget.reason:
+                            return
                         try:
                             # Phase 1: short read session — copy inputs to plain dicts & release DB conn
                             async with control_session_factory() as db:
@@ -480,7 +524,12 @@ async def execute_eval_run(
                                 case_obj = cases_by_key.get(case_key)
                                 if case_obj is None and t_row.case_id:
                                     case_obj = await db.get(EvalCase, t_row.case_id)
-                                if case_obj is None or not (case_obj.judge_rubric_json or {}):
+                                if (
+                                    case_obj is None
+                                    or not case_obj.judge_rubric_json
+                                    or case_obj.judge_rubric_json.get("enabled") is False
+                                ):
+                                    # A disabled or deleted rubric cannot retroactively pass a required judge.
                                     return
                                 traj = dict(t_row.trajectory_json or {})
                                 trial_bundle = {
@@ -508,6 +557,7 @@ async def execute_eval_run(
                                 judge_model_spec=judge_model_spec,
                                 models=judge_registry,
                                 override_model=override_judge_model,
+                                budget=budget,
                                 timeout_sec=judge_timeout_sec,
                                 candidate_model_spec=candidate_model_spec,
                             )
@@ -535,29 +585,18 @@ async def execute_eval_run(
 
                                 if not t_row.code_passed:
                                     t_row.overall_passed = False
-                                elif t_row.judge_status == "skipped":
-                                    t_row.overall_passed = True
-                                elif t_row.judge_status in ("error", "unknown"):
+                                elif t_row.judge_status in ("error", "unknown", "skipped"):
                                     t_row.overall_passed = None
                                 else:
                                     t_row.overall_passed = bool(t_row.judge_passed)
 
                                 await db.commit()
 
-                            async with budget_lock:
-                                budget_state["cost_cny"] += add_cost
-                                budget_state["tokens"] += add_in + add_out
-                                if budget_state["cost_cny"] >= max_cost_cny:
-                                    budget_state["exceeded"] = True
-                                    budget_state["reason"] = (
-                                        f"Budget cap reached: ¥{budget_state['cost_cny']:.4f} >= ¥{max_cost_cny:.4f}"
-                                    )
-                                elif budget_state["tokens"] >= max_total_tokens:
-                                    budget_state["exceeded"] = True
-                                    budget_state["reason"] = (
-                                        f"Token cap reached: {budget_state['tokens']} >= {max_total_tokens}"
-                                    )
-                            await _sync_run_aggregates(control_session_factory, eval_run_id)
+                            # A failed progress refresh must not invalidate a committed verdict.
+                            try:
+                                await _sync_run_aggregates(control_session_factory, eval_run_id)
+                            except Exception:
+                                logger.warning("Judge progress refresh failed for %s", eval_run_id, exc_info=True)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
@@ -570,7 +609,7 @@ async def execute_eval_run(
                             with contextlib.suppress(Exception):
                                 async with control_session_factory() as err_db:
                                     err_row = await err_db.get(EvalTrialResult, trial_id)
-                                    if err_row is not None:
+                                    if err_row is not None and err_row.judge_status in ("error", "unknown"):
                                         err_row.judge_status = "error"
                                         err_row.judge_score = None
                                         err_row.judge_passed = None
@@ -615,11 +654,8 @@ async def execute_eval_run(
 
                     persisted_trial = False
                     try:
-                        async with budget_lock:
-                            already_exceeded = bool(budget_state["exceeded"])
-                            breach_reason = str(budget_state["reason"] or "Budget cap reached")
-
-                        if already_exceeded:
+                        if budget.reason:
+                            breach_reason = budget.reason
                             async with control_session_factory() as db:
                                 db.add(
                                     EvalTrialResult(
@@ -651,6 +687,7 @@ async def execute_eval_run(
                             runtime_settings=runtime_settings,
                             trial_timeout_sec=trial_timeout_sec,
                             judge_timeout_sec=judge_timeout_sec,
+                            budget=budget,
                             override_candidate_model=override_candidate_model,
                             override_judge_model=override_judge_model,
                         )
@@ -696,27 +733,6 @@ async def execute_eval_run(
                             )
                             await db.commit()
                             persisted_trial = True
-
-                        trial_cost = float(res["candidate_cost_cny"] or 0.0) + float(res["judge_cost_cny"] or 0.0)
-                        trial_tokens = (
-                            int(res["input_tokens"] or 0)
-                            + int(res["output_tokens"] or 0)
-                            + int(res["judge_input_tokens"] or 0)
-                            + int(res["judge_output_tokens"] or 0)
-                        )
-                        async with budget_lock:
-                            budget_state["cost_cny"] += trial_cost
-                            budget_state["tokens"] += trial_tokens
-                            if budget_state["cost_cny"] >= max_cost_cny:
-                                budget_state["exceeded"] = True
-                                budget_state["reason"] = (
-                                    f"单次运行费用达到上限：¥{budget_state['cost_cny']:.4f} >= ¥{max_cost_cny:.4f}"
-                                )
-                            elif budget_state["tokens"] >= max_total_tokens:
-                                budget_state["exceeded"] = True
-                                budget_state["reason"] = (
-                                    f"单次运行 Token 达到上限：{budget_state['tokens']} >= {max_total_tokens}"
-                                )
 
                         await _sync_run_aggregates(control_session_factory, eval_run_id)
                     except asyncio.CancelledError:
@@ -774,29 +790,6 @@ async def execute_eval_run(
                             exc_info=(type(t_exc), t_exc, t_exc.__traceback__),
                         )
 
-        all_trials_final: list[EvalTrialResult] = []
-        trials_loaded = False
-        expected_total_trials = int(run.total_trials or 0)
-        has_skipped_budget = False
-        with contextlib.suppress(Exception):
-            async with control_session_factory() as chk_db:
-                fresh_run = await chk_db.scalar(
-                    select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
-                )
-                if fresh_run is not None:
-                    expected_total_trials = int(fresh_run.total_trials or 0)
-                all_trials_final = list(
-                    (
-                        await chk_db.scalars(
-                            select(EvalTrialResult)
-                            .where(EvalTrialResult.eval_run_id == eval_run_id)
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                trials_loaded = True
-                has_skipped_budget = any(t.status == "skipped_budget" for t in all_trials_final)
-
         if cancel_event.is_set():
             fin_status = "cancelled"
             fin_err = (
@@ -804,15 +797,9 @@ async def execute_eval_run(
                 if parent_dead_event.is_set()
                 else "Cancelled by operator"
             )
-        elif has_skipped_budget or budget_state["exceeded"]:
+        elif budget.reason:
             fin_status = "budget_stopped"
-            fin_err = str(budget_state["reason"] or "Budget cap reached")
-        elif retry_judge_only and trials_loaded and len(all_trials_final) < expected_total_trials:
-            fin_status = "failed"
-            fin_err = (
-                f"Incomplete eval run ({len(all_trials_final)}/{expected_total_trials} trials recorded); "
-                "judge retry finished without promoting run to completed"
-            )
+            fin_err = budget.reason
         else:
             fin_status = "completed"
             fin_err = None
@@ -828,6 +815,10 @@ async def execute_eval_run(
         return 0
     except BaseException as exc:
         logger.exception("Unhandled error in eval runner_proc for run_id=%s", eval_run_id)
+        if not claimed:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return 1
         with contextlib.suppress(Exception):
             await _sync_run_aggregates(
                 control_session_factory,
@@ -847,9 +838,13 @@ async def execute_eval_run(
             await asyncio.gather(*bg_tasks, return_exceptions=True)
         if control_redis is not None:
             with contextlib.suppress(Exception):
-                cur_owner = await control_redis.get(lease_key)
-                if cur_owner == lease_owner:
-                    await control_redis.delete(lease_key)
+                if claimed:
+                    await control_redis.eval(
+                        "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0",
+                        1,
+                        lease_key,
+                        lease_owner,
+                    )
             with contextlib.suppress(Exception):
                 await control_redis.aclose()
         await control_engine.dispose()

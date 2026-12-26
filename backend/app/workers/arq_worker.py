@@ -21,7 +21,7 @@ from typing import Any
 import arq
 from arq import Retry, cron
 from arq.connections import RedisSettings
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
@@ -623,13 +623,10 @@ async def job_run_eval(
         )
         if eval_run is None:
             return {"status": "not_found", "eval_run_id": eval_run_id}
-        if eval_run.status == "cancelled":
-            return {"status": "cancelled", "eval_run_id": eval_run_id}
-        if eval_run.status == "cancelling":
-            eval_run.status = "cancelled"
-            eval_run.completed_at = datetime.now(UTC)
-            await db.commit()
-            return {"status": "cancelled", "eval_run_id": eval_run_id}
+        if eval_run.status != "queued":
+            # Only the active runner can finalize a cancellation.
+            return {"status": eval_run.status, "eval_run_id": eval_run_id}
+        queued_at = eval_run.updated_at
 
     settings = get_settings()
     tmp_storage_dir = tempfile.mkdtemp(prefix="lumen_eval_proc_storage_")
@@ -683,20 +680,18 @@ async def job_run_eval(
                 stderr_tail[:400],
             )
             async with factory() as db:
-                fresh = await db.scalar(
-                    select(EvalRun).where(EvalRun.id == eval_run_id).execution_options(populate_existing=True)
+                # Another delivery may own the running batch. Only fail the exact queued
+                # generation we observed. A crashed owner is handled by lease recovery.
+                await db.execute(
+                    update(EvalRun)
+                    .where(EvalRun.id == eval_run_id, EvalRun.status == "queued", EvalRun.updated_at == queued_at)
+                    .values(
+                        status="failed",
+                        error_message=f"Eval runner subprocess exited with code {rc}",
+                        completed_at=datetime.now(UTC),
+                    )
                 )
-                if fresh is not None and fresh.status == "cancelling":
-                    fresh.status = "cancelled"
-                    fresh.error_message = "Cancelled by operator"
-                    fresh.completed_at = datetime.now(UTC)
-                    final_job_status = "cancelled"
-                    await db.commit()
-                elif fresh is not None and fresh.status in ("queued", "running"):
-                    fresh.status = "failed"
-                    fresh.error_message = (stderr_tail or f"Eval runner subprocess exited with code {rc}")[:2000]
-                    fresh.completed_at = datetime.now(UTC)
-                    await db.commit()
+                await db.commit()
         return {
             "status": final_job_status,
             "eval_run_id": eval_run_id,

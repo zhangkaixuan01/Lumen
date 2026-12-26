@@ -169,3 +169,27 @@ async def test_timeline_sources_stream_through_authorized_cloud_path(tmp_path, m
         await source(True, 110000)
     path = await source(True, 200000)
     assert path.stat().st_size == 131072 and path.suffix == ".mp4"
+
+
+async def test_mirrored_upload_rewinds_same_spool_and_key():
+    import io
+
+    from app.storage.media import upload_media_spool
+
+    seen = []
+
+    async def upload(stream, **kwargs):
+        seen.append((stream.read(), kwargs["object_key"]))
+        if len(seen) == 1:
+            raise TimeoutError()
+        return "done"
+
+    with io.BytesIO(b"abc") as spool:
+        spool.seek(3)
+        assert (
+            await upload_media_spool(
+                SimpleNamespace(put_file=upload), spool, object_key="unique", content_type="video/mp4", size=3
+            )
+            == "done"
+        )
+    assert seen == [(b"abc", "unique")] * 2

@@ -401,6 +401,14 @@ class JudgeRubricModel(BaseModel):
     criteria: list[JudgeCriterionModel] = Field(default_factory=list)
     notes: str = ""
 
+    @field_validator("criteria")
+    @classmethod
+    def _unique_dimensions(cls, criteria: list[JudgeCriterionModel]) -> list[JudgeCriterionModel]:
+        names = [c.name.strip().casefold() for c in criteria]
+        if "" in names or len(set(names)) != len(names):
+            raise ValueError("裁判评分维度名称不能为空或重复")
+        return criteria
+
 
 class EvalCaseYamlModel(BaseModel):
     model_config = ConfigDict(extra="forbid")

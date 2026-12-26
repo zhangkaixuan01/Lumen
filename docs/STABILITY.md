@@ -2,7 +2,7 @@
 
 ## 升级顺序
 
-第二轮和第三轮继续使用第一轮的 `0013_canvas_recovery`，没有新增迁移。第三轮工作区按创建时间排序依赖新版列表接口，请先升级 API。先备份数据库，安排旧版客户端结束编辑。执行数据库升级后，部署同一版本的 API、Worker 和前端，并让用户刷新旧页面。
+第二轮至第四轮继续使用第一轮的 `0013_canvas_recovery`，没有新增迁移。第三轮工作区按创建时间排序依赖新版列表接口，请先升级 API。先备份数据库，安排旧版客户端结束编辑。执行数据库升级后，部署同一版本的 API、Worker 和前端，并让用户刷新旧页面。
 
 ```bash
 cd backend
@@ -56,6 +56,15 @@ cd /opt/lumen/app/backend
 - [systemd 模板](../deploy/systemd) 每日 03 点 15 分后随机延迟最多 5 分钟备份，每分钟监控一次。将四个文件复制到 `/etc/systemd/system/` 后运行 `systemctl daemon-reload` 及 `systemctl enable --now lumen-backup.timer lumen-monitor.timer`。用 `journalctl -u lumen-monitor.service -u lumen-backup.service` 检查结果。外部通知需由现有告警平台接入失败状态或日志。停用时执行 `systemctl disable --now lumen-backup.timer lumen-monitor.timer`。
 - [Nginx HTTPS 示例](../deploy/nginx-https.conf.example) 需要替换域名、证书、前端根目录、上游地址与上传限制。备份原站点配置，确认 DNS 和证书就绪，保留证书续签所需路径，再执行 `nginx -t`。验证登录、SSE 重连和历史媒体访问。回退时恢复原配置并再次测试，成功后重载。
 
+## 第四轮评测、费用与自动成片
+
+升级时先让在途评测结束或取消，再同步更新 API 和 Worker，最后更新前端。旧评测结果不会重算。对比新旧模型时，用相同用例、模型参数、裁判和每例次数重跑基线。用例列表在提交时确定，运行期间应避免改写用例正文或量表。
+
+- **评测判定**　每轮检查使用当轮结束时的画布。纯文本回合只有标点或空白时不通过。裁判缺项、重复评分或返回额外维度时保留为未知。严格全通过要求每例跑满指定次数。全被预算跳过的用例不参与计分或用例增删比较，先看运行状态与实际执行数，再比较得分。
+- **用量和预算**　费用上限支持 0.0001 至 10000 元，最多四位小数。页面按两组示例 Token 用量试算，实际成本受路由、上下文、工具轮次和缓存影响。候选模型和裁判共用预算，包含结构化输出重试和文本回退。达到费用或 Token 上限后停止新请求，在途请求仍可产生费用。取消时保留已返回的用量。已发出请求但响应丢失时暂停后续请求。缺失用量和外部参考费率需结合供应商账单核对。
+- **生成重试**　后台生成遇到提交超时、无法确定供应商是否受理时停止重发。先核对供应商任务记录，再决定是否重新生成。视频提供方明确支持续查时沿用原供应商任务 ID。已取得的媒体上传遇到临时故障时，沿用同一对象键，合计最多尝试三次。
+- **离线验证**　`tests/test_eval_stability.py` 用脚本响应驱动 Agent，在三镜头用例中实际调用 FFmpeg 合成视频、音频和字幕，随后只改草稿。测试用低分辨率视频和校准音，单条占位素材最长 360 秒，自动时长使用 5 秒样本。该限制只作用于评测。真实镜头的角色一致性、配音表现、模型指令遵循率和供应商扣费需在受控预算下另行验证。
+
 ## 本地验证
 
 全套检查使用独立测试库和 Redis，不要把测试指向正在使用的业务数据库。GitHub Actions 中的服务配置见 [stability.yml](../.github/workflows/stability.yml)。测试不需要外部模型账号。运行 PostgreSQL 竞争测试时保持该测试队列无人消费。
@@ -72,7 +81,7 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
   uv run --frozen ruff format --check app tests scripts/lumen_*.py
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check
-  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py tests/test_media_stability.py
+  LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -q -n0 tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py
   export DATABASE_URL="sqlite+aiosqlite:///$(mktemp -d)/test.db"
   uv run --frozen alembic upgrade head
   uv run --frozen alembic check

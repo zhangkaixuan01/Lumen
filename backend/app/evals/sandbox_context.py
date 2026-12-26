@@ -502,6 +502,7 @@ class EvalTraceCollector:
     """Per-trial trajectory recorder capturing full unpruned messages, raw/final replies & telemetry."""
 
     turns: list[dict[str, Any]] = field(default_factory=list)
+    usage_meter: Any = None
 
     def record_turn(
         self,

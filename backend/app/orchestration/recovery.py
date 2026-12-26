@@ -1413,6 +1413,8 @@ async def recover_orphaned_work() -> dict[str, int]:
                         .where(
                             EvalRun.id == er_id,
                             EvalRun.status == "cancelling",
+                            func.coalesce(EvalRun.heartbeat_at, EvalRun.updated_at, EvalRun.created_at)
+                            < eval_running_cutoff,
                         )
                         .values(
                             status="cancelled",
@@ -1426,6 +1428,8 @@ async def recover_orphaned_work() -> dict[str, int]:
                         .where(
                             EvalRun.id == er_id,
                             EvalRun.status == "running",
+                            func.coalesce(EvalRun.heartbeat_at, EvalRun.updated_at, EvalRun.created_at)
+                            < eval_running_cutoff,
                         )
                         .values(
                             status="failed",
@@ -1442,6 +1446,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     .where(
                         EvalRun.id == qer_id,
                         EvalRun.status == "queued",
+                        func.coalesce(EvalRun.updated_at, EvalRun.created_at) < eval_queued_cutoff,
                     )
                     .values(
                         status="failed",

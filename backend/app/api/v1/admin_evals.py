@@ -27,6 +27,7 @@ from app.evals.dataset_loader import (
     sync_git_eval_cases,
 )
 from app.evals.graders import compare_eval_runs, compute_run_summary_metrics
+from app.evals.metering import calculate_eval_cost_cny
 from app.evals.runner_proc import eval_run_cancel_key
 from app.evals.settings_service import (
     _EVAL_LLM_PROVIDERS,
@@ -90,10 +91,6 @@ def _to_float(val: Any, digits: int = 6) -> float:
         return round(float(val), digits)
     except (TypeError, ValueError):
         return 0.0
-
-
-def _to_decimal4(val: float) -> Decimal:
-    return Decimal(f"{max(0.0, float(val)):.4f}")
 
 
 def _escape_like(term: str) -> str:
@@ -1388,10 +1385,30 @@ async def estimate_eval_run(
     concurrency = max(1, min(16, int(body.concurrency or resolved.default_concurrency or 4)))
     batches = math.ceil(total_trials / concurrency) if total_trials > 0 else 0
 
-    per_trial_cost_min = 0.023 if body.enable_judge else 0.015
-    per_trial_cost_max = 0.090 if body.enable_judge else 0.060
-    est_cost_min = round(total_trials * per_trial_cost_min, 4)
-    est_cost_max = round(total_trials * per_trial_cost_max, 4)
+    # Illustrative token loads, not a model-independent flat fee or a bound on tool loops.
+    candidate_turns = sum(max(1, len(case.turns_json or [])) for case in cases)
+    judge_calls = sum(
+        1
+        for case in cases
+        if body.enable_judge and case.judge_rubric_json and case.judge_rubric_json.get("enabled", True)
+    )
+
+    def estimate_cost(in_tokens: int, out_tokens: int) -> tuple[float, bool]:
+        cost, unknown = calculate_eval_cost_cny("", cand_spec, in_tokens, out_tokens)
+        total = cost * candidate_turns
+        if judge_calls:
+            judge_cost, judge_unknown = calculate_eval_cost_cny("", judge_spec, in_tokens, out_tokens)
+            total += judge_cost * judge_calls
+            unknown |= judge_unknown
+        return round(total * trials_per_case, 6), unknown
+
+    est_cost_min, fallback_min = estimate_cost(4000, 500)
+    est_cost_max, fallback_max = estimate_cost(32000, 4000)
+    assumptions = (
+        "按每轮对话及每次启用的裁判分别试算输入/输出 4000/500 和 32000/4000 Token，不含缓存折扣和额外工具轮次。"
+    )
+    if fallback_min or fallback_max:
+        assumptions += "部分模型使用参考费率。"
 
     est_dur_min = batches * (12 if body.enable_judge else 8)
     est_dur_max = batches * (35 if body.enable_judge else 25)
@@ -1407,6 +1424,7 @@ async def estimate_eval_run(
         "total_trials": total_trials,
         "est_cost_cny_min": est_cost_min,
         "est_cost_cny_max": est_cost_max,
+        "cost_assumptions": assumptions,
         "est_duration_sec_min": est_dur_min,
         "est_duration_sec_max": est_dur_max,
         "has_active_run": active_run_id is not None,
@@ -1489,15 +1507,20 @@ async def create_eval_run(
     spec_ver = await ensure_current_agent_spec_version(db, note_source="auto")
 
     concurrency = max(1, min(16, int(body.concurrency or resolved.default_concurrency or 4)))
-    max_cost = (
-        _to_decimal4(body.max_cost_cny)
-        if body.max_cost_cny is not None
-        else _to_decimal4(resolved.max_cost_cny_per_run)
-    )
-    max_tokens = int(body.max_total_tokens or resolved.max_total_tokens_per_run or 2_000_000)
+    max_cost = Decimal(str(body.max_cost_cny if body.max_cost_cny is not None else resolved.max_cost_cny_per_run))
+    max_tokens = int(body.max_total_tokens if body.max_total_tokens is not None else resolved.max_total_tokens_per_run)
+    if (
+        not max_cost.is_finite()
+        or not 0 < max_cost <= 10000
+        or max_cost != max_cost.quantize(Decimal("0.0001"))
+        or not 0 < max_tokens <= 100_000_000
+    ):
+        raise HTTPException(400, "费用或 Token 上限无效，费用最多支持四位小数")
 
     clean_suites = [s.strip() for s in body.suites if s and s.strip()]
-    clean_keys = [k.strip() for k in body.case_keys if k and k.strip()]
+    clean_keys = list(dict.fromkeys(k.strip() for k in body.case_keys if k and k.strip()))
+    if clean_keys and len(clean_keys) != len(cases):
+        raise HTTPException(400, "部分所选用例已不存在或已归档，请刷新后重试")
     default_name = (f"Eval {spec_ver.version_tag} · {','.join(clean_suites) if clean_suites else 'selected'}")[:255]
     run_name = (body.name or "").strip()[:255] or default_name
 
@@ -1506,7 +1529,7 @@ async def create_eval_run(
         spec_version_id=spec_ver.id,
         baseline_run_id=clean_baseline_id,
         suites_json=clean_suites,
-        case_keys_json=clean_keys,
+        case_keys_json=clean_keys or [c.case_key for c in cases],
         candidate_model_spec=cand_spec,
         judge_model_spec=judge_spec,
         enable_judge=bool(body.enable_judge),
@@ -1536,10 +1559,16 @@ async def create_eval_run(
         if job is None:
             raise RuntimeError("ARQ job deduplicated / not enqueued")
     except Exception as exc:
-        run.status = "failed"
-        run.error_message = f"评测任务入队失败：{exc}"[:2000]
-        run.completed_at = datetime.now(UTC)
+        # A lost enqueue reply can race with a worker already claiming the batch.
+        failed = await db.execute(
+            update(EvalRun)
+            .where(EvalRun.id == run.id, EvalRun.status == "queued", EvalRun.updated_at == run.updated_at)
+            .values(status="failed", error_message=f"评测任务入队失败：{exc}"[:2000], completed_at=datetime.now(UTC))
+        )
         await db.commit()
+        if not failed.rowcount:
+            await db.refresh(run)
+            return _serialize_eval_run(run, spec_version_tag=spec_ver.version_tag)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="评测任务队列暂不可用（Redis/ARQ 入队失败），请稍后重试。",
@@ -1963,9 +1992,9 @@ async def retry_eval_run_judge(
         if job is None:
             raise RuntimeError("ARQ job deduplicated / not enqueued")
     except Exception as exc:
-        await db.execute(
+        restored = await db.execute(
             update(EvalRun)
-            .where(EvalRun.id == run.id, EvalRun.status == "queued")
+            .where(EvalRun.id == run.id, EvalRun.status == "queued", EvalRun.updated_at == now)
             .values(
                 status=prev_status,
                 error_message=prev_error,
@@ -1976,10 +2005,11 @@ async def retry_eval_run_judge(
             )
         )
         await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="评测任务队列暂不可用（Redis/ARQ 入队失败），已恢复批次原状态，请稍后重试。",
-        ) from exc
+        if restored.rowcount:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="评测任务队列暂不可用（Redis/ARQ 入队失败），已恢复批次原状态，请稍后重试。",
+            ) from exc
 
     refreshed = await db.scalar(select(EvalRun).where(EvalRun.id == run.id).execution_options(populate_existing=True))
     if refreshed is None:

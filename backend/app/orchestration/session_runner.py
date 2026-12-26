@@ -4328,6 +4328,10 @@ async def run_canvas_agent_session(
             disable_tools=is_internal_probe_turn,
         )
 
+        eval_meter = getattr(_get_eval_trace_collector(), "usage_meter", None)
+        if eval_meter is not None:
+            agent.model = eval_meter.wrap(agent.model, turn_provider, turn_model_id)
+
         turn_audit_params: dict[str, Any] = {
             "thinking_effort": resolved_effort,
             "requested_thinking_effort": thinking_effort,

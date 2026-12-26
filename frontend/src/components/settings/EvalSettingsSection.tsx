@@ -798,10 +798,10 @@ export function EvalSettingsSection({
           <FieldLabelRow label="单次费用上限 (¥)">
             <Input
               type="number"
-              min={0.1}
+              min={0.0001}
               max={10000}
-              step={0.5}
-              placeholder="0.1 ~ 10000"
+              step={0.0001}
+              placeholder="0.0001 ~ 10000"
               value={defaultsDraft.max_cost_cny_per_run}
               className="font-mono text-[12px] tabular-nums"
               onChange={(e) => {

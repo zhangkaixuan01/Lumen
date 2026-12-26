@@ -25,6 +25,7 @@ import shutil
 import tempfile
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -44,11 +45,13 @@ from app.evals.graders import (
     evaluate_code_checks,
     evaluate_with_llm_judge,
 )
+from app.evals.metering import EvalBudget, EvalCancelled, EvalMeter
 from app.evals.mock_media import (
     DEFAULT_CONFIGURED_ENGINES,
     EvalMockMediaRegistry,
     EvalSearchStub,
     materialize_fixture_media_node,
+    prepare_fixture_media,
 )
 from app.evals.sandbox_context import (
     EvalRedisSandbox,
@@ -567,7 +570,7 @@ async def _seed_trial_database(
             }
             if cfg.get("prompt") and "prompt" not in fixture_meta:
                 fixture_meta["prompt"] = cfg["prompt"]
-            out_dict = materialize_fixture_media_node(
+            out_dict = await prepare_fixture_media(
                 storage,
                 eff_type,
                 raw_alias,
@@ -741,7 +744,7 @@ async def _seed_trial_database(
         a_alias = str(aspec.get("alias") or aspec.get("id") or f"asset_{idx + 1}").strip()
         a_title = str(aspec.get("title") or aspec.get("alias") or f"素材 {idx + 1}").strip()
         user_asset_prefix = f"users/{user.id}/eval_fixtures"
-        mat = materialize_fixture_media_node(
+        mat = await prepare_fixture_media(
             storage,
             a_type,
             f"asset_{a_alias}",
@@ -893,7 +896,7 @@ async def _seed_trial_database(
             sn_raw_out = dict(sn.get("output") or {})
             sn_meta = {**sn_raw_out, **sn}
             sn_out = (
-                materialize_fixture_media_node(
+                await prepare_fixture_media(
                     storage,
                     sn_type,
                     sn_alias,
@@ -1077,24 +1080,26 @@ async def _run_stub_generation_dag(
     attempts_map = node_attempt_counts if node_attempt_counts is not None else {}
     canvas_fixture_prefix = f"canvas/{run.canvas_id}/eval_fixtures"
 
-    for _round in range(64):
-        tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.run_id == run.id)
-                    .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
+    tasks = list(
+        (
+            await db.scalars(
+                select(TaskItem)
+                .where(TaskItem.run_id == run.id)
+                .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    # A trial is isolated and no other worker can add tasks during this drain.
+    # Every iteration must complete or cancel at least one task, regardless of insertion order.
+    while True:
         done_ids = {t.id for t in tasks if t.status == "completed"}
         bad_ids = {t.id for t in tasks if t.status in ("failed", "cancelled")}
 
         # Cascade-cancel pending/ready tasks with failed/cancelled dependencies
         cascaded_any = False
         for t in tasks:
-            if t.status in ("pending", "ready") and any(d in bad_ids for d in list(t.depends_on or [])):
+            if t.status in ("pending", "ready", "running") and any(d in bad_ids for d in list(t.depends_on or [])):
                 t.status = "cancelled"
                 t.error_message = "前置依赖任务失败，自动级联取消"
                 bad_ids.add(t.id)
@@ -1117,6 +1122,10 @@ async def _run_stub_generation_dag(
             and all(d in done_ids for d in list(t.depends_on or []))
         ]
         if not runnable:
+            if cascaded_any:
+                continue
+            if any(t.status in ("pending", "ready", "running") for t in tasks):
+                raise ValueError("评测任务仍有未解决的依赖或等待确认，无法完成生成")
             break
 
         for task in runnable:
@@ -1200,7 +1209,10 @@ async def _run_stub_generation_dag(
             else:
                 mat_meta: dict[str, Any] = {
                     "ratio": params.get("ratio") or params.get("aspect_ratio"),
-                    "duration": params.get("duration") or 5.0,
+                    "duration": params.get("duration")
+                    or params.get("duration_seconds")
+                    or params.get("duration_sec")
+                    or 5.0,
                     "prompt": task.instruction,
                     "caption": f"模拟生成{modality}成片：{task.title} — {task.instruction[:140]}",
                     "model_spec": pl.get("model_spec"),
@@ -1211,7 +1223,7 @@ async def _run_stub_generation_dag(
                         mat_meta[ck] = cv
                 if custom_override.get("media_caption") and not custom_override.get("caption"):
                     mat_meta["caption"] = custom_override["media_caption"]
-                entry = materialize_fixture_media_node(
+                entry = await prepare_fixture_media(
                     storage,
                     modality,
                     f"gen_{task.id}",
@@ -1523,6 +1535,7 @@ async def execute_single_eval_trial(
     runtime_settings: Settings | None = None,
     trial_timeout_sec: int = 180,
     judge_timeout_sec: int = 60,
+    budget: EvalBudget | None = None,
     override_candidate_model: Any = None,
     override_judge_model: Any = None,
 ) -> dict[str, Any]:
@@ -1576,7 +1589,8 @@ async def execute_single_eval_trial(
     trial_storage = LocalStorageProvider(storage_settings)
     redis_sb = EvalRedisSandbox()
     arq_sb = FakeArqPool()
-    collector = EvalTraceCollector()
+    meter = EvalMeter(budget)
+    collector = EvalTraceCollector(usage_meter=meter)
     pending_audit_tasks: set[asyncio.Task[Any]] = set()
     search_stub = EvalSearchStub(
         canned_search=list(lifecycle_hooks.get("mock_search_results") or lifecycle_hooks.get("mock_web_search") or []),
@@ -1616,6 +1630,8 @@ async def execute_single_eval_trial(
     final_run_status = ""
     hit_run_statuses: list[str] = []
     turn_hit_statuses: dict[int, list[str]] = {}
+    turn_outcomes: dict[int, dict[str, Any]] = {}
+    turn_statuses: dict[int, str] = {}
     outcome_canvas: dict[str, Any] = {}
     run_ids: list[str] = []
     turns_list = raw_turns if raw_turns else [{"content": "你好"}]
@@ -1688,6 +1704,7 @@ async def execute_single_eval_trial(
                     on_waiting_approval = "stop"
 
                 for turn_idx, raw_turn in enumerate(turns_list):
+                    meter.check()
                     turn_start_pos = len(collector.turns)
                     turn_hit_statuses[turn_idx] = []
                     turn_obj = dict(raw_turn) if isinstance(raw_turn, dict) else {"content": str(raw_turn or "")}
@@ -1736,7 +1753,7 @@ async def execute_single_eval_trial(
                         raw_att_url = str(att_copy.get("url") or att_copy.get("public_url") or "").strip()
                         if not raw_att_url or _is_eval_mock_local_url(raw_att_url):
                             a_type = str(att_copy.get("type") or att_copy.get("media_type") or "image")
-                            a_mat = materialize_fixture_media_node(
+                            a_mat = await prepare_fixture_media(
                                 trial_storage,
                                 a_type,
                                 f"att_t{turn_idx}_{a_idx}",
@@ -1929,7 +1946,7 @@ async def execute_single_eval_trial(
                                 select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
                             )
                             if fresh_run is None:
-                                break
+                                raise RuntimeError("Evaluation run disappeared during the trial")
                             run = fresh_run
                             final_run_status = str(run.status or "")
                             if final_run_status and final_run_status not in hit_run_statuses:
@@ -2124,6 +2141,18 @@ async def execute_single_eval_trial(
                             collector.turns[c_idx]["user_turn_index"] = turn_idx
                             collector.turns[c_idx]["run_id"] = run_id
 
+                    turn_statuses[turn_idx] = final_run_status
+                    if turn_obj.get("turn_code_checks"):
+                        # Later turns may delete or replace this turn's work.
+                        turn_outcomes[turn_idx] = await _snapshot_outcome_canvas(
+                            db,
+                            canvas_id=canvas_id,
+                            user_id=user_id,
+                            folder_id=folder_id,
+                            run_ids=[run_id],
+                            team_id=team_id,
+                        )
+
                 outcome_canvas = await _snapshot_outcome_canvas(
                     db,
                     canvas_id=canvas_id,
@@ -2133,8 +2162,13 @@ async def execute_single_eval_trial(
                     team_id=team_id,
                 )
 
-        await asyncio.wait_for(_drive_turns(), timeout=max(5, int(trial_timeout_sec or 180)))
+        async with meter.interruptible():
+            await asyncio.wait_for(_drive_turns(), timeout=max(5, int(trial_timeout_sec or 180)))
+    except EvalCancelled:
+        trial_status = "cancelled"
+        error_message = "Trial cancelled by operator"
     except TimeoutError:
+        meter.unpriced = True
         trial_status = "timeout"
         error_message = f"Trial timed out after {trial_timeout_sec}s"
     except asyncio.CancelledError:
@@ -2192,10 +2226,13 @@ async def execute_single_eval_trial(
         else ("", candidate_model_spec or "")
     )
     cand_cost_cny, cand_unpriced = calculate_eval_cost_cny(cand_prov, cand_mid, total_in, total_out, total_cache)
-    # If collector reported non-zero session cost (e.g. search tool fees), keep the higher accurate figure
-    collector_cost = sum(float(t.get("cost_cny") or 0.0) for t in turns_recorded)
-    if not cand_unpriced and collector_cost > cand_cost_cny:
-        cand_cost_cny = round(collector_cost, 6)
+    if meter.responses:
+        # Request-level routing and tiered prices are lost when all user turns are priced as one.
+        total_in, total_out, total_cache = meter.input_tokens, meter.output_tokens, meter.cache_read_tokens
+        cand_cost_cny, cand_unpriced = float(meter.cost), meter.unpriced
+    elif budget and (total_in or total_out):
+        budget.record(Decimal(str(cand_cost_cny)), total_in + total_out)
+    cand_unpriced |= meter.unpriced
 
     latest_turn = turns_recorded[-1] if turns_recorded else {}
     primary_turn_intent: dict[str, Any] = {}
@@ -2231,24 +2268,41 @@ async def execute_single_eval_trial(
     if trial_status == "completed":
         code_passed, code_assertions = evaluate_code_checks(code_checks, trial_bundle)
         for t_idx, raw_turn in enumerate(turns_list):
-            if not isinstance(raw_turn, dict):
-                continue
-            turn_checks = raw_turn.get("turn_code_checks")
+            turn_checks = raw_turn.get("turn_code_checks") if isinstance(raw_turn, dict) else None
+            scoped_turns = [t for t in turns_recorded if t.get("user_turn_index") == t_idx]
+            status = turn_statuses.get(t_idx)
+            expected = (turn_checks or {}).get("expected_run_status")
+            if t_idx == len(turns_list) - 1 and not expected:
+                expected = code_checks.get("expected_run_status")
+            if not expected and status in {"failed", "cancelled", "running", "", None}:
+                code_assertions.append(
+                    {"name": f"turn[{t_idx}].unexpected_status", "passed": False, "detail": str(status)}
+                )
+                code_passed = False
+            if status == "completed":
+                # Tool-only edits are valid. A text-only response must say something.
+                has_action = any(
+                    p.get("type") == "ToolCallPart"
+                    for t in scoped_turns
+                    for m in t.get("messages", [])
+                    for p in m.get("parts", [])
+                )
+                if not has_action and not any(
+                    ch.isalnum() for t in scoped_turns for ch in str(t.get("final_reply") or "")
+                ):
+                    code_assertions.append(
+                        {
+                            "name": f"turn[{t_idx}].empty_reply",
+                            "passed": False,
+                            "detail": "该轮既未调用工具，也未给出有效文字答复",
+                        }
+                    )
+                    code_passed = False
             if not isinstance(turn_checks, dict) or not turn_checks:
                 continue
-            scoped_turns = [t for t in turns_recorded if t.get("user_turn_index") == t_idx]
-            turn_rid = run_ids[t_idx] if t_idx < len(run_ids) else None
-            scoped_tasks = [
-                tk
-                for tk in list(outcome_canvas.get("tasks") or [])
-                if isinstance(tk, dict) and (turn_rid is None or tk.get("run_id") == turn_rid)
-            ]
-            scoped_outcome = {
-                **outcome_canvas,
-                "tasks": scoped_tasks,
-                "pending_confirmations": [],
-                "client_actions": [],
-            }
+            turn_rid = run_ids[t_idx]
+            scoped_outcome = turn_outcomes[t_idx]
+            scoped_outcome["tasks"] = [tk for tk in scoped_outcome.get("tasks", []) if tk.get("run_id") == turn_rid]
             scoped_intent: dict[str, Any] = {}
             for st_item in scoped_turns:
                 if isinstance(st_item.get("turn_intent"), dict) and st_item["turn_intent"].get("label"):
@@ -2260,7 +2314,7 @@ async def execute_single_eval_trial(
                 "user_turn_count": 1,
                 "turn_intent": scoped_intent,
                 "disable_tools": bool(scoped_latest.get("disable_tools", False)),
-                "final_run_status": str(scoped_latest.get("final_run_status") or ""),
+                "final_run_status": status,
                 "hit_run_statuses": list(turn_hit_statuses.get(t_idx) or []),
                 "raw_reply": str(scoped_latest.get("raw_reply") or ""),
                 "final_reply": str(scoped_latest.get("final_reply") or ""),
@@ -2296,7 +2350,13 @@ async def execute_single_eval_trial(
     judge_cost_cny = 0.0
     judge_unpriced = False
 
-    if trial_status == "completed" and enable_judge and judge_rubric and judge_rubric.get("enabled", True) is not False:
+    judge_requested = (
+        trial_status == "completed" and enable_judge and judge_rubric and judge_rubric.get("enabled", True) is not False
+    )
+    if judge_requested and budget and budget.reason:
+        judge_status = "unknown"
+        judge_detail = {"reason": budget.reason}
+    elif judge_requested:
         eff_judge_spec = (judge_model_spec or "").strip() or base_settings.eval_default_judge_model
         # Build a clean judge registry for real judge calls (fresh loop-bound client)
         live_judge_registry = (
@@ -2316,9 +2376,13 @@ async def execute_single_eval_trial(
                 judge_model_spec=eff_judge_spec,
                 models=live_judge_registry,
                 override_model=override_judge_model,
+                budget=budget,
                 timeout_sec=judge_timeout_sec,
                 candidate_model_spec=candidate_model_spec,
             )
+            if budget and budget.cancelled:
+                trial_status = "cancelled"
+                error_message = "Judge cancelled by operator"
             judge_status = str(j_res["judge_status"])
             judge_score = j_res["judge_score"]
             judge_passed = j_res["judge_passed"]

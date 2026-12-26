@@ -988,9 +988,11 @@ async def test_generation_mode_validation_fail_closed_and_skipped_task_model_saf
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume_supported", [True, False])
 async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    resume_supported: bool,
 ) -> None:
     """P0-1 + P0-2 + P1-1 + P1-2 + P1-6 + P1-7:
     1) After manual_stop on an in-flight video with provider_task_id, a transient poll error raises Retry
@@ -1000,10 +1002,13 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
     3) A terminal vendor error during graceful landing does NOT retry/re-bill, marks TaskItem='failed'
        (NOT 'cancelled'), and does NOT emit graceful_landed=True.
     """
+    from app.services import usage_audit
+
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'vid_graceful.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(usage_audit, "_get_session_factory", lambda: maker)
 
     storage = _make_local_storage(tmp_path)
     cancelled_runs: set[str] = set()
@@ -1263,10 +1268,22 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
 
         # P0-1 + P1-7: Terminal vendor failure during graceful landing MUST NOT retry/re-bill and MUST NOT
         # emit graceful_landed=True!
-        class _TerminalFailVideoProvider:
+        dispatched_ids = []
+
+        class _CreateOnlyVideoProvider:
             provider_name = "volcengine"
 
             async def generate_video(self, req: VideoGenerationRequest, **_k: Any) -> MediaGenerationResult:
+                dispatched_ids.append("new_submission")
+                raise RuntimeError("unexpected new submission")
+
+        class _TerminalFailVideoProvider:
+            provider_name = "volcengine"
+
+            async def generate_video(
+                self, req: VideoGenerationRequest, *, resume_task_id: str | None = None, **_k: Any
+            ) -> MediaGenerationResult:
+                dispatched_ids.append(resume_task_id)
                 err = RuntimeError("vendor task failed: content policy")
                 err._vendor_task_terminal = True  # type: ignore[attr-defined]
                 raise err
@@ -1274,7 +1291,10 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
         monkeypatch.setattr(
             fake_models,
             "resolve_video",
-            lambda *_a, **_k: (_TerminalFailVideoProvider(), "doubao-seedance-2-5-flash"),
+            lambda *_a, **_k: (
+                _TerminalFailVideoProvider() if resume_supported else _CreateOnlyVideoProvider(),
+                "doubao-seedance-2-5-flash",
+            ),
         )
         async with maker() as db_tf:
             t_v2 = TaskItem(
@@ -1299,6 +1319,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
         res_term = await execute_generation_task(task_id="tsk_vg_2", models=fake_models, storage=storage)
         assert res_term["status"] == "failed"
         assert "graceful_landed" not in res_term
+        assert dispatched_ids == (["vt_vid_term_2"] if resume_supported else [])
         async with maker() as db_chk:
             t_v2_after = await db_chk.get(TaskItem, "tsk_vg_2")
             assert t_v2_after is not None and t_v2_after.status == "failed"
@@ -1568,4 +1589,128 @@ async def test_stop_commits_stop_after_land_before_redis_flag_and_never_regresse
             assert (t_r_after.result_payload or {}).get("stop_after_land") is True
     finally:
         app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("failure", ["lost_response", "storage", "storage_once", "rejected"])
+async def test_generation_retry_distinguishes_rejection_from_ambiguous_or_finished_request(
+    tmp_path, monkeypatch, failure
+):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from app.orchestration import agent_runner, direct_runner, task_executor
+    from app.services import usage_audit
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/redelivery.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    storage = _make_local_storage(tmp_path)
+    monkeypatch.setattr(agent_runner, "get_session_factory", lambda: maker)
+    for module, name in [
+        (agent_runner, "is_run_cancelled"),
+        (task_executor, "is_task_cancelled"),
+        (task_executor, "_safe_set_task_cancelled"),
+        (task_executor, "_try_wake_run_if_ready"),
+        (task_executor, "_acquire_concurrency_claim_lock"),
+        (task_executor, "_release_concurrency_claim_lock"),
+        (task_executor, "_safe_publish"),
+        (direct_runner, "_safe_publish"),
+    ]:
+        monkeypatch.setattr(module, name, AsyncMock(return_value=False))
+    for name in ("acquire_node_lock", "release_node_lock", "renew_node_lock"):
+        monkeypatch.setattr(direct_runner, name, AsyncMock(return_value="locked"))
+    calls = []
+
+    class Provider:
+        provider_name = "volcengine"
+
+        async def generate_image(self, req, **kwargs):
+            calls.append(req)
+            request = httpx.Request("POST", "https://test.invalid")
+            if failure == "lost_response":
+                raise httpx.ReadTimeout("upstream timed out", request=request)
+            if failure == "rejected":
+                raise httpx.HTTPStatusError("429", request=request, response=httpx.Response(429, request=request))
+            return MediaGenerationResult(
+                provider="volcengine",
+                model_id=req.model_id,
+                media_bytes=_make_png_bytes(),
+                mime_type="image/png",
+                metadata={"usage": {"generated_images": 1}},
+            )
+
+    models = ModelRegistry(Settings(volcengine_ark_api_key="ark-fake"))
+    monkeypatch.setattr(models, "resolve_image", lambda *a, **kw: (Provider(), "doubao-seedream-5-0-flash"))
+    if failure == "storage_once":
+        put = storage.put_bytes
+
+        async def fail_once(*args, **kwargs):
+            if storage.put_bytes.await_count == 1:
+                raise TimeoutError("storage timeout")
+            return await put(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "put_bytes", AsyncMock(side_effect=fail_once))
+    if failure == "storage":
+        monkeypatch.setattr(storage, "put_bytes", AsyncMock(side_effect=TimeoutError("storage timeout")))
+    monkeypatch.setattr(usage_audit, "_get_session_factory", lambda: maker)
+    try:
+        async with maker() as db:
+            db.add_all(
+                [
+                    User(id="u", username="photo", nickname="test", password_hash="x"),
+                    Canvas(id="c", user_id="u", title="test"),
+                    CanvasNode(
+                        id="n",
+                        canvas_id="c",
+                        node_type="image",
+                        title="photo",
+                        status="queued",
+                        config={"prompt": "风景"},
+                    ),
+                    Thread(id="t", canvas_id="c", title="test"),
+                    AgentRun(
+                        id="r",
+                        canvas_id="c",
+                        thread_id="t",
+                        goal="生成分镜",
+                        status="waiting_generation",
+                        state={"run_config": {"requester_user_id": "u"}},
+                    ),
+                    TaskItem(
+                        id="job",
+                        run_id="r",
+                        canvas_id="c",
+                        target_node_id="n",
+                        title="photo",
+                        instruction="风景",
+                        assigned_agent="image_gen",
+                        status="ready",
+                        result_payload={"requester_user_id": "u", "estimated_cny": 0.12},
+                    ),
+                ]
+            )
+            await db.commit()
+        expected = {"rejected": "ready", "storage_once": "completed"}.get(failure, "failed")
+        if failure == "rejected":
+            with pytest.raises(Retry):
+                await execute_generation_task(task_id="job", models=models, storage=storage)
+        else:
+            res = await execute_generation_task(task_id="job", models=models, storage=storage)
+            assert res["status"] == expected
+            await execute_generation_task(task_id="job", models=models, storage=storage)
+        async with maker() as db:
+            task = await db.get(TaskItem, "job")
+            assert task.status == expected
+            if failure.startswith("storage"):
+                assert storage.put_bytes.await_count == (2 if failure == "storage_once" else 3)
+                assert len({call.kwargs["object_key"] for call in storage.put_bytes.await_args_list}) == 1
+            if failure != "rejected":
+                run = await db.get(AgentRun, "r")
+                assert run.state["cost"]["reserved_cny"] == 0
+        assert len(calls) == 1
+    finally:
+        await models.aclose()
         await engine.dispose()

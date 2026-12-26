@@ -118,6 +118,7 @@ from app.storage.auth import (
     is_storage_object_key_authorized,
     normalize_storage_object_key,
 )
+from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -3797,6 +3798,20 @@ async def _resolve_audio_duration_seconds(
     return dur
 
 
+@dataclass
+class GenerationAttempt:
+    """One worker attempt, independent of graceful-stop eligibility for async jobs."""
+
+    started: bool = False
+    received: bool = False
+
+    @contextlib.contextmanager
+    def dispatch(self):
+        self.started = True
+        yield
+        self.received = True
+
+
 class ExecutionCancelledError(RuntimeError):
     """Raised when an agent run/task was cancelled or reverted while generation was in-flight."""
 
@@ -4111,10 +4126,13 @@ async def execute_node_directly(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
+    generation_attempt: GenerationAttempt | None = None,
     on_progress: ProgressCallback | None = None,
     client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
+    if resume_provider_task_id and node.node_type != "video":
+        raise ValueError("原视频任务的节点类型发生变化，无法安全续查")
     params = dict(params) if isinstance(params, dict) else {}
     ephemeral_char_ids_raw = params.pop("_explicit_character_ids", None)
     transient_inpaint = params.pop("_ephemeral_inpaint", None)
@@ -4172,6 +4190,7 @@ async def execute_node_directly(
     active_audit_handle: Any = None
 
     vendor_dispatched = False
+    generation_attempt = generation_attempt or GenerationAttempt()
     graceful_landing_active = False
     graceful_landing_last_checked_mono: float = 0.0
     _GRACEFUL_LANDING_RECHECK_INTERVAL_SEC = 8.0
@@ -5422,7 +5441,7 @@ async def execute_node_directly(
                 vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
-                    with text_audit.bind():
+                    with text_audit.bind(), generation_attempt.dispatch():
                         res = await provider.generate_text(
                             TextGenerationRequest(
                                 model_id=model_id,
@@ -6103,7 +6122,7 @@ async def execute_node_directly(
                 vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
-                    with img_audit.bind():
+                    with img_audit.bind(), generation_attempt.dispatch():
                         res = await provider.generate_image(
                             ImageGenerationRequest(
                                 model_id=model_id,
@@ -7787,15 +7806,18 @@ async def execute_node_directly(
                     supports_on_task_created = bool(gv_var_kw or "on_task_created" in gv_params)
                     if supports_on_task_created:
                         gen_vid_kwargs["on_task_created"] = _audited_on_task_created
-                    if (gv_var_kw or "resume_task_id" in gv_params) and resume_provider_task_id:
+                    # **kwargs alone may silently ignore the ID and create another paid task.
+                    if "resume_task_id" in gv_params and resume_provider_task_id:
                         gen_vid_kwargs["resume_task_id"] = resume_provider_task_id
                 except (TypeError, ValueError):
                     pass
 
+                if resume_provider_task_id and "resume_task_id" not in gen_vid_kwargs:
+                    raise ValueError("当前视频提供方无法继续查询原任务，为避免重复生成已停止")
                 vendor_dispatched = bool(resume_provider_task_id) or not supports_on_task_created
                 await release_readonly_tx(db)
                 try:
-                    with vid_audit.bind():
+                    with vid_audit.bind(), generation_attempt.dispatch():
                         res = await provider.generate_video(
                             VideoGenerationRequest(**vid_req_kwargs),
                             **gen_vid_kwargs,
@@ -9139,7 +9161,7 @@ async def execute_node_directly(
                 vendor_dispatched = True
                 await release_readonly_tx(db)
                 try:
-                    with aud_audit.bind():
+                    with aud_audit.bind(), generation_attempt.dispatch():
                         res = await provider.generate_audio(
                             audio_req,
                             on_progress=_report_progress,
@@ -10971,7 +10993,7 @@ async def _persist_media_result(
             category=f"canvas/{node.canvas_id}",
             content_type=data_mime,
         )
-        stored = await storage.put_bytes(raw_data, object_key=key, content_type=data_mime)
+        stored = await upload_media_bytes(storage, raw_data, object_key=key, content_type=data_mime)
     elif media_url:
         mirror_kwargs: dict[str, Any] = {
             "category": f"canvas/{node.canvas_id}",
@@ -10994,7 +11016,7 @@ async def _persist_media_result(
             filename=filename,
             content_type=mime_type,
         )
-        stored = await storage.put_bytes(media_bytes, object_key=key, content_type=mime_type)
+        stored = await upload_media_bytes(storage, media_bytes, object_key=key, content_type=mime_type)
     else:
         raise RuntimeError("Provider returned neither media_url nor media_bytes.")
 

@@ -870,6 +870,7 @@ export interface EvalRunEstimateResponse {
   total_trials: number;
   est_cost_cny_min: number;
   est_cost_cny_max: number;
+  cost_assumptions?: string;
   est_duration_sec_min: number;
   est_duration_sec_max: number;
   has_active_run: boolean;
@@ -1236,7 +1237,14 @@ export async function estimateEvalRunApi(
   return res.json();
 }
 
+export function validEvalCostLimit(amount: number): boolean {
+  return Number.isFinite(amount) && amount > 0 && amount <= 10000 && Number(amount.toFixed(4)) === amount;
+}
+
 export async function startEvalRunApi(payload: StartEvalRunPayload): Promise<EvalRunItem> {
+  if (payload.max_cost_cny !== undefined && !validEvalCostLimit(payload.max_cost_cny)) {
+    throw new Error('费用上限须为 0.0001 至 10000 元，最多四位小数');
+  }
   const res = await fetch(`${API_BASE}/admin/evals/runs`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),

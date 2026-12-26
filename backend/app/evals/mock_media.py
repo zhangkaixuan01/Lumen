@@ -8,6 +8,7 @@ Agent LLM calls remain real).
 
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import re
@@ -103,13 +104,25 @@ def make_placeholder_png_bytes(
         )
 
 
+def _fixture_duration(seconds: float | str) -> float:
+    # Use the sandbox's standard 5s sample for provider-selected duration.
+    raw = str(seconds).strip().lower().removesuffix("s").strip()
+    duration = 5.0 if raw in ("auto", "adaptive") else float(raw)
+    if duration == -1:
+        return 5.0
+    # Seed Audio reference clips can be up to six minutes.
+    if not math.isfinite(duration) or not 0 < duration <= 360:
+        raise ValueError("单条评测占位素材时长须大于 0 秒且不超过 360 秒")
+    return duration
+
+
 def make_placeholder_wav_bytes(
     duration_sec: float = 1.0,
     *,
     sample_rate: int = 16000,
 ) -> bytes:
-    """Return a tiny valid 16kHz 16-bit mono silent WAV payload via stdlib `wave`."""
-    dur = max(0.05, min(5.0, float(duration_sec or 1.0)))
+    """Quiet calibration tone so render QC can distinguish an audio track from silence."""
+    dur = _fixture_duration(duration_sec)
     rate = max(8000, min(48000, int(sample_rate or 16000)))
     n_frames = max(1, int(rate * dur))
     buf = io.BytesIO()
@@ -117,90 +130,67 @@ def make_placeholder_wav_bytes(
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(rate)
-        wf.writeframes(b"\x00\x00" * n_frames)
+        period = max(1, round(rate / 320))
+        tone = b"".join(struct.pack("<h", round(1000 * math.sin(math.tau * i / period))) for i in range(period))
+        wf.writeframes((tone * (1 + n_frames // period))[: 2 * n_frames])
     return buf.getvalue()
 
 
-def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
-    return struct.pack(">I", 8 + len(payload)) + box_type + payload
+@lru_cache(maxsize=32)
+def make_placeholder_mp4_bytes(duration_sec: float = 1.0, width: int = 320, height: int = 180) -> bytes:
+    """Keep timeline timing and aspect ratio while encoding at proxy resolution."""
+    import imageio_ffmpeg
+
+    duration = _fixture_duration(duration_sec)
+    scale = min(1.0, 320 / max(width, height, 1))
+    w, h = (max(2, 2 * round(d * scale / 2)) for d in (width, height))
+    with tempfile.TemporaryDirectory(prefix="lumen_eval_mp4_", ignore_cleanup_errors=True) as tmp_dir:
+        out_path = Path(tmp_dir) / "placeholder.mp4"
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=0x1e293b:s={w}x{h}:r=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo",
+                "-t",
+                f"{duration:.6f}",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ],
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+        return out_path.read_bytes()
 
 
-def _make_minimal_iso_bmff_mp4_bytes() -> bytes:
-    """Fallback minimal ISO-BMFF MP4 container bytes (`ftyp` + `moov`/`mvhd` + `mdat`)."""
-    ftyp_payload = b"isom" + struct.pack(">I", 0x00000200) + b"isomiso2avc1mp41"
-    ftyp = _mp4_box(b"ftyp", ftyp_payload)
-
-    # FullBox mvhd v0 (100 bytes payload)
-    timescale = 1000
-    duration = 5000
-    matrix = struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
-    mvhd_payload = (
-        struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, timescale, duration)
-        + struct.pack(">IHH", 0x00010000, 0x0100, 0)
-        + (b"\x00" * 8)
-        + matrix
-        + (b"\x00" * 24)
-        + struct.pack(">I", 2)
-    )
-    mvhd = _mp4_box(b"mvhd", mvhd_payload)
-    moov = _mp4_box(b"moov", mvhd)
-    mdat = _mp4_box(b"mdat", b"\x00" * 16)
-    return ftyp + moov + mdat
-
-
-@lru_cache(maxsize=1)
-def make_placeholder_mp4_bytes() -> bytes:
-    """Lazily generate and cache a real ~2.3KB 1-second H.264+AAC MP4 via `imageio_ffmpeg`.
-
-    Falls back to minimal ISO-BMFF bytes ONLY if ffmpeg is unavailable or fails.
-    """
+async def prepare_fixture_media(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Do not block the runner heartbeat, or delete its sandbox while the encoder is writing."""
+    work = asyncio.create_task(asyncio.to_thread(materialize_fixture_media_node, *args, **kwargs))
     try:
-        import imageio_ffmpeg
-
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        with tempfile.TemporaryDirectory(
-            prefix="lumen_eval_mp4_",
-            ignore_cleanup_errors=True,
-        ) as tmp_dir:
-            out_path = Path(tmp_dir) / "placeholder.mp4"
-            proc = subprocess.run(
-                [
-                    ffmpeg_exe,
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=0x1e293b:s=320x180:d=1:r=15",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "anullsrc=r=44100:cl=stereo",
-                    "-t",
-                    "1",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-shortest",
-                    "-movflags",
-                    "+faststart",
-                    str(out_path),
-                ],
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            if proc.returncode == 0 and out_path.is_file():
-                data = out_path.read_bytes()
-                if data:
-                    return data
-    except Exception:
-        pass
-    return _make_minimal_iso_bmff_mp4_bytes()
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
+        raise
 
 
 def _sanitize_alias_segment(alias: str) -> str:
@@ -291,9 +281,9 @@ def materialize_fixture_media_node(
         }
     elif ntype == "video":
         w, h, ratio = _infer_dims_and_ratio("video", m)
-        duration = float(m.get("duration") or m.get("duration_sec") or 5.0)
+        duration = _fixture_duration(m.get("duration") or m.get("duration_sec") or 5.0)
         object_key = f"{clean_prefix}/{safe_alias}.mp4"
-        mp4_bytes = make_placeholder_mp4_bytes()
+        mp4_bytes = make_placeholder_mp4_bytes(duration, w, h)
         url = _write_local_storage_file(storage, object_key, mp4_bytes)
         poster_key = f"{clean_prefix}/{safe_alias}_poster.png"
         poster_url = _write_local_storage_file(storage, poster_key, make_placeholder_png_bytes(width=64, height=36))
@@ -316,9 +306,9 @@ def materialize_fixture_media_node(
             "media_caption_source": "ark_av",
         }
     elif ntype == "audio":
-        duration = float(m.get("duration") or m.get("duration_sec") or 5.0)
+        duration = _fixture_duration(m.get("duration") or m.get("duration_sec") or 5.0)
         object_key = f"{clean_prefix}/{safe_alias}.wav"
-        wav_bytes = make_placeholder_wav_bytes(duration_sec=min(1.0, max(0.2, duration)))
+        wav_bytes = make_placeholder_wav_bytes(duration_sec=duration)
         url = _write_local_storage_file(storage, object_key, wav_bytes)
         eff_caption = caption or (f"评测占位音频（{alias}，时长 {duration:.1f} 秒，音质清晰，无杂音）。")
         out = {
@@ -418,8 +408,8 @@ class StubVideoProvider(VideoGenProvider):
             await on_progress(100, "stub_video_done")
         ratio = str(req.ratio or "16:9")
         w, h = _RATIO_DIM_MAP.get(ratio, (1280, 720))
-        dur = max(1, int(req.duration_seconds or 5))
-        mp4 = make_placeholder_mp4_bytes()
+        dur = _fixture_duration(req.duration_seconds or 5)
+        mp4 = await asyncio.to_thread(make_placeholder_mp4_bytes, dur, w, h)
         task_id = f"eval_vid_{len(self.calls)}_{uuid.uuid4().hex[:8]}"
         return MediaGenerationResult(
             provider=self.provider_name,
@@ -460,7 +450,7 @@ class StubAudioProvider(AudioProvider):
         if on_progress is not None:
             await on_progress(50, "stub_audio_generating")
             await on_progress(100, "stub_audio_done")
-        wav = make_placeholder_wav_bytes(duration_sec=1.0)
+        wav = make_placeholder_wav_bytes(duration_sec=5.0)
         task_id = f"eval_aud_{len(self.calls)}_{uuid.uuid4().hex[:8]}"
         return MediaGenerationResult(
             provider=self.provider_name,

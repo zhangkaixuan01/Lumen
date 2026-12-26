@@ -4,8 +4,11 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any, BinaryIO
 
+import httpx
 from sqlalchemy import select
 
 from app.storage.base import StorageProvider, StoredObject, cleanup_orphan_storage_keys
@@ -18,27 +21,31 @@ def _retryable(exc: Exception) -> bool:
     response = getattr(exc, "response", None)
     if isinstance(response, dict):
         status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode", status)
-    return isinstance(exc, (ConnectionError, TimeoutError)) or status in (408, 429, 500, 502, 503, 504)
+    if isinstance(response, httpx.Response):
+        status = response.status_code
+    return isinstance(exc, (ConnectionError, TimeoutError, httpx.TransportError)) or status in (
+        408,
+        429,
+        500,
+        502,
+        503,
+        504,
+    )
 
 
-async def upload_media_file(store: StorageProvider, path: Path, *, object_key: str, content_type: str) -> StoredObject:
-    """The caller owns the temporary directory until the SDK has stopped reading."""
-    size = path.stat().st_size
-    if not size:
-        raise ValueError("媒体文件为空")
+async def _upload_fresh(
+    store: StorageProvider, object_key: str, send: Callable[[], Coroutine[Any, Any, StoredObject]]
+) -> StoredObject:
+    """Retry only storage under the same freshly allocated key. Wait for SDK reads before cleanup."""
     try:
         for attempt in range(3):
             try:
-                with path.open("rb") as stream:
-                    upload = asyncio.create_task(
-                        store.put_file(stream, object_key=object_key, content_type=content_type, size=size)
-                    )
-                    try:
-                        return await asyncio.shield(upload)
-                    except asyncio.CancelledError:
-                        # A to_thread upload cannot be cancelled by closing its coroutine.
-                        await asyncio.gather(upload, return_exceptions=True)
-                        raise
+                upload = asyncio.create_task(send())
+                try:
+                    return await asyncio.shield(upload)
+                except asyncio.CancelledError:
+                    await asyncio.gather(upload, return_exceptions=True)
+                    raise
             except Exception as exc:
                 if attempt == 2 or not _retryable(exc):
                     raise
@@ -47,6 +54,41 @@ async def upload_media_file(store: StorageProvider, path: Path, *, object_key: s
         await cleanup_orphan_storage_keys(store, [object_key])
         raise
     raise AssertionError("unreachable")
+
+
+async def upload_media_file(store: StorageProvider, path: Path, *, object_key: str, content_type: str) -> StoredObject:
+    size = path.stat().st_size
+    if not size:
+        raise ValueError("媒体文件为空")
+
+    async def send() -> StoredObject:
+        with path.open("rb") as stream:
+            return await store.put_file(stream, object_key=object_key, content_type=content_type, size=size)
+
+    return await _upload_fresh(store, object_key, send)
+
+
+async def upload_media_bytes(
+    store: StorageProvider, data: bytes, *, object_key: str, content_type: str
+) -> StoredObject:
+    if not data:
+        raise ValueError("媒体文件为空")
+    return await _upload_fresh(
+        store, object_key, lambda: store.put_bytes(data, object_key=object_key, content_type=content_type)
+    )
+
+
+async def upload_media_spool(
+    store: StorageProvider, spool: BinaryIO, *, object_key: str, content_type: str, size: int
+) -> StoredObject:
+    if not size:
+        raise ValueError("媒体文件为空")
+
+    async def send() -> StoredObject:
+        spool.seek(0)
+        return await store.put_file(spool, object_key=object_key, content_type=content_type, size=size)
+
+    return await _upload_fresh(store, object_key, send)
 
 
 def _pending_key(store: StorageProvider) -> str:

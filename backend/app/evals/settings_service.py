@@ -830,7 +830,10 @@ def _parse_decimal_range(
         raise ValueError(f"{field_label} 必须为有效数值") from exc
     if not val.is_finite() or val <= min_exclusive or val > max_inclusive:
         raise ValueError(f"{field_label} 必须大于 {min_exclusive} 且不超过 {max_inclusive}")
-    return val.quantize(Decimal("0.0001"))
+    rounded = val.quantize(Decimal("0.0001"))
+    if rounded != val:
+        raise ValueError(f"{field_label} 最多支持四位小数")
+    return rounded
 
 
 async def update_eval_settings(

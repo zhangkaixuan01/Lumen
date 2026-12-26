@@ -45,6 +45,7 @@ from app.orchestration.approvals import (
 )
 from app.orchestration.direct_runner import (
     ExecutionCancelledError,
+    GenerationAttempt,
     NodeLockBusyError,
     NodeLockLostError,
     execute_node_directly,
@@ -73,6 +74,28 @@ async def _safe_set_task_cancelled(task_id: str) -> None:
         await set_task_cancelled(task_id)
     except Exception:
         pass
+
+
+def _can_replay_generation(
+    attempt: GenerationAttempt, exc: Exception, *, resume_id: str | None, terminal: bool
+) -> bool:
+    # A transient failure after a successful POST does not imply that resubmission is free.
+    if terminal:
+        return False
+    if resume_id or not attempt.started:
+        return True
+    if attempt.received:
+        return False
+    # Only an explicit submission rejection is safe. A timeout during a provider's
+    # internal GET/poll can happen after the paid creation has succeeded.
+    cause = exc.__cause__ or exc
+    response = getattr(cause, "response", None)
+    if isinstance(response, httpx.Response) and response.status_code == 429:
+        try:
+            return response.request.method == "POST"
+        except RuntimeError:
+            return False
+    return False
 
 
 def _is_transient_generation_error(exc: Exception) -> bool:
@@ -1330,6 +1353,7 @@ async def execute_generation_task(
             return {"status": "skipped", "task_id": task_id}
 
         succeeded = False
+        attempt = GenerationAttempt()
         is_graceful_land = False
         output: Any = None
         completed_upd: tuple[str, str, int] | None = None
@@ -1825,6 +1849,8 @@ async def execute_generation_task(
             try:
                 exec_params = inspect.signature(execute_node_directly).parameters
                 exec_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values())
+                if exec_var_kw or "generation_attempt" in exec_params:
+                    exec_kwargs["generation_attempt"] = attempt
                 if exec_var_kw or "run_id" in exec_params:
                     exec_kwargs["run_id"] = run_id
                 if exec_var_kw or "task_id" in exec_params:
@@ -1835,10 +1861,11 @@ async def execute_generation_task(
                     exec_kwargs["on_provider_task_created"] = _persist_provider_task_id
                 if exec_var_kw or "on_progress" in exec_params:
                     exec_kwargs["on_progress"] = _on_task_progress
-                if (exec_var_kw or "resume_provider_task_id" in exec_params) and (existing_provider_task_id):
-                    exec_kwargs["resume_provider_task_id"] = existing_provider_task_id
             except (TypeError, ValueError):
                 pass
+            if existing_provider_task_id:
+                # Never downgrade a resume to a new submission if signature inspection fails.
+                exec_kwargs["resume_provider_task_id"] = existing_provider_task_id
             output = await execute_node_directly(**exec_kwargs)
             task = await db.scalar(
                 select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
@@ -2336,7 +2363,7 @@ async def execute_generation_task(
                 return {"status": task.status, "task_id": task_id}
 
             db_pl = dict(task.result_payload or {})
-            saved_ptid = db_pl.get("provider_task_id") or payload.get("provider_task_id")
+            saved_ptid = str(db_pl.get("provider_task_id") or payload.get("provider_task_id") or "").strip() or None
             payload = {**db_pl, **payload}
             if saved_ptid:
                 payload["provider_task_id"] = saved_ptid
@@ -2344,8 +2371,10 @@ async def execute_generation_task(
                 payload["stop_after_land"] = True
             lock_retries = int(payload.get("lock_retries") or 0)
             if (
-                isinstance(exc, NodeLockBusyError) or "currently locked by another running task" in str(exc)
-            ) and lock_retries < 5:
+                (isinstance(exc, NodeLockBusyError) or "currently locked by another running task" in str(exc))
+                and lock_retries < 5
+                and not attempt.started
+            ):
                 payload["lock_retries"] = lock_retries + 1
                 lock_upd = await db.execute(
                     update(TaskItem)
@@ -2371,13 +2400,12 @@ async def execute_generation_task(
             if (
                 not isinstance(exc, NodeLockLostError)
                 and _is_transient_generation_error(exc)
+                and _can_replay_generation(attempt, exc, resume_id=saved_ptid, terminal=is_vendor_task_terminal)
                 and transient_retries < MAX_TRANSIENT_GENERATION_RETRIES
                 and can_retry_after_cancel
             ):
                 defer_sec = 3 * (2**transient_retries)
                 payload["transient_retries"] = transient_retries + 1
-                if is_vendor_task_terminal:
-                    payload.pop("provider_task_id", None)
                 tr_upd = await db.execute(
                     update(TaskItem)
                     .where(TaskItem.id == task_id, TaskItem.status == "running")

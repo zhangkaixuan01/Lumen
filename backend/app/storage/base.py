@@ -942,7 +942,10 @@ class StorageProvider(ABC):
                 filename=filename,
                 content_type=content_type,
             )
-            return await self.put_file(
+            from app.storage.media import upload_media_spool
+
+            return await upload_media_spool(
+                self,
                 spool,
                 object_key=object_key,
                 content_type=content_type,
