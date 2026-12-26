@@ -367,6 +367,34 @@ async def stage_layers(
     return node
 
 
+async def _dubbed_video_target(
+    db: AsyncSession, audio: CanvasNode, linked_id: str, allow_discovery: bool
+) -> CanvasNode | None:
+    """Reuse only an available video that still belongs to this audio."""
+    stmt = select(CanvasNode).where(
+        CanvasNode.canvas_id == audio.canvas_id,
+        CanvasNode.node_type == "video",
+        CanvasNode.status.in_(("idle", "done", "failed")),
+    )
+    if linked_id:
+        stmt = stmt.where(CanvasNode.id == linked_id)
+    elif allow_discovery:
+        # Legacy outputs may only have an edge. Do not follow it if the user
+        # explicitly removed the link while the current request was in flight.
+        targets = select(CanvasEdge.target_node_id).where(
+            CanvasEdge.canvas_id == audio.canvas_id, CanvasEdge.source_node_id == audio.id
+        )
+        stmt = stmt.where(CanvasNode.id.in_(targets)).order_by(CanvasNode.id)
+    else:
+        return None
+    rows = await db.scalars(stmt.with_for_update(skip_locked=True).execution_options(populate_existing=True))
+    for video in rows:
+        source = str((video.output or {}).get("derived_from_audio_node_id") or "").strip()
+        if source == audio.id and not (video.config or {}).get("locked"):
+            return video
+    return None
+
+
 async def stage_audio_outputs(
     *,
     db: AsyncSession,
@@ -377,8 +405,7 @@ async def stage_audio_outputs(
     node_id: str,
     execution_mode: str,
     prompt: str,
-    prev_output: dict[str, Any],
-    fresh_output: dict[str, Any],
+    allow_video_discovery: bool,
     generated_provider_name: str | None,
     extra_audio_stem_entries: list[dict[str, Any]],
     dubbed_video_entry: dict[str, Any] | None,
@@ -495,58 +522,9 @@ async def stage_audio_outputs(
             dubbed_video_entry["generation_provider"] = generated_provider_name
         v_title = f"{base_aud_title} · {dubbed_video_title_suffix or '配音视频'}"[:200]
 
-        # Look up existing derived dubbed video node in place (`prev_output.derived_dubbed_video_node_id`,
-        # falling back ONLY when empty to an unlocked outgoing `video` edge with explicit derived provenance)
-        # so re-running stacks versions cleanly without clobbering unrelated downstream videos or locked nodes!
-        existing_dub_vid: CanvasNode | None = None
-        cand_dub_id = str(
-            prev_output.get("derived_dubbed_video_node_id") or fresh_output.get("derived_dubbed_video_node_id") or ""
-        ).strip()
-        if cand_dub_id:
-            cand_nd = await db.scalar(
-                select(CanvasNode)
-                .where(
-                    CanvasNode.id == cand_dub_id,
-                    CanvasNode.canvas_id == canvas_id,
-                )
-                .execution_options(populate_existing=True)
-            )
-            if cand_nd is not None and cand_nd.node_type == "video" and not bool((cand_nd.config or {}).get("locked")):
-                existing_dub_vid = cand_nd
-        elif existing_dub_vid is None:
-            out_vid_edges = list(
-                (
-                    await db.scalars(
-                        select(CanvasEdge).where(
-                            CanvasEdge.canvas_id == canvas_id,
-                            CanvasEdge.source_node_id == node_id,
-                        )
-                    )
-                ).all()
-            )
-            out_tgt_ids = [oe.target_node_id for oe in out_vid_edges if oe.target_node_id]
-            if out_tgt_ids:
-                out_tgts = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode)
-                            .where(
-                                CanvasNode.canvas_id == canvas_id,
-                                CanvasNode.id.in_(out_tgt_ids),
-                                CanvasNode.node_type == "video",
-                            )
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                for cand_nd in out_tgts:
-                    if (
-                        not bool((cand_nd.config or {}).get("locked"))
-                        and str((cand_nd.output or {}).get("derived_from_audio_node_id") or "").strip() == node_id
-                    ):
-                        existing_dub_vid = cand_nd
-                        break
-
+        existing_dub_vid = await _dubbed_video_target(
+            db, node, str(merged_output.get("derived_dubbed_video_node_id") or "").strip(), allow_video_discovery
+        )
         if existing_dub_vid is not None:
             before_dub_status = str(existing_dub_vid.status or "done")
             old_dub_out = dict(existing_dub_vid.output or {})

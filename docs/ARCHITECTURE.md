@@ -2,6 +2,27 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 8B 节点生成与事务
+
+手动作业由 [direct_jobs.py](../backend/app/services/direct_jobs.py) 受理和领取。Agent 作业由 [task_executor.py](../backend/app/orchestration/task_executor.py) 领取和决定是否重试。两条路径都调用 [execute_node_directly](../backend/app/orchestration/direct_runner.py)，各自保留原有任务编号、回执和取消规则。
+
+| 修改场景 | 首先查看 | 需要保持的行为 |
+| --- | --- | --- |
+| 单次参数与模型选择 | [direct_inputs](../backend/app/orchestration/direct_inputs.py)、[direct_models](../backend/app/orchestration/direct_models.py) | 复制参数后分离遮罩、临时角色、草稿任务号与覆写确认。沙箱和真实生成复用模型及画幅决策 |
+| 模型输入与结果解析 | [文本](../backend/app/orchestration/direct_text.py)、[图像](../backend/app/orchestration/direct_image.py)、[视频](../backend/app/orchestration/direct_video.py)、[音频](../backend/app/orchestration/direct_audio.py)、[沙箱](../backend/app/orchestration/direct_sandbox.py) | 每个模态准备请求并返回候选结果与待写资源。沙箱不发起计费调用，已有视频任务号时禁止用模拟结果代替续查 |
+| 请求、取消与用量 | [direct_dispatch](../backend/app/orchestration/direct_dispatch.py)、[provider_call](../backend/app/orchestration/provider_call.py) | 在审计开始前、审计等待结束后复核执行条件。实际注册音色前另行检查。视频只有显式支持 `resume_task_id` 的方法可以续查 |
+| 结果合并与派生节点 | [direct_result](../backend/app/orchestration/direct_result.py)、[derived_outputs](../backend/app/orchestration/derived_outputs.py)、[voice_backfill](../backend/app/orchestration/voice_backfill.py) | 用加锁后重新读取的节点计算版本。合并结果时保留等待期间修改的提示词、音色选择和配音视频关联。撤销快照只返回给调用方 |
+
+**发送前**，手动作业在新会话中复核权限、输入来源和准备阶段规范化的配置。Agent 复核任务状态和目标节点。声音注册和主生成均可能产生费用。遇到超时且无法确定是否受理时，沿用保守重试规则。已有视频任务号的续查与新建请求分开处理。
+
+**写入时**，入口按画布、节点的顺序加锁。手动作业复核权限和来源，允许用户在等待时编辑下一次提示词。输出、资源记录、派生节点、手动任务完成回执和待同步记录一起提交。Agent 在提交前再次读取任务，区分取消和允许当前任务完成的 `stop_after_land`。提交前检查租约，失败时回滚本次结果事务。外部存储写入和供应商计费独立于数据库事务。
+
+**并发编辑**时，角色卡回填要比较生成前和写入时的画布、文件夹与角色声音字段。匹配依据变化或文件夹正被锁定时，跳过自动回填，仍保存音频。配音视频仅在来源匹配且节点空闲可写时追加版本。仅最初缺少关联的旧输出允许从连线查找目标。取消后的节点恢复先核对任务归属，任务已经结束时不再重置节点。
+
+**提交后**，入口发布 `node.output` 及相关事件。主输出和必要的 `canvas.patch` 均投递成功后，通过[独立短会话](../backend/app/services/canvas_delivery.py)确认同步。发布或确认失败时保留同步记录。封面更新失败不会触发重新生成。进度事件可能在提交前到达。
+
+验证入口包括[输入与重试](../backend/tests/test_direct_generation.py)、[手动作业和 Agent 竞争](../backend/tests/test_canvas_stability.py)、[视频续查和停止](../backend/tests/test_confirm_mode_and_graceful_stop.py)及[声音注册](../backend/tests/test_voice_cloning.py)。按[稳定性指南](STABILITY.md)使用隔离的 PostgreSQL 与 Redis 执行并发用例。
+
 ## 8A 共享规则与会话缓存
 
 - [styleMentionCache.ts](../frontend/src/store/styleMentionCache.ts) 管理风格卡列表、预热请求和订阅。只复用同一用户范围与刷新计数下仍有效的请求。清空缓存会废弃请求并通知打开的菜单。菜单从同一份快照读取数据，刷新失败不能重新启用旧版本。首页在登录身份变化时清空已选风格卡，保留正在编辑的正文。[styleReferences.ts](../frontend/src/store/styleReferences.ts) 保存历史消息回填所需的标题和画幅，退出或切换账号后只保留内置默认值。
@@ -26,7 +47,7 @@
 | 边界 | 入口负责 | 独立模块负责 | 必须保持的行为 |
 | --- | --- | --- | --- |
 | 批量画布操作 | `execute_canvas_ops_batch` 负责幂等、锁、按序分派、提交、回滚和事件发送 | 媒体预处理、批次内索引和变更记录、按领域分组的操作处理器 | 同批引用可以前后衔接，单项校验失败可以继续，未捕获的异常回滚整批。提交前不发送变更事件 |
-| 节点生成 | `execute_node_directly` 负责节点锁、取消、供应商调用生命周期和落库 | 输入引用、提示词、媒体和字幕规则 | 续查原任务、用量审计、输出版本与取消语义一致 |
+| 节点生成 | `execute_node_directly` 负责节点锁、取消、事务和投递 | 输入引用、模态请求、审计和结果合并 | 续查原任务、用量审计、输出版本与取消语义一致 |
 | Agent 会话 | `run_canvas_agent_session` 负责租约、模型循环、挂起及恢复 | 上下文构造、生成结果汇总与恢复提示 | 跨轮信息、权限范围、任务唤醒与流式事件顺序一致 |
 | 画布与运行状态 | Zustand 单例拥有生命周期和订阅 | 数据映射、派生索引、局部状态转换与动作分组 | 保留订阅引用、撤销边界、乱序事件保护和用户隔离 |
 | 媒体节点与设置 | 节点保留交互编排，设置窗口管理导航 | 无副作用参数规则、通用交互、独立展示组件和设置分区 | 保留模型能力差异、引用顺序、计价和表单行为 |
@@ -82,4 +103,4 @@
 - 新增操作在 [操作目录](../backend/app/agents/ops/ops_catalog.py) 和分派入口同步登记。先验证同批创建与连线，再模拟中途失败并用相同引用重试。检查提交后的消息、别名和跨会话状态。
 - 本轮没有新增表、迁移、依赖或环境变量。回退时将对应入口、依赖模块、测试与构建产物按版本一起恢复，避免只替换入口。发布后核对运行中的 API 和 worker 版本，检查任务的恢复与去重。
 
-生成入口仍负责供应商请求和审计，会话入口仍负责流式循环与挂起。后续改动应先为相关路径补充取消、超时、恢复和费用断言，再分离具体供应商调用。音视频节点的专用参数表单仍然较大，可在对应模型规则变更时继续拆分。
+生成入口上限为 1250 行。架构检查禁止生成子模块自行提交、回滚、发布完成事件或确认同步。新增供应商调用时，先补充取消、超时、恢复和用量断言。会话入口继续负责流式循环与挂起。音视频节点的专用参数表单仍然较大，可在对应模型规则变更时继续拆分。

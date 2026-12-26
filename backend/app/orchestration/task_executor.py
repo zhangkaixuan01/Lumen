@@ -777,6 +777,77 @@ async def _cascade_cancel_dependents_and_sync_cost(
     return True
 
 
+async def _cancel_running_generation(
+    db: AsyncSession, task: TaskItem, *, run_id: str, node_id: str, message: str, agent_name: str
+) -> dict[str, Any]:
+    """Only a running task can reset its node. Revalidate under the run lock before flushing."""
+    task_id = task.id
+    if task.status != "running" or task.run_id != run_id or task.target_node_id != node_id:
+        return {"status": task.status, "task_id": task_id}
+    task.status = "cancelled"
+    task.progress = 0
+    task.error_message = task.error_message or message
+    cancel_nodes: list[CanvasNode] = []
+    cancel_sse: list[tuple[str, CanvasEvent]] = []
+    with db.no_autoflush:
+        node_c = await db.scalar(
+            select(CanvasNode).where(CanvasNode.id == node_id).execution_options(populate_existing=True)
+        )
+    if node_c is not None:
+        if node_c.status in ("generating", "queued", "needs_review"):
+            node_c.status = _reset_cancelled_node_status(node_c)
+            cancel_sse.append(
+                (
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=node_c.id,
+                        data={
+                            "status": node_c.status,
+                            "progress": 0,
+                            "message": task.error_message,
+                        },
+                    ),
+                )
+            )
+        cancel_nodes.append(node_c)
+    settled = await _cascade_cancel_dependents_and_sync_cost(
+        db,
+        run_id=run_id,
+        canvas_id=task.canvas_id,
+        failed_or_cancelled_ids={task.id},
+        reason_prefix=task.error_message,
+        extra_updated_nodes=cancel_nodes or None,
+        deferred_sse_events=cancel_sse or None,
+        prune_cancelled_changeset=True,
+        guard_running_task_id=task_id,
+        allow_cancelled_parent_for_graceful_land=True,
+    )
+    if not settled:
+        return {"status": "cancelled", "task_id": task_id}
+    await _safe_set_task_cancelled(task.id)
+    await _safe_publish(
+        task.canvas_id,
+        CanvasEvent(
+            type="task.item.updated",
+            canvas_id=task.canvas_id,
+            run_id=run_id,
+            node_id=task.target_node_id,
+            data={
+                "task_id": task.id,
+                "status": "cancelled",
+                "progress": 0,
+                "error": task.error_message,
+                "agent_name": agent_name,
+            },
+        ),
+    )
+    await _try_wake_run_if_ready(run_id)
+    return {"status": "cancelled", "task_id": task_id}
+
+
 async def execute_generation_task(
     *,
     task_id: str,
@@ -1886,64 +1957,16 @@ async def execute_generation_task(
                 or task.status == "cancelled"
                 or await is_task_cancelled(task_id)
             ):
-                task.status = "cancelled"
-                task.progress = 0
-                task.error_message = task.error_message or "任务已手动停止"
-                await _safe_set_task_cancelled(task.id)
-                post_cancel_nodes: list[CanvasNode] = []
-                post_cancel_sse: list[tuple[str, CanvasEvent]] = []
-                with db.no_autoflush:
-                    node_post = await db.scalar(
-                        select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
-                    )
-                if node_post is not None:
-                    if node_post.status in ("generating", "queued", "needs_review"):
-                        node_post.status = _reset_cancelled_node_status(node_post)
-                        post_cancel_sse.append(
-                            (
-                                task.canvas_id,
-                                CanvasEvent(
-                                    type="node.status",
-                                    canvas_id=task.canvas_id,
-                                    run_id=run_id,
-                                    node_id=node_post.id,
-                                    data={
-                                        "status": node_post.status,
-                                        "progress": 0,
-                                        "message": task.error_message,
-                                    },
-                                ),
-                            )
-                        )
-                    post_cancel_nodes.append(node_post)
-                await _cascade_cancel_dependents_and_sync_cost(
+                return await _cancel_running_generation(
                     db,
+                    task,
                     run_id=run_id,
-                    canvas_id=task.canvas_id,
-                    failed_or_cancelled_ids={task.id},
-                    reason_prefix=task.error_message or "任务已手动停止",
-                    extra_updated_nodes=post_cancel_nodes or None,
-                    deferred_sse_events=post_cancel_sse or None,
-                    prune_cancelled_changeset=True,
+                    node_id=node_id_str,
+                    message="任务已手动停止",
+                    agent_name=payload.get("agent_name", "Agent"),
                 )
-                await _safe_publish(
-                    task.canvas_id,
-                    CanvasEvent(
-                        type="task.item.updated",
-                        canvas_id=task.canvas_id,
-                        run_id=run_id,
-                        node_id=task.target_node_id,
-                        data={
-                            "task_id": task.id,
-                            "status": "cancelled",
-                            "progress": 0,
-                            "error": task.error_message or "任务已手动停止",
-                            "agent_name": payload.get("agent_name", "Agent"),
-                        },
-                    ),
-                )
-                await _try_wake_run_if_ready(run_id)
-                return {"status": "cancelled", "task_id": task_id}
+            if task.status != "running" or task.run_id != run_id or task.target_node_id != node_id_str:
+                return {"status": task.status, "task_id": task_id}
             sub_grp_before = output.pop("_updated_subtitle_group_before", None) if isinstance(output, dict) else None
             layer_grp_before = output.pop("_updated_layer_group_before", None) if isinstance(output, dict) else None
             audio_derived_grp_before = (
@@ -2226,64 +2249,14 @@ async def execute_generation_task(
                 await _safe_set_task_cancelled(task_id)
                 await _try_wake_run_if_ready(run_id)
                 return {"status": "cancelled", "task_id": task_id}
-            task.status = "cancelled"
-            task.progress = 0
-            task.error_message = task.error_message or str(exc) or "任务已取消"
-            cancel_nodes: list[CanvasNode] = []
-            cancel_sse: list[tuple[str, CanvasEvent]] = []
-            with db.no_autoflush:
-                node_c = await db.scalar(
-                    select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
-                )
-            if node_c is not None:
-                if node_c.status in ("generating", "queued", "needs_review"):
-                    node_c.status = _reset_cancelled_node_status(node_c)
-                    cancel_sse.append(
-                        (
-                            task.canvas_id,
-                            CanvasEvent(
-                                type="node.status",
-                                canvas_id=task.canvas_id,
-                                run_id=run_id,
-                                node_id=node_c.id,
-                                data={
-                                    "status": node_c.status,
-                                    "progress": 0,
-                                    "message": task.error_message,
-                                },
-                            ),
-                        )
-                    )
-                cancel_nodes.append(node_c)
-            await _cascade_cancel_dependents_and_sync_cost(
+            return await _cancel_running_generation(
                 db,
+                task,
                 run_id=run_id,
-                canvas_id=task.canvas_id,
-                failed_or_cancelled_ids={task.id},
-                reason_prefix=task.error_message,
-                extra_updated_nodes=cancel_nodes or None,
-                deferred_sse_events=cancel_sse or None,
-                prune_cancelled_changeset=True,
+                node_id=node_id_str,
+                message=str(exc) or "任务已取消",
+                agent_name=payload.get("agent_name", "Agent"),
             )
-            await _safe_set_task_cancelled(task.id)
-            await _safe_publish(
-                task.canvas_id,
-                CanvasEvent(
-                    type="task.item.updated",
-                    canvas_id=task.canvas_id,
-                    run_id=run_id,
-                    node_id=task.target_node_id,
-                    data={
-                        "task_id": task.id,
-                        "status": "cancelled",
-                        "progress": 0,
-                        "error": task.error_message,
-                        "agent_name": payload.get("agent_name", "Agent"),
-                    },
-                ),
-            )
-            await _try_wake_run_if_ready(run_id)
-            return {"status": "cancelled", "task_id": task_id}
         except Retry:
             raise
         except Exception as exc:

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIMIT = 3000
 LIMITS = {
     "backend/app/agents/ops/batch_executor.py": 650,
-    "backend/app/orchestration/direct_runner.py": 6020,
+    "backend/app/orchestration/direct_runner.py": 1250,
     "backend/app/orchestration/session_runner.py": 4380,
     "backend/app/agents/perception.py": 4950,
     "backend/app/agents/context.py": 3750,
@@ -103,6 +103,7 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
         # rules also apply to imports deferred to a function or request.
         top_level = {n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))}
         graph[key] = set()
+        direct_stage = module.startswith(f"{ORCHESTRATION}.direct_") and module != f"{ORCHESTRATION}.direct_runner"
         for node, deferred in runtime_nodes(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
                 for target in imports(node, package, known):
@@ -123,8 +124,21 @@ def check_boundaries(sources: dict[str, str]) -> list[str]:
                             used_routes.add(edge)
                         else:
                             forbidden = True
+                    if module == f"{ORCHESTRATION}.direct_inputs" and target.startswith(("app.models", "sqlalchemy")):
+                        forbidden = True
                     if forbidden:
                         errors.append(f"{module}:{node.lineno} must not import {target}")
+            if direct_stage and isinstance(node, ast.Call):
+                method = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if method in {
+                    "commit",
+                    "rollback",
+                    "_safe_publish",
+                    "publish_canvas_event",
+                    "reserve_sync",
+                    "acknowledge_sync",
+                }:
+                    errors.append(f"{module}:{node.lineno} {method} belongs to direct_runner")
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if not (module.startswith(OPS + ".") and node.name.startswith("dispatch_")):

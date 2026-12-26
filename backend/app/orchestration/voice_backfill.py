@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -246,6 +247,27 @@ def _select_unambiguous_card_for_vc_backfill(
     return hit[0] if hit is not None else None
 
 
+def _voice_fields(scope: Canvas | CanvasFolder | None) -> tuple[tuple[str, ...], ...]:
+    cards = (scope.settings or {}).get("character_cards") if scope else None
+    if not isinstance(cards, list):
+        return ()
+    keys = ("id", "name", "aliases", "voice_id", "voice_clone_id", "voice_model_spec", "voice_reference_audio_url")
+    return tuple(tuple(str(c.get(k) or "") for k in keys) for c in cards if isinstance(c, dict))
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceCardSnapshot:
+    """Identity and voice fields used for selection, including implicit title/URL matches."""
+
+    folder_id: str | None
+    canvas_cards: tuple[tuple[str, ...], ...]
+    folder_cards: tuple[tuple[str, ...], ...]
+
+    @classmethod
+    def capture(cls, canvas: Canvas | None, folder: CanvasFolder | None) -> VoiceCardSnapshot:
+        return cls(canvas.folder_id if canvas else None, _voice_fields(canvas), _voice_fields(folder))
+
+
 async def stage_voice_backfill(
     *,
     db: AsyncSession,
@@ -255,6 +277,7 @@ async def stage_voice_backfill(
     owner_user_id: str | None,
     requester_user_id: str | None,
     matched_cards: list[dict[str, Any]],
+    voice_cards: VoiceCardSnapshot,
     resolved_voice_clone_id: str,
     resolved_vc_row: UserVoiceClone | None,
     resolved_vc_source_url: str,
@@ -406,16 +429,20 @@ async def stage_voice_backfill(
             fresh_folder = await db.scalar(
                 select(CanvasFolder)
                 .where(CanvasFolder.id == fresh_canvas.folder_id)
+                .with_for_update(skip_locked=True)
                 .execution_options(populate_existing=True)
             )
             if fresh_folder is None:
-                fresh_folder = await db.get(CanvasFolder, fresh_canvas.folder_id)
-            if fresh_folder is not None:
-                eff_folder_uid = requester_user_id or owner_user_id
-                if eff_folder_uid:
-                    can_edit_folder, _ = await resolve_folder_access(db, fresh_folder, eff_folder_uid)
-                elif not fresh_folder.user_id and fresh_folder.space_type != "team":
-                    can_edit_folder = True
+                # Folder edits take the folder lock first. Never wait in reverse
+                # order with the canvas already locked for a paid result.
+                return None, None
+            eff_folder_uid = requester_user_id or owner_user_id
+            if eff_folder_uid:
+                can_edit_folder, _ = await resolve_folder_access(db, fresh_folder, eff_folder_uid)
+            elif not fresh_folder.user_id and fresh_folder.space_type != "team":
+                can_edit_folder = True
+        if voice_cards != VoiceCardSnapshot.capture(fresh_canvas, fresh_folder):
+            return None, None
 
         eff_actor_uid = requester_user_id or owner_user_id
         is_shared_canvas = bool(

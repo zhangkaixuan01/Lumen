@@ -601,7 +601,9 @@ async def test_manual_stop_before_vendor_call_aborts_with_zero_spend(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
 async def test_hard_cancel_discards_in_flight_vendor_result(
+    replacement: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -743,6 +745,22 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
         )
         await db_cancel.commit()
 
+    if replacement:
+        from app.services import direct_jobs
+
+        async with maker() as new_db:
+            target = await new_db.get(CanvasNode, "nod_hc_1")
+            await direct_jobs.reserve(
+                new_db,
+                target.id,
+                "usr_hc_1",
+                "replacement",
+                "payload",
+                {},
+                validated_target=direct_jobs.target_key(target),
+                busy=False,
+            )
+
     allow_vendor_finish.set()
     exec_res = await asyncio.wait_for(worker_task, timeout=10.0)
     assert exec_res["status"] == "cancelled"
@@ -750,7 +768,7 @@ async def test_hard_cancel_discards_in_flight_vendor_result(
     async with maker() as db_after:
         nd_after = await db_after.get(CanvasNode, "nod_hc_1")
         t_after = await db_after.get(TaskItem, "tsk_hc_1")
-        assert nd_after is not None and nd_after.status == "idle"
+        assert nd_after is not None and nd_after.status == ("queued" if replacement else "idle")
         assert not (nd_after.output or {}).get("url"), "Hard cancel MUST discard in-flight media!"
         assert t_after is not None and t_after.status == "cancelled"
 

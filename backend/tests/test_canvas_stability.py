@@ -994,3 +994,546 @@ async def test_manual_worker_does_not_relock_a_committed_node(manual, monkeypatc
     monkeypatch.setattr(direct_jobs, "terminate", terminate)
     assert (await m.run())["status"] == "done"
     terminate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        None,
+        "lost_preparing",
+        "edit_before_send",
+        "cancel",
+        "source",
+        "revoke",
+        "lost",
+        "finish",
+        "commit",
+        "publish",
+        "ack",
+    ],
+)
+async def test_manual_generation_boundaries(manual, monkeypatch, interrupt):
+    """Exercise the real worker with one synthetic paid call and independent observers."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.core.config import get_settings
+    from app.orchestration import direct_runner
+    from app.providers.base import TextGenerationResult
+    from app.services import direct_jobs
+    from app.workers import arq_worker
+
+    m = manual
+    events = []
+    leases = []
+    pending = []
+    visible_results = []
+    if interrupt == "source":
+        source_id = (await _node(m.c, m.base, output={"text": "upstream"}))["id"]
+        (
+            await m.c.post(m.base + "/edges", json={"source_node_id": source_id, "target_node_id": m.node})
+        ).raise_for_status()
+    node_lease = direct_runner.NodeLease
+    claim, prepare, check, finish = direct_jobs.claim, direct_jobs.prepare, direct_jobs.check_inputs, direct_jobs.finish
+    reserve, acknowledge = direct_runner.reserve_sync, direct_runner.acknowledge_sync
+    commit = AsyncSession.commit
+
+    def capture_lease(*args):
+        lease = node_lease(*args)
+        leases.append(lease)
+        return lease
+
+    async def claimed(*args, **kwargs):
+        result = await claim(*args, **kwargs)
+        if result:
+            events.append("claim")
+        return result
+
+    async def prepared(*args, **kwargs):
+        value = await prepare(*args, **kwargs)
+        events.append("prepare")
+        if interrupt == "lost_preparing":
+            leases[0].lost.set()
+        return value
+
+    async def checked(*args, **kwargs):
+        events.append("guard" if kwargs.get("expected_config") else "validate")
+        return await check(*args, **kwargs)
+
+    async def edit_prompt():
+        async with m.factory() as other:
+            node = await other.get(CanvasNode, m.node)
+            node.config = {**node.config, "prompt": "next"}
+            await other.commit()
+
+    async def begin(**kwargs):
+        events.append("audit")
+        if interrupt == "edit_before_send":
+            await edit_prompt()
+        if interrupt == "cancel":
+            (await m.c.post(f"{m.base}/nodes/{m.node}/cancel-generation")).raise_for_status()
+        return SimpleNamespace(bind=nullcontext, finish=audit_finish)
+
+    audit_finish = AsyncMock()
+
+    async def generate(req):
+        events.append("submit")
+        assert req.prompt.startswith("hello")
+        if interrupt == "source":
+            assert "upstream" in req.prompt
+            async with m.factory() as other:
+                src = await other.get(CanvasNode, source_id)
+                src.output = {"text": "different"}
+                await other.commit()
+        if interrupt == "revoke":
+            from app.models.user import User
+
+            async with m.factory() as other:
+                owner = await other.get(User, m.user)
+                owner.is_active = False
+                await other.commit()
+        await edit_prompt()
+        events.append("result")
+        return TextGenerationResult("deepseek", "fake", "answer", usage={"total_tokens": 9})
+
+    async def finished(db, node, job_id):
+        events.append("finish")
+        if interrupt == "finish":
+            return False
+        ok = await finish(db, node, job_id)
+        if interrupt == "lost":
+            leases[0].lost.set()
+        return ok
+
+    def reserved(db, canvas_id):
+        events.append("reserve")
+        pending.append(reserve(db, canvas_id))
+        return pending[0]
+
+    async def committed(db):
+        if pending and pending[0] in db.new:
+            if interrupt == "commit":
+                raise RuntimeError("injected commit failure")
+            await commit(db)
+            events.append("commit")
+        else:
+            await commit(db)
+
+    async def publish(canvas_id, event):
+        if event.type == "node.output":
+            events.append("publish")
+            assert event.data["prompt"] == "next"
+            assert event.data["output"]["prompt"] == "hello"
+            async with m.factory() as other:
+                assert (await other.get(CanvasNode, m.node)).output["text"] == "answer"
+                assert await other.get(CanvasSyncRequest, pending[0].id)
+            visible_results.append(event.data["output"]["text"])
+            return interrupt != "publish"
+        return True
+
+    async def acknowledged(db, request):
+        events.append("ack")
+        if interrupt == "ack":
+            raise RuntimeError("injected late failure")
+        await acknowledge(db, request)
+
+    provider = SimpleNamespace(provider_name="deepseek", generate_text=generate)
+    models = SimpleNamespace(
+        settings=get_settings().model_copy(update={"deepseek_api_key": "fake"}),
+        resolve_agent_llm=lambda spec: (provider, "fake"),
+    )
+    monkeypatch.setattr(arq_worker, "resolve_user_registry", AsyncMock(return_value=models))
+    monkeypatch.setattr(direct_runner, "NodeLease", capture_lease)
+    monkeypatch.setattr(direct_runner, "begin_audit", begin)
+    monkeypatch.setattr(direct_jobs, "claim", claimed)
+    monkeypatch.setattr(direct_jobs, "prepare", prepared)
+    monkeypatch.setattr(direct_jobs, "check_inputs", checked)
+    monkeypatch.setattr(direct_jobs, "finish", finished)
+    monkeypatch.setattr(direct_runner, "reserve_sync", reserved)
+    monkeypatch.setattr(AsyncSession, "commit", committed)
+    monkeypatch.setattr(direct_runner, "_safe_publish", publish)
+    monkeypatch.setattr(direct_runner, "acknowledge_sync", acknowledged)
+    assert (await m.submit()).status_code == 202
+    outcome = await m.run()
+    assert (await m.run())["status"] == "skipped"
+    assert len(leases) == 1 and leases[0].renewal.done()
+    direct_runner.release_node_lock.assert_awaited_once()
+    if interrupt == "lost_preparing":
+        assert events[-1] == "prepare" and "submit" not in events
+        async with m.factory() as db:
+            assert (await db.get(CanvasNode, m.node)).config.get("prompt") != "hello"
+        return
+    assert events.index("claim") < events.index("prepare") < events.index("guard") < events.index("audit")
+    if interrupt == "revoke":
+        from app.models.direct_job import DirectJob
+
+        async with m.factory() as db:
+            status = await db.scalar(select(DirectJob.status).where(DirectJob.node_id == m.node))
+    else:
+        status = (await m.statuses())["first"]["status"]
+    audit_finish.assert_awaited_once()
+    if interrupt in ("edit_before_send", "cancel"):
+        assert "submit" not in events and "finish" not in events
+        assert status == ("cancelled" if interrupt == "cancel" else "failed")
+        assert audit_finish.await_args.kwargs["status"] == status
+        return
+    assert events.count("submit") == 1
+    assert events.index("audit") < events.index("guard", events.index("audit")) < events.index("submit")
+    assert events.index("submit") < events.index("result")
+    if interrupt in ("source", "revoke"):
+        assert outcome["status"] == status == "failed"
+        assert "finish" not in events and "publish" not in events
+        async with m.factory() as db:
+            assert not (await db.get(CanvasNode, m.node)).output.get("text")
+        return
+    assert events.index("result") < events.index("finish")
+    assert audit_finish.await_args.kwargs["usage"] == {"total_tokens": 9}
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assert node.config["prompt"] == "next"
+        if interrupt in ("finish", "commit", "lost"):
+            assert "commit" not in events and "publish" not in events and "ack" not in events
+            assert status in ("failed", "cancelled") and not node.output.get("text")
+            return
+        assert outcome["status"] == status == "done"
+        assert visible_results == ["answer"] and outcome["output"]["text"] == "answer"
+        assert node.output["text"] == "answer" and len(node.output["versions"]) == 1
+        assert events.index("finish") < events.index("reserve") < events.index("commit") < events.index("publish")
+        assert ("ack" in events) == (interrupt != "publish")
+        assert (await db.get(CanvasSyncRequest, pending[0].id) is not None) == (interrupt in ("publish", "ack"))
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_manual_image_and_asset_share_the_completion_transaction(manual, monkeypatch, tmp_path, rollback):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.core.config import Settings
+    from app.models.asset import Asset
+    from app.orchestration import direct_runner
+    from app.providers import MediaGenerationResult, ModelRegistry
+    from app.services import direct_jobs
+    from app.storage.local import LocalStorageProvider
+    from app.workers import arq_worker
+
+    m = manual
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.node_type = "image"
+        canvas_id = node.canvas_id
+        await db.commit()
+
+    settings = Settings(storage_local_root=str(tmp_path / "assets"), volcengine_ark_api_key="fake")
+    storage = LocalStorageProvider(settings)
+    registry = ModelRegistry(settings)
+    model = "doubao-seedream-5-5-261028"
+    provider = SimpleNamespace(
+        provider_name="volcengine",
+        generate_image=AsyncMock(
+            return_value=MediaGenerationResult(
+                "volcengine", model, media_bytes=b'<svg xmlns="http://www.w3.org/2000/svg"/>', mime_type="image/svg+xml"
+            )
+        ),
+    )
+    audit = SimpleNamespace(bind=nullcontext, finish=AsyncMock())
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(registry, "resolve_image", lambda spec: (provider, model))
+    monkeypatch.setattr(arq_worker, "resolve_user_registry", AsyncMock(return_value=registry))
+    monkeypatch.setattr(arq_worker, "get_storage_provider", lambda: storage)
+    monkeypatch.setattr(direct_runner, "begin_audit", AsyncMock(return_value=audit))
+    monkeypatch.setattr(direct_runner, "_safe_publish", publish)
+    finish = direct_jobs.finish
+    observed = []
+
+    async def record_finish(db, node, job_id):
+        ok = await finish(db, node, job_id)
+        await db.flush()
+        asset = await db.get(Asset, node.output["asset_id"])
+        observed.append((asset.id, asset.meta["user_id"], asset.meta["source_node_id"]))
+        return ok and not rollback
+
+    monkeypatch.setattr(direct_jobs, "finish", record_finish)
+    response = await m.c.post(
+        f"nodes/{m.node}/execute-direct", json={"model": f"volcengine:{model}", "request_id": "first", "prompt": "test"}
+    )
+    assert response.status_code == 202
+    result = await m.run()
+    assert len(observed) == 1 and observed[0][1:] == (m.user, m.node)
+    provider.generate_image.assert_awaited_once()
+    assert audit.finish.await_args.kwargs["status"] == "success"
+    assert result["status"] == ("cancelled" if rollback else "done")
+    assert [c.args[1].type for c in publish.await_args_list].count("node.output") == (0 if rollback else 1)
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assets = list(await db.scalars(select(Asset.id).where(Asset.canvas_id == canvas_id)))
+        canvas = await db.get(Canvas, canvas_id)
+        assert (canvas.cover_url or None) == (None if rollback else node.output["url"])
+        assert assets == ([] if rollback else [observed[0][0]])
+        assert node.output.get("asset_id") == (None if rollback else observed[0][0])
+
+
+@pytest.mark.parametrize("stop", ["before_send", "during_stage", "after_land"])
+async def test_agent_stop_at_dispatch_and_write_boundaries(manual, monkeypatch, stop):
+    """Redis can lag the task row while an audit insert or a canvas lock is pending."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.core import redis
+    from app.core.config import Settings
+    from app.models.task import TaskItem
+    from app.orchestration import direct_runner
+    from app.providers import ModelRegistry, TextGenerationResult
+
+    m = manual
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        run = AgentRun(canvas_id=node.canvas_id, goal="test", status="waiting_generation")
+        db.add(run)
+        await db.flush()
+        task = TaskItem(
+            canvas_id=node.canvas_id,
+            run_id=run.id,
+            target_node_id=node.id,
+            title="test",
+            assigned_agent="text_agent",
+            instruction="test",
+            status="running",
+        )
+        db.add(task)
+        await db.commit()
+        run_id, task_id = run.id, task.id
+
+    async def stop_task():
+        async with m.factory() as other:
+            row = await other.get(TaskItem, task_id)
+            if stop == "after_land":
+                row.result_payload = {"stop_after_land": True}
+            else:
+                row.status = "cancelled"
+            await other.commit()
+
+    async def begin(**kwargs):
+        if stop == "before_send":
+            await stop_task()
+        return SimpleNamespace(bind=nullcontext, finish=AsyncMock())
+
+    stage = direct_runner.stage_result
+
+    async def staging(**kwargs):
+        if stop != "before_send":
+            await stop_task()
+        return await stage(**kwargs)
+
+    models = ModelRegistry(Settings(deepseek_api_key="fake"))
+    provider = SimpleNamespace(
+        provider_name="deepseek",
+        generate_text=AsyncMock(return_value=TextGenerationResult("deepseek", "fake", "answer")),
+    )
+    monkeypatch.setattr(models, "resolve_agent_llm", lambda spec: (provider, "fake"))
+    monkeypatch.setattr(direct_runner, "stage_result", staging)
+    monkeypatch.setattr(direct_runner, "begin_audit", begin)
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(direct_runner, "_safe_publish", publish)
+    monkeypatch.setattr(redis, "is_task_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr(redis, "is_run_cancelled", AsyncMock(return_value=False))
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        execution = direct_runner.execute_node_directly(
+            db=db,
+            node=node,
+            prompt="hello",
+            models=models,
+            storage=AsyncMock(),
+            model_spec="deepseek:deepseek-flash",
+            execution_mode="agent",
+            run_id=run_id,
+            task_id=task_id,
+        )
+        if stop == "after_land":
+            assert (await execution)["text"] == "answer"
+        else:
+            with pytest.raises(direct_runner.ExecutionCancelledError):
+                await execution
+    assert provider.generate_text.await_count == int(stop != "before_send")
+    outputs = [call.args[1] for call in publish.await_args_list if call.args[1].type == "node.output"]
+    assert [event.data.get("graceful_landed") for event in outputs] == ([True] if stop == "after_land" else [])
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assert node.output.get("text") == ("answer" if stop == "after_land" else None)
+
+
+@pytest.mark.parametrize(
+    "change", ["new_voice", "new_card_reference", "new_folder_voice", "folder_unchanged", "new_video", "cleared_video"]
+)
+async def test_audio_result_does_not_revert_edits_while_waiting(manual, tmp_path, change):
+    from app.core.config import Settings
+    from app.models.folder import CanvasFolder
+    from app.orchestration.direct_inputs import GenerationInput
+    from app.orchestration.direct_result import AudioOutput, Candidate, VoiceResolution, stage_result
+    from app.orchestration.voice_backfill import VoiceCardSnapshot
+    from app.storage.local import LocalStorageProvider
+
+    m = manual
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.node_type = "audio"
+        canvas = await db.get(Canvas, node.canvas_id)
+        card = {"id": "speaker", "name": "speaker", "voice_reference_audio_url": "https://example.com/speech.wav"}
+        folder = None
+        if change in ("new_folder_voice", "folder_unchanged"):
+            folder = CanvasFolder(user_id=m.user, settings={"character_cards": [card]})
+            db.add(folder)
+            await db.flush()
+            canvas.folder_id = folder.id
+        else:
+            canvas.settings = {"character_cards": [card]}
+        node.config = {"model": "speech", "params": {}}
+        snapshot = VoiceCardSnapshot.capture(canvas, folder)
+        old_output = {"derived_dubbed_video_node_id": "old"}
+        node.output = old_output
+        await db.commit()
+        inputs = GenerationInput(
+            prompt="test",
+            model_spec="speech",
+            params={},
+            owner_user_id=m.user,
+            watermark=False,
+            prev_output=old_output,
+            next_version=1,
+        )
+        voice = None
+        if change in ("new_voice", "new_card_reference", "new_folder_voice", "folder_unchanged"):
+            voice = VoiceResolution(
+                clone_id="generated",
+                row=None,
+                source_url=card["voice_reference_audio_url"],
+                model_spec="speech",
+                upstream_url="",
+                explicit_url="",
+                param_url="",
+                upstream_title="",
+                migrated=True,
+                mismatched=False,
+                dashscope=True,
+                from_card=False,
+                connected=False,
+            )
+        audio = AudioOutput(duration=1, suppress_fallback=False, purpose="voice", voice=voice)
+        result = Candidate(entry={"url": "test.wav"}, summary="done", provider_name="fake", audio=audio)
+        async with m.factory() as other:
+            target = await other.get(CanvasNode, node.id)
+            if change == "new_voice":
+                target.config = {"model": "speech", "params": {"voice_id": "next"}}
+            elif change == "new_folder_voice":
+                latest = await other.get(CanvasFolder, folder.id)
+                latest.settings = {"character_cards": [{**card, "voice_id": "chosen"}]}
+            elif change == "new_card_reference":
+                latest = await other.get(Canvas, canvas.id)
+                latest.settings = {
+                    "character_cards": [{**card, "voice_reference_audio_url": "https://example.com/new.wav"}]
+                }
+            elif change != "folder_unchanged":
+                target.output = {"derived_dubbed_video_node_id": "new"} if change == "new_video" else {}
+            await other.commit()
+        await db.refresh(node)
+        storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "storage")))
+        staged = await stage_result(
+            db=db,
+            node=node,
+            canvas=canvas,
+            storage=storage,
+            inputs=inputs,
+            candidate=result,
+            voice_cards=snapshot,
+            is_ark_audio_15=False,
+            requester_user_id=m.user,
+            execution_mode="manual",
+            matched_cards=[card],
+        )
+        if change == "folder_unchanged":
+            assert staged.folder_cards[1][0]["voice_clone_id"] == "generated"
+        elif change == "new_folder_voice":
+            assert staged.folder_cards is None
+            assert folder.settings["character_cards"][0]["voice_id"] == "chosen"
+            assert not folder.settings["character_cards"][0].get("voice_clone_id")
+        elif change in ("new_voice", "new_card_reference"):
+            assert staged.canvas_cards is None
+            assert not canvas.settings["character_cards"][0].get("voice_clone_id")
+        else:
+            assert staged.output.get("derived_dubbed_video_node_id") == ("new" if change == "new_video" else None)
+
+
+@pytest.mark.parametrize("target_state", ["queued", "other_source", "cleared", "linked", "legacy_edge"])
+async def test_dubbed_output_updates_only_current_available_video(manual, target_state):
+    from app.models.canvas import CanvasEdge
+    from app.orchestration.direct_inputs import GenerationInput
+    from app.orchestration.direct_result import AudioOutput, Candidate, stage_result
+    from app.storage import get_storage_provider
+
+    m = manual
+    async with m.factory() as db:
+        audio = await db.get(CanvasNode, m.node)
+        audio.node_type = "audio"
+        video = CanvasNode(
+            canvas_id=audio.canvas_id,
+            node_type="video",
+            status="done",
+            output={"url": "before.mp4", "derived_from_audio_node_id": audio.id},
+        )
+        db.add(video)
+        await db.flush()
+        db.add(CanvasEdge(canvas_id=audio.canvas_id, source_node_id=audio.id, target_node_id=video.id))
+        link = {} if target_state == "legacy_edge" else {"derived_dubbed_video_node_id": video.id}
+        audio.output = link
+        await db.commit()
+        async with m.factory() as other:
+            target = await other.get(CanvasNode, video.id)
+            if target_state == "queued":
+                target.status = "queued"
+            elif target_state == "other_source":
+                target.output = {**target.output, "derived_from_audio_node_id": "other"}
+            elif target_state == "cleared":
+                (await other.get(CanvasNode, audio.id)).output = {}
+            await other.commit()
+        await db.refresh(audio)
+        staged = await stage_result(
+            db=db,
+            node=audio,
+            canvas=await db.get(Canvas, audio.canvas_id),
+            storage=get_storage_provider(),
+            inputs=GenerationInput(
+                prompt="dub",
+                model_spec=None,
+                params={},
+                owner_user_id=m.user,
+                watermark=False,
+                prev_output=link,
+                next_version=1,
+            ),
+            candidate=Candidate(
+                entry={"url": "speech.wav"},
+                summary="done",
+                provider_name="fake",
+                audio=AudioOutput(duration=1, suppress_fallback=True, purpose=None, dubbed_video={"url": "new.mp4"}),
+            ),
+            voice_cards=None,
+            is_ark_audio_15=False,
+            requester_user_id=m.user,
+            execution_mode="manual",
+            matched_cards=[],
+        )
+        await db.commit()
+        await db.refresh(video)
+        updated = staged.output["derived_dubbed_video_node_id"]
+        if target_state in ("linked", "legacy_edge"):
+            assert updated == video.id and video.output["url"] == "new.mp4"
+        else:
+            assert updated != video.id and video.output["url"] == "before.mp4"
+            assert (await db.get(CanvasNode, updated)).output["url"] == "new.mp4"
+            if target_state == "queued":
+                assert video.status == "queued"

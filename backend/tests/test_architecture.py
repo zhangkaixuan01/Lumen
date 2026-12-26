@@ -157,3 +157,22 @@ def test_route_exceptions_only_apply_inside_functions():
         errors = check_boundaries({module: initialization})
         assert any("must not import app.api.v1.canvases" in error for error in errors)
     assert not check_boundaries({module: "async def render():\n    import app.api.v1.canvases"})
+
+
+def test_generation_modules_leave_transactions_and_events_to_the_runner():
+    errors = check_boundaries(
+        {
+            "app.orchestration.direct_image": (
+                "async def generate(io):\n"
+                "    from .direct_runner import _safe_publish\n"
+                "    await io.db.commit()\n"
+                "    await _safe_publish()\n"
+            ),
+            "app.orchestration.direct_result": "async def stage(db):\n    await db.rollback()\n    reserve_sync(db)",
+            "app.orchestration.direct_inputs": "from app.models.canvas import CanvasNode",
+        }
+    )
+    for method in ("commit", "_safe_publish", "rollback", "reserve_sync"):
+        assert any(f"{method} belongs to direct_runner" in e for e in errors)
+    assert any("must not import app.orchestration.direct_runner" in e for e in errors)
+    assert any("must not import app.models.canvas" in e for e in errors)
