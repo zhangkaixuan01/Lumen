@@ -64,6 +64,7 @@ jobs:
           DATABASE_URL: sqlite+aiosqlite:///./data/ci.db
         run: |
           mkdir -p data
+          uv run --frozen python -m scripts.lumen_architecture
           uv run --frozen ruff check app tests scripts/lumen_*.py
           uv run --frozen ruff format --check app tests scripts/lumen_*.py
           uv run --frozen alembic upgrade head

@@ -215,3 +215,97 @@ test('root filters do not hide project contents and failed folder reads stay in 
   expect(folderReads).toBe(2);
   await expect(page.getByPlaceholder('搜索项目或画布…')).toHaveValue('');
 });
+
+test('media node controls and settings sections survive switching', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const response = await request.post('/api/v1/canvases', { headers, data: { title: 'Media' } });
+  expect(response.ok()).toBeTruthy();
+  const { id } = await response.json();
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.setViewportSize({ width: 1680, height: 1040 });
+  const kinds = ['image', 'video', 'audio'];
+  for (const [i, kind] of kinds.entries()) {
+    const node = await request.post('/api/v1/canvases/' + id + '/nodes', {
+      headers, data: {
+        node_type: kind, title: 'Media-' + kind, position_x: i * 380, position_y: 80,
+      },
+    });
+    expect(node.ok()).toBeTruthy();
+  }
+  await page.goto('/#canvas/' + id);
+  await expect(page.locator('.react-flow__node:visible')).toHaveCount(kinds.length);
+  await page.getByRole('button', { name: '工作区回归', exact: true }).click();
+  await page.getByRole('button', { name: '设置', exact: true }).first().click();
+  const settings = page.getByRole('dialog', { name: '设置' });
+  await expect(settings.getByText('用户名')).toBeVisible();
+  for (const [tab, label] of [
+    ['偏好', '外观主题'], ['记忆', '当前画布记忆'],
+    ['模型服务', '百炼 API Key'], ['连接器', '添加连接器'],
+  ]) {
+    await settings.getByRole('tab', { name: tab, exact: true }).click();
+    await expect(settings.getByText(label).first()).toBeVisible();
+  }
+  await settings.getByRole('button', { name: '关闭设置' }).click();
+  await expect(settings).not.toBeVisible();
+  for (const kind of kinds) {
+    const card = page.locator('.react-flow__node').filter({ hasText: 'Media-' + kind });
+    await card.getByText('Media-' + kind, { exact: true }).click();
+    await expect(card).toHaveClass(/selected/);
+    await expect(page.locator('.lumen-node-hover-ui textarea:visible').first()).toBeVisible();
+  }
+  expect(errors).toEqual([]);
+});
+
+test('an upload finishing after a remote edit preserves the new title and parameters', async ({
+  page,
+  request,
+}) => {
+  const { headers } = await login(page, request);
+  const create = await request.post('/api/v1/canvases', { headers, data: { title: 'Upload' } });
+  const { id } = await create.json();
+  const nodes = '/api/v1/canvases/' + id + '/nodes';
+  const created = await request.post(nodes, {
+    headers, data: { node_type: 'image', title: 'Image', position_x: 80, position_y: 100 },
+  });
+  expect(created.ok()).toBeTruthy();
+  const { id: nodeId } = await created.json();
+  const path = nodes + '/' + nodeId;
+  await page.goto('/#canvas/' + id);
+  const card = page.locator('.react-flow__node[data-id="' + nodeId + '"]');
+  await expect(card).toBeVisible();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/v1/assets/upload', async (route) => {
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+  const start = page.waitForRequest('**/api/v1/assets/upload');
+  const save = page.waitForResponse((r) =>
+    r.url().endsWith(path) && r.request().method() === 'PATCH' && !!r.request().postDataJSON().output,
+  );
+  try {
+    const png = await card.screenshot();
+    await card.locator('input[type="file"]').setInputFiles({
+      name: 'upload.png', mimeType: 'image/png', buffer: png,
+    });
+    await start;
+    const remote = await request.patch(path, {
+      headers,
+      data: { title: '协作修改', config: { params: { resolution: '2K' } } },
+    });
+    expect(remote.ok()).toBeTruthy();
+    await expect(card).toContainText('协作修改');
+  } finally {
+    release();
+  }
+  const response = await save;
+  expect(response.ok()).toBeTruthy();
+  expect(response.request().postDataJSON()).not.toHaveProperty('title');
+  expect(await response.json()).toMatchObject({
+    title: '协作修改',
+    config: { params: { resolution: '2K', is_uploaded: true } },
+    output: { active_version: 1 },
+  });
+});

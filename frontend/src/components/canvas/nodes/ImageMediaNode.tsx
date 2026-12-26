@@ -19,17 +19,9 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import {
-  executeNodeDirect,
-  polishNodePromptApi,
-  saveNodeToAssetsApi,
-  uploadAssetFile,
-} from '@/api';
+import { executeNodeDirect, polishNodePromptApi, uploadAssetFile } from '@/api';
 import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
-import {
-  NodeRefPickOverlay,
-  useNodeRefPickState,
-} from '@/components/canvas/nodes/NodeRefPickOverlay';
+import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
   NodeBranchMenus,
@@ -43,10 +35,7 @@ import {
   NodePinColorMenu,
   TopBarIconBtn,
 } from '@/components/canvas/nodes/shared/NodePinColorMenu';
-import {
-  NodeCardWaitingOverlay,
-  useNodeApprovalState,
-} from '@/components/canvas/nodes/shared/NodeStatusBadges';
+import { NodeCardWaitingOverlay } from '@/components/canvas/nodes/shared/NodeStatusBadges';
 import {
   NodeComposerVoiceSendControls,
   NodeContextMenuPortal,
@@ -87,11 +76,16 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
-import { extractMediaUrlStrings, inferImageMimeFromUrl } from '@/lib/mediaParams';
+import { inferImageMimeFromUrl } from '@/lib/mediaParams';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import { collectParamImageUrls } from './imageNodeRules';
+import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { captureMediaTarget } from './shared/mediaTarget';
+import { useMediaNodeActions } from './shared/useMediaNodeActions';
+import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
 
 export type { ImageRatio, ImageResolution };
 
@@ -111,27 +105,6 @@ function ImageModelAccentIcon({ accent }: { accent: ImageModelMeta['accent'] }) 
   return <Aperture className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />;
 }
 
-function isEligibleImageDrag(dt: DataTransfer): boolean {
-  if (!dt.types.includes('Files')) return false;
-  const item = dt.items?.[0];
-  if (!item || !item.type) return true;
-  return item.type.toLowerCase().startsWith('image/');
-}
-
-function collectParamImageUrls(params?: Record<string, unknown> | null): string[] {
-  if (!params) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of [params.reference_images, params.reference_image_url, params.image_url]) {
-    for (const s of extractMediaUrlStrings(raw)) {
-      if (!seen.has(s)) {
-        seen.add(s);
-        out.push(s);
-      }
-    }
-  }
-  return out;
-}
 
 function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
   const isLowDetail = useStore(isLowDetailSelector);
@@ -141,7 +114,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [rightBranchOpen, setRightBranchOpen] = useState(false);
   const hasImageMedia = Boolean(data.output?.thumbnail_url || data.output?.url);
   const refPick = useNodeRefPickState(id, 'image', hasImageMedia);
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const toolbarPresence = usePresence(
     hasImageMedia &&
       isSingleSelected &&
@@ -151,10 +123,11 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     160,
   );
 
-  const { runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent } =
-    useNodeApprovalState(id, hasImageMedia);
-  const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
-  const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
+  const {
+    runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent,
+    canEditActiveCanvas, canMutateNode, isHighlighted, isFlashing,
+    ctxMenuPos, setCtxMenuPos, savedFlag, handleSaveAsset,
+  } = useMediaNodeActions(id, hasImageMedia, data.locked);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
   const openImageStudio = useRuntimeStore((s) => s.openImageStudio);
@@ -225,8 +198,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [ratioMenuOpen, setRatioMenuOpen] = useState(false);
   const [pinMenuOpen, setPinMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
-  const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
@@ -363,7 +334,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         activeVerItem?.prompt &&
           /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
       ));
-  const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
   const canEditImageDictation =
     canEditActiveCanvas &&
     !data.locked &&
@@ -575,33 +545,15 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见图片格式 (PNG/JPG/WEBP)' });
       return;
     }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const target = captureMediaTarget(id);
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传图片中...' });
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
-      const curOutput =
-        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
-      const curVersions = curOutput?.versions ?? versions;
-      const prevCount = curOutput?.versions_count ?? 0;
-      const maxVer = Math.max(
-        curOutput?.versions_max_version ?? 0,
-        prevCount,
-        curOutput?.active_version ?? 0,
-        ...curVersions.map((v) => v.version ?? 0),
-        curVersions.length,
-      );
-      const nextVer = maxVer + 1;
-      const hasPriorGeneratedVersions =
-        prevCount > curVersions.length ||
-        curVersions.some(
-          (v) =>
-            !(
-              v.prompt &&
-              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
-            ),
-        );
+      const latestNode = target.editable();
+      if (!latestNode) return;
+      const curOutput = latestNode.data.output;
+      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
+        uploadVersionInfo(curOutput, data.output);
       const uploadedPatch = buildUploadedNodeOutput(uploaded, {
         file,
         mimeType: file.type || uploaded.mime_type || undefined,
@@ -614,21 +566,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         version: nextVer,
         ...(resolvedRatio ? { ratio: resolvedRatio } : {}),
       };
-      const nextParams: Record<string, unknown> = {
-        ...(data.params ?? {}),
-        is_uploaded: true,
-        source: 'upload',
-      };
-      if (uploadedPatch.ratio) {
-        nextParams.ratio = uploadedPatch.ratio;
-      }
-      updateNodeData(id, {
-        title:
-          data.title && data.title !== 'Image' && data.title !== '图像'
-            ? data.title
-            : file.name.slice(0, 32),
-        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
-        params: nextParams,
+      const saved = await target.save({
+        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions, uploadedPatch.ratio),
         output: {
           ...curOutput,
           ...uploadedPatch,
@@ -640,9 +579,10 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           versions_max_version: nextVer,
         } as LumenMediaNode['data']['output'],
       });
+      if (!saved) return;
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.canReportError()) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -663,24 +603,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     await handleUploadImageFile(file);
   };
 
-  const handleSaveAsset = async () => {
-    setCtxMenuPos(null);
-    try {
-      await saveNodeToAssetsApi(id);
-      useRuntimeStore.getState().bumpLibraryRefresh('assets');
-      setSavedFlag(true);
-      window.setTimeout(() => setSavedFlag(false), 1800);
-      showToast('已保存到素材库', 'success');
-      setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存失败';
-      showToast(msg, 'warning');
-      setComposerBanner({
-        kind: 'error',
-        text: msg,
-      });
-    }
-  };
 
   const handleDownload = () => {
     setCtxMenuPos(null);
@@ -812,16 +734,19 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       delete nextParams.background;
     }
     setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}中...` });
-    void Promise.resolve(
-      updateNodeData(newId, {
+    const target = captureMediaTarget(newId);
+    void target
+      .save({
         title: `${cleanSourceTitle} · ${label}`,
         prompt,
         model: targetModel,
         params: nextParams,
-      }),
-    )
-      .then(() => executeNodeDirect(newId, prompt, targetModel, nextParams))
+      })
+      .then(async (saved) => {
+        if (saved) await executeNodeDirect(newId, prompt, targetModel, nextParams);
+      })
       .catch((err) => {
+        if (!target.canReportError()) return;
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
         setComposerBanner({ kind: 'error', text: msg });
@@ -830,6 +755,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async () => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
+    const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if ((!promptToRun && !isLayerDecomp) || isBusy) return;
@@ -868,14 +794,16 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      await updateNodeData(id, {
+      const saved = await target.save({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
       });
+      if (!saved) return;
       await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
     } catch (err) {
+      if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
       setNodeRuntime(id, {
         status: 'failed',
@@ -1339,7 +1267,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               !data.locked &&
               !lockedByAgent &&
               !isBusy &&
-              isEligibleImageDrag(e.dataTransfer)
+              isEligibleMediaDrag(e.dataTransfer, 'image')
             ) {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
@@ -1542,37 +1470,10 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
-        <NodeToolbar
-          isVisible
-          position={Position.Bottom}
-          align="center"
-          offset={14}
-          style={{ zIndex: 1020 }}
-          className="lumen-node-hover-ui nodrag nopan nowheel"
-        >
-        <div
-          ref={bottomToolbarRef}
-          style={
-            toolbarLayout.offsetX !== 0 ||
-            toolbarLayout.offsetY !== 0 ||
-            toolbarLayout.isCompactZoom
-              ? {
-                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
-                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
-                  }`,
-                  transformOrigin: 'top center',
-                }
-              : undefined
-          }
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
-            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
-          } text-fg shadow-lm-lg transition-[opacity,translate] ${
-            bottomComposerPresence.active
-              ? 'translate-y-0 opacity-100 duration-180'
-              : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
-          }`}
+        <MediaComposerToolbar
+          bottomToolbarRef={bottomToolbarRef}
+          toolbarLayout={toolbarLayout}
+          active={bottomComposerPresence.active}
         >
           <div>
             <NodeUpstreamRefStrip
@@ -1921,8 +1822,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               onUndoPolish={handleUndoPolish}
             />
           </div>
-        </div>
-      </NodeToolbar>
+        </MediaComposerToolbar>
       )}
 
       {ctxMenuPortal}

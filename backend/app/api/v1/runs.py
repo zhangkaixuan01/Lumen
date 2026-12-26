@@ -46,6 +46,7 @@ from app.api.deps import (
     flush_pending_user_revocations,
     get_editable_canvas,
 )
+from app.core.canvas_values import sanitize_viewport_rect as _sanitize_viewport_rect
 from app.core.client_ip import get_current_client_ip
 from app.core.config import get_settings
 from app.core.database import get_db, get_session_factory
@@ -402,53 +403,6 @@ def _require_run_requester(run: AgentRun, user: User) -> None:
     req_uid = ((run.state or {}).get("run_config") or {}).get("requester_user_id")
     if req_uid and req_uid != user.id:
         raise HTTPException(status_code=403, detail="仅该任务的发起人可执行此操作（密钥与计费严格按个人隔离）")
-
-
-_MAX_VIEWPORT_DIM = 20000.0
-_MAX_VIEWPORT_COORD = 1_000_000.0
-
-
-def _sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
-    if not isinstance(raw, dict):
-        return None
-    raw_x = raw.get("x", 0.0)
-    raw_y = raw.get("y", 0.0)
-    raw_w = raw.get("w", raw.get("width", 0.0))
-    raw_h = raw.get("h", raw.get("height", 0.0))
-    if any(isinstance(v, bool) for v in (raw_x, raw_y, raw_w, raw_h)):
-        return None
-    try:
-        x = float(raw_x)
-        y = float(raw_y)
-        w = float(raw_w)
-        h = float(raw_h)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
-        return None
-    if w <= 0.0 or h <= 0.0:
-        return None
-    clamped_w = min(w, _MAX_VIEWPORT_DIM)
-    clamped_h = min(h, _MAX_VIEWPORT_DIM)
-    raw_cx = raw.get("cx")
-    raw_cy = raw.get("cy")
-    has_cx = isinstance(raw_cx, (int, float)) and not isinstance(raw_cx, bool) and math.isfinite(float(raw_cx))
-    has_cy = isinstance(raw_cy, (int, float)) and not isinstance(raw_cy, bool) and math.isfinite(float(raw_cy))
-    x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x))
-    y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y))
-    if has_cx:
-        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cx)))
-        if clamped_w < w:
-            x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cx - clamped_w / 2.0))
-    else:
-        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x + clamped_w / 2.0))
-    if has_cy:
-        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cy)))
-        if clamped_h < h:
-            y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cy - clamped_h / 2.0))
-    else:
-        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y + clamped_h / 2.0))
-    return {"x": x, "y": y, "w": clamped_w, "h": clamped_h, "cx": cx, "cy": cy}
 
 
 def _validate_request_viewport_rect(raw: Any) -> dict[str, float] | None:

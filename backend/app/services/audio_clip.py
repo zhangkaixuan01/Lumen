@@ -44,7 +44,7 @@ from app.core.user_credentials import resolve_user_registry
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
-from app.orchestration.direct_runner import (
+from app.orchestration.audio_subtitles import (
     _build_subtitle_markdown,
     _extract_dialogue_for_subtitle_fallback,
     _format_srt_ts,

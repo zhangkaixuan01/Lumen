@@ -9,25 +9,14 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.core.model_params import parse_provider_flag
 from app.providers.base import ProgressCallback
+
+_parse_bool = parse_provider_flag
+
 
 logger = logging.getLogger(__name__)
 _BG_CLIENT_CLOSE_TASKS: set[asyncio.Task[None]] = set()
-
-
-def _parse_bool(val: Any, default: bool = False) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("false", "0", "no", "off", "none", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-        return bool(s)
-    return bool(val)
 
 
 async def _raise_if_cancelled(

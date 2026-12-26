@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from app.core.config import Settings
+from app.core.model_params import parse_provider_flag as _parse_bool
 from app.providers.base import (
     ImageGenerationRequest,
     ImageGenProvider,
@@ -305,21 +306,6 @@ def sort_seedream_layer_items[T](items: list[T]) -> list[T]:
             )
         )
     return [item for _, item in indexed]
-
-
-def _parse_bool(val: Any, default: bool = False) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("false", "0", "no", "off", "none", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-        return bool(s)
-    return bool(val)
 
 
 class VolcengineImageProvider(ImageGenProvider):

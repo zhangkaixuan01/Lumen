@@ -200,6 +200,17 @@ def _attach_volcengine_error_meta(
     return translated
 
 
+def is_portrait_privacy_error(message: str, *, include_localized: bool = False) -> bool:
+    """Generic sensitive-input errors alone do not identify a portrait rejection."""
+    low = message.lower()
+    if "privacyinformation" in low or "may contain real person" in low:
+        return True
+    return include_localized and any(
+        token in low
+        for token in ("privacy_information", "真人人脸", "真人肖像", "输入素材含真人", "肖像", "人像拒审", "实名授权")
+    )
+
+
 def translate_volcengine_error(exc: Exception | str, *, model_id: str = "") -> RuntimeError | None:
     """Translate raw Volcengine Ark HTTP / async task errors into actionable Chinese guidance."""
     translated = _translate_volcengine_error_inner(exc, model_id=model_id)
@@ -227,12 +238,7 @@ def _translate_volcengine_error_inner(exc: Exception | str, *, model_id: str = "
     model_label = f"「{target_model}」" if target_model else ""
 
     # 1. Real-person portrait privacy rejection (Seedance 2.5 / 2.0 non-retryable input block)
-    if (
-        "inputimagesensitivecontentdetected.privacyinformation" in low
-        or "inputvideosensitivecontentdetected.privacyinformation" in low
-        or "privacyinformation" in low
-        or "may contain real person" in low
-    ):
+    if is_portrait_privacy_error(low):
         return RuntimeError(
             "输入素材触发火山方舟真人肖像合规拒审（InputSensitiveContentDetected.PrivacyInformation）："
             "Seedance 2.5 / 2.0 禁止直接上传未经授权的真人脸部图片或视频（修改提示词无法绕过）。"

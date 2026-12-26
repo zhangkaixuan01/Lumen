@@ -1714,17 +1714,16 @@ async def test_polish_prompt_audio_1_0_protection_stale_purpose_override_and_mov
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 9a. perception.py .mov `ftypqt  ` magic-byte sniffing & session_runner portrait vs NSFW check
+    # 9a. perception.py .mov `ftypqt  ` magic-byte sniffing & generation review portrait vs NSFW check
     assert _detect_mime_type(b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ") == "video/quicktime"
-    sr_src = Path(__file__).resolve().parents[1] / "app" / "orchestration" / "session_runner.py"
-    sr_text = sr_src.read_text(encoding="utf-8")
-    p_start = sr_text.index("is_input_portrait_privacy = any(")
-    p_end = sr_text.index("is_output_safety =", p_start)
-    portrait_block = sr_text[p_start:p_end]
-    assert '"inputimagesensitivecontentdetected"' not in portrait_block
-    assert '"inputvideosensitivecontentdetected"' not in portrait_block
-    assert '"privacyinformation"' in portrait_block
-    assert '"may contain real person"' in portrait_block
+    from app.providers.volcengine.client import is_portrait_privacy_error
+
+    for media in ("Image", "Video"):
+        generic = f"Input{media}SensitiveContentDetected"
+        assert not is_portrait_privacy_error(generic, include_localized=True)
+        assert is_portrait_privacy_error(f"{generic}.PrivacyInformation")
+    assert is_portrait_privacy_error("May contain real person")
+    assert is_portrait_privacy_error("输入素材含真人", include_localized=True)
 
     # 9b. polish-prompt endpoint tests
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'polish_p02.db'}")

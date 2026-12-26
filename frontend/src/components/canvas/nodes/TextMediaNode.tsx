@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { captureMediaTarget } from './shared/mediaTarget';
 import { NodeToolbar, Position, useReactFlow, useStore, type NodeProps } from '@xyflow/react';
 import {
   AlignLeft,
@@ -564,6 +565,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
   const handleRunGenerate = async () => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
+    const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
     const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
     if (!promptToRun || isBusy) return;
@@ -586,14 +588,16 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     });
     try {
       promptDirtyRef.current = false;
-      await updateNodeData(id, {
+      const saved = await target.save({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
       });
+      if (!saved) return;
       await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
     } catch (err) {
+      if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
       setNodeRuntime(id, {
         status: 'failed',

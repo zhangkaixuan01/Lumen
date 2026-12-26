@@ -1,3 +1,4 @@
+import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 import { prepareHistoryStep, changedConfig, versionBaseline } from '@/store/canvasHistory';
 import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
@@ -235,12 +236,6 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
           beforeCanvas.nodes.filter((n) => n.type === 'groupNode').map((n) => n.id),
         );
         const prevNodes = new Map(beforeCanvas.nodes.map(n => [n.id, n]));
-        const stripEdgeCreatedAt = (raw?: unknown): Record<string, unknown> => {
-          const next =
-            raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
-          delete next.created_at;
-          return next;
-        };
         const prevEdges = new Map(beforeCanvas.edges.map(ed => [ed.id, ed]));
 
         const temporalState = useCanvasStore.temporal.getState();
@@ -379,7 +374,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         const edgesSnapshot = afterState.edges
           .filter((ed) => prevEdges.get(ed.id) !== ed && afterNodeIds.has(ed.source) && afterNodeIds.has(ed.target))
           .map((ed) => {
-            const curMeta = stripEdgeCreatedAt(ed.data);
+            const curMeta = stripEdgeMetaForApi(ed.data);
             return {
               id: ed.id,
               source: ed.source,
@@ -400,7 +395,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
             item.prevEd.target !== item.target ||
             (item.prevEd.sourceHandle ?? null) !== item.sourceHandle ||
             (item.prevEd.targetHandle ?? null) !== item.targetHandle ||
-            JSON.stringify(stripEdgeCreatedAt(item.prevEd.data)) !== item.curMetaJson,
+            JSON.stringify(stripEdgeMetaForApi(item.prevEd.data)) !== item.curMetaJson,
         );
 
         if (

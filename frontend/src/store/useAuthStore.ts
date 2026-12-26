@@ -19,10 +19,8 @@ import {
   usePreferencesStore,
 } from '@/store/usePreferencesStore';
 import { useRequestEditModalStore } from '@/store/useRequestEditModalStore';
-import {
-  registerUserMemoryAuthAccessor,
-  resetUserMemorySync,
-} from '@/store/userMemorySync';
+import { registerAuthAccessor } from './authAccess';
+import { resetUserMemorySync } from './userMemorySync';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 import type { SelectedStyleRef } from '@/types/canvas';
@@ -318,4 +316,4 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
 })),
 );
 
-registerUserMemoryAuthAccessor(() => useAuthStore.getState());
+registerAuthAccessor(() => useAuthStore.getState());

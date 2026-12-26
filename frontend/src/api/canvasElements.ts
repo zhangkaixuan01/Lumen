@@ -1,3 +1,4 @@
+import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 import { guardNode, observeNode } from './editBaselines';
 import type {
   ApiEdgeRecord,
@@ -280,9 +281,7 @@ function sanitizeEdgeMetaForApi(
 ): Record<string, unknown> | undefined {
   if (!edgeMeta || typeof edgeMeta !== 'object') return edgeMeta;
   if (!('created_at' in edgeMeta)) return edgeMeta;
-  const next = { ...edgeMeta };
-  delete next.created_at;
-  return next;
+  return stripEdgeMetaForApi(edgeMeta);
 }
 
 interface ConnectionChanges {

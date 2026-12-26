@@ -1,7 +1,6 @@
 import {
   type DragEvent,
   type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
   memo,
   useEffect,
   useLayoutEffect,
@@ -34,21 +33,12 @@ import {
   Upload,
   UserRound,
   Volume2,
-  VolumeX,
 } from 'lucide-react';
-import {
-  executeNodeDirect,
-  polishNodePromptApi,
-  saveNodeToAssetsApi,
-  uploadAssetFile,
-} from '@/api';
+import { executeNodeDirect, polishNodePromptApi, uploadAssetFile } from '@/api';
 import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
-import { listVoiceClonesApi, type VoiceCloneRecord } from '@/api/voiceClones';
+import { type VoiceCloneRecord } from '@/api/voiceClones';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
-import {
-  NodeRefPickOverlay,
-  useNodeRefPickState,
-} from '@/components/canvas/nodes/NodeRefPickOverlay';
+import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
   NodeBranchMenus,
@@ -58,10 +48,7 @@ import {
 } from '@/components/canvas/nodes/shared/NodeBranchingHandles';
 import { NodeHeaderBar, NodeLowDetailHeader } from '@/components/canvas/nodes/shared/NodeHeaderBar';
 import { NodePinColorMenu, TopBarIconBtn } from '@/components/canvas/nodes/shared/NodePinColorMenu';
-import {
-  NodeCardWaitingOverlay,
-  useNodeApprovalState,
-} from '@/components/canvas/nodes/shared/NodeStatusBadges';
+import { NodeCardWaitingOverlay } from '@/components/canvas/nodes/shared/NodeStatusBadges';
 import {
   NodeComposerVoiceSendControls,
   NodeContextMenuPortal,
@@ -125,56 +112,27 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
-import { useAuthStore } from '@/store/useAuthStore';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import type {
-  CharacterCardItem,
-  LumenEdge,
-  LumenMediaNode,
-  NodeModality,
-  PinColor,
-} from '@/types/canvas';
-
-let sharedVoiceClonesCache: { userId: string; at: number; items: VoiceCloneRecord[] } | null = null;
-let sharedVoiceClonesInflight: { userId: string; promise: Promise<VoiceCloneRecord[]> } | null =
-  null;
-
-function fetchVoiceClonesShared(force = false): Promise<VoiceCloneRecord[]> {
-  const { token, user } = useAuthStore.getState();
-  const userId = user?.id ?? '';
-  if (!token || !userId) {
-    return Promise.resolve([]);
-  }
-  const now = Date.now();
-  if (
-    !force &&
-    sharedVoiceClonesCache &&
-    sharedVoiceClonesCache.userId === userId &&
-    now - sharedVoiceClonesCache.at < 10_000
-  ) {
-    return Promise.resolve(sharedVoiceClonesCache.items);
-  }
-  if (!force && sharedVoiceClonesInflight && sharedVoiceClonesInflight.userId === userId) {
-    return sharedVoiceClonesInflight.promise;
-  }
-  const req = listVoiceClonesApi()
-    .then((list) => {
-      const clean = list.filter((r) => r.status !== 'deleted');
-      const latestAuth = useAuthStore.getState();
-      if (latestAuth.token && (latestAuth.user?.id ?? '') === userId) {
-        sharedVoiceClonesCache = { userId, at: Date.now(), items: clean };
-      }
-      return clean;
-    })
-    .finally(() => {
-      if (sharedVoiceClonesInflight?.promise === req) {
-        sharedVoiceClonesInflight = null;
-      }
-    });
-  sharedVoiceClonesInflight = { userId, promise: req };
-  return req;
-}
+import type { CharacterCardItem, LumenEdge, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
+import { useVoiceCloneList } from './audioVoiceClones';
+import {
+  resolveAudioVoiceFromParams,
+  resolveAudioFormatExt,
+  isPurposeSupportedByAudioCaps,
+  pickDefaultPurposeForAudioCaps,
+  resolveAudioEmotionFromParams,
+  resolveSemanticAudioPurposeHint,
+  resolveAudioPurposeFromParams,
+  AUDIO_STEM_TYPE_LABELS,
+  validateCustomAudioVoiceId,
+  probeLocalAudioDuration,
+} from './audioNodeRules';
+import { WAVEFORM_BAR_HEIGHTS, formatAudioTime, AudioPlaybackScrubber } from './AudioPlaybackScrubber';
+import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { captureMediaTarget } from './shared/mediaTarget';
+import { useMediaNodeActions } from './shared/useMediaNodeActions';
+import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
 
 export type { AudioFormat, AudioPurpose };
 
@@ -185,597 +143,11 @@ const AUDIO_CARD_HEIGHT = 196;
 const AUDIO_SEED15_GENERATE_INDEX_BADGES: readonly NodeModality[] = ['audio'];
 const NO_INDEX_BADGES: readonly NodeModality[] = [];
 
-function resolveAudioVoiceFromParams(params?: Record<string, unknown>): string {
-  if (!params) return 'auto';
-  for (const key of ['voice_id', 'voice_type', 'speaker', 'voice'] as const) {
-    const raw = params[key];
-    if (typeof raw === 'string' && raw.trim()) {
-      return raw.trim();
-    }
-  }
-  return 'auto';
-}
-
-const WAVEFORM_BAR_HEIGHTS: readonly number[] = [
-  26, 48, 34, 72, 54, 88, 42, 78, 94, 58, 38, 82, 64, 96, 50, 74, 44, 86, 62, 40, 70, 52, 36, 28,
-];
-
-function formatAudioTime(rawSec: number): string {
-  if (!Number.isFinite(rawSec) || rawSec <= 0) return '00:00';
-  if (rawSec < 1) {
-    const tenths = Math.max(1, Math.round(rawSec * 10));
-    return tenths >= 10 ? '1.0s' : `0.${tenths}s`;
-  }
-  const total = Math.floor(rawSec);
-  const mins = Math.floor(total / 60);
-  const secs = total % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function resolveAudioFormatExt(
-  audioUrl: string,
-  mimeType: string | undefined,
-  fallbackFormat: AudioFormat,
-): string {
-  const urlMatch = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(audioUrl);
-  if (urlMatch) {
-    const candidate = urlMatch[1].toLowerCase();
-    if (['mp3', 'wav', 'ogg', 'opus', 'flac', 'aac', 'm4a', 'webm'].includes(candidate)) {
-      return candidate;
-    }
-  }
-  const mime = (mimeType || '').toLowerCase();
-  if (mime.includes('mpeg') || mime.includes('mp3')) return 'mp3';
-  if (mime.includes('wav')) return 'wav';
-  if (mime.includes('ogg') || mime.includes('opus')) return 'ogg';
-  if (mime.includes('flac')) return 'flac';
-  if (mime.includes('mp4') || mime.includes('m4a')) return 'm4a';
-  if (mime.includes('aac')) return 'aac';
-  if (mime.includes('webm')) return 'webm';
-  return fallbackFormat === 'ogg_opus' ? 'ogg' : fallbackFormat;
-}
-
-function isEligibleAudioDrag(dt: DataTransfer): boolean {
-  if (!dt.types.includes('Files')) return false;
-  const item = dt.items?.[0];
-  if (!item || !item.type) return true;
-  return item.type.toLowerCase().startsWith('audio/');
-}
-
-function isPurposeSupportedByAudioCaps(
-  p: AudioPurpose,
-  caps: ReturnType<typeof getAudioModelCapabilities>,
-): boolean {
-  switch (p) {
-    case 'voice':
-      return Boolean(caps.supportsVoice);
-    case 'music':
-      return Boolean(caps.supportsMusic);
-    case 'sfx':
-      return Boolean(caps.supportsSfx);
-    case 'separate':
-      return Boolean(caps.supportsSeparate);
-    case 'dubbing':
-      return Boolean(caps.supportsDubbing);
-    default:
-      return false;
-  }
-}
-
-function pickDefaultPurposeForAudioCaps(
-  caps: ReturnType<typeof getAudioModelCapabilities>,
-  is15: boolean,
-): AudioPurpose {
-  if (is15 && caps.supportsVoice) return 'voice';
-  if (caps.supportsVoice && !caps.supportsMusic) return 'voice';
-  if (caps.supportsMusic && !caps.supportsVoice) return 'music';
-  if (!is15 && caps.supportsMusic) return 'music';
-  if (caps.supportsVoice) return 'voice';
-  if (caps.supportsMusic) return 'music';
-  if (caps.supportsSfx) return 'sfx';
-  return 'voice';
-}
-
-function resolveAudioEmotionFromParams(params?: Record<string, unknown>): MinimaxSpeechEmotion {
-  const raw = String(params?.emotion ?? 'auto').trim().toLowerCase();
-  const matched = MINIMAX_SPEECH_EMOTIONS.find((e) => e.id === raw);
-  return matched ? matched.id : 'auto';
-}
-
-function normalizeExplicitAudioPurposeToken(rawVal: unknown): AudioPurpose | null {
-  if (typeof rawVal !== 'string') return null;
-  const v = rawVal.trim().toLowerCase();
-  if (!v) return null;
-  if (v === 'music' || v === 'bgm' || v === 'instrumental') return 'music';
-  if (v === 'sfx' || v === 'foley' || v === 'sound_effect' || v === 'sound_effects') return 'sfx';
-  if (
-    v === 'voice' ||
-    v === 'vocal' ||
-    v === 'vocals' ||
-    v === 'speaker' ||
-    v === 'tts' ||
-    v === 'speech' ||
-    v === 'voiceover'
-  ) {
-    return 'voice';
-  }
-  if (v === 'separate' || v === 'split' || v === 'stem' || v === 'stems') return 'separate';
-  if (v === 'dubbing' || v === 'dub' || v === 'translate_dub') return 'dubbing';
-  return null;
-}
-
-function inferAudioPurposeFromKeywords(title?: string | null, prompt?: string | null): AudioPurpose | null {
-  const combined = `${title ?? ''} ${prompt ?? ''}`.trim();
-  if (!combined) return null;
-  if (/配乐|BGM|背景音乐|伴奏|纯音乐/i.test(combined)) return 'music';
-  if (/音效|拟音|环境音|雨声|脚步|刺啦|SFX|Foley/i.test(combined)) return 'sfx';
-  if (/配音|旁白|独白|台词|对白|人声/i.test(combined)) return 'voice';
-  return null;
-}
-
-function resolveSemanticAudioPurposeHint(meta?: {
-  output?: Record<string, unknown> | null;
-  params?: Record<string, unknown> | null;
-  title?: string | null;
-  prompt?: string | null;
-}): AudioPurpose | null {
-  if (!meta) return null;
-  const out = meta.output;
-  const activeVerNum = typeof out?.active_version === 'number' ? out.active_version : undefined;
-  const outVersions = Array.isArray(out?.versions) ? (out.versions as Record<string, unknown>[]) : [];
-  const activeVer =
-    (activeVerNum !== undefined ? outVersions.find((v) => v?.version === activeVerNum) : null) ??
-    outVersions[outVersions.length - 1] ??
-    null;
-  const candidates: unknown[] = [
-    activeVer?.purpose,
-    out?.purpose,
-    activeVer?.track_type,
-    out?.track_type,
-    meta.params?.purpose,
-    meta.params?.source_purpose,
-  ];
-  for (const c of candidates) {
-    const parsed = normalizeExplicitAudioPurposeToken(c);
-    if (parsed) return parsed;
-  }
-  return inferAudioPurposeFromKeywords(meta.title, meta.prompt);
-}
-
-function resolveAudioPurposeFromParams(
-  params?: Record<string, unknown>,
-  model?: unknown,
-  extraMeta?: {
-    output?: Record<string, unknown> | null;
-    title?: string | null;
-    prompt?: string | null;
-  },
-): AudioPurpose {
-  const canonical = resolveCanonicalNodeModel('audio', model);
-  if (isVoiceCloneAudioModel(canonical)) {
-    return 'voice';
-  }
-  const caps = getAudioModelCapabilities(canonical);
-  const is15 = isSeedAudio15Model(canonical);
-  const rawPurpose = String(params?.purpose ?? '').trim().toLowerCase();
-  const rawTask = String(params?.audio_task_type ?? '').trim().toLowerCase();
-  const isSeparateToken = (v: string) =>
-    v === 'separate' || v === 'split' || v === 'stem' || v === 'stems';
-  const isDubbingToken = (v: string) =>
-    v === 'dubbing' || v === 'dub' || v === 'translate_dub';
-  const isExplicitGenerateTask = (v: string) =>
-    v === 'generate' || v === 'tts' || v === 'voice' || v === 'music' || v === 'sfx';
-
-  if (caps.supportsSeparate || caps.supportsDubbing) {
-    if (caps.supportsSeparate && isSeparateToken(rawTask)) {
-      return 'separate';
-    }
-    if (caps.supportsDubbing && isDubbingToken(rawTask)) {
-      return 'dubbing';
-    }
-    if (!isExplicitGenerateTask(rawTask)) {
-      if (caps.supportsSeparate && isSeparateToken(rawPurpose)) {
-        return 'separate';
-      }
-      if (caps.supportsDubbing && isDubbingToken(rawPurpose)) {
-        return 'dubbing';
-      }
-      const rawDub = params?.dubbing_config;
-      if (
-        caps.supportsDubbing &&
-        !rawPurpose &&
-        !rawTask &&
-        rawDub &&
-        typeof rawDub === 'object' &&
-        !Array.isArray(rawDub) &&
-        Object.keys(rawDub as Record<string, unknown>).length > 0
-      ) {
-        return 'dubbing';
-      }
-    }
-  }
-
-  const semanticHint = resolveSemanticAudioPurposeHint({
-    output: extraMeta?.output ?? null,
-    params: params ?? null,
-    title: extraMeta?.title,
-    prompt: extraMeta?.prompt,
-  });
-  if (semanticHint && isPurposeSupportedByAudioCaps(semanticHint, caps)) {
-    return semanticHint;
-  }
-
-  if (AUDIO_PURPOSE_OPTIONS.some((p) => p.id === rawPurpose)) {
-    const candidate = rawPurpose as AudioPurpose;
-    if (isPurposeSupportedByAudioCaps(candidate, caps)) {
-      return candidate;
-    }
-  }
-  return pickDefaultPurposeForAudioCaps(caps, is15);
-}
-
-const AUDIO_STEM_TYPE_LABELS: Record<string, string> = {
-  speaker: '人声轨',
-  vocal: '人声轨',
-  voice: '人声轨',
-  bgm: '配乐轨',
-  music: '配乐轨',
-  sfx: '音效轨',
-  composite: '复合轨',
-};
-
-function validateCustomAudioVoiceId(
-  raw: string,
-  targetModel?: string,
-): { valid: boolean; error?: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { valid: false };
-  if (/\s/.test(trimmed)) {
-    return { valid: false, error: '音色 ID 不能包含空格或空白字符' };
-  }
-  if (targetModel && isVolcengineIcl20Model(targetModel)) {
-    if (/^S_[A-Za-z0-9_-]{2,}$/.test(trimmed) || /^vcl_[A-Za-z0-9_-]{2,}$/.test(trimmed)) {
-      return { valid: true };
-    }
-    return {
-      valid: false,
-      error: '火山 ICL 2.0 仅支持 S_... 槽位 ID 或 vcl_... 复刻音色 ID',
-    };
-  }
-  if (targetModel && isCosyVoiceAudioModel(targetModel)) {
-    if (
-      /^cosyvoice-[A-Za-z0-9_.-]{2,}$/i.test(trimmed) ||
-      /^vcl_[A-Za-z0-9_-]{2,}$/.test(trimmed)
-    ) {
-      return { valid: true };
-    }
-    return {
-      valid: false,
-      error: 'CosyVoice 复刻仅支持 cosyvoice-... 或 vcl_... 音色 ID',
-    };
-  }
-  if (targetModel && isQwen3TtsVcModel(targetModel)) {
-    if (
-      /^qwen3?-tts-vc-[A-Za-z0-9_.-]{2,}$/i.test(trimmed) ||
-      /^vcl_[A-Za-z0-9_-]{2,}$/.test(trimmed)
-    ) {
-      return { valid: true };
-    }
-    return {
-      valid: false,
-      error: 'Qwen3-TTS-VC 仅支持 qwen-tts-vc-... / qwen3-tts-vc-... 或 vcl_... 音色 ID',
-    };
-  }
-  const match = /^(speaker|file):\/\/(.+)$/.exec(trimmed);
-  if (!match || !match[2].trim()) {
-    return {
-      valid: false,
-      error: '自定义音色须以 speaker:// 或 file:// 开头且包含非空 ID',
-    };
-  }
-  return { valid: true };
-}
-
-function probeLocalAudioDuration(file: File, timeoutMs = 4000): Promise<number | undefined> {
-  return new Promise((resolve) => {
-    if (typeof Audio === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
-      resolve(undefined);
-      return;
-    }
-    const objectUrl = URL.createObjectURL(file);
-    const el = new Audio();
-    el.preload = 'metadata';
-    let settled = false;
-    const finish = (val: number | undefined) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      el.onloadedmetadata = null;
-      el.ondurationchange = null;
-      el.onerror = null;
-      try {
-        el.removeAttribute('src');
-        el.load();
-      } catch {
-        // ignore cleanup error
-      }
-      URL.revokeObjectURL(objectUrl);
-      resolve(val);
-    };
-    const tryReadDuration = () => {
-      if (Number.isFinite(el.duration) && el.duration > 0) {
-        finish(Math.round(el.duration * 100) / 100);
-      }
-    };
-    const timer = window.setTimeout(() => finish(undefined), timeoutMs);
-    el.onloadedmetadata = tryReadDuration;
-    el.ondurationchange = tryReadDuration;
-    el.onerror = () => finish(undefined);
-    el.src = objectUrl;
-  });
-}
-
-const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
-  nodeId,
-  audioUrl,
-  metaDuration,
-  isBusy,
-  gracefulLanding,
-  gracefulLandingMessage,
-  progress,
-}: {
-  nodeId: string;
-  audioUrl: string;
-  metaDuration: number;
-  isBusy: boolean;
-  gracefulLanding?: boolean;
-  gracefulLandingMessage?: string;
-  progress: number;
-}) {
-  const isPlaying = useAudioPlaybackStore(
-    (s) => s.activeNodeId === nodeId && s.activeUrl === audioUrl && s.isPlaying,
-  );
-  const currentTime = useAudioPlaybackStore((s) =>
-    s.activeNodeId === nodeId && s.activeUrl === audioUrl ? s.currentTime : 0,
-  );
-  const storeDuration = useAudioPlaybackStore((s) =>
-    s.activeNodeId === nodeId && s.activeUrl === audioUrl ? s.duration : 0,
-  );
-  const isMuted = useAudioPlaybackStore((s) => s.muted);
-  const playbackRate = useAudioPlaybackStore((s) => s.playbackRate);
-
-  const waveformRef = useRef<HTMLDivElement | null>(null);
-  const isScrubbingRef = useRef(false);
-
-  const effectiveDuration = storeDuration > 0 ? storeDuration : metaDuration;
-  const playbackRatio =
-    effectiveDuration > 0 ? Math.min(1, Math.max(0, currentTime / effectiveDuration)) : 0;
-
-  const handleTogglePlay = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    if (!audioUrl) return;
-    useAudioPlaybackStore.getState().toggle(nodeId, audioUrl, metaDuration);
-  };
-
-  const seekWaveformAtClientX = (clientX: number) => {
-    const box = waveformRef.current?.getBoundingClientRect();
-    if (!box || box.width <= 0) return;
-    const st = useAudioPlaybackStore.getState();
-    const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
-    const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
-    if (effDur <= 0) return;
-    const r = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
-    const nextTime = r * effDur;
-    if (!isSame) {
-      st.play(nodeId, audioUrl, metaDuration);
-    }
-    useAudioPlaybackStore.getState().seek(nodeId, nextTime);
-  };
-
-  const handleWaveformPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    waveformRef.current?.focus({ preventScroll: true });
-    isScrubbingRef.current = true;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore synthetic pointer events
-    }
-    seekWaveformAtClientX(e.clientX);
-  };
-
-  const handleWaveformPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isScrubbingRef.current) return;
-    e.stopPropagation();
-    seekWaveformAtClientX(e.clientX);
-  };
-
-  const handleWaveformPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isScrubbingRef.current) return;
-    isScrubbingRef.current = false;
-    e.stopPropagation();
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleToggleMute = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const st = useAudioPlaybackStore.getState();
-    st.setMuted(!st.muted);
-  };
-
-  const handleCyclePlaybackRate = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const st = useAudioPlaybackStore.getState();
-    const curRate = st.playbackRate;
-    const nextRate: 1 | 1.5 | 2 = curRate === 1 ? 1.5 : curRate === 1.5 ? 2 : 1;
-    st.setPlaybackRate(nextRate);
-  };
-
-  return (
-    <>
-      {/* Custom Play/Pause + Interactive 24-Bar Waveform */}
-      <div className="nodrag flex items-center gap-3 py-1">
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={handleTogglePlay}
-          title={isPlaying ? '暂停' : '播放'}
-          aria-label={isPlaying ? '暂停' : '播放'}
-          style={{
-            backgroundColor: 'color-mix(in srgb, var(--lm-mod-audio) 16%, transparent)',
-            color: 'var(--lm-mod-audio)',
-          }}
-          className="nodrag flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-opacity hover:opacity-85 cursor-pointer"
-        >
-          {isPlaying ? (
-            <Pause className="h-4 w-4" strokeWidth={2} />
-          ) : (
-            <Play className="h-4 w-4" strokeWidth={2} />
-          )}
-        </button>
-
-        <div
-          ref={waveformRef}
-          role="slider"
-          tabIndex={0}
-          aria-label="音频进度条"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(effectiveDuration || 0)}
-          aria-valuenow={Math.round(currentTime)}
-          onPointerDown={handleWaveformPointerDown}
-          onPointerMove={handleWaveformPointerMove}
-          onPointerUp={handleWaveformPointerEnd}
-          onPointerCancel={handleWaveformPointerEnd}
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => {
-            if (!audioUrl) return;
-            const st = useAudioPlaybackStore.getState();
-            if (e.key === ' ' || e.code === 'Space') {
-              e.preventDefault();
-              e.stopPropagation();
-              st.toggle(nodeId, audioUrl, metaDuration);
-              return;
-            }
-            const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
-            const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
-            if (effDur <= 0) return;
-            const baseTime = isSame ? st.currentTime : 0;
-            if (e.key === 'ArrowRight') {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
-              useAudioPlaybackStore.getState().seek(nodeId, Math.min(effDur, baseTime + 2));
-            } else if (e.key === 'ArrowLeft') {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
-              useAudioPlaybackStore.getState().seek(nodeId, Math.max(0, baseTime - 2));
-            } else if (e.key === 'Home') {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
-              useAudioPlaybackStore.getState().seek(nodeId, 0);
-            } else if (e.key === 'End') {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isSame) st.play(nodeId, audioUrl, metaDuration);
-              useAudioPlaybackStore.getState().seek(nodeId, effDur);
-            }
-          }}
-          className="nodrag nopan flex h-9 flex-1 touch-none items-center justify-between gap-[3px] px-0.5 cursor-pointer select-none"
-        >
-          {WAVEFORM_BAR_HEIGHTS.map((hPct, idx) => {
-            const isPlayed =
-              playbackRatio > 0 && idx / WAVEFORM_BAR_HEIGHTS.length <= playbackRatio;
-            return (
-              <span
-                key={idx}
-                style={{
-                  height: `${hPct}%`,
-                  backgroundColor: isPlayed ? 'var(--lm-mod-audio)' : 'var(--lm-fg-faint)',
-                }}
-                className={`w-[3px] rounded-full transition-colors duration-100 ${
-                  isPlayed ? '' : 'opacity-65 dark:opacity-60'
-                }`}
-              />
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Bottom Metadata & Controls Row */}
-      <div className="nodrag flex items-center justify-between gap-2 border-t border-line pt-2">
-        <span className="tabular-nums text-[11px] text-fg-muted select-none">
-          {formatAudioTime(currentTime)} / {formatAudioTime(effectiveDuration)}
-        </span>
-
-        <div className="flex items-center gap-1">
-          {isBusy ? (
-            gracefulLanding ? (
-              <span
-                title={gracefulLandingMessage}
-                className="inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-warn"
-              >
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
-                <span>收尾落盘中（已停后续）</span>
-              </span>
-            ) : (
-              <span className="tabular-nums text-[11px] font-medium text-accent">
-                生成中 {Math.max(8, progress)}%
-              </span>
-            )
-          ) : (
-            <>
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={handleToggleMute}
-                title={isMuted ? '取消静音' : '静音'}
-                aria-label={isMuted ? '取消静音' : '静音'}
-                className={`nodrag flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors cursor-pointer ${
-                  isMuted ? 'bg-control text-fg' : 'text-fg-muted hover:bg-control hover:text-fg'
-                }`}
-              >
-                {isMuted ? (
-                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
-                ) : (
-                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={handleCyclePlaybackRate}
-                title="切换倍速播放"
-                className={`nodrag inline-flex h-6 min-w-[34px] items-center justify-center rounded-[6px] border px-1.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
-                  playbackRate !== 1
-                    ? 'border-accent/35 bg-accent-soft text-accent'
-                    : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
-                }`}
-              >
-                {playbackRate}x
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    </>
-  );
-});
 
 function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
   const rfStore = useStoreApi();
   const isLowDetail = useStore(isLowDetailSelector);
   const isSingleSelected = useIsSingleSelected(selected);
-  const authUserId = useAuthStore((s) => (s.token && s.user?.id ? s.user.id : ''));
   const canvasInteractiveLocked = useRuntimeStore((s) => s.canvasInteractiveLocked);
 
   const [leftBranchOpen, setLeftBranchOpen] = useState(false);
@@ -783,17 +155,17 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const audioUrl = data.output?.url || '';
   const hasAudio = Boolean(audioUrl);
   const refPick = useNodeRefPickState(id, 'audio', hasAudio);
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
   const toolbarPresence = usePresence(
     hasAudio && isSingleSelected && !leftBranchOpen && !rightBranchOpen && !refPick.active,
     160,
   );
 
-  const { runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent } =
-    useNodeApprovalState(id, hasAudio);
-  const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
-  const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
+  const {
+    runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent,
+    canEditActiveCanvas, canMutateNode, isHighlighted, isFlashing,
+    ctxMenuPos, setCtxMenuPos, savedFlag, handleSaveAsset,
+  } = useMediaNodeActions(id, hasAudio, data.locked);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
   const setLocalEditingNodeId = useRuntimeStore((s) => s.setLocalEditingNodeId);
@@ -930,10 +302,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [isInstrumental, setIsInstrumental] = useState<boolean>(() =>
     Boolean(data.params?.is_instrumental),
   );
-  const [voiceClones, setVoiceClones] = useState<VoiceCloneRecord[]>([]);
-  const [voiceClonesLoading, setVoiceClonesLoading] = useState(false);
-  const voiceClonesLoadedRef = useRef(false);
-  const fetchedMissingCloneIdsRef = useRef<Set<string>>(new Set());
   const [iclOverwritePending, setIclOverwritePending] = useState<{
     slotId: string;
     existingName: string;
@@ -953,8 +321,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [pinMenuOpen, setPinMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
-  const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [bindCharMenuOpen, setBindCharMenuOpen] = useState(false);
   const [bindCharMenuPos, setBindCharMenuPos] = useState<{ top: number; left: number } | null>(
@@ -1231,7 +597,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
       ));
 
-  const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
 
   const canEditAudioDictation =
     canEditActiveCanvas &&
@@ -1307,74 +672,13 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const outputVoiceCloneId =
     typeof rawOutRec.voice_clone_id === 'string' ? rawOutRec.voice_clone_id.trim() : '';
 
-  const refreshVoiceClones = () => {
-    setVoiceClonesLoading(true);
-    void fetchVoiceClonesShared(true)
-      .then((list) => {
-        voiceClonesLoadedRef.current = true;
-        setVoiceClones(list);
-      })
-      .catch(() => {
-        // Silent degrade if user hasn't enrolled any clones or backend endpoint unavailable
-      })
-      .finally(() => {
-        setVoiceClonesLoading(false);
-      });
-  };
-
   const effectiveLookupCloneId = outputVoiceCloneId || voiceCloneId;
-  const needsVoiceCloneMetadata = Boolean(
-    isVoiceClone || outputVoiceCloneId || voiceCloneId,
-  );
-
-  useEffect(() => {
-    if (!authUserId || !needsVoiceCloneMetadata) return;
-    const cardNeedsLookup = hasAudio && !isLowDetail;
-    if (!bottomComposerPresence.mounted && !voiceMenuOpen && !cardNeedsLookup) return;
-    const missingCloneIdToFetch =
-      voiceClonesLoadedRef.current &&
-      effectiveLookupCloneId &&
-      !voiceClones.some((vc) => vc.id === effectiveLookupCloneId) &&
-      !fetchedMissingCloneIdsRef.current.has(effectiveLookupCloneId)
-        ? effectiveLookupCloneId
-        : '';
-    if (voiceClonesLoadedRef.current && !voiceMenuOpen && !missingCloneIdToFetch) return;
-    let cancelled = false;
-    let settled = false;
-    if (missingCloneIdToFetch) {
-      fetchedMissingCloneIdsRef.current.add(missingCloneIdToFetch);
-    }
-    setVoiceClonesLoading(true);
-    void fetchVoiceClonesShared(voiceMenuOpen || Boolean(missingCloneIdToFetch))
-      .then((list) => {
-        settled = true;
-        if (cancelled) return;
-        voiceClonesLoadedRef.current = true;
-        setVoiceClones(list);
-      })
-      .catch(() => {
-        settled = true;
-        // Ignore transient fetch errors
-      })
-      .finally(() => {
-        if (!cancelled) setVoiceClonesLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      if (!settled && missingCloneIdToFetch) {
-        fetchedMissingCloneIdsRef.current.delete(missingCloneIdToFetch);
-      }
-    };
-  }, [
-    authUserId,
-    needsVoiceCloneMetadata,
-    hasAudio,
-    isLowDetail,
-    bottomComposerPresence.mounted,
+  const needsVoiceCloneMetadata = Boolean(isVoiceClone || effectiveLookupCloneId);
+  const { voiceClones, voiceClonesLoading, refreshVoiceClones } = useVoiceCloneList(
+    needsVoiceCloneMetadata && (bottomComposerPresence.mounted || voiceMenuOpen || (hasAudio && !isLowDetail)),
     voiceMenuOpen,
     effectiveLookupCloneId,
-    voiceClones,
-  ]);
+  );
 
   const activeModelMeta =
     AUDIO_MODELS.find((m) => m.id === selectedModel) ??
@@ -2216,36 +1520,18 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       return;
     }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const target = captureMediaTarget(id);
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传音频中...' });
       const [uploaded, probedDuration] = await Promise.all([
         uploadAssetFile(file, resolveActiveCanvasUploadSpace()),
         probeLocalAudioDuration(file),
       ]);
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
-      const curOutput =
-        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
-      const curVersions = curOutput?.versions ?? versions;
-      const prevCount = curOutput?.versions_count ?? 0;
-      const maxVer = Math.max(
-        curOutput?.versions_max_version ?? 0,
-        prevCount,
-        curOutput?.active_version ?? 0,
-        ...curVersions.map((v) => v.version ?? 0),
-        curVersions.length,
-      );
-      const nextVer = maxVer + 1;
-      const hasPriorGeneratedVersions =
-        prevCount > curVersions.length ||
-        curVersions.some(
-          (v) =>
-            !(
-              v.prompt &&
-              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
-            ),
-        );
+      const latestNode = target.editable();
+      if (!latestNode) return;
+      const curOutput = latestNode.data.output;
+      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
+        uploadVersionInfo(curOutput, data.output);
       const mergedDuration =
         probedDuration ??
         (typeof uploaded.duration === 'number' &&
@@ -2281,22 +1567,14 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       if (uploadedPatch.duration === undefined) {
         delete nextOutput.duration;
       }
-      updateNodeData(id, {
-        title:
-          data.title && data.title !== 'Audio' && data.title !== '音频'
-            ? data.title
-            : file.name.slice(0, 32),
-        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
-        params: {
-          ...(data.params ?? {}),
-          is_uploaded: true,
-          source: 'upload',
-        },
+      const saved = await target.save({
+        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions),
         output: nextOutput as LumenMediaNode['data']['output'],
       });
+      if (!saved) return;
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.canReportError()) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -2317,24 +1595,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     await handleUploadAudioFile(file);
   };
 
-  const handleSaveAsset = async () => {
-    setCtxMenuPos(null);
-    try {
-      await saveNodeToAssetsApi(id);
-      useRuntimeStore.getState().bumpLibraryRefresh('assets');
-      setSavedFlag(true);
-      window.setTimeout(() => setSavedFlag(false), 1800);
-      showToast('已保存到素材库', 'success');
-      setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存失败';
-      showToast(msg, 'warning');
-      setComposerBanner({
-        kind: 'error',
-        text: msg,
-      });
-    }
-  };
 
   const handleDownload = () => {
     setCtxMenuPos(null);
@@ -2355,6 +1615,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async (runOpts?: { confirmOverwrite?: boolean }) => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
+    const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
 
     const curStatus = useRuntimeStore.getState().providerStatus;
@@ -2412,14 +1673,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const promptToRun = rawPromptToRun;
 
     if (isVolcIcl && liveHasAudioRef && !runOpts?.confirmOverwrite) {
-      let clonesPool = voiceClones;
-      try {
-        clonesPool = await fetchVoiceClonesShared(true);
-        voiceClonesLoadedRef.current = true;
-        setVoiceClones(clonesPool);
-      } catch {
-        // Proceed with currently loaded clones if list fetch fails
-      }
+      const clonesPool = (await refreshVoiceClones()) ?? voiceClones;
+      if (!target.current()) return;
+      const live = useRuntimeStore.getState().nodeRuntime[id];
+      if (live?.lockedByAgent || ['generating', 'planning', 'queued'].includes(live?.status ?? '')) return;
       const matchedActiveClone = voiceCloneId
         ? clonesPool.find((vc) => vc.id === voiceCloneId) ?? null
         : null;
@@ -2483,14 +1740,16 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      await updateNodeData(id, {
+      const saved = await target.save({
         executionMode: 'manual',
         prompt: promptToRun,
         model: selectedModel,
         params: cleanParams,
       });
+      if (!saved) return;
       await executeNodeDirect(id, promptToRun, selectedModel, execParams);
     } catch (err) {
+      if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
       setNodeRuntime(id, {
         status: 'failed',
@@ -3176,7 +2435,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               !data.locked &&
               !lockedByAgent &&
               !isBusy &&
-              isEligibleAudioDrag(e.dataTransfer)
+              isEligibleMediaDrag(e.dataTransfer, 'audio')
             ) {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
@@ -3502,37 +2761,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
-        <NodeToolbar
-          isVisible
-          position={Position.Bottom}
-          align="center"
-          offset={14}
-          style={{ zIndex: 1020 }}
-          className="lumen-node-hover-ui nodrag nopan nowheel"
-        >
-        <div
-          ref={bottomToolbarRef}
-          style={
-            toolbarLayout.offsetX !== 0 ||
-            toolbarLayout.offsetY !== 0 ||
-            toolbarLayout.isCompactZoom
-              ? {
-                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
-                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
-                  }`,
-                  transformOrigin: 'top center',
-                }
-              : undefined
-          }
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
-            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
-          } text-fg shadow-lm-lg transition-[opacity,translate] ${
-            bottomComposerPresence.active
-              ? 'translate-y-0 opacity-100 duration-180'
-              : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
-          }`}
+        <MediaComposerToolbar
+          bottomToolbarRef={bottomToolbarRef}
+          toolbarLayout={toolbarLayout}
+          active={bottomComposerPresence.active}
         >
           <div>
             <NodeUpstreamRefStrip
@@ -5326,8 +4558,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               />
             )}
           </div>
-        </div>
-      </NodeToolbar>
+        </MediaComposerToolbar>
       )}
 
       {ctxMenuPortal}

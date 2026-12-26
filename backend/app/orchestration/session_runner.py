@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
-import hashlib
 import inspect
-import json
 import logging
-import math
 import random
-import re
-import sys
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 from pydantic_ai import Agent, UsageLimits
@@ -26,30 +21,23 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    TextPart,
-    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
-import app.agents.aliases as _aliases_mod
-import app.orchestration.lease as _lease_mod
 import app.providers.deepseek.llm as _ds_llm
-from app.agents.aliases import AliasRegistry, is_group_node, sanitize_reply_aliases
+from app.agents.aliases import AliasRegistry, is_group_node
 from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
 from app.agents.canvas_ops import summarize_changeset
 from app.agents.character_cards import (
-    match_character_cards_in_prompt,
     merge_character_cards,
     merge_production_bible,
 )
 from app.agents.context import (
     _atomic_update_thread_summary,
-    _escape_memory_guidance_tags,
     _format_assigned_comments_block,
     _format_folded_assistant_message,
     _format_pending_assigned_comments_reminder,
@@ -64,14 +52,11 @@ from app.agents.context import (
     project_thread_context_tokens,
     prune_large_run_observations,
     resolve_compact_spec,
-    schedule_background_precompact,
 )
 from app.agents.deps import AgentDeps, RunCostTracker, normalize_generation_mode
-from app.agents.knowledge.catalog import get_builtin_style_card
 from app.agents.ops.serializers import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
-    _detect_mime_type,
     perceive_media_nodes_for_agent,
     select_referenced_media_nodes,
 )
@@ -83,7 +68,6 @@ from app.agents.turn_intent import (
     build_turn_intent_hint,
     classify_turn_intent,
     downgrade_agent_model_for_chitchat,
-    is_probe_followup_prompt,
     log_turn_intent,
 )
 from app.core.client_ip import get_current_client_ip
@@ -100,24 +84,62 @@ from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
-from app.models.thread import Message, Thread
+from app.models.thread import Message
 from app.models.user import User
 from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     requires_high_cost_approval,
     select_approval_scoped_tasks,
 )
+from app.orchestration.generation_review import (
+    _build_generation_critique_question as _build_generation_critique_question,
+)
+from app.orchestration.generation_review import review_completed_generations
 from app.orchestration.lease import (
     MAX_WALL_CLOCK_SECONDS,
     TERMINAL_RUN_STATUSES,
-    _build_canvas_event,
-    _build_folded_action_log,
     _fresh_db_scope,
     _recompute_task_costs_ssot,
     _safe_publish,
     drain_queued_steers,
     start_lease_heartbeat_task,
 )
+from app.orchestration.session_completion import _get_active_spec_version_id as _get_active_spec_version_id
+from app.orchestration.session_completion import (
+    _get_eval_trace_collector,
+    _persist_run_state,
+    _sanitize_focused_node_ids,
+    _thread_still_exists,
+    conclude_run,
+)
+from app.orchestration.session_completion import _set_run_status_clean as _set_run_status_clean
+from app.orchestration.session_context import (
+    _STEER_REVIEW_KEYWORDS,
+    _apply_probe_followup_if_needed,
+    _classify_drained_steer_probe_or_unsafe,
+    _compute_guidance_fingerprint,
+    _find_current_run_suffix_start,
+    _format_queued_steers_notes,
+    _is_pure_structural_turn,
+    _prepare_attachments_for_turn,
+    _sanitize_reply_with_entity_links,
+    _sanitize_viewport_rect,
+    _strip_foreign_thinking_parts,
+)
+from app.orchestration.session_context import _extract_unpruned_loaded_skills as _extract_unpruned_loaded_skills
+from app.orchestration.session_context import _format_spatial_annotations as _format_spatial_annotations
+from app.orchestration.session_context import _was_previous_turn_internal_probe as _was_previous_turn_internal_probe
+from app.orchestration.session_recovery import (
+    _build_configured_media_engines_line as _build_configured_media_engines_line,
+)
+from app.orchestration.session_recovery import (
+    _build_dangling_tool_return_text,
+    _compute_retry_delay_sec,
+    _has_kling_creds,
+)
+from app.orchestration.session_recovery import _classify_llm_error as _classify_llm_error
+from app.orchestration.session_recovery import _is_context_overflow_error as _is_context_overflow_error
+from app.orchestration.session_recovery import _is_retryable_llm_error as _is_retryable_llm_error
 from app.orchestration.stream_throttler import (
     DeltaStreamThrottler,
     _extract_latest_step_tokens,
@@ -128,112 +150,10 @@ from app.orchestration.task_executor import _try_wake_run_if_ready
 from app.providers import ModelRegistry
 from app.providers.deepseek.llm import resolve_adaptive_deepseek_effort
 from app.providers.deepseek.search import extract_deepseek_response_telemetry
-from app.providers.volcengine.client import translate_volcengine_error
 from app.services.usage_audit import AuditHandle, audit_scope, begin_audit
 from app.storage import StorageProvider
 
 logger = logging.getLogger(__name__)
-
-
-def _sanitize_focused_node_ids(raw: Any) -> list[str]:
-    """Sanitize ambient canvas `focused_node_ids` (non-empty trimmed strings <= 64 chars, max 24)."""
-    if not isinstance(raw, (list, tuple)):
-        return []
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        s = (item if isinstance(item, str) else str(item or "")).strip()[:64]
-        if s and s not in seen:
-            seen.add(s)
-            cleaned.append(s)
-            if len(cleaned) >= 24:
-                break
-    return cleaned
-
-
-async def _persist_run_state(
-    run_id: str,
-    deps: AgentDeps,
-    **kwargs: Any,
-) -> tuple[bool, dict[str, Any]]:
-    merged_extra = dict(kwargs.get("extra_state") or {})
-    merged_extra["turn_audio_voice_dispatches"] = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
-    merged_extra["approval_user_locked_models"] = dict(getattr(deps, "approval_user_locked_models", None) or {})
-    merged_extra["focused_node_ids"] = _sanitize_focused_node_ids(getattr(deps, "focused_node_ids", None))
-    kwargs["extra_state"] = merged_extra
-    return await _lease_mod._persist_run_state(run_id, deps, **kwargs)
-
-
-def _get_eval_trace_collector() -> Any:
-    sb_mod = sys.modules.get("app.evals.sandbox_context")
-    return sb_mod.eval_trace_collector.get() if sb_mod is not None else None
-
-
-def _get_active_spec_version_id() -> str | None:
-    sb_mod = sys.modules.get("app.evals.sandbox_context")
-    return sb_mod.get_active_spec_version_id() if sb_mod is not None else None
-
-
-def _extract_unpruned_loaded_skills(
-    messages: list[ModelMessage],
-    candidate_skills: set[str] | None = None,
-) -> set[str]:
-    """Return skill names still present as unpruned full `load_skill` tool returns in `messages`."""
-    from app.agents.context import _OLD_OBS_PRUNE_MARKER, _SINGLE_OBS_OMIT_MARKER
-    from app.agents.skills import SKILL_CARDS
-
-    tc_id_to_skill: dict[str, str] = {}
-    for msg in messages:
-        if not isinstance(msg, ModelResponse):
-            continue
-        for part in msg.parts:
-            if not isinstance(part, ToolCallPart) or part.tool_name != "load_skill":
-                continue
-            tc_id = str(part.tool_call_id or "").strip()
-            if not tc_id:
-                continue
-            try:
-                args_d = part.args_as_dict()
-            except Exception:
-                args_d = {}
-            sk_name = str(args_d.get("name") or "").strip()
-            if sk_name:
-                tc_id_to_skill[tc_id] = sk_name
-
-    cand_pool = list(SKILL_CARDS.keys())
-    for extra_sk in candidate_skills or ():
-        if extra_sk and extra_sk not in cand_pool:
-            cand_pool.append(extra_sk)
-
-    present: set[str] = set()
-    for msg in messages:
-        if not isinstance(msg, ModelRequest):
-            continue
-        for part in msg.parts:
-            if not isinstance(part, ToolReturnPart) or part.tool_name != "load_skill":
-                continue
-            txt = part.content if isinstance(part.content, str) else str(part.content or "")
-            if not txt.strip():
-                continue
-            if _OLD_OBS_PRUNE_MARKER in txt or _SINGLE_OBS_OMIT_MARKER in txt:
-                continue
-            if "无需重复加载" in txt or txt.startswith("未知技能卡"):
-                continue
-            tc_id = str(part.tool_call_id or "").strip()
-            sk_name = tc_id_to_skill.get(tc_id, "")
-            if not sk_name:
-                for cand_sk in cand_pool:
-                    if f"【Skill · {cand_sk} " in txt or f"【Skill · {cand_sk}】" in txt:
-                        sk_name = cand_sk
-                        break
-            if not sk_name:
-                for cand_sk in cand_pool:
-                    if cand_sk in txt:
-                        sk_name = cand_sk
-                        break
-            if sk_name:
-                present.add(sk_name)
-    return present
 
 
 class _AuditedDeltaStreamThrottler(DeltaStreamThrottler):
@@ -257,245 +177,6 @@ class _AuditedDeltaStreamThrottler(DeltaStreamThrottler):
         if delta and self._audit_handle is not None:
             self._audit_handle.mark_first_token()
         await super().push_text(delta)
-
-
-async def _was_previous_turn_internal_probe(
-    db: AsyncSession,
-    *,
-    thread_id: str | None,
-    current_run_id: str,
-    current_run_state: dict[str, Any] | None = None,
-) -> bool:
-    if isinstance(current_run_state, dict):
-        cur_ti = current_run_state.get("turn_intent")
-        return isinstance(cur_ti, dict) and (
-            cur_ti.get("label") == "internal_probe" or bool(cur_ti.get("is_internal_probe"))
-        )
-    if not thread_id:
-        return False
-    prev_run = await db.scalar(
-        select(AgentRun)
-        .where(AgentRun.thread_id == thread_id, AgentRun.id != current_run_id)
-        .order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
-        .limit(1)
-        .execution_options(populate_existing=True)
-    )
-    if prev_run is None:
-        return False
-    prev_ti = (prev_run.state or {}).get("turn_intent")
-    return isinstance(prev_ti, dict) and (
-        prev_ti.get("label") == "internal_probe" or bool(prev_ti.get("is_internal_probe"))
-    )
-
-
-async def _apply_probe_followup_if_needed(
-    db: AsyncSession,
-    *,
-    intent: TurnIntent | None,
-    prompt_text: str,
-    thread_id: str | None,
-    current_run_id: str,
-    current_run_state: dict[str, Any] | None = None,
-) -> TurnIntent | None:
-    if intent is not None and intent.is_internal_probe:
-        return intent
-    if not is_probe_followup_prompt(prompt_text):
-        return intent
-    if not await _was_previous_turn_internal_probe(
-        db,
-        thread_id=thread_id,
-        current_run_id=current_run_id,
-        current_run_state=current_run_state,
-    ):
-        return intent
-    if intent is not None and intent.is_unsafe_suspect:
-        return TurnIntent(
-            "unsafe_suspect",
-            [*intent.reasons, "internal_probe:followup"],
-            also_internal_probe=True,
-        )
-    return TurnIntent("internal_probe", ["internal_probe:followup"])
-
-
-async def _classify_drained_steer_probe_or_unsafe(
-    db: AsyncSession,
-    *,
-    steer_txts: list[str],
-    thread_id: str | None,
-    current_run_id: str,
-    current_run_state: dict[str, Any] | None = None,
-) -> TurnIntent | None:
-    raw_steer = "\n".join(t for t in steer_txts if t).strip()
-    if not raw_steer:
-        return None
-    steer_intent = classify_turn_intent(raw_steer, resume_reason="user_steer")
-    steer_intent = await _apply_probe_followup_if_needed(
-        db,
-        intent=steer_intent,
-        prompt_text=raw_steer,
-        thread_id=thread_id,
-        current_run_id=current_run_id,
-        current_run_state=current_run_state,
-    )
-    if steer_intent is not None and (steer_intent.is_internal_probe or steer_intent.is_unsafe_suspect):
-        return steer_intent
-    return None
-
-
-_MAX_VIEWPORT_DIM = 20000.0
-_MAX_VIEWPORT_COORD = 1_000_000.0
-
-
-def _sanitize_viewport_rect(raw: Any) -> dict[str, float] | None:
-    if not isinstance(raw, dict):
-        return None
-    raw_x = raw.get("x", 0.0)
-    raw_y = raw.get("y", 0.0)
-    raw_w = raw.get("w", raw.get("width", 0.0))
-    raw_h = raw.get("h", raw.get("height", 0.0))
-    if any(isinstance(v, bool) for v in (raw_x, raw_y, raw_w, raw_h)):
-        return None
-    try:
-        x = float(raw_x)
-        y = float(raw_y)
-        w = float(raw_w)
-        h = float(raw_h)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
-        return None
-    if w <= 0.0 or h <= 0.0:
-        return None
-    clamped_w = min(w, _MAX_VIEWPORT_DIM)
-    clamped_h = min(h, _MAX_VIEWPORT_DIM)
-    raw_cx = raw.get("cx")
-    raw_cy = raw.get("cy")
-    has_cx = isinstance(raw_cx, (int, float)) and not isinstance(raw_cx, bool) and math.isfinite(float(raw_cx))
-    has_cy = isinstance(raw_cy, (int, float)) and not isinstance(raw_cy, bool) and math.isfinite(float(raw_cy))
-    x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x))
-    y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y))
-    if has_cx:
-        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cx)))
-        if clamped_w < w:
-            x = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cx - clamped_w / 2.0))
-    else:
-        cx = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, x + clamped_w / 2.0))
-    if has_cy:
-        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, float(raw_cy)))
-        if clamped_h < h:
-            y = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, cy - clamped_h / 2.0))
-    else:
-        cy = max(-_MAX_VIEWPORT_COORD, min(_MAX_VIEWPORT_COORD, y + clamped_h / 2.0))
-    return {"x": x, "y": y, "w": clamped_w, "h": clamped_h, "cx": cx, "cy": cy}
-
-
-async def _thread_still_exists(db: AsyncSession, thread_id: str | None) -> bool:
-    if not thread_id:
-        return False
-    row_id = await db.scalar(select(Thread.id).where(Thread.id == thread_id).execution_options(populate_existing=True))
-    return row_id is not None
-
-
-def _sanitize_reply_with_entity_links(text: str, aliases: AliasRegistry) -> tuple[str, list[dict[str, Any]]]:
-    fn = getattr(_aliases_mod, "sanitize_reply_aliases_with_links", None)
-    if callable(fn):
-        try:
-            res = fn(text, aliases)
-            if isinstance(res, tuple) and len(res) == 2:
-                clean_txt, links = res
-                return str(clean_txt), list(links or [])
-        except Exception:
-            pass
-    return sanitize_reply_aliases(text, aliases), []
-
-
-def _is_pure_structural_turn(
-    text: str,
-    *,
-    has_spatial_annotations: bool = False,
-    has_attachments: bool = False,
-    has_assigned_comments: bool = False,
-) -> bool:
-    if has_attachments or has_assigned_comments:
-        return False
-    fn = getattr(_ds_llm, "is_pure_structural_canvas_goal", None)
-    if callable(fn):
-        try:
-            return bool(
-                fn(
-                    text,
-                    has_spatial_annotations=has_spatial_annotations,
-                    has_attachments=has_attachments,
-                )
-            )
-        except TypeError:
-            try:
-                return bool(fn(text, has_spatial_annotations=has_spatial_annotations))
-            except TypeError:
-                return bool(fn(text))
-    if has_spatial_annotations:
-        return False
-    t = (text or "").strip()
-    if not t or len(t) > 80:
-        return False
-    low = t.lower()
-    structural_kw = (
-        "改名",
-        "重命名",
-        "rename",
-        "移动",
-        "排版",
-        "整理布局",
-        "自动排版",
-        "打组",
-        "分组",
-        "锁定",
-        "解锁",
-        "图钉",
-        "标色",
-    )
-    creative_kw = (
-        "生成",
-        "出图",
-        "重绘",
-        "画",
-        "视频",
-        "配音",
-        "配乐",
-        "润色",
-        "修改画面",
-        "审片",
-        "看看",
-        "分析",
-        "粗剪",
-        "素材",
-        "角色",
-        "模板",
-        "团队",
-        "目录",
-        "文件夹",
-        "别名",
-        "参考图",
-        "描述",
-        "标签",
-        "资产",
-        "历史",
-        "收藏",
-    )
-    return any(k in low for k in structural_kw) and not any(c in low for c in creative_kw)
-
-
-_STEER_REVIEW_KEYWORDS: tuple[str, ...] = (
-    "/review",
-    "审片",
-    "质检",
-    "review",
-    "检查画面",
-    "检查画布",
-    "审阅",
-    "巡检",
-    "critique",
-)
 
 
 def _call_resolve_effort(
@@ -555,386 +236,6 @@ def _call_prune_observations(
         if isinstance(loaded_sk, set) and (accepts_var_kw or "on_skill_pruned" in sig.parameters):
             kwargs["on_skill_pruned"] = loaded_sk.clear
     return prune_large_run_observations(messages, max_obs_tokens=max_obs_tokens, **kwargs)
-
-
-def _compute_guidance_fingerprint(
-    *,
-    custom_instructions: str,
-    user_memories: list[dict[str, Any]],
-    folder_memories: list[dict[str, Any]],
-    canvas_memories: list[dict[str, Any]],
-    learn_from_generations: bool,
-    production_bible: Any,
-) -> str:
-    payload = json.dumps(
-        {
-            "ci": custom_instructions or "",
-            "um": user_memories or [],
-            "fm": folder_memories or [],
-            "cm": canvas_memories or [],
-            "lfg": bool(learn_from_generations),
-            "pb": production_bible,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        default=str,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
-
-
-def _build_model_override_wake_notice(tr_pl: dict[str, Any] | None) -> str:
-    """Format an explicit model-override warning when the user switched models on the Approval Card."""
-    payload = dict(tr_pl or {})
-    user_ov_m = str(payload.get("user_overrode_model") or "").strip()
-    if not user_ov_m:
-        return ""
-    prev_ov_m = str(payload.get("previous_model_spec") or "").strip()
-    return (
-        f" 【⚠️ 用户在审批卡手动将模型由 {prev_ov_m or '原模型'} 切换为 {user_ov_m}，"
-        "请严格尊重用户选择，本轮严禁擅自改回原模型】"
-    )
-
-
-def _has_kling_creds(m_set_entry: Any) -> bool:
-    return bool(
-        getattr(m_set_entry, "kling_api_key", None)
-        or (getattr(m_set_entry, "kling_access_key", None) and getattr(m_set_entry, "kling_secret_key", None))
-    )
-
-
-def _build_configured_media_engines_line(m_set_entry: Any) -> str:
-    """Render blackboard media engine availability across Volcengine, Bailian, MiniMax, and Kling."""
-    has_ark_eng = bool(getattr(m_set_entry, "volcengine_ark_api_key", ""))
-    has_ds_audio_eng = bool(getattr(m_set_entry, "dashscope_api_key", None))
-    has_ds_eng = bool(has_ds_audio_eng and getattr(m_set_entry, "dashscope_base_url", ""))
-    has_sp_eng = bool(
-        getattr(m_set_entry, "volcengine_speech_api_key", "")
-        or (
-            getattr(m_set_entry, "volcengine_speech_app_id", "")
-            and getattr(m_set_entry, "volcengine_speech_access_token", "")
-        )
-    )
-    has_volc_icl_eng = bool(has_sp_eng and getattr(m_set_entry, "volcengine_icl_speaker_id", None))
-    has_mm_eng = bool(getattr(m_set_entry, "minimax_api_key", None))
-    has_kl_eng = _has_kling_creds(m_set_entry)
-
-    eng_bits: list[str] = []
-    if has_ark_eng:
-        eng_bits.append(
-            "火山方舟(Seedream生图/Seedance视频/Seed Audio 1.5配乐音效与分轨翻配)[含 Seedance 2.6 / Seed Evolving]"
-        )
-    if has_ds_eng:
-        eng_bits.append(
-            "阿里云百炼(HappyWan/HappyWan Prime 2~45s视频；"
-            "高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
-            "[含 Wan 3.0 / Wan 2.2 数字人口型 / Qwen-Image 3.0 Pro / Wan 2.7 Image Pro / Qwen 3.8 Omni]"
-        )
-    elif has_ds_audio_eng:
-        eng_bits.append(
-            "阿里云百炼语音(高保真声音复刻首选 CosyVoice v3 Flash / v3 Plus / Qwen3-TTS-VC)"
-            "[仅凭百炼Key亦可用 Wan 3.0 / Wan 3.0 Prime 2~30s视频、"
-            "Qwen-Image 3.0 Pro / Wan 2.7 Image Pro 生图、Wan 2.2 数字人口型、Qwen 3.8 Omni]"
-        )
-    if has_sp_eng:
-        eng_bits.append(
-            "火山语音(ICL 2.0声音复刻已配 S_ 槽位 / Seed Audio 1.0)"
-            if has_volc_icl_eng
-            else "火山语音(Seed Audio 1.0；ICL 2.0复刻需配 S_ 槽位)"
-        )
-    if has_mm_eng:
-        eng_bits.append("MiniMax(Speech 2.8 / Music 3.0 / 海螺视频 / M4)")
-    if has_kl_eng:
-        eng_bits.append("可灵Kling(Kling 3.0 / Omni / 4.5)")
-
-    unavail_bits: list[str] = []
-    if eng_bits:
-        if not has_ds_eng and not has_ds_audio_eng:
-            unavail_bits.append(
-                "阿里云百炼(dashscope:happywan / happywan-prime 未配齐百炼 Key 与业务空间域名，"
-                "严禁建该模型节点或作为默认执行方案，仅可在补充选项提示用户去个人设置配置)"
-            )
-        elif has_ds_audio_eng and not has_ds_eng:
-            unavail_bits.append(
-                "阿里云百炼视频(仅 dashscope:happywan / happywan-prime 需配业务空间域名；"
-                "Wan 3.0 / Wan 2.2 S2V / 生图 / CosyVoice v3 仅凭百炼 Key 可直接执行)"
-            )
-        if not has_ark_eng:
-            unavail_bits.append("火山方舟(Seedream/Seedance/Seed Audio 1.5 未配置方舟 Key，不可直接执行生成)")
-        if not has_sp_eng:
-            unavail_bits.append(
-                "火山语音(volcengine:seed-audio-1.0 未配置语音 Key，配音/音效请用方舟 1.5)"
-                if has_ark_eng
-                else "火山语音(volcengine:seed-audio-1.0 未配置语音 Key)"
-            )
-    return "已配置媒体引擎: " + (
-        " | ".join(eng_bits) + (f"；未配置不可直接执行: {' | '.join(unavail_bits)}" if unavail_bits else "")
-        if eng_bits
-        else "暂未配置生图/视频引擎（派发生成会提示用户去个人设置配置 Key）"
-    )
-
-
-def _infer_thinking_part_origin_provider(resp: ModelResponse, part: ThinkingPart) -> str:
-    """Infer canonical provider (`deepseek`, `volcengine`, `dashscope`, `minimax`, `unknown`) of a `ThinkingPart`."""
-    p_prov = str(getattr(part, "provider_name", None) or "").strip().lower()
-    r_prov = str(getattr(resp, "provider_name", None) or "").strip().lower()
-    r_url = str(getattr(resp, "provider_url", None) or "").strip().lower()
-    r_model = str(getattr(resp, "model_name", None) or "").strip().lower()
-    if "volc" in p_prov or "volc" in r_prov or "volces.com" in r_url:
-        return "volcengine"
-    if "deepseek" in p_prov or "deepseek" in r_prov or "deepseek.com" in r_url or "deepseek" in r_url:
-        return "deepseek"
-    if "dashscope" in p_prov or "dashscope" in r_prov or "dashscope" in r_url or "aliyuncs.com" in r_url:
-        return "dashscope"
-    if "minimax" in p_prov or "minimax" in r_prov or "minimax" in r_url or "minimaxi" in r_url:
-        return "minimax"
-    if r_model.startswith(("volcengine:", "ark:")) or any(k in r_model for k in ("doubao", "seed-", "ep-")):
-        return "volcengine"
-    if "deepseek" in r_model:
-        return "deepseek"
-    if "qwen" in r_model or r_model.startswith(("dashscope:", "bailian:")):
-        return "dashscope"
-    if "minimax" in r_model:
-        return "minimax"
-    return "unknown"
-
-
-def _strip_foreign_thinking_parts(
-    messages: list[ModelMessage],
-    turn_provider: str | None,
-) -> list[ModelMessage]:
-    """Strip foreign-brain `ThinkingPart`s so switching `deepseek <-> volcengine` never leaks raw `<think>` tags."""
-    clean_tp = str(turn_provider or "").strip().lower()
-    if not clean_tp or not messages:
-        return messages
-    cleaned_msgs: list[ModelMessage] = []
-    changed_any = False
-    for msg in messages:
-        if not isinstance(msg, ModelResponse) or not any(isinstance(p, ThinkingPart) for p in msg.parts):
-            cleaned_msgs.append(msg)
-            continue
-        kept_parts = []
-        dropped = False
-        for part in msg.parts:
-            if isinstance(part, ThinkingPart):
-                origin = _infer_thinking_part_origin_provider(msg, part)
-                if origin != clean_tp:
-                    dropped = True
-                    continue
-            kept_parts.append(part)
-        if not dropped:
-            cleaned_msgs.append(msg)
-            continue
-        changed_any = True
-        if not kept_parts:
-            kept_parts = [TextPart(content="")]
-        cleaned_msgs.append(dataclasses.replace(msg, parts=kept_parts))
-    return cleaned_msgs if changed_any else messages
-
-
-def _build_dynamic_cross_vendor_recovery_note(
-    m_settings: Any,
-    *,
-    modality: str,
-    failed_model: str,
-    err_low: str,
-    reason_kind: str,
-) -> str:
-    """Recommend ONLY the user's actually configured alternate engines on vendor failure."""
-    if m_settings is None:
-        return ""
-    has_ark = bool(getattr(m_settings, "volcengine_ark_api_key", ""))
-    has_ds_key = bool(getattr(m_settings, "dashscope_api_key", None))
-    has_ds_full = bool(has_ds_key and getattr(m_settings, "dashscope_base_url", ""))
-    has_mm = bool(getattr(m_settings, "minimax_api_key", None))
-    has_kl = _has_kling_creds(m_settings)
-    has_sp = bool(
-        getattr(m_settings, "volcengine_speech_api_key", "")
-        or (
-            getattr(m_settings, "volcengine_speech_app_id", "")
-            and getattr(m_settings, "volcengine_speech_access_token", "")
-        )
-    )
-
-    fm_low = str(failed_model or "").strip().lower()
-    failed_prov = ""
-    if ":" in fm_low:
-        failed_prov = fm_low.split(":", 1)[0].strip()
-    elif any(k in fm_low or k in err_low for k in ("kling", "可灵")):
-        failed_prov = "kling"
-    elif any(k in fm_low or k in err_low for k in ("minimax", "hailuo", "海螺", "speech-2", "music-3")):
-        failed_prov = "minimax"
-    elif any(
-        k in fm_low or k in err_low for k in ("dashscope", "happywan", "wan3", "wan2", "qwen", "cosyvoice", "百炼")
-    ):
-        failed_prov = "dashscope"
-    elif any(k in fm_low or k in err_low for k in ("seedance", "seedream", "doubao", "seed-audio", "方舟", "volc")):
-        failed_prov = "volcengine"
-
-    mod_low = str(modality or "video").strip().lower()
-    alts: list[str] = []
-    if mod_low == "video":
-        if has_ark and failed_prov != "volcengine":
-            alts.append("火山方舟 volcengine:doubao-seedance-2-6-261215 / doubao-seedance-2-5-flash")
-        is_failed_happywan = "happywan" in fm_low or "happy-wan" in fm_low
-        if has_ds_full and failed_prov != "dashscope":
-            alts.append("百炼视频 dashscope:wan3.0-video / dashscope:happywan")
-        elif has_ds_key and (
-            (not has_ds_full and (failed_prov != "dashscope" or is_failed_happywan))
-            or (has_ds_full and is_failed_happywan)
-        ):
-            alts.append("百炼视频 dashscope:wan3.0-video / dashscope:wan3.0-video-prime")
-        if has_ds_key and (failed_prov != "dashscope" or "wan2.2-s2v" not in fm_low):
-            alts.append("百炼数字人口型 dashscope:wan2.2-s2v（1图+≤20s语音直出说话视频）")
-        if has_kl and failed_prov != "kling":
-            alts.append("可灵 kling:kling-v3 / kling:kling-v3-omni / kling:kling-4.5-preview")
-        if has_mm and failed_prov != "minimax":
-            alts.append("海螺 minimax:MiniMax-Hailuo-2.3 / minimax:MiniMax-H3")
-    elif mod_low == "image":
-        if has_ark and failed_prov != "volcengine":
-            alts.append("火山方舟 volcengine:doubao-seedream-5-5-261028 / doubao-seedream-5-0-flash")
-        if has_ds_key and failed_prov != "dashscope":
-            alts.append("百炼生图 dashscope:wan2.7-image-pro / dashscope:qwen-image-3.0-pro")
-    elif mod_low == "audio":
-        if has_ark and failed_prov != "volcengine":
-            alts.append("火山方舟 volcengine:doubao-seed-audio-1-5-261128")
-        if has_mm and failed_prov != "minimax":
-            alts.append("MiniMax minimax:speech-2.8-hd（配音） / minimax:music-3.0（歌曲配乐）")
-        if has_ds_key and failed_prov != "dashscope":
-            alts.append("百炼声音复刻 dashscope:cosyvoice-v3-flash")
-        if has_sp and failed_prov != "volcengine":
-            alts.append("火山语音 volcengine:seed-audio-1.0")
-
-    if reason_kind == "portrait_privacy":
-        if alts:
-            return (
-                "；④ 当前账号已配置可直接落地的跨平台替代引擎："
-                + "、".join(alts)
-                + "，可保留原真人参考图用 suggest_replies 询问或切换至上述已配置模型出片！"
-            )
-        return (
-            "（若当前账号未配百炼/可灵/海螺凭证，仅可补充提示配置后可用 HappyWan / Wan 3.0 / 可灵 / 海螺，"
-            "严禁直接建无 Key 模型节点）"
-        )
-    if not alts:
-        return ""
-    if reason_kind == "task_type_mismatch":
-        return (
-            "（输入素材槽位组合不被当前模型支持 TaskTypeMismatch：严禁同参数原样重试；"
-            f"当前账号已配置可切换引擎：{'、'.join(alts)}）"
-        )
-    if reason_kind == "quota_or_balance":
-        return (
-            "（当前厂商账户额度或余额不足：严禁继续重试同一厂商；"
-            f"当前账号已配置可切换的跨平台引擎：{'、'.join(alts)}，请建议或切换至已配置引擎继续）"
-        )
-    if reason_kind == "timeout_or_congestion":
-        return f"（当前厂商队列拥堵或轮询超时：若无需死等同一模型，当前账号已配置可切换的备选引擎：{'、'.join(alts)}）"
-    return ""
-
-
-def _build_generation_critique_question(
-    *,
-    goal: str,
-    done_nodes: list[CanvasNode],
-    aliases: AliasRegistry,
-    character_cards: list[dict[str, Any]],
-    explicit_character_ids: list[str],
-) -> str:
-    """Build a modality-aware critique prompt for `generation_done` perception."""
-    node_summaries: list[str] = []
-    batch_nodes = done_nodes[:6]
-    has_visual = any(dn.node_type in ("image", "video") for dn in batch_nodes)
-    has_audio = any(dn.node_type == "audio" for dn in batch_nodes)
-    has_video = any(dn.node_type == "video" for dn in batch_nodes)
-    for dn in batch_nodes:
-        al = aliases.alias_of(dn.id)
-        p_txt = str((dn.config or {}).get("prompt") or (dn.output or {}).get("prompt") or "").strip()
-        p_clip = p_txt.replace("\n", " ")[:140]
-        node_summaries.append(f"- {al}「{dn.title}」({dn.node_type})" + (f" 目标提示词：{p_clip}" if p_clip else ""))
-
-    if has_audio and not has_visual:
-        return (
-            f"请围绕用户目标「{(goal or '')[:220]}」对以下刚生成的音频进行审听质检：\n"
-            + "\n".join(node_summaries)
-            + "\n审听核查要点：\n"
-            + "1. 台词与目标贴合度（逐字核对实际念出的内容是否与目标台词一致、有无吞字漏句；"
-            "重点核查是否误把“参考音频/语气要求/重音落在/无配乐”等提示词指令也念了出来）；\n"
-            + "2. 音色、情绪与语速节奏（说话人年龄性别质感、情绪张力、语速快慢及句间停顿是否自然匹配目标时长）；\n"
-            + "3. 物理声学与首尾静音核查（清晰度、底噪杂音、有效人声真实起止秒数，以及尾部是否拖带异常长静音）。"
-        )
-
-    char_names: list[str] = []
-    cid_set = set(explicit_character_ids)
-    if cid_set and character_cards:
-        for cc in character_cards:
-            if isinstance(cc, dict) and str(cc.get("id") or "").strip() in cid_set:
-                cname = str(cc.get("name") or "").strip().lstrip("@").strip()
-                if cname and cname not in char_names:
-                    char_names.append(cname)
-    char_list_str = "、".join("@" + n for n in char_names[:6])
-    char_clause = (
-        f"2. `@角色` 一致性核查（重点核对 {char_list_str} 的五官、发型、服饰与关键特征是否一致无走样）；\n"
-        if char_names
-        else "2. 角色与风格一致性核查（如含人物或固定设定，核对前后特征是否稳定一致）；\n"
-    )
-    extra_clauses: list[str] = []
-    next_idx = 4
-    if has_video:
-        extra_clauses.append(
-            f"{next_idx}. 视频时间线与音画核查（检查动态流畅度、起止帧衔接、有无卡顿/闪烁/黑帧，"
-            "以及人声/配乐/音效是否存在且与画面匹配）"
-        )
-        next_idx += 1
-    if has_audio:
-        extra_clauses.append(
-            f"{next_idx}. 音频节点专项核查（逐字核对台词与目标是否一致、"
-            "重点核查是否误把“参考音频/语气要求/重音落在/无配乐”等提示词指令也念了出来，"
-            "以及音色情绪节奏、清晰度底噪与首尾静音是否正常）"
-        )
-    extra_suffix = ("\n" + "；\n".join(extra_clauses) + "。") if extra_clauses else ""
-    return (
-        f"请围绕用户目标「{(goal or '')[:220]}」对以下刚生成的媒体进行审片质检：\n"
-        + "\n".join(node_summaries)
-        + "\n审片核查要点：\n"
-        + "1. 目标与提示词贴合度（主体、构图、景别、动作与画风是否准确还原预期）；\n"
-        + char_clause
-        + "3. 瑕疵与文字核查（是否存在畸形肢体、多指、人脸崩坏、乱码/错别字、水印或穿帮）；"
-        + extra_suffix
-    )
-
-
-def _find_current_run_suffix_start(msgs: list[ModelMessage], saved_prefix_len: int | None) -> int:
-    """Locate the earliest safe `ModelRequest` index where this Run's own messages start."""
-    n = len(msgs)
-    if n == 0:
-        return 0
-
-    def _is_safe_user_request(idx: int) -> bool:
-        if idx < 0 or idx >= n:
-            return False
-        m = msgs[idx]
-        return (
-            isinstance(m, ModelRequest)
-            and any(isinstance(p, UserPromptPart) for p in m.parts)
-            and not any(isinstance(p, ToolReturnPart) for p in m.parts)
-        )
-
-    if saved_prefix_len is not None and 0 < saved_prefix_len < n and _is_safe_user_request(saved_prefix_len):
-        return saved_prefix_len
-
-    for i, m in enumerate(msgs):
-        if not _is_safe_user_request(i):
-            continue
-        joined = " ".join(
-            str(p.content) for p in m.parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)
-        )
-        if "【画布 L1 焦点节点详情" in joined or "【用户当前消息】" in joined:
-            return i
-
-    for i in range(n - 1, -1, -1):
-        if _is_safe_user_request(i):
-            return i
-    return 0
 
 
 async def _call_perceive_media_nodes(
@@ -1009,593 +310,6 @@ async def _refresh_presence_and_viewport(
                 "cy": vy + vh / 2.0,
             }
     return active_ids, presence_vp
-
-
-def _safe_ann_float(val: Any, default: float = 0.0) -> float:
-    try:
-        f = float(val if val is not None else default)
-        return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _extract_point_norm_pct(pnorm: Any) -> tuple[int, int] | None:
-    if not isinstance(pnorm, dict):
-        return None
-    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
-    has_xy = "x" in pnorm or "y" in pnorm
-    if not (has_pct or has_xy):
-        return None
-    if has_pct:
-        raw_x = _safe_ann_float(pnorm.get("x_pct", pnorm.get("x", 0.0)))
-        raw_y = _safe_ann_float(pnorm.get("y_pct", pnorm.get("y", 0.0)))
-        return max(0, min(100, int(round(raw_x)))), max(0, min(100, int(round(raw_y))))
-    raw_x = _safe_ann_float(pnorm.get("x", 0.0))
-    raw_y = _safe_ann_float(pnorm.get("y", 0.0))
-    scale = 100.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 1.0
-    return (
-        max(0, min(100, int(round(raw_x * scale)))),
-        max(0, min(100, int(round(raw_y * scale)))),
-    )
-
-
-def _extract_point_norm_999(pnorm: Any) -> tuple[int, int] | None:
-    if not isinstance(pnorm, dict):
-        return None
-    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
-    has_xy = "x" in pnorm or "y" in pnorm
-    if not (has_pct or has_xy):
-        return None
-    unit_low = str(pnorm.get("unit") or "").strip().lower()
-    is_pct_mode = has_pct or unit_low in ("pct", "percent", "%")
-    if is_pct_mode:
-        raw_x = _safe_ann_float(pnorm.get("x_pct", pnorm.get("x", 0.0)))
-        raw_y = _safe_ann_float(pnorm.get("y_pct", pnorm.get("y", 0.0)))
-        return (
-            min(999, max(0, round((raw_x / 100.0) * 1000.0))),
-            min(999, max(0, round((raw_y / 100.0) * 1000.0))),
-        )
-    raw_x = _safe_ann_float(pnorm.get("x", 0.0))
-    raw_y = _safe_ann_float(pnorm.get("y", 0.0))
-    scale = 1000.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 10.0
-    return (
-        min(999, max(0, round(raw_x * scale))),
-        min(999, max(0, round(raw_y * scale))),
-    )
-
-
-def _format_spatial_annotations(raw_annotations: Any) -> str:
-    """Format CircleToAgent spatial marks (loops, points, in-image regions, arrows) into Chinese context."""
-    if not raw_annotations:
-        return ""
-    if not isinstance(raw_annotations, list):
-        return f"画布圈画标注信息: {_escape_memory_guidance_tags(str(raw_annotations)[:600])}"
-    lines: list[str] = []
-    for idx, item in enumerate(raw_annotations[:8], start=1):
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "loop").strip().lower()
-        raw_cmt = re.sub(
-            r"\s+",
-            " ",
-            str(item.get("note") or item.get("comment") or item.get("text") or ""),
-        ).strip()[:600]
-        cmt = _escape_memory_guidance_tags(raw_cmt)
-        cmt_suffix = f" — 备注：「{cmt}」" if cmt else ""
-        raw_t_titles = item.get("target_node_titles") or (
-            [item["target_node_title"]] if item.get("target_node_title") else []
-        )
-        t_titles = [
-            _escape_memory_guidance_tags(re.sub(r"\s+", " ", str(t)).strip()[:120])
-            for t in (raw_t_titles if isinstance(raw_t_titles, list) else [])
-            if str(t or "").strip()
-        ]
-        target_nid = _escape_memory_guidance_tags(
-            str(item.get("target_node_id") or item.get("node_id") or "").strip()[:64]
-        )
-        reg = item.get("region_norm") or item.get("bbox_norm") or item.get("rect_norm")
-        if kind == "comment":
-            # Defensive fallback for legacy cached clients that pass a canvas comment pin inside `annotations`
-            cid_lbl = _escape_memory_guidance_tags(str(item.get("comment_id") or item.get("id") or "").strip()[:64])
-            cid_part = f" (批注ID: {cid_lbl})" if cid_lbl else ""
-            pt_anc = item.get("point_anchor") or item.get("center") or item.get("start")
-            if not isinstance(pt_anc, dict) or ("x" not in pt_anc and "y" not in pt_anc):
-                pt_anc = item
-            cx = int(_safe_ann_float(pt_anc.get("x", 0)))
-            cy = int(_safe_ann_float(pt_anc.get("y", 0)))
-            target_lbl = (
-                f"节点 [{t_titles[0]}]"
-                if t_titles
-                else (f"节点 ({target_nid})" if target_nid else f"画布位置 ({cx}, {cy})")
-            )
-            cmt_untrusted = (
-                f" — 备注：<external_content type='canvas_comments' untrusted='true'>{cmt}</external_content>"
-                if cmt
-                else ""
-            )
-            lines.append(f"- 标注 #{idx} (审片评论{cid_part}): {target_lbl}{cmt_untrusted}")
-        elif kind == "arrow":
-            src_t = _escape_memory_guidance_tags(
-                re.sub(r"\s+", " ", str(item.get("source_node_title") or "")).strip()[:120]
-            )
-            src_nid = _escape_memory_guidance_tags(str(item.get("source_node_id") or "").strip()[:64])
-            src_lbl = f"来源节点 [{src_t}]" if src_t else (f"来源节点 ({src_nid})" if src_nid else "起点空白处")
-            end_pt = item.get("end") or item.get("point_anchor") or {}
-            if not isinstance(end_pt, dict):
-                end_pt = {}
-            end_x = int(_safe_ann_float(end_pt.get("x", 0)))
-            end_y = int(_safe_ann_float(end_pt.get("y", 0)))
-            dst_t = (
-                "目标节点 " + "、".join(f"[{t}]" for t in t_titles)
-                if t_titles
-                else (f"目标节点 ({target_nid})" if target_nid else f"画布空白坐标 ({end_x}, {end_y})")
-            )
-            arrow_hint = (
-                "（箭头起点通常表示参考/来源元素，终点表示要修改、应用或生成的目标对象/位置）"
-                if (src_t or src_nid)
-                else ""
-            )
-            lines.append(f"- 标注 #{idx} (箭头指向): 从 {src_lbl} 指向 {dst_t}{cmt_suffix}{arrow_hint}")
-        elif kind == "point":
-            pnorm_pct = _extract_point_norm_pct(item.get("point_norm"))
-            pnorm_999 = _extract_point_norm_999(item.get("point_norm"))
-            pt_anc = item.get("point_anchor") or item.get("center") or item.get("start") or {}
-            target_lbl = f"节点 [{t_titles[0]}]" if t_titles else (f"节点 ({target_nid})" if target_nid else "")
-            if pnorm_pct is not None:
-                px_pct, py_pct = pnorm_pct
-                native_pt = f"，原生坐标：<point>{pnorm_999[0]} {pnorm_999[1]}</point>" if pnorm_999 is not None else ""
-                loc_str = (
-                    f"{target_lbl} 画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%{native_pt})"
-                    if target_lbl
-                    else f"画面内点选位置 (左起 {px_pct}%, 上起 {py_pct}%{native_pt})"
-                )
-                lines.append(f"- 标注 #{idx} (定点指画): {loc_str}{cmt_suffix}")
-            elif target_lbl:
-                coord_bit = ""
-                if isinstance(pt_anc, dict) and ("x" in pt_anc or "y" in pt_anc):
-                    cx = int(_safe_ann_float(pt_anc.get("x", 0)))
-                    cy = int(_safe_ann_float(pt_anc.get("y", 0)))
-                    coord_bit = f" (画布坐标 ({cx}, {cy}))"
-                lines.append(f"- 标注 #{idx} (定点指画): 点中了 {target_lbl}{coord_bit}{cmt_suffix}")
-            else:
-                if not isinstance(pt_anc, dict) or ("x" not in pt_anc and "y" not in pt_anc):
-                    pt_anc = item
-                cx = int(_safe_ann_float(pt_anc.get("x", 0)))
-                cy = int(_safe_ann_float(pt_anc.get("y", 0)))
-                lines.append(f"- 标注 #{idx} (空白处定点): 目标落点坐标约 ({cx}, {cy}){cmt_suffix}")
-        elif isinstance(reg, dict) and (t_titles or target_nid):
-            raw_rx = _safe_ann_float(reg.get("x", 0))
-            raw_ry = _safe_ann_float(reg.get("y", 0))
-            raw_rw = _safe_ann_float(reg.get("w", 0))
-            raw_rh = _safe_ann_float(reg.get("h", 0))
-            r_scale = 100.0 if max(raw_rx, raw_ry, raw_rw, raw_rh) <= 1.0 else 1.0
-            rx = max(0, min(100, int(round(raw_rx * r_scale))))
-            ry = max(0, min(100, int(round(raw_ry * r_scale))))
-            rw = max(0, min(100 - rx, int(round(raw_rw * r_scale))))
-            rh = max(0, min(100 - ry, int(round(raw_rh * r_scale))))
-            norm_s = 1.0 if max(raw_rx, raw_ry, raw_rw, raw_rh) <= 1.0 else 0.01
-            bx1 = max(0, min(999, int(round(raw_rx * norm_s * 1000.0))))
-            by1 = max(0, min(999, int(round(raw_ry * norm_s * 1000.0))))
-            bx2 = max(bx1, min(999, int(round((raw_rx + raw_rw) * norm_s * 1000.0))))
-            by2 = max(by1, min(999, int(round((raw_ry + raw_rh) * norm_s * 1000.0))))
-            target_lbl = f"节点 [{t_titles[0]}] " if t_titles else "目标图像节点 "
-            mask_ready_hint = (
-                "（局部重绘蒙版已就绪：新建连线至该图的下游 image 节点或直接对该节点调用 generate，"
-                "系统将自动应用该局部选区蒙版重绘）"
-            )
-            lines.append(
-                f"- 标注 #{idx} (图内局部圈选): {target_lbl}画面局部区域 "
-                f"(左起 {rx}%~{rx + rw}%, 上起 {ry}%~{ry + rh}%，"
-                f"原生坐标：<bbox>{bx1} {by1} {bx2} {by2}</bbox>){cmt_suffix}{mask_ready_hint}"
-            )
-        elif t_titles:
-            joined_t = "、".join(f"[{t}]" for t in t_titles[:6])
-            lines.append(f"- 标注 #{idx} (圈选节点): 框中了 {joined_t}{cmt_suffix}")
-        else:
-            ctr = item.get("point_anchor") or item.get("center") or item.get("start")
-            if not isinstance(ctr, dict) or ("x" not in ctr and "y" not in ctr):
-                ctr = item
-            cx = int(_safe_ann_float(ctr.get("x", 0)))
-            cy = int(_safe_ann_float(ctr.get("y", 0)))
-            lines.append(f"- 标注 #{idx} (空白处画圈): 目标落点中心约 ({cx}, {cy}){cmt_suffix}")
-    return ("【画布空间圈画/箭头标注】\n" + "\n".join(lines)) if lines else ""
-
-
-def _infer_attachment_modality(att: dict[str, Any]) -> str | None:
-    raw_t = str(att.get("node_type") or att.get("media_type") or att.get("type") or "").strip().lower()
-    if raw_t in ("image", "video", "audio"):
-        return raw_t
-    mime = str(att.get("mime_type") or "").strip().lower()
-    if mime.startswith("image/"):
-        return "image"
-    if mime.startswith("video/"):
-        return "video"
-    if mime.startswith("audio/"):
-        return "audio"
-    url = str(att.get("url") or att.get("public_url") or "").strip()
-    if url:
-        guessed = _detect_mime_type(None, hint_mime=mime, url=url)
-        if guessed.startswith("image/"):
-            return "image"
-        if guessed.startswith("video/"):
-            return "video"
-        if guessed.startswith("audio/"):
-            return "audio"
-        if not mime:
-            return "image"
-    return None
-
-
-def _prepare_attachments_for_turn(
-    attachments: list[dict[str, Any]],
-    *,
-    existing_nodes: list[CanvasNode],
-    canvas_id: str,
-    aliases: AliasRegistry,
-    start_index: int = 0,
-) -> tuple[list[str], list[CanvasNode], str]:
-    """Deduplicate canvas-backed attachments vs transient unmaterialized attachments."""
-    if not attachments:
-        return [], [], ""
-    by_id = {n.id: n for n in existing_nodes}
-    matched_ids: list[str] = []
-    transient_nodes: list[CanvasNode] = []
-    att_lines: list[str] = []
-    has_unmaterialized = False
-
-    for offset, a in enumerate(attachments[:6]):
-        if not isinstance(a, dict):
-            continue
-        i = start_index + offset
-        name = str(a.get("name") or a.get("title") or "图片")
-        mime = str(a.get("mime_type") or "")
-        att_nid = str(a.get("node_id") or "").strip()
-        att_id = str(a.get("id") or a.get("asset_id") or "").strip()
-        att_meta_bits = [f"attachment_index={i}"]
-        if att_id:
-            att_meta_bits.append(f"asset_id={att_id}")
-        att_meta_tag = ", ".join(att_meta_bits)
-        nd = by_id.get(att_nid) if att_nid else None
-        if nd is not None:
-            if nd.id not in matched_ids:
-                matched_ids.append(nd.id)
-            att_lines.append(
-                f"- 附件 #{i} ({att_meta_tag}): {name} → 已在画布创建参考节点 "
-                f"{aliases.alias_of(nd.id)}「{nd.title}」（无需重复调用 create_node；"
-                f"入库/建角色卡可直接传 attachment_index={i}）"
-            )
-        else:
-            has_unmaterialized = True
-            att_lines.append(
-                f"- 附件 #{i} ({att_meta_tag}): {name} ({mime or 'image'}) → "
-                f"可用 create_node(attachment_index={i}) 落到画布（入库/建角色卡亦可直传 attachment_index={i}）"
-            )
-            att_url = str(a.get("url") or a.get("public_url") or "").strip()
-            modality = _infer_attachment_modality(a) if att_url else None
-            if att_url and modality in ("image", "video", "audio"):
-                out_dict: dict[str, Any] = {"url": att_url, "mime_type": a.get("mime_type")}
-                if a.get("object_key"):
-                    out_dict["object_key"] = a.get("object_key")
-                if a.get("thumbnail_url"):
-                    out_dict["thumbnail_url"] = a.get("thumbnail_url")
-                transient_nodes.append(
-                    CanvasNode(
-                        id=att_nid or f"att_{i}",
-                        canvas_id=canvas_id,
-                        node_type=modality,
-                        title=name[:200],
-                        status="done",
-                        output=out_dict,
-                    )
-                )
-
-    if not att_lines:
-        return matched_ids, transient_nodes, ""
-    header = (
-        "【用户本轮附带上传文件（可用 create_node(attachment_index=i) 落到画布）】"
-        if has_unmaterialized
-        else "【用户本轮附带上传文件】"
-    )
-    return matched_ids, transient_nodes, header + "\n" + "\n".join(att_lines)
-
-
-def _format_queued_steers_notes(
-    steers: list[dict[str, Any]],
-    *,
-    existing_nodes: list[CanvasNode],
-    canvas_id: str,
-    deps: AgentDeps,
-) -> tuple[list[str], list[str], list[CanvasNode]]:
-    """Format queued mid-run steers, surfacing newly selected nodes, attachments, annotations & character_ids."""
-    by_id = {n.id: n for n in existing_nodes}
-    char_name_by_id: dict[str, str] = {}
-    for card in list(getattr(deps, "character_cards", None) or []):
-        if isinstance(card, dict):
-            cid_k = str(card.get("id") or "").strip()
-            cname_v = str(card.get("name") or "").strip()
-            if cid_k and cname_v:
-                char_name_by_id[cid_k] = cname_v
-    lines: list[str] = []
-    steer_focus_ids: list[str] = []
-    steer_transient_nodes: list[CanvasNode] = []
-
-    for s in steers:
-        txt = str(s.get("content") or "").strip()
-        sel_labels: list[str] = []
-        for raw_sid in list(s.get("selected_node_ids") or []):
-            sid_s = str(raw_sid or "").strip()
-            if not sid_s:
-                continue
-            if sid_s not in deps.selected_node_ids:
-                deps.selected_node_ids.append(sid_s)
-            if sid_s not in steer_focus_ids:
-                steer_focus_ids.append(sid_s)
-            al = deps.aliases.alias_of(sid_s)
-            nd_s = by_id.get(sid_s)
-            sel_labels.append(f"{al}「{nd_s.title}」" if nd_s is not None else al)
-
-        s_atts = [a for a in list(s.get("attachments") or [])[:6] if isinstance(a, dict)]
-        att_note_str = ""
-        if s_atts:
-            base_idx = len(deps.attachments)
-            deps.attachments.extend(s_atts)
-            matched_ids, trans_nds, att_blk = _prepare_attachments_for_turn(
-                s_atts,
-                existing_nodes=existing_nodes,
-                canvas_id=canvas_id,
-                aliases=deps.aliases,
-                start_index=base_idx,
-            )
-            for mid in matched_ids:
-                if mid not in deps.selected_node_ids:
-                    deps.selected_node_ids.append(mid)
-                if mid not in steer_focus_ids:
-                    steer_focus_ids.append(mid)
-            steer_transient_nodes.extend(trans_nds)
-            att_body_lines = [ln.lstrip("- ").strip() for ln in att_blk.splitlines()[1:] if ln.strip()]
-            if att_body_lines:
-                att_note_str = "；".join(att_body_lines)
-
-        s_anns = [a for a in list(s.get("annotations") or [])[:10] if isinstance(a, dict)]
-        ann_note_str = ""
-        if s_anns:
-            for ann in s_anns:
-                for raw_ann_nid in (
-                    ann.get("source_node_id"),
-                    ann.get("target_node_id"),
-                    ann.get("node_id"),
-                    *list(ann.get("target_node_ids") or []),
-                ):
-                    anid_s = str(raw_ann_nid or "").strip()
-                    if anid_s and anid_s not in steer_focus_ids:
-                        steer_focus_ids.append(anid_s)
-            ann_blk = _format_spatial_annotations(s_anns)
-            ann_body_lines = [ln.lstrip("- ").strip() for ln in ann_blk.splitlines()[1:] if ln.strip()]
-            ann_note_str = "；".join(ann_body_lines) if ann_body_lines else f"{len(s_anns)} 处画布圈画标注"
-
-        char_labels: list[str] = []
-        for raw_cid in list(s.get("character_ids") or []):
-            cid_s = str(raw_cid or "").strip()
-            if not cid_s:
-                continue
-            if cid_s not in deps.explicit_character_ids:
-                deps.explicit_character_ids.append(cid_s)
-            cname = char_name_by_id.get(cid_s)
-            char_labels.append(f"@{cname}" if cname else cid_s)
-
-        style_steer_titles: list[str] = []
-        valid_steer_style_ids: list[str] = []
-        for raw_stid in list(s.get("style_card_ids") or [])[:3]:
-            stid_s = str(raw_stid or "").strip()
-            if stid_s:
-                if stid_s not in valid_steer_style_ids:
-                    valid_steer_style_ids.append(stid_s)
-                if stid_s in deps.explicit_style_card_ids:
-                    deps.explicit_style_card_ids.remove(stid_s)
-                deps.explicit_style_card_ids.append(stid_s)
-        deps.explicit_style_card_ids = deps.explicit_style_card_ids[-3:]
-        for raw_st_lbl in list(s.get("style_titles") or [])[:3]:
-            st_lbl_s = (
-                _escape_memory_guidance_tags(str(raw_st_lbl or ""))
-                .replace("\r", " ")
-                .replace("\n", " ")
-                .replace("「", "[")
-                .replace("」", "]")
-                .replace("|", "/")
-                .strip()
-            )
-            st_lbl_s = re.sub(r"\s+", " ", st_lbl_s)
-            if st_lbl_s and st_lbl_s not in style_steer_titles:
-                style_steer_titles.append(st_lbl_s)
-        if not style_steer_titles and valid_steer_style_ids:
-            for stid_s in valid_steer_style_ids:
-                b_card = get_builtin_style_card(stid_s)
-                fallback_lbl = b_card.title if b_card is not None else "已选参考风格卡"
-                if fallback_lbl not in style_steer_titles:
-                    style_steer_titles.append(fallback_lbl)
-
-        s_cids = [str(cid).strip() for cid in list(s.get("comment_ids") or [])[:20] if str(cid or "").strip()]
-        for scid in s_cids:
-            if scid not in deps.assigned_comment_ids:
-                deps.assigned_comment_ids.append(scid)
-        if s_cids:
-            deps.assigned_comment_ids = deps.assigned_comment_ids[-50:]
-
-        seg_bits: list[str] = []
-        if txt:
-            seg_bits.append(txt)
-        if style_steer_titles:
-            seg_bits.append("本轮指定参考风格: " + "、".join(f"「{t}」" for t in style_steer_titles))
-        if sel_labels:
-            seg_bits.append("新选中节点: " + "、".join(sel_labels))
-        if char_labels:
-            seg_bits.append("指定角色: " + "、".join(char_labels))
-        if s_cids:
-            seg_bits.append("指派审片批注ID: " + "、".join(_escape_memory_guidance_tags(c) for c in s_cids))
-        if ann_note_str:
-            seg_bits.append("画布标注: " + ann_note_str)
-        if att_note_str:
-            seg_bits.append("附带文件: " + att_note_str)
-        if seg_bits:
-            lines.append("- " + " | ".join(seg_bits))
-
-    return lines, steer_focus_ids, steer_transient_nodes
-
-
-_NON_RETRYABLE_LLM_ERR_TOKENS: tuple[str, ...] = (
-    "401",
-    "402",
-    "unauthorized",
-    "invalid_api_key",
-    "invalidapikey",
-    "invalidaccountstatus",
-    "insufficient",
-    "setlimitexceeded",
-    "accountquotaexceeded",
-    "agentplanquotaexceeded",
-    "modelaccounttpdratelimitexceeded",
-    "doubaosearchfreequotaexceeded",
-    "freetrialquota",
-    "free trial quota",
-    "accountoverdue",
-    "serviceoverdue",
-    "balancenotenough",
-    "insufficientquota",
-    "arrearage",
-    "modelnotopen",
-    "servicenotopen",
-)
-
-
-def _classify_llm_error(
-    exc: Exception,
-    *,
-    turn_provider: str | None = None,
-    turn_model_id: str | None = None,
-) -> tuple[str | None, str]:
-    msg = str(exc)
-    low = msg.lower()
-    tp = str(turn_provider or "").strip().lower()
-    if tp == "volcengine" or (not tp and any(k in low for k in ("volcengine", "volces.com", "火山方舟", "doubao"))):
-        vendor_label = "火山方舟"
-    elif tp in ("dashscope", "bailian") or (not tp and any(k in low for k in ("dashscope", "阿里云百炼"))):
-        vendor_label = "阿里云百炼"
-    elif tp == "minimax" or (not tp and "minimax" in low):
-        vendor_label = "MiniMax"
-    else:
-        vendor_label = "DeepSeek"
-
-    if vendor_label == "火山方舟":
-        eff_mid = str(turn_model_id or getattr(exc, "model_name", "") or "").strip()
-        translated = translate_volcengine_error(exc, model_id=eff_mid)
-        if translated is not None:
-            if any(
-                k in low
-                for k in (
-                    "401",
-                    "unauthorized",
-                    "authenticationerror",
-                    "invalid_api_key",
-                    "invalidapikey",
-                    "invalidaccountstatus",
-                )
-            ):
-                mapped_code = "invalid_api_key"
-            elif any(
-                k in low
-                for k in (
-                    "402",
-                    "setlimitexceeded",
-                    "accountquotaexceeded",
-                    "agentplanquotaexceeded",
-                    "doubaosearchfreequotaexceeded",
-                    "freetrialquota",
-                    "free trial quota",
-                    "accountoverdue",
-                    "serviceoverdue",
-                    "balancenotenough",
-                    "insufficientquota",
-                    "insufficient",
-                    "arrearage",
-                    "balance",
-                )
-            ) or ("quotaexceeded" in low and "the request has exceeded the quota" not in low):
-                mapped_code = "insufficient_balance"
-            else:
-                mapped_code = "agent_runtime_error"
-            return mapped_code, str(translated)
-
-    if "401" in low or "unauthorized" in low or "invalid_api_key" in low or "authentication" in low:
-        return (
-            "invalid_api_key",
-            f"{vendor_label} API Key 无效或已失效，请前往「个人设置」检查更新。",
-        )
-    if "402" in low or "insufficient" in low or "balance" in low or "arrearage" in low:
-        return "insufficient_balance", f"{vendor_label} 账号余额不足，请充值后重试。"
-    if "failed to download image" in low:
-        return "media_download_error", "参考图片外链无法被云端模型拉取，请重新上传本地图片到画布后重试。"
-    return "agent_runtime_error", f"执行遇到异常：{msg[:300]}"
-
-
-def _is_retryable_llm_error(exc: Exception) -> bool:
-    low = str(exc).lower()
-    if any(k in low for k in _NON_RETRYABLE_LLM_ERR_TOKENS):
-        return False
-    return any(k in low for k in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection"))
-
-
-def _is_context_overflow_error(exc: Exception) -> bool:
-    low = str(exc).lower()
-    return any(
-        k in low
-        for k in (
-            "context_length_exceeded",
-            "context_window_exceeded",
-            "outofcontexterror",
-            "exceed max message tokens",
-            "maximum context length",
-            "context window",
-            "prompt is too long",
-        )
-    )
-
-
-def _compute_retry_delay_sec(exc: Exception, attempt: int) -> float:
-    base = 1.5 * (2 ** max(0, attempt - 1))
-    resp = getattr(exc, "response", None)
-    headers = getattr(resp, "headers", None)
-    if headers is not None and hasattr(headers, "get"):
-        ra = headers.get("retry-after") or headers.get("Retry-After")
-        if ra is not None:
-            try:
-                base = min(60.0, max(0.2, float(str(ra).strip())))
-            except ValueError:
-                pass
-    return base * random.uniform(0.85, 1.15)
-
-
-def _build_dangling_tool_return_text(
-    tc: ToolCallPart,
-    executed_tool_calls: dict[str, str],
-    resume_reason: str | None,
-) -> str:
-    tc_id = str(tc.tool_call_id or "")
-    if tc_id and tc_id in executed_tool_calls:
-        return f"TOOL_ALREADY_EXECUTED: {executed_tool_calls[tc_id]}\n（该操作已完成落盘，请勿重复调用！）"
-    if resume_reason in (
-        "waiting_generation",
-        "generation_done",
-        "waiting_approval",
-        "approval_rejected",
-        "approval_replaced",
-        "user_steer",
-    ):
-        return "[已挂起或中断，现恢复执行]"
-    return (
-        "[工具调用因服务中断未记录最终返回（TOOL_OUTCOME_UNKNOWN）。"
-        "若该操作为生图/生视频/改节点等有副作用或扣费操作，请先核对下方最新画布黑板状态，"
-        "严禁盲目重复派发！只读查询可按需重试。]"
-    )
 
 
 async def _finalize_thread_context_meter(
@@ -1696,629 +410,6 @@ async def _finalize_thread_context_meter(
     return ctx_usage, should_bg, compacted_cnt
 
 
-def _set_run_status_clean(run: Any, status: str) -> None:
-    """Sync in-memory `run.status` without marking the SQLAlchemy ORM row dirty on `db`."""
-    if hasattr(run, "_sa_instance_state"):
-        set_committed_value(run, "status", status)
-    else:
-        run.status = status
-
-
-async def _conclude_run(
-    *,
-    db: AsyncSession,
-    run: AgentRun,
-    deps: AgentDeps,
-    reply_text: str,
-    status: str = "completed",
-    reasoning_text: str | None = None,
-    thinking_seconds: int | None = None,
-    error_code: str | None = None,
-    context_tokens: int | None = None,
-    cache_hit_rate: float | None = None,
-    compacted_count: int | None = None,
-    context_usage: dict[str, Any] | None = None,
-    should_bg_compact: bool = False,
-    bg_compact_model_spec: str | None = None,
-    user_cache_key: str | None = None,
-    lease_epoch: int | None = None,
-    extra_state: dict[str, Any] | None = None,
-) -> bool:
-    """Atomically finalize an AgentRun (verifying `lease_epoch` BEFORE inserting Message or emitting SSE)."""
-    import app.orchestration.agent_runner as _ar
-
-    clean_reply, entity_links = _sanitize_reply_with_entity_links(reply_text.strip(), deps.aliases)
-    is_err = (status == "failed") or bool(error_code)
-    target_run_id = str(deps.run_id or run.id)
-
-    still_owner, _ = await _persist_run_state(
-        target_run_id,
-        deps,
-        prune_messages=True,
-        lease_epoch=lease_epoch,
-        new_status=status,
-        new_summary=clean_reply[:400] or deps.goal[:200],
-        extra_state=extra_state,
-    )
-    if not still_owner:
-        return False
-
-    changeset_summary = summarize_changeset(deps.changeset)
-
-    refreshed_run = await db.scalar(
-        select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
-    )
-    if refreshed_run is None:
-        return False
-    run = refreshed_run
-    latest_confirmations = list((refreshed_run.state or {}).get("pending_confirmations") or deps.pending_confirmations)
-    folded_log = _build_folded_action_log(
-        deps.changeset,
-        deps.steps,
-        latest_confirmations,
-    )
-    conclude_canvas_id = str(deps.canvas_id or refreshed_run.canvas_id)
-    conclude_thread_id = deps.thread_id or refreshed_run.thread_id
-
-    cur_node_ids = list(
-        (
-            await db.scalars(
-                select(CanvasNode.id)
-                .where(CanvasNode.canvas_id == conclude_canvas_id)
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-
-    msg_id = ""
-    cost_dict = deps.cost.to_dict()
-    thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(db, conclude_thread_id)
-    if thread_alive and conclude_thread_id and clean_reply:
-        msg = Message(
-            thread_id=conclude_thread_id,
-            sender_role="assistant",
-            content=clean_reply,
-            metadata_json={
-                "run_id": target_run_id,
-                "is_error": is_err,
-                "error_code": error_code,
-                "thinking_seconds": thinking_seconds,
-                "reasoning": reasoning_text,
-                "search_sources": deps.search_sources,
-                "steps": deps.steps,
-                "changeset_summary": changeset_summary,
-                "folded_action_log": folded_log,
-                "cost_cny": cost_dict["spent_cny"],
-                "cost_breakdown": cost_dict["breakdown"],
-                "budget_cny": deps.cost.budget_cny,
-                "has_unpriced": deps.cost.has_unpriced,
-                "suggestions": deps.suggestions,
-                "client_actions": deps.client_actions,
-                "model": deps.agent_model,
-                "thinking_effort": deps.thinking_effort,
-                "web_search": deps.web_search_enabled,
-                "context_tokens": context_tokens,
-                "cache_hit_rate": cache_hit_rate,
-                "compacted_count": compacted_count,
-                "context_usage": context_usage,
-                "canvas_node_ids": cur_node_ids,
-                "entity_links": entity_links,
-            },
-        )
-        msg.metadata_json["estimated_tokens"] = estimate_tokens_from_text(_format_folded_assistant_message(msg))
-        db.add(msg)
-        await db.commit()
-        msg_id = msg.id
-
-    if thread_alive and conclude_thread_id and clean_reply:
-        await _safe_publish(
-            conclude_canvas_id,
-            CanvasEvent(
-                type="reception.message.done",
-                canvas_id=conclude_canvas_id,
-                run_id=target_run_id,
-                thread_id=conclude_thread_id,
-                data={
-                    "id": msg_id,
-                    "run_id": target_run_id,
-                    "requester_user_id": deps.requester_user_id,
-                    "reply": clean_reply,
-                    "entity_links": entity_links,
-                    "is_error": is_err,
-                    "error_code": error_code,
-                    "thinking_seconds": thinking_seconds,
-                    "reasoning": reasoning_text,
-                    "search_sources": deps.search_sources,
-                    "steps": deps.steps,
-                    "changeset_summary": changeset_summary,
-                    "cost_cny": cost_dict["spent_cny"],
-                    "cost_breakdown": cost_dict["breakdown"],
-                    "budget_cny": deps.cost.budget_cny,
-                    "has_unpriced": deps.cost.has_unpriced,
-                    "suggestions": deps.suggestions,
-                    "client_actions": deps.client_actions,
-                    "context_tokens": context_tokens,
-                    "cache_hit_rate": cache_hit_rate,
-                    "compacted_count": compacted_count,
-                    "context_usage": context_usage,
-                },
-            ),
-        )
-
-    term_event = "run.failed" if status == "failed" else "run.stopped" if status == "cancelled" else "run.completed"
-    await _safe_publish(
-        conclude_canvas_id,
-        CanvasEvent(
-            type=term_event,
-            canvas_id=conclude_canvas_id,
-            run_id=target_run_id,
-            thread_id=conclude_thread_id,
-            data={
-                "status": status,
-                "requester_user_id": deps.requester_user_id,
-                "completed_count": changeset_summary["total"],
-                "error": clean_reply if status == "failed" else None,
-                "error_code": error_code if status == "failed" else None,
-                "message_id": msg_id or None,
-                "entity_links": entity_links,
-            },
-        ),
-    )
-
-    if should_bg_compact and conclude_thread_id:
-        schedule_background_precompact(
-            session_factory=_ar.get_session_factory(),
-            canvas_id=conclude_canvas_id,
-            thread_id=conclude_thread_id,
-            models=deps.models,
-            model_spec=bg_compact_model_spec or deps.agent_model,
-            user_cache_key=user_cache_key,
-        )
-
-    # If steers arrived right as this Run completed or failed (not explicit cancel), drain & spawn a follow-up Run!
-    if status in ("completed", "failed"):
-        async with _fresh_db_scope(db) as sdb:
-            stmt = select(AgentRun).where(AgentRun.id == target_run_id).execution_options(populate_existing=True)
-            if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
-                stmt = stmt.with_for_update()
-            fresh_r = await sdb.scalar(stmt)
-            if fresh_r is not None:
-                st = dict(fresh_r.state or {})
-                leftover = list(st.get("queued_steers") or [])
-                if leftover:
-                    st["queued_steers"] = []
-                    fresh_r.state = st
-                    flag_modified(fresh_r, "state")
-                    combined_goal = "\n".join(str(x.get("content") or "") for x in leftover if x.get("content")).strip()
-                    cfg = dict(st.get("run_config") or {})
-                    steer_uid = leftover[-1].get("user_id") or cfg.get("requester_user_id")
-                    steer_mids = [str(x["message_id"]) for x in leftover if x.get("message_id")]
-                    leftover_sel: list[str] = []
-                    has_leftover_focused = False
-                    leftover_focused: list[str] = []
-                    leftover_atts: list[dict[str, Any]] = []
-                    leftover_chars: list[str] = []
-                    leftover_style_ids: list[str] = []
-                    leftover_anns: list[dict[str, Any]] = []
-                    leftover_vp: dict[str, float] | None = None
-                    leftover_pt: Any = None
-                    leftover_comment_ids: list[str] = []
-                    for x in leftover:
-                        for sid in list(x.get("selected_node_ids") or []):
-                            if sid and str(sid) not in leftover_sel:
-                                leftover_sel.append(str(sid))
-                        if "focused_node_ids" in x:
-                            has_leftover_focused = True
-                            leftover_focused = _sanitize_focused_node_ids(x.get("focused_node_ids"))
-                        for cid_item in list(x.get("character_ids") or []):
-                            if cid_item and str(cid_item) not in leftover_chars:
-                                leftover_chars.append(str(cid_item))
-                        for stid_item in list(x.get("style_card_ids") or []):
-                            stid_clean = str(stid_item or "").strip()
-                            if stid_clean:
-                                if stid_clean in leftover_style_ids:
-                                    leftover_style_ids.remove(stid_clean)
-                                leftover_style_ids.append(stid_clean)
-                        for cmt_id_item in list(x.get("comment_ids") or []):
-                            if cmt_id_item and str(cmt_id_item) not in leftover_comment_ids:
-                                leftover_comment_ids.append(str(cmt_id_item))
-                        for att_item in list(x.get("attachments") or []):
-                            if isinstance(att_item, dict):
-                                leftover_atts.append(att_item)
-                        for ann_item in list(x.get("annotations") or []):
-                            if isinstance(ann_item, dict):
-                                leftover_anns.append(ann_item)
-                        cand_vp = _sanitize_viewport_rect(x.get("viewport_rect"))
-                        if cand_vp is not None:
-                            leftover_vp = cand_vp
-                        if x.get("point_anchor") is not None:
-                            leftover_pt = x.get("point_anchor")
-                    leftover_style_ids = leftover_style_ids[-3:]
-
-                    if (
-                        combined_goal
-                        or leftover_atts
-                        or leftover_anns
-                        or leftover_chars
-                        or leftover_style_ids
-                        or leftover_comment_ids
-                    ):
-                        follow_goal = combined_goal or (
-                            "请处理指派的审片评论"
-                            if leftover_comment_ids
-                            else (
-                                "请处理附带的圈选标注与上传素材"
-                                if (leftover_anns and leftover_atts)
-                                else (
-                                    "请处理附带的画布空间标注"
-                                    if leftover_anns
-                                    else (
-                                        "请查看并处理附带的上传素材"
-                                        if leftover_atts
-                                        else (
-                                            "请按指定的角色卡继续处理"
-                                            if leftover_chars
-                                            else "请按指定的参考风格继续创作"
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                        next_cfg = {
-                            **cfg,
-                            "requester_user_id": steer_uid,
-                            "trigger_message_id": (steer_mids[-1] if steer_mids else cfg.get("trigger_message_id")),
-                            "steered_message_ids": steer_mids,
-                            "selected_node_ids": leftover_sel or cfg.get("selected_node_ids") or [],
-                            "focused_node_ids": (
-                                leftover_focused
-                                if has_leftover_focused
-                                else _sanitize_focused_node_ids(cfg.get("focused_node_ids"))
-                            ),
-                            "character_ids": leftover_chars or cfg.get("character_ids") or [],
-                            "style_card_ids": leftover_style_ids,
-                            "comment_ids": leftover_comment_ids,
-                            "attachments": leftover_atts,
-                            "annotations": leftover_anns,
-                            "point_anchor": leftover_pt if leftover_pt is not None else cfg.get("point_anchor"),
-                            "viewport_rect": leftover_vp if leftover_vp is not None else cfg.get("viewport_rect"),
-                        }
-                        follow_state: dict[str, Any] = {"run_config": next_cfg}
-                        if st.get("client_ip"):
-                            follow_state["client_ip"] = st["client_ip"]
-                        follow_canvas_id = str(fresh_r.canvas_id or conclude_canvas_id)
-                        follow_thread_id = fresh_r.thread_id or conclude_thread_id
-                        follow_run_kwargs: dict[str, Any] = {
-                            "canvas_id": follow_canvas_id,
-                            "thread_id": follow_thread_id,
-                            "goal": follow_goal,
-                            "status": "planning",
-                            "state": follow_state,
-                        }
-                        if hasattr(AgentRun, "agent_spec_version_id"):
-                            cand_spec_ver_id = _get_active_spec_version_id()
-                            if cand_spec_ver_id:
-                                from app.models.evals import AgentSpecVersion
-
-                                spec_exists = await sdb.scalar(
-                                    select(AgentSpecVersion.id).where(AgentSpecVersion.id == cand_spec_ver_id)
-                                )
-                                follow_run_kwargs["agent_spec_version_id"] = str(spec_exists) if spec_exists else None
-                            else:
-                                follow_run_kwargs["agent_spec_version_id"] = None
-                        follow_run = AgentRun(**follow_run_kwargs)
-                        sdb.add(follow_run)
-                        await sdb.commit()
-                        await _safe_publish(
-                            follow_canvas_id,
-                            _build_canvas_event(
-                                type="run.steer.consumed",
-                                canvas_id=follow_canvas_id,
-                                run_id=target_run_id,
-                                thread_id=follow_thread_id,
-                                data={
-                                    "run_id": target_run_id,
-                                    "thread_id": follow_thread_id,
-                                    "message_ids": steer_mids,
-                                },
-                            ),
-                        )
-                        await _safe_publish(
-                            follow_canvas_id,
-                            _build_canvas_event(
-                                type="run.started",
-                                canvas_id=follow_canvas_id,
-                                run_id=follow_run.id,
-                                thread_id=follow_thread_id,
-                                data={
-                                    "run_id": follow_run.id,
-                                    "thread_id": follow_thread_id,
-                                    "status": "planning",
-                                    "requester_user_id": steer_uid,
-                                    "goal": follow_goal,
-                                    "from_run_id": target_run_id,
-                                },
-                            ),
-                        )
-                        await _safe_publish(
-                            follow_canvas_id,
-                            CanvasEvent(
-                                type="agent.step",
-                                canvas_id=follow_canvas_id,
-                                run_id=follow_run.id,
-                                thread_id=follow_thread_id,
-                                data={
-                                    "step": 0,
-                                    "tool": "steer",
-                                    "summary": "正在接续处理你刚补充的指令...",
-                                    "node_ids": leftover_sel,
-                                    "status": "running",
-                                },
-                            ),
-                        )
-                        try:
-                            pool = await get_arq_pool()
-                            await pool.enqueue_job(
-                                "job_run_reception",
-                                follow_run.id,
-                                steer_uid,
-                            )
-                        except Exception:
-                            pass
-                    else:
-                        await sdb.commit()
-    return True
-
-
-async def _summarize_completed_generations(
-    db: AsyncSession,
-    deps: AgentDeps,
-    existing_nodes: list[CanvasNode],
-    t_rows: list[TaskItem],
-) -> tuple[list[CanvasNode], list[str]]:
-    """Build the wake-up report from fresh task results, including nodes absent from the initial graph."""
-    wake_nodes_by_id: dict[str, CanvasNode] = {n.id: n for n in existing_nodes}
-    missing_wake_nids = list(
-        dict.fromkeys(
-            str(tr.target_node_id)
-            for tr in t_rows
-            if tr.target_node_id and str(tr.target_node_id) not in wake_nodes_by_id
-        )
-    )
-    if missing_wake_nids:
-        missing_wake_rows = (
-            await db.scalars(
-                select(CanvasNode).where(CanvasNode.id.in_(missing_wake_nids)).execution_options(populate_existing=True)
-            )
-        ).all()
-        for m_nd in missing_wake_rows:
-            wake_nodes_by_id[m_nd.id] = m_nd
-    done_nodes: list[CanvasNode] = []
-    rep_lines: list[str] = []
-    for tr in t_rows:
-        nd = wake_nodes_by_id.get(str(tr.target_node_id)) if tr.target_node_id else None
-        al = deps.aliases.alias_of(tr.target_node_id or "")
-        tr_pl = dict(tr.result_payload or {})
-        ov_notice = _build_model_override_wake_notice(tr_pl)
-        if tr.status == "failed":
-            if tr.target_node_id:
-                deps.node_retry_counts[tr.target_node_id] = deps.node_retry_counts.get(tr.target_node_id, 0) + 1
-            cnt = deps.node_retry_counts.get(tr.target_node_id or "", 1)
-            cap_note = "（已达单节点重试上限 2 次，禁止继续重试）" if cnt >= 2 else ""
-            err_low = (tr.error_message or "").lower()
-            is_input_portrait_privacy = any(
-                k in err_low
-                for k in (
-                    "privacyinformation",
-                    "privacy_information",
-                    "may contain real person",
-                    "真人人脸",
-                    "真人肖像",
-                    "输入素材含真人",
-                    "肖像",
-                    "人像拒审",
-                    "实名授权",
-                )
-            )
-            is_output_safety = (not is_input_portrait_privacy) and any(
-                k in err_low
-                for k in (
-                    "outputimagesensitivecontentdetected",
-                    "outputvideosensitivecontentdetected",
-                    "outputaudiosensitivecontentdetected",
-                    "outputtextsensitivecontentdetected",
-                    "deepfake",
-                    "输出内容",
-                    "生成结果",
-                )
-            )
-            is_general_policy = (not is_input_portrait_privacy and not is_output_safety) and any(
-                k in err_low
-                for k in (
-                    "policy",
-                    "safety",
-                    "sensitive",
-                    "inputcontentblocked",
-                    "content_filter",
-                    "审核",
-                    "违规",
-                    "moderation",
-                )
-            )
-            failed_mod_hint = nd.node_type if nd is not None else str(tr_pl.get("modality") or "video")
-            failed_model_hint = str(
-                ((nd.config or {}).get("model") if nd is not None else "") or tr_pl.get("model_spec") or ""
-            )
-            m_set_fail = getattr(deps.models, "settings", None)
-            is_task_type_mismatch = (not is_input_portrait_privacy) and any(
-                k in err_low for k in ("tasktypemismatch", "tasktypeconstraint")
-            )
-            is_quota_or_balance = (not is_input_portrait_privacy and not is_task_type_mismatch) and any(
-                k in err_low
-                for k in (
-                    "insufficient",
-                    "arrearage",
-                    "余额不足",
-                    "资源包不足",
-                    "免费额度已用尽",
-                    "额度不足",
-                    "accountquotaexceeded",
-                    "setlimitexceeded",
-                    "(1008)",
-                    "(1100)",
-                    "(1101)",
-                    "(1102)",
-                )
-            )
-            is_timeout_or_congestion = (
-                not is_input_portrait_privacy and not is_task_type_mismatch and not is_quota_or_balance
-            ) and any(
-                k in err_low
-                for k in (
-                    "轮询超时",
-                    "vendorpollingtimeout",
-                    "timed out",
-                    "timeout",
-                    "排队中任务数",
-                    "admissionqueuefull",
-                    "(1302)",
-                    "(1303)",
-                    "rate limit (1002)",
-                )
-            )
-            if is_input_portrait_privacy:
-                dyn_alt_note = _build_dynamic_cross_vendor_recovery_note(
-                    m_set_fail,
-                    modality=failed_mod_hint,
-                    failed_model=failed_model_hint,
-                    err_low=err_low,
-                    reason_kind="portrait_privacy",
-                )
-                policy_note = (
-                    "（输入素材触发火山方舟真人肖像/隐私白名单拒审 PrivacyInformation："
-                    "不论外部实拍还是外部人脸派生的 Seedream I2I 图均会被拦，"
-                    "改提示词或换首尾帧/参考槽位均无效，严禁同一模型重试！"
-                    "止损红线：① 严禁删除已成功生成的高还原图片节点；"
-                    "② 若用户要求保留原参考人物样貌，严禁擅自断线盲抽陌生人纯零图 T2I"
-                    "（仅当用户同意改用全新虚拟角色时才可走纯零图 Seedream T2I 定妆路径）；"
-                    "③ 请立即停止同模型重试，向用户清晰说明方舟仅放行同账号 30 天内"
-                    "纯零图 T2I 原图或已认证 asset:// 资产，"
-                    "并用 suggest_replies 提供当前账号立即可落地的替代方案："
-                    "如 A. 保留原样貌用 Seedream I2I 出多张分镜图+配音音效+时间轴转场合成动态成片；"
-                    "B. 保留五官穿搭特征转为 3D 萌偶/绘本动画风格关键帧进 Seedance；"
-                    "C. 使用方舟已授权 asset:// 数字人资产或纯零图 Seedream 文生全新虚拟角色"
-                    f"{dyn_alt_note}）"
-                )
-            elif is_task_type_mismatch:
-                policy_note = _build_dynamic_cross_vendor_recovery_note(
-                    m_set_fail,
-                    modality=failed_mod_hint,
-                    failed_model=failed_model_hint,
-                    err_low=err_low,
-                    reason_kind="task_type_mismatch",
-                )
-            elif is_quota_or_balance:
-                policy_note = _build_dynamic_cross_vendor_recovery_note(
-                    m_set_fail,
-                    modality=failed_mod_hint,
-                    failed_model=failed_model_hint,
-                    err_low=err_low,
-                    reason_kind="quota_or_balance",
-                )
-            elif is_output_safety:
-                policy_note = (
-                    "（生成输出内容触发安全审核拦截：可适当调整提示词表述、景别构图或动作后重试一次，"
-                    "若仍未通过则直接向用户说明）"
-                )
-            elif is_general_policy:
-                policy_note = (
-                    "（内容审核未通过：请勿用相同提示词原样重试；若系输入素材违规请更换合规素材，"
-                    "若系提示词/构图问题可微调表述后重试一次，或直接向用户说明）"
-                )
-            elif is_timeout_or_congestion:
-                policy_note = _build_dynamic_cross_vendor_recovery_note(
-                    m_set_fail,
-                    modality=failed_mod_hint,
-                    failed_model=failed_model_hint,
-                    err_low=err_low,
-                    reason_kind="timeout_or_congestion",
-                )
-            else:
-                policy_note = ""
-            rep_lines.append(
-                f"- [失败] {al}「{tr.title}」: {tr.error_message or '未知错误'}{ov_notice}{cap_note}{policy_note}"
-            )
-        elif tr.status == "completed" and nd is not None:
-            done_nodes.append(nd)
-            nd_out = dict(nd.output or {})
-            meta_bits_gd: list[str] = [nd.node_type]
-            nd_model_used = str(
-                nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""
-            ).strip()
-            if nd_model_used:
-                meta_bits_gd.append(f"模型 {nd_model_used}")
-            if nd.node_type == "audio":
-                if nd_out.get("duration") is not None:
-                    meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
-                sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
-                sub_nd = next((en for en in existing_nodes if en.id == sub_nid), None) if sub_nid else None
-                if sub_nd is None and sub_nid:
-                    sub_nd = await db.get(CanvasNode, sub_nid)
-                if sub_nd is not None:
-                    sub_al = deps.aliases.register_node(sub_nd)
-                    meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
-                if nd_out.get("spawned_audio_derived_node_ids"):
-                    derived_labels: list[str] = []
-                    for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
-                        dnid_s = str(raw_dnid or "").strip()
-                        if not dnid_s:
-                            continue
-                        d_nd = next((en for en in existing_nodes if en.id == dnid_s), None)
-                        if d_nd is None:
-                            d_nd = await db.get(CanvasNode, dnid_s)
-                        if d_nd is not None:
-                            d_al = deps.aliases.register_node(d_nd)
-                            derived_labels.append(f"{d_al}「{d_nd.title}」")
-                            if all(d.id != d_nd.id for d in done_nodes):
-                                done_nodes.append(d_nd)
-                    if derived_labels:
-                        meta_bits_gd.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
-                if nd_out.get("dubbed_video_error"):
-                    meta_bits_gd.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
-                if nd_out.get("partial_stem_errors"):
-                    meta_bits_gd.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
-            elif nd.node_type == "video":
-                if nd_out.get("duration") is not None:
-                    meta_bits_gd.append(f"{nd_out['duration']}s")
-                if nd_out.get("is_draft"):
-                    meta_bits_gd.append("draft")
-                elif nd_out.get("resolution"):
-                    meta_bits_gd.append(str(nd_out["resolution"]))
-                if nd_out.get("seed") is not None:
-                    meta_bits_gd.append(f"seed={nd_out['seed']}")
-            elif nd.node_type == "image" and nd_out.get("spawned_layer_node_ids"):
-                spawned_labels: list[str] = []
-                for raw_lnid in list(nd_out.get("spawned_layer_node_ids") or []):
-                    lnid_s = str(raw_lnid or "").strip()
-                    if not lnid_s:
-                        continue
-                    l_nd = next((en for en in existing_nodes if en.id == lnid_s), None)
-                    if l_nd is None:
-                        l_nd = await db.get(CanvasNode, lnid_s)
-                    if l_nd is not None:
-                        l_al = deps.aliases.register_node(l_nd)
-                        spawned_labels.append(f"{l_al}「{l_nd.title}」")
-                        if all(d.id != l_nd.id for d in done_nodes):
-                            done_nodes.append(l_nd)
-                if spawned_labels:
-                    meta_bits_gd.append(f"已派生子节点: {'、'.join(spawned_labels)}")
-            rep_lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}")
-        else:
-            err_bit = f": {tr.error_message}" if tr.error_message else ""
-            rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」{err_bit}")
-    return done_nodes, rep_lines
-
-
 async def run_canvas_agent_session(
     *,
     db: AsyncSession,
@@ -2332,6 +423,8 @@ async def run_canvas_agent_session(
 ) -> dict[str, Any]:
     """Drive the Unified Canvas Agent via streaming `agent.iter()` with suspend/wake, budget & lease guard."""
     import app.orchestration.agent_runner as _ar
+
+    finish_run = partial(conclude_run, get_session_factory=_ar.get_session_factory)
 
     run_id = str(run.id)
 
@@ -2556,7 +649,7 @@ async def run_canvas_agent_session(
                 err_deps.turn_audio_voice_dispatches = int(state.get("turn_audio_voice_dispatches") or 0)
                 err_deps.approval_user_locked_models = dict(state.get("approval_user_locked_models") or {})
                 err_deps.lease_epoch = lease_epoch  # type: ignore[attr-defined]
-                await _conclude_run(
+                await finish_run(
                     db=db,
                     run=run,
                     deps=err_deps,
@@ -3219,164 +1312,35 @@ async def run_canvas_agent_session(
                     )
             wake_parts: list[str] = []
             if resume_reason == "generation_done":
-                t_rows = list(
-                    (
-                        await db.scalars(
-                            select(TaskItem)
-                            .where(TaskItem.id.in_(deps.active_generation_task_ids or ["__none__"]))
-                            .order_by(TaskItem.created_at.asc())
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                done_nodes, rep_lines = await _summarize_completed_generations(db, deps, existing_nodes, t_rows)
-                all_gen_succeeded = bool(t_rows) and all(tr.status == "completed" for tr in t_rows)
-                turn_has_spatial_annotations = bool(deps.spatial_annotations or steer_anns_now)
-                deps.active_generation_task_ids = []
-                steer_note_lines, _, steer_trans_gd = _format_queued_steers_notes(
-                    queued_steers_now,
-                    existing_nodes=existing_nodes,
-                    canvas_id=eff_canvas_id,
-                    deps=deps,
-                )
-                # Automatically include `@Character` IDs mentioned in completed nodes' prompts!
-                effective_gd_char_ids = list(deps.explicit_character_ids)
-                if done_nodes and merged_char_cards:
-                    combined_done_prompts = "\n".join(
-                        f"{dn.title or ''}\n"
-                        f"{str((dn.config or {}).get('prompt') or (dn.output or {}).get('prompt') or '')}"
-                        for dn in done_nodes
-                    )
-                    for mc in match_character_cards_in_prompt(combined_done_prompts, merged_char_cards):
-                        mc_id = str(mc.get("id") or "").strip()
-                        if mc_id and mc_id not in effective_gd_char_ids:
-                            effective_gd_char_ids.append(mc_id)
-                        if mc_id and mc_id not in deps.explicit_character_ids:
-                            deps.explicit_character_ids.append(mc_id)
-                perceive_gd = [
-                    *done_nodes,
-                    *[tn for tn in steer_trans_gd if all(d.id != tn.id for d in done_nodes)],
-                ]
-                critique_question = (
-                    _build_generation_critique_question(
-                        goal=active_turn_goal or run.goal,
-                        done_nodes=done_nodes,
-                        aliases=deps.aliases,
-                        character_cards=merged_char_cards,
-                        explicit_character_ids=effective_gd_char_ids,
-                    )
-                    if done_nodes
-                    else None
-                )
-                perc_step_id: int | None = None
-                done_node_ids_gd = [dn.id for dn in done_nodes]
-                if done_nodes:
-                    perc_step_id = await _emit_step(
-                        deps,
-                        tool="perceive",
-                        summary=f"正在审看刚生成的 {len(done_nodes)} 项媒体结果...",
-                        node_ids=done_node_ids_gd,
-                        status="running",
-                    )
-
-                async def _on_gd_perc_item_done(nd_done: CanvasNode, done_cnt: int, total_cnt: int) -> None:
-                    if perc_step_id is None:
-                        return
-                    t_lbl = (nd_done.title or "未命名").strip() or "未命名"
-                    await _emit_step(
-                        deps,
-                        tool="perceive",
-                        summary=f"正在审看「{t_lbl}」({done_cnt}/{total_cnt})...",
-                        node_ids=done_node_ids_gd,
-                        status="running",
-                        step_id=perc_step_id,
-                    )
-
-                perception = await _call_perceive_media_nodes(
+                review = await review_completed_generations(
                     db=db,
-                    nodes=perceive_gd,
+                    deps=deps,
+                    run=run,
+                    run_id=run_id,
+                    state=state,
                     models=models,
                     storage=storage,
-                    agent_model_spec=agent_model,
-                    requester_user_id=req_uid,
-                    aliases=deps.aliases,
-                    spatial_annotations=deps.spatial_annotations,
-                    character_cards=merged_char_cards,
-                    explicit_character_ids=effective_gd_char_ids,
-                    question=critique_question,
-                    deps=deps,
-                    on_item_done=_on_gd_perc_item_done if perc_step_id is not None else None,
-                )
-                if perc_step_id is not None:
-                    await _emit_step(
-                        deps,
-                        tool="perceive",
-                        summary=f"已审看 {len(done_nodes)} 项生成结果",
-                        node_ids=[dn.id for dn in done_nodes],
-                        status="done",
-                        step_id=perc_step_id,
-                    )
-                has_media_context = bool(perception.binary_images or perception.context_block)
-                if has_media_context:
-                    for _pgn in perceive_gd:
-                        if _pgn.id:
-                            perceived_node_ids_in_turn.add(_pgn.id)
-                wake_parts.append(blackboard_str)
-                gd_wake_header = (
-                    "【本轮生成任务已完成，下方已自动附上生成结果的多模态审片报告（含画面关键帧/原生音画审听/逐句台词时间戳）；"
-                    "若报告显示质量与台词无异常，请直接推进下一步（如合成字幕或交付），"
-                    "严禁对同一节点重复调用 inspect(keyframes/video_audio) 浪费耗时】"
-                    f"（当前花费约 ¥{deps.cost.spent_cny:.2f}）"
-                    if has_media_context
-                    else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】"
-                )
-                wake_parts.append(f"{gd_wake_header}\n" + "\n".join(rep_lines))
-                if perception.context_block:
-                    wake_parts.append(perception.context_block)
-                steer_cmt_set_gd = set(steer_comment_ids_now)
-                pending_cmt_reminder = _format_pending_assigned_comments_reminder(
-                    [cid for cid in deps.assigned_comment_ids if cid not in steer_cmt_set_gd],
-                    list(canvas_settings.get("comments") or []),
+                    agent_model=agent_model,
+                    req_uid=req_uid,
+                    eff_canvas_id=eff_canvas_id,
                     existing_nodes=existing_nodes,
-                    aliases=deps.aliases,
+                    active_turn_goal=active_turn_goal,
+                    blackboard_str=blackboard_str,
+                    canvas_settings=canvas_settings,
+                    merged_char_cards=merged_char_cards,
+                    queued_steers_now=queued_steers_now,
+                    steer_anns_now=steer_anns_now,
+                    steer_comment_ids_now=steer_comment_ids_now,
+                    steer_txts=steer_txts,
+                    perceived_node_ids_in_turn=perceived_node_ids_in_turn,
+                    perceive=_call_perceive_media_nodes,
                 )
-                if pending_cmt_reminder:
-                    wake_parts.append(pending_cmt_reminder)
-                if steer_comment_ids_now:
-                    gd_steer_cmt_blk, gd_cmt_nids, gd_cmt_pa = _format_assigned_comments_block(
-                        steer_comment_ids_now,
-                        list(canvas_settings.get("comments") or []),
-                        existing_nodes=existing_nodes,
-                        aliases=deps.aliases,
-                    )
-                    if gd_cmt_pa is not None and deps.point_anchor is None:
-                        deps.point_anchor = gd_cmt_pa
-                    for _gcnid in gd_cmt_nids:
-                        if _gcnid not in deps.selected_node_ids:
-                            deps.selected_node_ids.append(_gcnid)
-                    if gd_steer_cmt_blk:
-                        wake_parts.append(gd_steer_cmt_blk)
-                turn_has_assigned_comments = bool(pending_cmt_reminder or steer_comment_ids_now)
-                if steer_anns_now:
-                    formatted_gd_ann = _format_spatial_annotations(steer_anns_now)
-                    if formatted_gd_ann:
-                        wake_parts.append(formatted_gd_ann)
-                if steer_note_lines:
-                    wake_parts.append("【用户在等待生成期间补充了指令】\n" + "\n".join(steer_note_lines))
-                if steer_txts:
-                    turn_intent = await _classify_drained_steer_probe_or_unsafe(
-                        db,
-                        steer_txts=steer_txts,
-                        thread_id=run.thread_id,
-                        current_run_id=run_id,
-                        current_run_state=state,
-                    )
-                    if turn_intent is not None:
-                        gd_hint = build_turn_intent_hint(turn_intent)
-                        if gd_hint:
-                            wake_parts.append(gd_hint)
-                wake_text = "\n\n".join(wake_parts)
-                user_prompt_input = [wake_text, *perception.binary_images] if perception.binary_images else wake_text
+                user_prompt_input = review.user_prompt_input
+                turn_intent = review.turn_intent
+                has_media_context = review.has_media_context
+                turn_has_assigned_comments = review.turn_has_assigned_comments
+                turn_has_spatial_annotations = review.turn_has_spatial_annotations
+                all_gen_succeeded = review.all_gen_succeeded
             elif resume_reason == "approval_rejected":
                 skip_prompt = str(
                     state.get("resume_prompt")
@@ -5095,7 +3059,7 @@ async def run_canvas_agent_session(
                         error_code="internal_probe_tool_blocked",
                         override_messages=probe_trace_msgs,
                     )
-                    await _conclude_run(
+                    await finish_run(
                         db=db,
                         run=run,
                         deps=deps,
@@ -5158,7 +3122,7 @@ async def run_canvas_agent_session(
                     final_run_status="completed",
                     error_code="step_limit_reached",
                 )
-                await _conclude_run(
+                await finish_run(
                     db=db,
                     run=run,
                     deps=deps,
@@ -5373,7 +3337,7 @@ async def run_canvas_agent_session(
                     final_run_status="failed",
                     error_code=err_code,
                 )
-                await _conclude_run(
+                await finish_run(
                     db=db,
                     run=run,
                     deps=deps,
@@ -5432,7 +3396,7 @@ async def run_canvas_agent_session(
                 raw_reply_text=cancel_reply,
                 final_run_status="cancelled",
             )
-            await _conclude_run(
+            await finish_run(
                 db=db,
                 run=run,
                 deps=deps,
@@ -5472,7 +3436,7 @@ async def run_canvas_agent_session(
                 final_run_status="completed",
                 error_code="budget_exceeded",
             )
-            await _conclude_run(
+            await finish_run(
                 db=db,
                 run=run,
                 deps=deps,
@@ -5513,7 +3477,7 @@ async def run_canvas_agent_session(
                 final_run_status="completed",
                 error_code="loop_breaker",
             )
-            await _conclude_run(
+            await finish_run(
                 db=db,
                 run=run,
                 deps=deps,
@@ -6405,7 +4369,7 @@ async def run_canvas_agent_session(
             final_run_status="completed",
             error_code="wall_clock_timeout" if wall_clock_timed_out else turn_audit_error_code,
         )
-        await _conclude_run(
+        await finish_run(
             db=db,
             run=run,
             deps=deps,

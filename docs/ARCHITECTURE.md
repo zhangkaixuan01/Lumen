@@ -1,0 +1,66 @@
+# Lumen 架构与维护约定
+
+## 第五轮设计
+
+本轮以 `767dd7f` 为基线。保留现有 HTTP、SSE、ARQ 任务、画布操作名、模型参数、数据库结构和用户界面。一次改动应能说明谁持有状态、谁有权提交、出错后谁负责恢复。按下表从后端到前端分步验证，每一步都可以独立回退代码。
+
+| 边界 | 入口负责 | 独立模块负责 | 必须保持的行为 |
+| --- | --- | --- | --- |
+| 批量画布操作 | `execute_canvas_ops_batch` 负责幂等、锁、按序分派、提交、回滚和事件发送 | 媒体预处理、批次内索引和变更记录、按领域分组的操作处理器 | 同批引用可以前后衔接，单项校验失败可以继续，未捕获的异常回滚整批。提交前不发送变更事件 |
+| 节点生成 | `execute_node_directly` 负责节点锁、取消、供应商调用生命周期和落库 | 输入引用、提示词、媒体和字幕规则 | 续查原任务、用量审计、输出版本与取消语义一致 |
+| Agent 会话 | `run_canvas_agent_session` 负责租约、模型循环、挂起及恢复 | 上下文构造、生成结果汇总与恢复提示 | 跨轮信息、权限范围、任务唤醒与流式事件顺序一致 |
+| 画布与运行状态 | Zustand 单例拥有生命周期和订阅 | 数据映射、派生索引、局部状态转换与动作分组 | 保留订阅引用、撤销边界、乱序事件保护和用户隔离 |
+| 媒体节点与设置 | 节点保留交互编排，设置窗口管理导航 | 无副作用参数规则、通用交互、独立展示组件和设置分区 | 保留模型能力差异、引用顺序、计价和表单行为 |
+
+## 依赖与变更规则
+
+- 具体操作只接收本批次需要的上下文。每批新建可变集合，禁止在模块级缓存用户、别名、ORM 实例、鉴权结果或临时上传凭证。外部资源准备和事务提交分开。
+- 处理器依赖领域规则和批次状态。领域规则不反向导入入口。共用规则移动到双方都能导入的模块，旧的对外入口可显式转发同一个实现。
+- 前端只保留一份状态。纯转换通过参数接收快照和事件，界面按需订阅。复用已有权限校验和价格计算入口，前端展示的估价不能作为后端扣费依据。
+- 新供应商先验证参数、价格、拒绝、丢失响应和续查行为。新增画布操作必须同步目录与分派测试。新增外部依赖应说明用途与替代方案，锁文件和运行环境一起验证。
+
+## 验收与维护
+
+1. 记录拆分前的关键行为，用回归覆盖顺序、部分失败、回滚、取消、模型参数和前端状态转换。
+2. 拆分后检查依赖方向和大入口的规模。重点检查循环依赖、模块共享可变数据、重复提交和依赖外层局部变量的隐式行为。
+3. 执行 [稳定性回归指南](STABILITY.md) 的本地与隔离数据库检查，运行构建、计价对照及浏览器测试。外部付费模型、供应商账单和真实并发容量另行验证。
+4. 每次修改优先缩小被修改模块的职责。定期复查最大的入口、新增依赖、失败的定时任务及备份恢复记录。架构检查基线变更应在同一提交解释原因，避免用提高阈值掩盖增长。
+
+## 模块索引
+
+下表记录第五轮拆分时的入口文件行数。它用于定位剩余的大模块，不代表性能或缺陷率。业务实现已迁往同目录下的模块，入口名称保持兼容。
+
+| 入口 | 基线行数 | 拆分后行数 | 修改时优先查看 |
+| --- | ---: | ---: | --- |
+| [batch_executor.py](../backend/app/agents/ops/batch_executor.py) | 15300 | 604 | `batch_context` 保存一次批处理的别名、待提交变更和缓存。`media_planning` 预检虚拟图，`media_rendering` 按依赖顺序生成素材。具体操作从 `dispatch_*` 查找 |
+| [direct_runner.py](../backend/app/orchestration/direct_runner.py) | 11057 | 6184 | `input_references`、`upstream_media` 解析输入。`video_plan` 在沙箱和实际请求之间复用模型选择结果。`derived_outputs`、`audio_subtitles`、`voice_backfill` 在同一事务中准备派生数据 |
+| [session_runner.py](../backend/app/orchestration/session_runner.py) | 6507 | 4471 | `session_context` 整理对话，`generation_review` 构建唤醒时的审片内容，`session_recovery` 判断重试，`session_completion` 核对租约并结束会话 |
+| [useCanvasStore.ts](../frontend/src/store/useCanvasStore.ts) | 6790 | 1678 | `canvasState` 定义接口。`canvas*Actions` 使用入口传入的读写、队列和历史操作。`canvasSession` 管理缓存，`canvasDerived` 维护派生数据 |
+| [useRuntimeStore.ts](../frontend/src/store/useRuntimeStore.ts) | 4892 | 1154 | `runtimeSnapshot` 恢复快照，`runtimeSelectors` 合并状态，`runtime*Actions` 处理消息、流、审批和编辑草稿 |
+| [SettingsModal.tsx](../frontend/src/components/settings/SettingsModal.tsx) | 4842 | 383 | 外层负责弹窗、切换和保存，各个 `*Section` 维护自己的表单 |
+| [音频、视频、图像节点](../frontend/src/components/canvas/nodes) | 5338 / 4552 / 1933 | 4569 / 4264 / 1833 | `shared/useMediaNodeActions`、`shared/MediaComposerToolbar`、`lib/mediaNodeRules` 统一交互、权限展示和版本计算。专用参数分别放在各类节点的规则文件中 |
+
+### 修改共享规则
+
+- **媒体保存与生成**。在异步操作前用 `shared/mediaTarget` 记录会话、画布和节点。上传结束时合并节点的最新字段。提交生成前等待 `save` 成功，它通过 `rethrow` 传递保存错误，并复核编辑权限。节点由其他任务接管时，旧请求不能覆盖当前任务的状态。
+- **音色列表**。`audioVoiceClones` 按会话隔离列表和请求。打开菜单或需要查找音色时刷新，列表更新本身不触发请求。
+- **模型和计价**。调整收费相关开关时，先检查 [model_params.py](../backend/app/core/model_params.py)。估价与操作校验仅接受明确开启的参数，部分供应商仍兼容历史非空值。保留两者的差异。涉及报价时同步核对 [后端估价](../backend/app/core/pricing.py)、[前端模型表](../frontend/src/config/models.ts) 和 [报价对照测试](../frontend/tests/pricing.test.js)。
+- **账号和异步响应**。从 `authAccess` 按需读取当前会话。收到响应后校验用户或会话代次，涉及画布时再确认画布和节点仍有效。切回同一账号也应丢弃退出前的响应。连接器的刷新请求还要比较请求序号。
+- **画布和连线**。视口尺寸、中心点、时间戳由 [canvas_values.py](../backend/app/core/canvas_values.py) 规范化。连线元数据通过 [edgeMetadata.ts](../frontend/src/lib/edgeMetadata.ts) 创建副本，保留本地创建时间，避免回传服务器字段。
+- **错误处理**。供应商原始错误和已翻译的错误分别测试。普通输入敏感提示不能直接判定为真人肖像拒审。新增错误类型时检查重试、提示和恢复逻辑是否需要同时调整。
+
+### 自动检查与回退
+
+在仓库根目录执行下列命令可以快速检查结构。完整回归还需执行 [稳定性回归指南](STABILITY.md) 中的数据库、构建和浏览器步骤。
+
+```bash
+(cd backend && uv run --frozen python -m scripts.lumen_architecture)
+(cd frontend && npm test -- architecture.test.ts)
+```
+
+- [后端脚本](../backend/scripts/lumen_architecture.py) 扫描后端应用及前端源码的文件规模。新文件上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。检查画布操作、编排包的顶层导入环，以及处理器反向导入入口、直接提交、回滚或发事件的情况。
+- [前端检查](../frontend/tests/architecture.test.ts) 解析状态、设置和节点目录的静态导入与再导出。纯类型依赖不计入运行时路径。延迟加载、间接调用、事务执行顺序仍需行为测试。
+- 新增操作在 [操作目录](../backend/app/agents/ops/ops_catalog.py) 和分派入口同步登记。先验证同批创建与连线，再模拟中途失败并用相同引用重试。检查提交后的消息、别名和跨会话状态。
+- 本轮没有新增表、迁移、依赖或环境变量。回退时将对应入口、依赖模块、测试与构建产物按版本一起恢复，避免只替换入口。发布后核对运行中的 API 和 worker 版本，检查任务的恢复与去重。
+
+生成入口仍负责供应商请求和审计，会话入口仍负责流式循环与挂起。后续改动应先为相关路径补充取消、超时、恢复和费用断言，再分离具体供应商调用。音视频节点的专用参数表单仍然较大，可在对应模型规则变更时继续拆分。

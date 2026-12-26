@@ -65,6 +65,10 @@ cd /opt/lumen/app/backend
 - **生成重试**　后台生成遇到提交超时、无法确定供应商是否受理时停止重发。先核对供应商任务记录，再决定是否重新生成。视频提供方明确支持续查时沿用原供应商任务 ID。已取得的媒体上传遇到临时故障时，沿用同一对象键，合计最多尝试三次。
 - **离线验证**　`tests/test_eval_stability.py` 用脚本响应驱动 Agent，在三镜头用例中实际调用 FFmpeg 合成视频、音频和字幕，随后只改草稿。测试用低分辨率视频和校准音，单条占位素材最长 360 秒，自动时长使用 5 秒样本。该限制只作用于评测。真实镜头的角色一致性、配音表现、模型指令遵循率和供应商扣费需在受控预算下另行验证。
 
+## 第五轮架构与维护
+
+模块分工和变更检查见 [架构与维护约定](ARCHITECTURE.md)。后端架构脚本从仓库读取 Python 和 TypeScript 文件，前端静态导入检查由 `npm test` 执行。两项都不需要真实供应商密钥。
+
 ## 本地验证
 
 全套检查使用独立测试库和 Redis，不要把测试指向正在使用的业务数据库。GitHub Actions 中的服务配置见 [stability.yml](../.github/workflows/stability.yml)。测试不需要外部模型账号。运行 PostgreSQL 竞争测试时保持该测试队列无人消费。
@@ -77,6 +81,7 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
 (
   cd backend
   uv sync --locked --extra dev
+  uv run --frozen python -m scripts.lumen_architecture
   uv run --frozen ruff check app tests scripts/lumen_*.py
   uv run --frozen ruff format --check app tests scripts/lumen_*.py
   uv run --frozen alembic upgrade head

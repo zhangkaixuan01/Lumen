@@ -13,7 +13,7 @@ import {
   trackPendingMcpToggle,
   updateMcpConnectorApi,
 } from '@/api/mcpConnectors';
-import { useAuthStore } from '@/store/useAuthStore';
+import { getAuthState } from './authAccess';
 
 interface McpConnectorsState {
   connectors: McpConnectorItem[];
@@ -40,6 +40,13 @@ interface McpConnectorsState {
 let inFlightLoadPromise: Promise<void> | null = null;
 let inFlightUserId: string | null = null;
 let inFlightLoadSeq = 0;
+let sessionGeneration = 0;
+
+function captureConnectorSession() {
+  const generation = sessionGeneration;
+  const userId = getAuthState()?.user?.id;
+  return () => generation === sessionGeneration && userId === getAuthState()?.user?.id;
+}
 
 export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   connectors: [],
@@ -51,7 +58,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   error: null,
 
   ensureLoaded: async (force = false) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const uid = getAuthState()?.user?.id ?? null;
     if (!uid) {
       if (
         get().loadedForUserId !== null ||
@@ -94,7 +101,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const runPromise = (async () => {
       try {
         const res = await fetchMcpConnectorsApi();
-        if (useAuthStore.getState().user?.id !== uid) return;
+        if (inFlightLoadSeq !== loadSeq || getAuthState()?.user?.id !== uid) return;
         set({
           connectors: res.connectors,
           presets: res.presets,
@@ -104,7 +111,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
           error: null,
         });
       } catch (err) {
-        if (useAuthStore.getState().user?.id !== uid) return;
+        if (inFlightLoadSeq !== loadSeq || getAuthState()?.user?.id !== uid) return;
         set({
           loading: false,
           error: err instanceof Error ? err.message : '加载连接器失败',
@@ -122,7 +129,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   },
 
   toggleEnabled: async (connectorId, nextEnabled) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const isCurrent = captureConnectorSession();
     const prevEnabled = get().connectors.find((c) => c.id === connectorId)?.is_enabled;
     set((s) => ({
       togglingIds: { ...s.togglingIds, [connectorId]: true },
@@ -133,7 +140,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const task = (async () => {
       try {
         const updated = await updateMcpConnectorApi(connectorId, { is_enabled: nextEnabled });
-        if ((useAuthStore.getState().user?.id ?? null) !== uid) {
+        if (!isCurrent()) {
           return updated;
         }
         set((s) => {
@@ -146,7 +153,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
         });
         return updated;
       } catch (err) {
-        if ((useAuthStore.getState().user?.id ?? null) === uid) {
+        if (isCurrent()) {
           set((s) => {
             const nextToggling = { ...s.togglingIds };
             delete nextToggling[connectorId];
@@ -172,9 +179,9 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   },
 
   createConnector: async (payload) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const isCurrent = captureConnectorSession();
     const created = await createMcpConnectorApi(payload);
-    if ((useAuthStore.getState().user?.id ?? null) !== uid) return created;
+    if (!isCurrent()) return created;
     set((s) => ({
       connectors: [...s.connectors, created],
     }));
@@ -182,9 +189,9 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   },
 
   updateConnector: async (connectorId, payload) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const isCurrent = captureConnectorSession();
     const updated = await updateMcpConnectorApi(connectorId, payload);
-    if ((useAuthStore.getState().user?.id ?? null) !== uid) return updated;
+    if (!isCurrent()) return updated;
     set((s) => ({
       connectors: s.connectors.map((c) => (c.id === connectorId ? updated : c)),
     }));
@@ -192,9 +199,9 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   },
 
   syncConnectorTools: async (connectorId) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const isCurrent = captureConnectorSession();
     const updated = await syncMcpConnectorToolsApi(connectorId);
-    if ((useAuthStore.getState().user?.id ?? null) !== uid) return updated;
+    if (!isCurrent()) return updated;
     set((s) => ({
       connectors: s.connectors.map((c) => (c.id === connectorId ? updated : c)),
     }));
@@ -202,21 +209,24 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   },
 
   deleteConnector: async (connectorId) => {
-    const uid = useAuthStore.getState().user?.id ?? null;
+    const isCurrent = captureConnectorSession();
     await deleteMcpConnectorApi(connectorId);
-    if ((useAuthStore.getState().user?.id ?? null) !== uid) return;
+    if (!isCurrent()) return;
     set((s) => ({
       connectors: s.connectors.filter((c) => c.id !== connectorId),
     }));
   },
 
   reset: () => {
+    sessionGeneration += 1;
     inFlightLoadSeq += 1;
     inFlightLoadPromise = null;
     inFlightUserId = null;
     clearPendingMcpToggles();
     set({
       connectors: [],
+      presets: [],
+      limits: { max_connectors: 10, max_enabled: 5 },
       loadedForUserId: null,
       loading: false,
       togglingIds: {},

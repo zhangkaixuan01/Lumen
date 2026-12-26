@@ -22,6 +22,7 @@ from app.agents.character_cards import (
 )
 from app.agents.deps import AgentDeps
 from app.core.events import CanvasEvent
+from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.library import WorkflowTemplate
@@ -608,16 +609,6 @@ def _extract_duration_int(raw_dur: Any) -> int:
     except (TypeError, ValueError, OverflowError):
         m = re.search(r"\d+", s)
         return int(m.group(0)) if m else 0
-
-
-def _coerce_param_bool(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on")
-    return False
 
 
 def clamp_video_params_for_model(

@@ -10,12 +10,10 @@ import {
   ChevronDown,
   ChevronRight,
   Clapperboard,
-  Film,
   Globe,
   ImagePlus,
   Info,
   Loader2,
-  Plus,
   Scissors,
   Sparkles,
   StepForward,
@@ -25,7 +23,6 @@ import {
   VolumeX,
   Wand2,
   X,
-  Zap,
 } from 'lucide-react';
 import {
   cancelNodeGenerationApi,
@@ -33,16 +30,12 @@ import {
   executeNodeDirect,
   fetchCanvasDetail,
   polishNodePromptApi,
-  saveNodeToAssetsApi,
   updateCanvasEdgeApi,
   uploadAssetFile,
 } from '@/api';
 import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
-import {
-  NodeRefPickOverlay,
-  useNodeRefPickState,
-} from '@/components/canvas/nodes/NodeRefPickOverlay';
+import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
   NodeBranchMenus,
@@ -56,10 +49,7 @@ import {
   NodePinColorMenu,
   TopBarIconBtn,
 } from '@/components/canvas/nodes/shared/NodePinColorMenu';
-import {
-  NodeCardWaitingOverlay,
-  useNodeApprovalState,
-} from '@/components/canvas/nodes/shared/NodeStatusBadges';
+import { NodeCardWaitingOverlay } from '@/components/canvas/nodes/shared/NodeStatusBadges';
 import {
   NodeComposerVoiceSendControls,
   NodeContextMenuPortal,
@@ -112,7 +102,6 @@ import {
   VIDEO_MODELS,
   VIDEO_RATIO_SPECS,
   type VideoMode,
-  type VideoModelMeta,
   type VideoRatio,
   type VideoResolution,
 } from '@/config/models';
@@ -146,98 +135,26 @@ import type {
   NodeStatus,
   PinColor,
 } from '@/types/canvas';
+import {
+  formatVideoResolutionDisplay,
+  deriveVideoResolutionLabel,
+  formatBusyElapsed,
+  type FrameRefItem,
+  sameFrameRef,
+  isExplicitNonKeyframeVideoMode,
+  resolveVideoModeFromParams,
+} from './videoNodeRules';
+import { HoverPreviewVideo } from './HoverPreviewVideo';
+import { VideoModelIcon, KeyframeSlotPill } from './KeyframeSlotPill';
+import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { captureMediaTarget } from './shared/mediaTarget';
+import { useMediaNodeActions } from './shared/useMediaNodeActions';
+import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
+import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 
 export type { VideoMode, VideoRatio, VideoResolution };
 
 const EMPTY_VIDEO_CHARACTER_CARDS: CharacterCardItem[] = [];
-
-function formatVideoResolutionDisplay(rawRes: string): string {
-  const lower = rawRes.trim().toLowerCase();
-  if (lower === '4k') return '4K';
-  if (lower === '2k') return '2K';
-  if (lower === '1080p') return '1080P';
-  if (lower === '768p') return '768P';
-  if (lower === '720p') return '720P';
-  if (lower === '480p') return '480P';
-  return rawRes.toUpperCase();
-}
-
-function deriveVideoResolutionLabel(width: number, height: number): string {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return '';
-  }
-  const shortSide = Math.min(width, height);
-  if (shortSide >= 2100) return '4K';
-  if (shortSide >= 1400) return '2K';
-  if (shortSide >= 1000) return '1080P';
-  if (shortSide >= 750) return '768P';
-  if (shortSide >= 680) return '720P';
-  if (shortSide >= 460) return '480P';
-  return `${Math.round(shortSide)}P`;
-}
-
-function formatBusyElapsed(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  if (safe < 60) return `${safe}s`;
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${m}m ${String(s).padStart(2, '0')}s`;
-}
-
-/**
- * Ephemeral hover-preview `<video>` mounted ONLY while the user hovers a VideoMediaNode card
- * (`FE-C-P0-4`). Immediately tears down `src` + `load()` on unmount so idle video cards hold
- * zero Chromium `WebMediaPlayer` decoders in GPU/system memory.
- */
-function HoverPreviewVideo({
-  src,
-  poster,
-  onMeta,
-}: {
-  src: string;
-  poster?: string;
-  onMeta: (duration: number, videoWidth: number, videoHeight: number) => void;
-}) {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    if (el.getAttribute('src') !== src) {
-      el.src = src;
-    }
-    void el.play().catch(() => {});
-    return () => {
-      try {
-        el.pause();
-        el.removeAttribute('src');
-        el.load();
-      } catch {
-        // ignore decoder teardown errors
-      }
-    };
-  }, [src]);
-
-  return (
-    <video
-      ref={videoRef}
-      poster={poster}
-      preload="metadata"
-      autoPlay
-      muted
-      loop
-      playsInline
-      onLoadedMetadata={(e) => {
-        onMeta(
-          e.currentTarget.duration,
-          e.currentTarget.videoWidth,
-          e.currentTarget.videoHeight,
-        );
-      }}
-      className="absolute inset-0 h-full w-full object-cover select-none"
-    />
-  );
-}
 
 const ALL_VIDEO_INDEX_BADGES: readonly NodeModality[] = ['image', 'video', 'audio'];
 const NO_INDEX_BADGES: readonly NodeModality[] = [];
@@ -247,50 +164,6 @@ const VIDEO_OUTPUT_FORMAT_OPTIONS = [
   { value: 'mov', label: 'MOV' },
 ] as const;
 
-interface FrameRefItem {
-  url: string;
-  title: string;
-  sourceNodeId?: string;
-  edgeId?: string;
-}
-
-function sameFrameRef(a: FrameRefItem | null, b: FrameRefItem | null): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.url === b.url &&
-    a.title === b.title &&
-    a.sourceNodeId === b.sourceNodeId &&
-    a.edgeId === b.edgeId
-  );
-}
-
-function isExplicitNonKeyframeVideoMode(rawMode: unknown): boolean {
-  return rawMode === 'reference' || rawMode === 'edit' || rawMode === 'extend';
-}
-
-function resolveVideoModeFromParams(
-  params: Record<string, unknown> | undefined,
-  hasSlottedKeyframeEdge = false,
-): VideoMode {
-  const rawMode = String(params?.video_mode ?? '').trim().toLowerCase();
-  const rawOmni = String(params?.omni_reference_task_type ?? '').trim().toLowerCase();
-  if (rawMode === 'first_last') return 'first_last';
-  if (rawMode === 'edit' || (!rawMode && rawOmni === 'edit')) return 'edit';
-  if (rawMode === 'extend' || (!rawMode && rawOmni === 'extend')) return 'extend';
-  if (rawMode === 'reference') return 'reference';
-  const hasParamFrameUrl =
-    (typeof params?.first_frame_url === 'string' && Boolean(params.first_frame_url)) ||
-    (typeof params?.last_frame_url === 'string' && Boolean(params.last_frame_url));
-  if (hasSlottedKeyframeEdge || hasParamFrameUrl) return 'first_last';
-  return 'reference';
-}
-
-function stripFrontendOnlyEdgeMeta(data?: LumenEdgeData | Record<string, unknown>): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...(data ?? {}) };
-  delete next.created_at;
-  return next;
-}
 
 function syncIncomingEdgeSlotInStore(
   targetNodeId: string,
@@ -317,7 +190,7 @@ function syncIncomingEdgeSlotInStore(
         }
         edgesToPersist.push({
           id: e.id,
-          nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: nextSlot },
+          nextMeta: { ...stripEdgeMetaForApi(e.data), slot: nextSlot },
         });
         return {
           ...e,
@@ -338,104 +211,6 @@ function syncIncomingEdgeSlotInStore(
   }
 }
 
-function VideoModelIcon({ accent }: { accent: VideoModelMeta['accent'] }) {
-  if (accent === 'flash' || accent === 'prime') {
-    return <Zap className="h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />;
-  }
-  if (accent === 'classic' || accent === 'happywan') {
-    return <Sparkles className="h-3.5 w-3.5 shrink-0 text-mod-video" strokeWidth={1.75} />;
-  }
-  return <Film className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.75} />;
-}
-
-function KeyframeSlotPill({
-  slotLabel,
-  frame,
-  onPick,
-  onClear,
-}: {
-  slotLabel: '首帧' | '尾帧';
-  frame: FrameRefItem | null;
-  onPick: () => void;
-  onClear: () => void;
-}) {
-  if (!frame) {
-    return (
-      <button
-        type="button"
-        onClick={onPick}
-        title={`从画布选择图片作为${slotLabel}`}
-        className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-dashed border-line-strong bg-panel/75 px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:border-accent/50 hover:bg-panel hover:text-fg cursor-pointer"
-      >
-        <Plus className="h-3.5 w-3.5 shrink-0 text-fg-faint" strokeWidth={1.75} />
-        <span>{slotLabel}</span>
-      </button>
-    );
-  }
-
-  return (
-    <div className="group/kslot relative inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-line bg-panel pr-1 pl-1 text-[12px]">
-      <button
-        type="button"
-        onClick={onPick}
-        title={`点击更换${slotLabel}（当前：@${frame.title}）`}
-        className="inline-flex min-w-0 items-center gap-1.5 text-left cursor-pointer"
-      >
-        <span className="h-5 w-5 shrink-0 overflow-hidden rounded-[4px] border border-line bg-control">
-          <img
-            src={frame.url}
-            alt={slotLabel}
-            draggable={false}
-            className="h-full w-full object-cover select-none"
-          />
-        </span>
-        <span className="font-medium text-fg">{slotLabel}</span>
-        {frame.title && frame.title !== slotLabel && (
-          <span className="max-w-[72px] truncate text-[11px] text-fg-muted">
-            {frame.title}
-          </span>
-        )}
-      </button>
-
-      <button
-        type="button"
-        title={`移除${slotLabel}`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onClear();
-        }}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-fg-faint transition-colors hover:bg-danger/15 hover:text-danger cursor-pointer"
-      >
-        <X className="h-3 w-3" strokeWidth={1.75} />
-      </button>
-
-      <div
-        style={{ zIndex: LAYERS.INLINE_POPOVER }}
-        className="pointer-events-none absolute bottom-full left-0 mb-2 translate-y-1 opacity-0 transition-[opacity,translate] duration-150 group-hover/kslot:translate-y-0 group-hover/kslot:opacity-100"
-      >
-        <div className="relative w-[184px] overflow-hidden rounded-[10px] border border-line-strong bg-elevated shadow-lm-md">
-          <img
-            src={frame.url}
-            alt={frame.title}
-            className="max-h-[132px] w-full object-cover"
-          />
-          <div className="border-t border-line bg-elevated px-2.5 py-1.5">
-            <span className="block truncate text-[12px] font-medium text-fg">
-              {slotLabel} · @{frame.title}
-            </span>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function isEligibleVideoDrag(dt: DataTransfer): boolean {
-  if (!dt.types.includes('Files')) return false;
-  const item = dt.items?.[0];
-  if (!item || !item.type) return true;
-  return item.type.toLowerCase().startsWith('video/');
-}
 
 function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<LumenMediaNode>) {
   const isLowDetail = useStore(isLowDetailSelector);
@@ -491,11 +266,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       ? Math.max(0, Math.round(rawTimelineSpec.revision))
       : 0;
   const refPick = useNodeRefPickState(id, 'video', hasVideo);
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
-  const { runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent } =
-    useNodeApprovalState(id, hasVideo);
-  const canMutateNode = canEditActiveCanvas && !data.locked && !lockedByAgent;
+  const {
+    runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent,
+    canEditActiveCanvas, canMutateNode, isHighlighted, isFlashing,
+    ctxMenuPos, setCtxMenuPos, savedFlag, handleSaveAsset,
+  } = useMediaNodeActions(id, hasVideo, data.locked);
 
   const toolbarPresence = usePresence(
     (hasVideo || hasTimelineSpec) &&
@@ -516,8 +292,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !hasTimelineSpec &&
     !refPick.active;
   const bottomComposerPresence = usePresence(canEditVideoDictation, 160);
-  const isHighlighted = useRuntimeStore((s) => s.highlightedNodeId === id);
-  const isFlashing = useRuntimeStore((s) => Boolean(s.flashingNodeIds[id]));
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const openFullscreenNode = useRuntimeStore((s) => s.openFullscreenNode);
   const openVideoStudio = useRuntimeStore((s) => s.openVideoStudio);
@@ -746,8 +520,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [pinMenuOpen, setPinMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
-  const [ctxMenuPos, setCtxMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [videoDuration, setVideoDuration] = useState<number>(0);
   const [isDragOver, setIsDragOver] = useState(false);
 
@@ -1779,12 +1551,12 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             : Boolean(prevLast?.sourceNodeId && e.source === prevLast.sourceNodeId);
           if (matchesPrevFirst && !matchesPrevLast) {
             const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'last_frame' };
-            edgesToPersist.push({ id: e.id, nextMeta: stripFrontendOnlyEdgeMeta(nextData) });
+            edgesToPersist.push({ id: e.id, nextMeta: stripEdgeMetaForApi(nextData) });
             return { ...e, data: nextData };
           }
           if (matchesPrevLast && !matchesPrevFirst) {
             const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'first_frame' };
-            edgesToPersist.push({ id: e.id, nextMeta: stripFrontendOnlyEdgeMeta(nextData) });
+            edgesToPersist.push({ id: e.id, nextMeta: stripEdgeMetaForApi(nextData) });
             return { ...e, data: nextData };
           }
           return e;
@@ -1834,7 +1606,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             delete nextData.slot;
             edgesToClear.push({
               id: e.id,
-              nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: null },
+              nextMeta: { ...stripEdgeMetaForApi(e.data), slot: null },
             });
             return { ...e, data: nextData };
           }),
@@ -2087,7 +1859,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             delete nextData.slot;
             edgesToClear.push({
               id: e.id,
-              nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: null },
+              nextMeta: { ...stripEdgeMetaForApi(e.data), slot: null },
             });
             return { ...e, data: nextData };
           }),
@@ -2126,7 +1898,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             const nextData: LumenEdgeData = { ...(e.data ?? {}), slot: 'reference' };
             edgesToReSlot.push({
               id: e.id,
-              nextMeta: { ...stripFrontendOnlyEdgeMeta(e.data), slot: 'reference' },
+              nextMeta: { ...stripEdgeMetaForApi(e.data), slot: 'reference' },
             });
             return { ...e, data: nextData };
           }),
@@ -2241,33 +2013,15 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
       return;
     }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const target = captureMediaTarget(id);
     try {
       setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传视频中...' });
       const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const latestNode = useCanvasStore.getState().nodes.find((n) => n.id === id);
-      const curOutput =
-        latestNode && latestNode.type === 'mediaNode' ? latestNode.data.output : data.output;
-      const curVersions = curOutput?.versions ?? versions;
-      const prevCount = curOutput?.versions_count ?? 0;
-      const maxVer = Math.max(
-        curOutput?.versions_max_version ?? 0,
-        prevCount,
-        curOutput?.active_version ?? 0,
-        ...curVersions.map((v) => v.version ?? 0),
-        curVersions.length,
-      );
-      const nextVer = maxVer + 1;
-      const hasPriorGeneratedVersions =
-        prevCount > curVersions.length ||
-        curVersions.some(
-          (v) =>
-            !(
-              v.prompt &&
-              /^(本地上传|拖入上传|粘贴上传|上传素材)\s*[:：]/.test(v.prompt)
-            ),
-        );
+      const latestNode = target.editable();
+      if (!latestNode) return;
+      const curOutput = latestNode.data.output;
+      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
+        uploadVersionInfo(curOutput, data.output);
       const uploadedPatch = buildUploadedNodeOutput(uploaded, {
         file,
         mimeType: file.type || 'video/mp4',
@@ -2278,21 +2032,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ...firstVer,
         version: nextVer,
       };
-      const nextParams: Record<string, unknown> = {
-        ...(data.params ?? {}),
-        is_uploaded: true,
-        source: 'upload',
-      };
-      if (uploadedPatch.ratio) {
-        nextParams.ratio = uploadedPatch.ratio;
-      }
-      updateNodeData(id, {
-        title:
-          data.title && data.title !== 'Video' && data.title !== '视频'
-            ? data.title
-            : file.name.slice(0, 32),
-        ...(!hasPriorGeneratedVersions ? { model: undefined } : {}),
-        params: nextParams,
+      const saved = await target.save({
+        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions, uploadedPatch.ratio),
         output: {
           ...curOutput,
           ...uploadedPatch,
@@ -2304,9 +2045,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           versions_max_version: nextVer,
         } as MediaNodeData['output'],
       });
+      if (!saved) return;
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
     } catch (err) {
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!target.canReportError()) return;
       setNodeRuntime(id, {
         status: 'failed',
         progress: 0,
@@ -2331,24 +2073,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     await handleUploadVideoFile(file);
   };
 
-  const handleSaveAsset = async () => {
-    setCtxMenuPos(null);
-    try {
-      await saveNodeToAssetsApi(id);
-      useRuntimeStore.getState().bumpLibraryRefresh('assets');
-      setSavedFlag(true);
-      window.setTimeout(() => setSavedFlag(false), 1800);
-      showToast('已保存到素材库', 'success');
-      setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存失败';
-      showToast(msg, 'warning');
-      setComposerBanner({
-        kind: 'error',
-        text: msg,
-      });
-    }
-  };
 
   const handleDownload = () => {
     setCtxMenuPos(null);
@@ -2493,6 +2217,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       params: prevParams,
     };
     lastRunWasDraftUpscaleRef.current = targetRes;
+    const target = captureMediaTarget(id);
+    let submitted = false;
     setNodeRuntime(id, {
       status: 'generating',
       progress: 15,
@@ -2501,24 +2227,32 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     try {
       promptDirtyRef.current = false;
       setResolution(targetRes);
-      await updateNodeData(id, {
+      const saved = await target.save({
         executionMode: 'manual',
         ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
         model: selectedModel,
         params: persistedParams,
       });
+      if (!saved) return;
+      submitted = true;
       await executeNodeDirect(id, promptToRun, selectedModel, upscaleRequestParams);
+      if (!target.current()) return;
       setComposerBanner({
         kind: 'delivered',
         agentText: `已提交 Seedance 2.5 两步法样片升清任务（${targetLabel} 正式版）`,
       });
     } catch (err) {
+      if (!target.canReportError()) {
+        lastRunWasDraftUpscaleRef.current = null;
+        draftUpscaleRollbackRef.current = null;
+        return;
+      }
       const msg = err instanceof Error ? err.message : '样片升清失败';
       const rollback = draftUpscaleRollbackRef.current;
       draftUpscaleRollbackRef.current = null;
       setResolution(rollback?.resolution ?? prevResolution);
       runWithoutTemporalHistory(() => {
-        void updateNodeData(id, { params: rollback?.params ?? prevParams });
+        void updateNodeData(id, { params: rollback?.params ?? prevParams }, submitted);
       });
       setNodeRuntime(id, { status: 'failed', progress: 0, message: msg });
       setComposerBanner({ kind: 'error', text: msg });
@@ -2568,17 +2302,20 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       kind: 'delivered',
       agentText: '正在原样片右侧生成相连的 1080P 正式片视频节点',
     });
-    void Promise.resolve(
-      updateNodeData(newId, {
+    const target = captureMediaTarget(newId);
+    void target
+      .save({
         title: `${data.title || 'Video'} · 正式片 1080P`,
         executionMode: 'manual',
         prompt,
         model: selectedModel,
         params: hdParams,
-      }),
-    )
-      .then(() => executeNodeDirect(newId, prompt, selectedModel, hdParams))
+      })
+      .then(async (saved) => {
+        if (saved) await executeNodeDirect(newId, prompt, selectedModel, hdParams);
+      })
       .catch((err) => {
+        if (!target.canReportError()) return;
         const msg = err instanceof Error ? err.message : '生成失败';
         setNodeRuntime(newId, { status: 'failed', progress: 0, message: msg });
         setComposerBanner({ kind: 'error', text: msg });
@@ -2587,6 +2324,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handleRunGenerate = async (overrideResolution?: VideoResolution) => {
     if (!canEditActiveCanvas || data.locked || lockedByAgent || isBusy) return;
+    const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
     const requiresPrompt = modelCaps.requiresPrompt !== false && !isAudioLipSyncMode;
     const promptToRun = isAudioLipSyncMode
@@ -2691,14 +2429,16 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     });
     try {
       promptDirtyRef.current = false;
-      await updateNodeData(id, {
+      const saved = await target.save({
         executionMode: 'manual',
         ...(isAudioLipSyncMode ? {} : { prompt: promptToRun }),
         model: selectedModel,
         params: cleanParams,
       });
+      if (!saved) return;
       await executeNodeDirect(id, promptToRun, selectedModel, cleanParams);
     } catch (err) {
+      if (!target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '生成失败';
       setNodeRuntime(id, {
         status: 'failed',
@@ -3383,7 +3123,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               !data.locked &&
               !lockedByAgent &&
               !isBusy &&
-              isEligibleVideoDrag(e.dataTransfer)
+              isEligibleMediaDrag(e.dataTransfer, 'video')
             ) {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
@@ -3394,7 +3134,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               !data.locked &&
               !lockedByAgent &&
               !isBusy &&
-              isEligibleVideoDrag(e.dataTransfer)
+              isEligibleMediaDrag(e.dataTransfer, 'video')
             ) {
               e.preventDefault();
               e.dataTransfer.dropEffect = 'copy';
@@ -3791,37 +3531,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
-        <NodeToolbar
-          isVisible
-          position={Position.Bottom}
-          align="center"
-          offset={14}
-          style={{ zIndex: 1020 }}
-          className="lumen-node-hover-ui nodrag nopan nowheel"
-        >
-        <div
-          ref={bottomToolbarRef}
-          style={
-            toolbarLayout.offsetX !== 0 ||
-            toolbarLayout.offsetY !== 0 ||
-            toolbarLayout.isCompactZoom
-              ? {
-                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
-                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
-                  }`,
-                  transformOrigin: 'top center',
-                }
-              : undefined
-          }
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
-            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
-          } text-fg shadow-lm-lg transition-[opacity,translate] ${
-            bottomComposerPresence.active
-              ? 'translate-y-0 opacity-100 duration-180'
-              : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
-          }`}
+        <MediaComposerToolbar
+          bottomToolbarRef={bottomToolbarRef}
+          toolbarLayout={toolbarLayout}
+          active={bottomComposerPresence.active}
         >
           {(() => {
             const liveVideoRefs =
@@ -4540,8 +4253,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               </>
             );
           })()}
-        </div>
-      </NodeToolbar>
+        </MediaComposerToolbar>
       )}
 
       {ctxMenuPortal}

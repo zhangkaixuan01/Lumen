@@ -1,0 +1,86 @@
+"""Regression contracts for shared rules and module ownership."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.core.canvas_values import finite_coordinate, sanitize_viewport_rect
+from app.core.model_params import is_enabled_param, parse_provider_flag
+from app.orchestration.video_plan import resolve_video_plan
+from scripts.lumen_architecture import check, check_boundaries
+
+
+def test_architecture_checks_detect_regressions(tmp_path):
+    errors = check_boundaries(
+        {
+            "app.agents.ops.example": (
+                "from . import batch_executor\n"
+                "async def dispatch_example(batch):\n"
+                "    await batch.db.commit()\n"
+                "    await publish_canvas_event()\n"
+            ),
+            "app.orchestration.helpers": "from . import other",
+            "app.orchestration.other": "import app.orchestration.helpers",
+        }
+    )
+    assert any("must not import" in e for e in errors)
+    assert any("commit belongs" in e for e in errors)
+    assert any("publish_canvas_event belongs" in e for e in errors)
+    assert any("Import cycle" in e for e in errors)
+    for name in ["backend/app/extra.py", "frontend/src/extra.tsx"]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.write_text("\n" * 3001)
+    assert len(check(tmp_path)) == 2
+
+
+def test_provider_compatibility_does_not_change_billing_flags():
+    for enabled in ("true", "YES", 1, True, " on "):
+        assert is_enabled_param(enabled) and parse_provider_flag(enabled)
+    for disabled in ("false", "NONE", 0, False, " off ", ""):
+        assert not is_enabled_param(disabled) and not parse_provider_flag(disabled)
+    assert parse_provider_flag(None, default=True)
+    assert parse_provider_flag("custom") and not is_enabled_param("custom")
+
+
+def test_viewport_bounds_and_extreme_coordinates():
+    rect = {"w": 25000, "height": 20, "x": 1, "y": 2, "cx": 400}
+    assert sanitize_viewport_rect(rect) == {"x": -9600, "y": 2, "cx": 400, "cy": 12, "w": 20000, "h": 20}
+    huge = 10**400
+    for invalid in (True, float("inf"), float("nan"), huge):
+        assert sanitize_viewport_rect({**rect, "w": invalid}) is None
+    assert finite_coordinate(huge, -1) == -1
+    assert sanitize_viewport_rect({**rect, "cx": huge})["cx"] == 10001
+
+
+@pytest.mark.parametrize(
+    "provider, model, resolution, expected, fmt",
+    [
+        ("volcengine", "seedance-2-6", "480p", "720p", "mov"),
+        ("kling", "kling-4.5-preview", "4k", "480p", "mp4"),
+        ("minimax", "h3", "1080p", "480p", "mp4"),
+        ("dashscope", "wan2.2-s2v", "1080p", "480p", "mp4"),
+    ],
+)
+def test_sandbox_and_cloud_video_plan_match(provider, model, resolution, expected, fmt):
+    models = Mock()
+    models.resolve_video.return_value = (SimpleNamespace(provider_name=provider), model)
+    args = dict(
+        models=models,
+        model_spec=f"{provider}:{model}",
+        node_type="video",
+        params={"resolution": resolution, "is_draft": True, "output_format": "mov"},
+        vid_prov_pre=provider,
+        draft_task_id_param=None,
+        ratio="16:9",
+    )
+    plan = resolve_video_plan(**args, use_sandbox=False)
+    assert (plan.resolution, plan.output_format, plan.draft) == (expected, fmt, False)
+    assert plan == resolve_video_plan(**args, use_sandbox=True)
+    models.resolve_video.side_effect = RuntimeError("unavailable")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        resolve_video_plan(**args, use_sandbox=False)
+    offline = resolve_video_plan(**args, use_sandbox=True)
+    assert offline.provider is None
+    assert (offline.resolution, offline.output_format, offline.draft) == (expected, fmt, False)

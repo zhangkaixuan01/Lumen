@@ -1,5 +1,5 @@
 import { updateUserPreferencesApi } from '@/api/auth';
-import type { AuthUser } from '@/lib/api';
+import { getAuthState } from './authAccess';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CanvasMemoryItem } from '@/types/canvas';
@@ -8,11 +8,10 @@ export type MemoryListUpdater =
   | CanvasMemoryItem[]
   | ((prev: CanvasMemoryItem[]) => CanvasMemoryItem[]);
 
-export interface UserMemoryAuthAccessor {
-  token: string | null;
-  user: AuthUser | null;
-  setSession: (token: string, user: AuthUser) => void;
-}
+export {
+  type AuthAccessor as UserMemoryAuthAccessor,
+  registerAuthAccessor as registerUserMemoryAuthAccessor,
+} from './authAccess';
 
 interface UserMemorySyncBag {
   sessionGen: number;
@@ -21,7 +20,6 @@ interface UserMemorySyncBag {
   baselineByUser: Map<string, CanvasMemoryItem[]>;
   baselineSeqByUser: Map<string, number>;
   queueByUser: Map<string, Promise<void>>;
-  authGetter: (() => UserMemoryAuthAccessor | null) | null;
 }
 
 const bag = getOrCreateDevSingleton<UserMemorySyncBag>('userMemorySync:bag', () => ({
@@ -31,18 +29,7 @@ const bag = getOrCreateDevSingleton<UserMemorySyncBag>('userMemorySync:bag', () 
   baselineByUser: new Map<string, CanvasMemoryItem[]>(),
   baselineSeqByUser: new Map<string, number>(),
   queueByUser: new Map<string, Promise<void>>(),
-  authGetter: null,
 }));
-
-export function registerUserMemoryAuthAccessor(
-  getter: () => UserMemoryAuthAccessor | null,
-): void {
-  bag.authGetter = getter;
-}
-
-function getAuthState(): UserMemoryAuthAccessor | null {
-  return bag.authGetter ? bag.authGetter() : null;
-}
 
 export function resetUserMemorySync(): void {
   bag.sessionGen += 1;

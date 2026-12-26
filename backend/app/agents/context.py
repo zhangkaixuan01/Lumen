@@ -43,6 +43,8 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.aliases import AliasRegistry, compute_node_alias, is_group_node
 from app.agents.perception import DEFAULT_GENERIC_TITLES
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT
+from app.core.canvas_values import finite_coordinate as _safe_comment_float
+from app.core.canvas_values import utc_timestamp as _to_utc_ts
 from app.core.config import Settings, get_settings
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
@@ -356,14 +358,6 @@ def project_thread_context_tokens(
         return heuristic_base, sys_tokens, tools_tokens
     fallback_last = int(entry.get("last_input_tokens") or 0)
     return fallback_last, sys_tokens, tools_tokens
-
-
-def _to_utc_ts(dt: datetime | None) -> float:
-    if dt is None:
-        return 0.0
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC).timestamp()
-    return dt.astimezone(UTC).timestamp()
 
 
 def _clamp_persisted_summary_anchor(entry: dict[str, Any]) -> dict[str, Any]:
@@ -2393,14 +2387,6 @@ _MAX_PENDING_COMMENT_REMINDERS = 20
 _MAX_PENDING_COMMENT_REMINDER_CHARS = 2_400
 
 
-def _safe_comment_float(val: Any, default: float = 0.0) -> float:
-    try:
-        f = float(val if val is not None else default)
-        return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
-
-
 def _format_assigned_comments_block(
     comment_ids: list[str],
     canvas_comments: list[Any],
@@ -2857,11 +2843,11 @@ async def build_canvas_blackboard_and_diff(
         render_character_cards_blackboard,
     )
     from app.agents.ops.serializers import _coerce_param_bool
-    from app.orchestration.direct_runner import (
+    from app.orchestration.generation_rules import sort_incoming_edges_deterministically
+    from app.orchestration.input_references import (
         _is_derived_provenance_edge,
         compute_node_input_ref_mapping,
         format_node_input_ref_mapping,
-        sort_incoming_edges_deterministically,
     )
 
     nodes = list(

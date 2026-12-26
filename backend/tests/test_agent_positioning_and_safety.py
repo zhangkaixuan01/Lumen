@@ -1472,7 +1472,7 @@ async def test_r2_p2_10_background_precompact_preserves_original_pro_model(tmp_p
     async def _fake_meter(*_a: Any, **_kw: Any) -> tuple[dict[str, Any], bool, int]:
         return {"tokens": 130_000}, True, 0
 
-    monkeypatch.setattr("app.orchestration.session_runner.schedule_background_precompact", _capture_precompact)
+    monkeypatch.setattr("app.orchestration.session_completion.schedule_background_precompact", _capture_precompact)
     monkeypatch.setattr("app.orchestration.session_runner._finalize_thread_context_meter", _fake_meter)
 
     def _model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:

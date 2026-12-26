@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.model_params import is_enabled_param as _coerce_bool
+
 # --- DeepSeek V4.1 Official Vision Token Grid Constants ---
 PATCH_SIZE = 14
 DOWNSAMPLE_RATIO = 3
@@ -114,16 +116,6 @@ def calculate_deepseek_cost_cny(
         + (out_tok / 1_000_000.0) * rates["output"][idx]
     )
     return round(cost, 6)
-
-
-def _coerce_bool(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on")
-    return False
 
 
 def _coerce_duration_sec(

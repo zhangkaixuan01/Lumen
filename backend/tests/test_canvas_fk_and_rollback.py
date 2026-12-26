@@ -288,3 +288,64 @@ async def test_session_runner_survives_tool_db_rollback_without_missing_greenlet
             assert res["status"] == "completed", res
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_batch_failure_restores_aliases_and_discards_events(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.agents.ops import batch_executor
+
+    _patch_redis_and_sse(monkeypatch)
+    engine, maker = await _make_strict_fk_db(tmp_path, "batch_rollback.db")
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(batch_executor, "_safe_publish", publish)
+    real_connect = batch_executor.dispatch_connect
+    batches = []
+
+    async def fail_after_connect(batch, idx, raw_op):
+        await real_connect(batch, idx, raw_op)
+        batches.append(batch)
+        raise RuntimeError("simulated failure after connect")
+
+    monkeypatch.setattr(batch_executor, "dispatch_connect", fail_after_connect)
+    try:
+        async with maker() as db:
+            canvas = Canvas(title="batch", settings={})
+            db.add(canvas)
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                canvas_id=canvas.id,
+                thread_id="",
+                run_id="",
+                goal="batch",
+                models=get_registry_for_credentials(deepseek_api_key="sk-test"),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
+                aliases=AliasRegistry(),
+                cost=RunCostTracker(),
+            )
+            before = deps.aliases.snapshot()
+            ops = [
+                {"op": "create_node", "ref": ref, "title": ref, "node_type": "text", "text": ref}
+                for ref in ("first", "second")
+            ] + [{"op": "connect", "source": "first", "target": "second"}]
+            result = await execute_canvas_ops_batch(deps=deps, ops=ops)
+            assert not result["ok"] and "simulated failure" in result["error"]
+            assert len(batches[0].upserted_nodes) == 2 and len(batches[0].upserted_edges) == 1
+            assert deps.aliases.snapshot() == before
+            publish.assert_not_awaited()
+            async with maker() as observer:
+                assert await observer.scalar(select(CanvasNode)) is None
+                assert await observer.scalar(select(CanvasEdge)) is None
+
+            # Reusing the same names in a new batch must produce exactly two fresh nodes.
+            monkeypatch.setattr(batch_executor, "dispatch_connect", real_connect)
+            result = await execute_canvas_ops_batch(deps=deps, ops=ops)
+            assert result["ok"], result
+            async with maker() as observer:
+                assert len((await observer.scalars(select(CanvasNode))).all()) == 2
+                assert len((await observer.scalars(select(CanvasEdge))).all()) == 1
+            publish.assert_awaited()
+    finally:
+        await engine.dispose()
