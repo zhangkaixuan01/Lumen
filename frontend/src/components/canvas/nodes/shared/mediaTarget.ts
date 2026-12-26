@@ -1,7 +1,7 @@
 import { executeNodeDirect, readDirectJobs, UnconfirmedSubmission } from '@/api/canvasElements';
 import { isJsonValueEqual } from '@/store/canvasHistory';
 import { waitForNodeWrites } from '@/store/canvasMutationQueue';
-import { canEditMediaNode, findUploadTarget } from '@/lib/mediaNodeRules';
+import { canEditMediaNode, findUploadTarget, videoDraftSource } from '@/lib/mediaNodeRules';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { getCanvasEpoch } from '@/store/canvasSession';
 import { getSessionGeneration } from '@/store/useNavigationStore';
@@ -64,23 +64,28 @@ export function captureMediaTarget(nodeId: string, requiredSourceId?: string) {
         };
       });
     };
+    const draft = params?.draft_task_id ? videoDraftSource(editable()?.data.output) : undefined;
+    if (draft && (!draft.draft || draft.task !== params?.draft_task_id)) {
+      throw new Error('样片版本已变更，请核对后重试');
+    }
     const inputs = references();
+    // Ownership starts before the edit can yield. A collaborator may start a
+    // different run while our save is queued, even if the save later fails.
+    const owner = useRuntimeStore.getState().nodeRuntime[nodeId];
+    ownsSubmission = () => owner === useRuntimeStore.getState().nodeRuntime[nodeId];
     // The store applies our own edit synchronously. Compare with that snapshot,
     // not the display data from before the edit or the provider-only options.
     const pending = save(patch, inputs.map((edge) => edge.source));
     const expected = current()?.data;
-    if (!(await pending)) return false;
+    if (!(await pending) || !ownsSubmission()) return false;
     const latest = editable()?.data;
     if (!latest || !expected) return false;
     if (expected.prompt !== latest.prompt || expected.model !== latest.model ||
         !isJsonValueEqual(expected.params, latest.params) ||
+        (draft && !isJsonValueEqual(draft, videoDraftSource(latest.output))) ||
         !isJsonValueEqual(inputs, references())) {
       throw new Error('生成参数或引用已变更，请核对后重试');
     }
-    // A response can be lost after the server has already delivered a
-    // terminal event. Leave that event (and any newer run) authoritative.
-    const owner = useRuntimeStore.getState().nodeRuntime[nodeId];
-    ownsSubmission = () => owner === useRuntimeStore.getState().nodeRuntime[nodeId];
     onSaved?.();
     try {
       await executeNodeDirect(nodeId, prompt, model, params);

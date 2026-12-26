@@ -1,3 +1,4 @@
+import { planAudioEdges } from './audioEdgeRules';
 import { AudioTuningPanel } from './AudioTuningPanel';
 import {
   type DragEvent,
@@ -104,8 +105,6 @@ import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import {
   isDerivedEdge,
-  MAX_AUDIO_REFS_FOR_AUDIO_CLONE,
-  MAX_AUDIO_REFS_FOR_VOICE_CLONE,
 } from '@/lib/connectionValidator';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -1067,101 +1066,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     reasonKind: 'model' | 'purpose',
     targetLabel: string,
   ) => {
-    const nextIs15 = isSeedAudio15Model(targetModel);
-    const nextIsVoiceClone = isVoiceCloneAudioModel(targetModel);
-    const nextIsMiniMaxTextOnly =
-      isMiniMaxSpeechModel(targetModel) || isMiniMaxMusicModel(targetModel);
     const state = useCanvasStore.getState();
-    const nodeById = new Map(state.nodes.map((n) => [n.id, n]));
-    const incoming = state.edges.filter((e) => e.target === id && !isDerivedEdge(e));
-    if (incoming.length === 0) return;
-
-    const toRemoveIds: string[] = [];
-    const removedKinds = new Set<string>();
-    let keptAudCount = 0;
-    let keptVidCount = 0;
-
-    for (const edge of incoming) {
-      const src = nodeById.get(edge.source);
-      if (!src || src.type !== 'mediaNode') continue;
-      const srcMod = src.data.modality;
-
-      if (nextIsMiniMaxTextOnly) {
-        if (srcMod === 'audio' || srcMod === 'video' || srcMod === 'image') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add(srcMod === 'audio' ? '音频' : srcMod === 'video' ? '视频' : '图片');
-        }
-        continue;
-      }
-
-      if (nextIsVoiceClone) {
-        if (srcMod === 'audio') {
-          if (keptAudCount >= MAX_AUDIO_REFS_FOR_VOICE_CLONE) {
-            toRemoveIds.push(edge.id);
-            removedKinds.add('多余音频');
-          } else {
-            keptAudCount += 1;
-          }
-        } else if (srcMod === 'video' || srcMod === 'image') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add(srcMod === 'video' ? '视频' : '图片');
-        }
-        continue;
-      }
-
-      if (nextIs15 && nextPurpose === 'dubbing') {
-        if (srcMod === 'video') {
-          if (keptVidCount >= 1) {
-            toRemoveIds.push(edge.id);
-            removedKinds.add('多余视频');
-          } else {
-            keptVidCount += 1;
-          }
-        } else if (srcMod === 'audio' || srcMod === 'image') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add(srcMod === 'audio' ? '音频' : '图片');
-        }
-        continue;
-      }
-
-      if (nextIs15 && nextPurpose === 'separate') {
-        if (srcMod === 'audio') {
-          if (keptAudCount >= 1) {
-            toRemoveIds.push(edge.id);
-            removedKinds.add('多余音频');
-          } else {
-            keptAudCount += 1;
-          }
-        } else if (srcMod === 'video' || srcMod === 'image') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add(srcMod === 'video' ? '视频' : '图片');
-        }
-        continue;
-      }
-
-      if (!nextIs15) {
-        if (srcMod === 'video') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add('视频');
-        } else if (nextPurpose === 'voice') {
-          if (srcMod === 'image') {
-            toRemoveIds.push(edge.id);
-            removedKinds.add('图片');
-          } else if (srcMod === 'audio') {
-            if (keptAudCount >= MAX_AUDIO_REFS_FOR_AUDIO_CLONE) {
-              toRemoveIds.push(edge.id);
-              removedKinds.add('多余音频');
-            } else {
-              keptAudCount += 1;
-            }
-          }
-        } else if (srcMod === 'audio') {
-          toRemoveIds.push(edge.id);
-          removedKinds.add('音频');
-        }
-      }
-    }
-
+    if (!state.canEditActiveCanvas) return;
+    const { toRemoveIds, removedKinds } = planAudioEdges(
+      id, targetModel, nextPurpose, state.nodes, state.edges,
+    );
     if (toRemoveIds.length === 0) return;
     for (const edgeId of toRemoveIds) {
       state.removeEdge(edgeId);

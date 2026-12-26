@@ -54,14 +54,43 @@ export function uploadNodeFields(
   const rename = initial.title === live.title &&
     (!live.title || defaultUploadTitles[live.modality]?.includes(live.title));
   const keepRatio = live.params?.ratio !== initial.params?.ratio;
+  const params = { ...live.params };
+  if (live.modality === 'video') delete params.draft_task_id;
   return {
     ...(rename ? { title: filename.slice(0, 32) } : {}),
     ...(!hasPriorGeneratedVersions && live.model === initial.model ? { model: undefined } : {}),
     params: {
-      ...live.params,
+      ...params,
       is_uploaded: true,
       source: 'upload',
       ...(ratio && !keepRatio ? { ratio } : {}),
     },
+  };
+}
+
+// A trimmed list may not contain the active item. Never substitute a different
+// version's paid task just because it is the last item in the list.
+export function activeVideoVersion(output: MediaNodeData['output']) {
+  const versions = output?.versions ?? [];
+  if (output?.active_version_id) {
+    const match = versions.find(v => v.id === output.active_version_id);
+    if (match) return match;
+  }
+  if (output?.active_version != null) {
+    return versions.find(v => v.version === output.active_version &&
+      (!output.active_version_id || !v.id || v.id === output.active_version_id));
+  }
+  return output?.active_version_id ? undefined : versions.at(-1);
+}
+
+export function videoDraftSource(output: MediaNodeData['output']) {
+  const item = activeVideoVersion(output);
+  return {
+    version: output?.active_version ?? item?.version,
+    id: output?.active_version_id ?? item?.id,
+    url: output?.url ?? item?.url,
+    model: item?.model_id ?? output?.model_id,
+    task: String(item?.vendor_task_id ?? output?.vendor_task_id ?? '').trim(),
+    draft: Boolean(item?.is_draft ?? output?.is_draft),
   };
 }

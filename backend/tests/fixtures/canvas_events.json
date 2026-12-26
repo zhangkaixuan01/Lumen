@@ -1,0 +1,22 @@
+{
+  "legacy": {
+    "type": "node.status", "canvas_id": "c", "node_id": "n",
+    "data": { "message": "处理中" }
+  },
+  "progress": {
+    "type": "node.status", "canvas_id": "c", "node_id": "n", "run_id": "r",
+    "data": { "status": "generating", "progress": 65, "graceful_landing": true, "stage": "合成", "extension": 1 }
+  },
+  "landed": {
+    "type": "node.output", "canvas_id": "c", "node_id": "n",
+    "data": {
+      "status": "done", "progress": 100, "version": 6, "prompt": "scene",
+      "output": { "url": "scene.mp4", "active_version": 6, "active_version_id": "v6" },
+      "summary": "video", "graceful_landed": true, "node_title": "样片"
+    }
+  },
+  "stale": {
+    "type": "node.output", "canvas_id": "c", "node_id": "n",
+    "data": { "output": { "url": "old.mp4", "active_version": 4 } }
+  }
+}

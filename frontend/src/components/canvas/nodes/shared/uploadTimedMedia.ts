@@ -58,6 +58,7 @@ export async function uploadTimedMedia(
       versions_count: Math.max(prevCount, curVersions.length) + 1,
       versions_max_version: nextVer,
     } as MediaNodeData['output'];
+    if (video && output) delete output.vendor_task_id;
     if (!video && output && patch.duration === undefined) delete output.duration;
     const saved = await target.save({
       ...uploadNodeFields(initial, latest.data, file.name, hasPriorGeneratedVersions, video ? patch.ratio : undefined),

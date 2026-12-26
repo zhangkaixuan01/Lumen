@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { executeNodeDirect, readDirectJobs, UnconfirmedSubmission } from '@/api/canvasElements';
 import { uploadAssetFile } from '@/api';
+import { prepareDraftUpscale } from '@/components/canvas/nodes/videoDraftActions';
 import { uploadTimedMedia } from '@/components/canvas/nodes/shared/uploadTimedMedia';
 import { fetchCanvasDetail } from '@/api/workspace';
 import { queueNodeWrites, waitForNodeWrites } from '@/store/canvasMutationQueue';
@@ -30,7 +31,10 @@ vi.mock('@/api/canvasElements', async (importOriginal) => ({
 vi.mock('@/api', () => ({ uploadAssetFile: vi.fn() }));
 vi.mock('@/lib/canvasUpload', () => ({ resolveActiveCanvasUploadSpace: () => ({}) }));
 vi.mock('@/api/workspace', () => ({ fetchCanvasDetail: vi.fn() }));
-vi.mock('@/store/useCanvasStore', () => ({ useCanvasStore: { getState: () => mock.state, subscribe: () => () => {} } }));
+vi.mock('@/store/useCanvasStore', () => ({
+  useCanvasStore: { getState: () => mock.state, subscribe: () => () => {} },
+  runWithoutTemporalHistory: (fn: () => void) => fn(),
+}));
 vi.mock('@/store/useRuntimeStore', () => ({
   useRuntimeStore: {
     getState: () => mock.runtime,
@@ -296,4 +300,114 @@ it.each(['audio', 'video'] as const)('never saves an older %s upload after a new
   await first;
   expect(mock.state.updateNodeData).toHaveBeenCalledTimes(1);
   expect(mock.state.updateNodeData.mock.calls[0][1].output.url).toBe('/new');
+});
+
+function startUpscale() {
+  const data = {
+    modality: 'video', title: 'video', executionMode: 'manual', prompt: 'p', model: 'm',
+    params: { resolution: '480p', is_draft: true, draft_task_id: 'stale' },
+    output: { active_version: 1, vendor_task_id: 'source', url: 'first', is_draft: true },
+  } as const;
+  mock.state.nodes[0].data = data;
+  const attempt = prepareDraftUpscale('n', data, 'm', '1080p')!;
+  const saved = { ...data, params: attempt.persisted };
+  return { data, saved, attempt };
+}
+
+it.each(['version', 'url', 'task'])('cancels upscale if the sample %s changes while saving', async key => {
+  const { data, saved, attempt } = startUpscale();
+  mock.state.updateNodeData.mockImplementationOnce(async () => {
+    mock.state.nodes[0].data = saved;
+    await Promise.resolve();
+    const patch = key === 'version' ? { active_version: 2 } :
+      key === 'url' ? { url: 'changed' } : { vendor_task_id: 'new' };
+    mock.state.nodes[0].data = { ...saved, output: { ...data.output, ...patch } };
+  });
+  await expect(attempt.target.submit({ params: attempt.persisted }, 'p', 'm', attempt.request))
+    .rejects.toThrow('已变更');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(attempt.rollback(true)).toBe(false);
+  expect(mock.state.updateNodeData).toHaveBeenCalledTimes(1);
+});
+
+it.each(['edit', 'model', 'lock', 'permission', 'reopen'])('never rolls back over a later %s', reason => {
+  const { saved, attempt } = startUpscale();
+  mock.state.nodes[0].data = {
+    ...saved,
+    ...(reason === 'edit' ? { params: { ...saved.params, extra: 'remote' } } : {}),
+    ...(reason === 'model' ? { model: 'changed' } : {}),
+    ...(reason === 'lock' ? { locked: true } : {}),
+  };
+  if (reason === 'permission') mock.state.canEditActiveCanvas = false;
+  if (reason === 'reopen') canvasModuleBag.canvasEpoch += 2;
+  expect(attempt.rollback(true)).toBe(false);
+  expect(mock.state.updateNodeData).not.toHaveBeenCalled();
+});
+
+it('keeps upscale credentials transient and restores the unchanged params once on failure', async () => {
+  const { saved, attempt } = startUpscale();
+  mock.state.updateNodeData.mockImplementationOnce(async () => { mock.state.nodes[0].data = saved; });
+  vi.mocked(executeNodeDirect).mockRejectedValueOnce(new Error('rejected'));
+  await expect(attempt.target.submit({ params: attempt.persisted }, 'p', 'm', attempt.request)).rejects.toThrow('rejected');
+  expect(executeNodeDirect).toHaveBeenCalledExactlyOnceWith('n', 'p', 'm', {
+    ...attempt.persisted, draft_task_id: 'source',
+  });
+  expect(attempt.rollback(true)).toBe(true);
+  expect(attempt.rollback(true)).toBe(false);
+  expect(mock.state.updateNodeData.mock.calls[0][1].params).not.toHaveProperty('draft_task_id');
+  expect(mock.state.updateNodeData).toHaveBeenLastCalledWith(
+    'n', { params: { resolution: '480p', is_draft: true } }, true,
+  );
+});
+
+it.each(['permission', 'reopen'])('discards a late video upload after %s', async reason => {
+  const { data } = startUpscale();
+  vi.mocked(uploadAssetFile).mockImplementationOnce(async () => {
+    if (reason === 'permission') mock.state.canEditActiveCanvas = false;
+    else canvasModuleBag.canvasEpoch += 2;
+    return { id: 'late', url: '/late', thumbnail_url: '/thumb', duration: 3 };
+  });
+  await uploadTimedMedia('n', data, new File(['data'], 'late.mp4'));
+  expect(mock.state.updateNodeData).not.toHaveBeenCalled();
+});
+
+it('clears the active paid task on upload while keeping prior video versions', async () => {
+  const { data } = startUpscale();
+  const earlier = { version: 1, prompt: 'p', created_at: 'today', vendor_task_id: 'source' };
+  mock.state.nodes[0].data = { ...data, output: { ...data.output, versions: [earlier] } };
+  vi.mocked(uploadAssetFile).mockResolvedValueOnce({ id: 'new', url: '/new', thumbnail_url: '/thumb', duration: 3 });
+  await uploadTimedMedia('n', data, new File(['a'], 'new.mp4'));
+  const patch = mock.state.updateNodeData.mock.calls[0][1];
+  expect(patch.params).not.toHaveProperty('draft_task_id');
+  expect(patch.output).not.toHaveProperty('vendor_task_id');
+  expect(patch.output.versions[0]).toEqual(earlier);
+  expect(patch.output.active_version).toBe(2);
+});
+
+it.each(['saved', 'rejected'])('respects a newer run taking over while the edit is being %s', async outcome => {
+  mock.runtime.nodeRuntime = { n: { status: 'generating', progress: 15 } };
+  mock.state.updateNodeData.mockImplementationOnce(async () => {
+    await Promise.resolve();
+    mock.runtime.nodeRuntime = { n: { status: 'generating', progress: 52 } };
+    if (outcome === 'rejected') throw new Error('late write failure');
+  });
+  await submitStudioNode('ref', 'n', { prompt: 'p' }, 'failed');
+  expect(executeNodeDirect).not.toHaveBeenCalled();
+  expect(mock.runtime.setNodeRuntime).not.toHaveBeenCalled();
+});
+
+it('allows retry only for a restored upscale with the same sample and model', () => {
+  const { saved, attempt } = startUpscale();
+  mock.state.nodes[0].data = saved;
+  mock.state.updateNodeData.mockImplementationOnce((_id, patch) => {
+    mock.state.nodes[0].data = { ...saved, ...patch };
+  });
+  expect(attempt.canRetry()).toBe(false);
+  expect(attempt.rollback(true)).toBe(true);
+  expect(attempt.canRetry()).toBe(true);
+  const restored = mock.state.nodes[0].data;
+  mock.state.nodes[0].data = { ...restored, model: 'replacement' };
+  expect(attempt.canRetry()).toBe(false);
+  mock.state.nodes[0].data = { ...restored, output: { ...saved.output, active_version: 3, vendor_task_id: 'other' } };
+  expect(attempt.canRetry()).toBe(false);
 });

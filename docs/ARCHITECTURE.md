@@ -2,6 +2,21 @@
 
 第六轮工作室、生成依赖和服务退出的变更见[第六轮设计](ROUND6.md)。下文入口规模记录第五轮基线，现行约束以架构脚本为准。
 
+## 8D 画布事件与媒体编辑
+
+[画布订阅入口](../frontend/src/hooks/useCanvasStream.ts) 随当前画布和登录会话创建与清理。即使一次渲染内离开后又打开同一画布，旧回调也会失效。[事件传输层](../frontend/src/api/agentRuns.ts) 继续处理带编号事件去重、重连和 `Last-Event-ID`。新增业务事件时，先检查它会改变哪些状态，再为对应的合并规则补回归。
+
+| 修改内容 | 从哪里开始 | 需要保持的行为 |
+| --- | --- | --- |
+| 节点进度和输出 | [nodeEvents](../frontend/src/hooks/canvasStream/nodeEvents.ts) | 同时看活动版本、历史记录和裁剪前的最大版本。重复输出不重置新任务，也不重复提示。编辑中或等待保存的提示词优先。远端补丁不触发保存或加入撤销历史 |
+| 线程文本和思考片段 | [threadDeltas](../frontend/src/hooks/canvasStream/threadDeltas.ts) | 每次订阅独立缓冲，按线程、运行号刷新。收到完成或停止事件时先处理对应片段，离开画布时清空待处理内容 |
+| 断线补读 | [reconcile](../frontend/src/hooks/canvasStream/reconcile.ts) 与 [snapshotRules](../frontend/src/hooks/canvasStream/snapshotRules.ts) | 同时只读一份快照。合并前复核游标、待保存记录、变化的节点和边及边的端点。与实时事件冲突时最多追加一次追赶读取，重试同样遵守合并规则。网络错误只重试读取 |
+| 音频引用 | [audioEdgeRules](../frontend/src/components/canvas/nodes/audioEdgeRules.ts) 与 [audioParams](../frontend/src/components/canvas/nodes/audioParams.ts) | 根据目标模型与用途按原顺序保留兼容来源，跳过派生连线。组件执行删除与提示 |
+| 视频设置与帧 | [videoNodeRules](../frontend/src/components/canvas/nodes/videoNodeRules.ts) 与 [videoFrameActions](../frontend/src/components/canvas/nodes/videoFrameActions.ts) | 保存、运行、换模共用能力约束。显式槽位优先。交换时将两条连线和帧地址放进同一次条件写入。纯本地帧只写节点 |
+| 样片升清和上传 | [videoDraftActions](../frontend/src/components/canvas/nodes/videoDraftActions.ts)、[mediaTarget](../frontend/src/components/canvas/nodes/shared/mediaTarget.ts) 与 [uploadTimedMedia](../frontend/src/components/canvas/nodes/shared/uploadTimedMedia.ts) | 保存成功后再次核对样片版本及任务号。`draft_task_id` 仅用于当次升清。等待保存期间如果运行状态已由其他任务接管，则放弃提交和错误回写。失败时只恢复仍属于本次操作的参数。结果未确认时沿用请求号查询，重试前核对已恢复的参数与样片身份。上传保留此前的版本记录 |
+
+[事件样例](../backend/tests/fixtures/canvas_events.json) 由 [Python 发布测试](../backend/tests/test_canvas_event_contract.py) 和 [客户端订阅测试](../frontend/tests/canvasStream.test.ts) 共同读取。媒体参数和异步写入分别见 [规则测试](../frontend/tests/mediaPlans.test.ts) 和 [保存与提交测试](../frontend/tests/studioActions.test.ts)。修改帧逻辑时还要运行 [浏览器用例](../frontend/e2e/workspace.spec.ts)，核对真实写入次数和撤销后的数据。
+
 ## 8C 会话与批处理
 
 [会话入口](../backend/app/orchestration/session_runner.py) 持有租约、心跳、模型循环和退出清理。修改等待、计量或撤销时，先确认谁能提交状态、什么条件下可以发布事件。
@@ -113,7 +128,7 @@
 ```
 
 - [后端脚本](../backend/scripts/lumen_architecture.py) 扫描前后端文件规模和整个后端应用的顶层静态导入环。新文件默认上限为 3000 行，已有大文件和已缩小的关键入口有单独上限。保留画布操作与编排入口的依赖约束及分派函数的事务检查。服务层禁止新增对路由的引用，既有的三条画布路由延迟引用按模块列出，移除依赖时同步删除对应例外。
-- [前端检查](../frontend/tests/architecture.test.ts) 递归解析源码目录下的导入和再导出，包括别名与目录入口。Store 禁止依赖视图，音频参数模块还检查间接依赖。显式纯类型依赖不参与运行时检查，字面量动态导入检查方向但不参与静态环判定。间接调用和事务顺序仍需行为测试。
+- [前端检查](../frontend/tests/architecture.test.ts) 递归解析源码目录下的导入和再导出，包括别名与目录入口。Store 禁止依赖视图，画布事件和音视频规则模块还检查间接依赖。显式纯类型依赖不参与运行时检查，字面量动态导入检查方向但不参与静态环判定。间接调用和事务顺序仍需行为测试。
 - 新增操作在 [操作目录](../backend/app/agents/ops/ops_catalog.py) 和分派入口同步登记。先验证同批创建与连线，再模拟中途失败并用相同引用重试。检查提交后的消息、别名和跨会话状态。
 - 本轮没有新增表、迁移、依赖或环境变量。回退时将对应入口、依赖模块、测试与构建产物按版本一起恢复，避免只替换入口。发布后核对运行中的 API 和 worker 版本，检查任务的恢复与去重。
 

@@ -3,6 +3,15 @@ import { expect, it } from 'vitest';
 
 const stateOrViewPackage = /^(react|react-dom|zustand)(\/|$)/;
 const audioPlan = 'components/canvas/nodes/audioParams';
+const pureRules = new Set([
+  audioPlan,
+  'components/canvas/nodes/audioNodeRules',
+  'components/canvas/nodes/audioEdgeRules',
+  'components/canvas/nodes/videoNodeRules',
+  'hooks/canvasStream/nodeEvents',
+  'hooks/canvasStream/snapshotRules',
+  'hooks/canvasStream/threadDeltas',
+]);
 
 function dependencies(file: string, source: string, files: Set<string>) {
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest);
@@ -81,14 +90,14 @@ function checkSources(sources: Record<string, string>) {
     if (!deps) return;
     const path = [...stack, file];
     for (const dep of [...deps.eager, ...deps.lazy]) {
-      if (/^(store|api|hooks)\//.test(dep) || dep === 'lib/api' || stateOrViewPackage.test(dep) ||
-          (dep.startsWith('components/') && dep !== 'components/canvas/nodes/audioNodeRules')) {
-        throw new Error('Audio plan side effect: ' + [...path, dep].join(' -> '));
+      if (dep === 'lib/api' || stateOrViewPackage.test(dep) ||
+          (/^(store|api|hooks|components)\//.test(dep) && !pureRules.has(dep))) {
+        throw new Error('Rule side effect: ' + [...path, dep].join(' -> '));
       }
       checkPure(dep, path);
     }
   }
-  checkPure(audioPlan, []);
+  for (const rule of pureRules) checkPure(rule, []);
 }
 
 it('follows static imports and re-exports while ignoring type-only dependencies', () => {
@@ -119,7 +128,7 @@ it('detects nested, lazy and indirect violations with their dependency path', ()
   })).not.toThrow();
 });
 
-it('checks all source directories, including both state owners and the audio planner', () => {
+it('checks all source directories, including state owners and pure stream and media rules', () => {
   const sources: Record<string, string> = {};
   for (const file of ts.sys.readDirectory('src', ['.ts', '.tsx'])) {
     if (file.endsWith('.d.ts')) continue;
@@ -127,7 +136,7 @@ it('checks all source directories, including both state owners and the audio pla
     if (source === undefined) throw new Error('Cannot read ' + file);
     sources[file.slice('src/'.length)] = source;
   }
-  for (const file of [audioPlan, 'store/useRuntimeStore', 'store/useCanvasStore', 'store/styleMentionCache']) {
+  for (const file of [...pureRules, 'store/useRuntimeStore', 'store/useCanvasStore', 'store/styleMentionCache']) {
     expect(sources[file + '.ts'], file).toBeDefined();
   }
   checkSources(sources);

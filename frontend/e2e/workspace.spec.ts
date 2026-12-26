@@ -577,3 +577,57 @@ test('home drops selected style cards when hydration changes accounts', async ({
   await expect(page.getByRole('option').filter({ hasText: '新账号风格' })).toBeVisible();
   expect(reads).toBe(2);
 });
+
+test('swapping video keyframes commits both links and URLs once and supports undo', async ({ page, request }) => {
+  const { headers } = await login(page, request);
+  const { id } = await (await request.post('/api/v1/canvases', { headers, data: { title: '帧交换' } })).json();
+  const base = '/api/v1/canvases/' + id;
+  const urls = ['/static/first.png', '/static/last.png'];
+  const video = await request.post(base + '/nodes', { headers, data: {
+    node_type: 'video', title: '帧交换视频', position_x: 460, position_y: 230,
+    config: { model: 'volcengine:doubao-seedance-2-5-260628', params: {
+      video_mode: 'first_last', first_frame_url: urls[0], last_frame_url: urls[1],
+    } },
+  } });
+  expect(video.ok()).toBeTruthy();
+  const { id: target } = await video.json();
+  const sources: string[] = [];
+  for (const [i, url] of urls.entries()) {
+    const node = await request.post(base + '/nodes', { headers, data: {
+      node_type: 'image', title: '帧' + i, position_x: 0, position_y: i * 350, output: { url },
+    } });
+    expect(node.ok()).toBeTruthy();
+    const { id: source } = await node.json();
+    sources.push(source);
+    const link = await request.post(base + '/edges', { headers, data: {
+      source_node_id: source, target_node_id: target, edge_meta: { slot: i ? 'last_frame' : 'first_frame' },
+    } });
+    expect(link.ok()).toBeTruthy();
+  }
+  async function saved() {
+    const detail = await (await request.get(base, { headers })).json();
+    const params = detail.nodes.find((n: { id: string }) => n.id === target).config.params;
+    return [params.first_frame_url, params.last_frame_url, ...sources.map(source =>
+      detail.edges.find((e: { source_node_id: string }) => e.source_node_id === source).edge_meta.slot)];
+  }
+  await page.setViewportSize({ width: 1680, height: 1040 });
+  await page.goto('/#canvas/' + id);
+  await page.getByText('帧交换视频', { exact: true }).first().click();
+  const swap = page.getByTitle('互换首帧与尾帧');
+  await expect(swap).toBeEnabled();
+  const writes: string[] = [];
+  page.on('request', req => {
+    if (req.method() !== 'PATCH') return;
+    if (req.url().includes(base + '/edges/')) writes.push('edge');
+    if (req.url().endsWith('/nodes/' + target) && req.postDataJSON()?.config?.params) writes.push('params');
+  });
+  await swap.click();
+  await expect.poll(saved).toEqual([urls[1], urls[0], 'last_frame', 'first_frame']);
+  expect(writes).toEqual(['edge']);
+  await page.keyboard.press('Control+z');
+  await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
+  await page.reload();
+  await page.getByText('帧交换视频', { exact: true }).first().click();
+  await expect(swap).toBeEnabled();
+  await expect.poll(saved).toEqual([...urls, 'first_frame', 'last_frame']);
+});
