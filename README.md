@@ -6,39 +6,37 @@
   <img src="./docs/assets/logo-lockup-dark.svg" height="54" alt="Lumen" />
 </picture>
 
-### 一张 AI 画布，从分镜到成片
+# 让未知，自然浮现
 
-A self-hosted AI video studio with a director agent and a multitrack editor. **[English →](./README_EN.md)**
+**在一张 AI 画布上创作图像、音频、视频。**
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
-**[本地启动](#本地启动)** · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md)
+[English](./README_EN.md) · **[本地启动](#本地启动)** · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md)
 
 <img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen 工作台，画布中的分镜、图像和视频节点与右侧的导演对话面板" />
 
 </div>
 
-Lumen 是可自行部署的多模态创作工作台。你可以让导演 Agent 把想法拆成镜头，也可以从一张图或一段录音开始，手动连接节点。脚本、参考素材、生成版本和剪辑工程都保留在画布上，便于单独修改一个镜头。
+Lumen 是一款可自行部署的开源 AI 创作工作台。你可以把想法写给 Agent，也可以把已有素材拖上无限画布。每份素材都能单独编辑，还可以通过连线作为其他节点的参考。
 
-## 从一个镜头到整支片子
+## 在画布上创作
 
-| 创作时遇到的问题 | 在 Lumen 里怎么做 |
-| --- | --- |
-| 同一个角色换了场景，如何延续造型和声音？ | 用角色卡绑定外貌和音色参考。在画布中输入 `@` 引用角色或素材，输入 `#` 选风格，画幅和光线记在画布基调里。 |
-| 只想改画面的一小块？ | 圈选局部写批注，在图像工坊裁剪、扩图、重绘、抠图或重打光。切换历史版本比较，定稿后锁定节点。 |
-| 关键帧选好了，下一步呢？ | 从节点的 `+` 端口连到视频节点，指定首帧或参考图。生成前核对模型、规格和估算费用。多镜头可以打组，按连线依赖执行。 |
-| 已经有拍好的视频或录音？ | 直接上传，在视频工坊拆镜、截帧、修剪，在音频工坊变速、变调、调整响度或提取字幕。 |
-| 要交给同事审片或继续剪辑？ | 在团队画布上定点批注，或检查内容后开启公开只读链接。可交付 MP4、SRT 或包含 FCPXML 和素材的工程包。 |
+- **[图像](./docs/USER_GUIDE.md#图像)**　从文字或参考图起稿，在图像工坊裁剪、扩图、局部重绘、抠图或调整光线。比较不同版本，选定后下载原图。
+- **[音频](./docs/USER_GUIDE.md#音频)**　生成配音、音乐和音效，或导入已有录音。在音频工坊裁剪片段，调整速度、音高和响度，添加淡入淡出后导出。
+- **[视频](./docs/USER_GUIDE.md#视频)**　从文字或关键帧生成视频，或导入已有片段。拆分镜头、截帧、修剪，在多轨时间线上混音、加字幕并导出成片。
+
+在画布对话里输入 `@` 引用素材或角色，输入 `#` 选风格。你可以用文本节点起草文案，也可以将多个节点打组，按依赖顺序执行。团队成员可以在画布上定点批注，核对内容后也可开启公开只读链接。
 
 <details>
-<summary><strong>模型与费用 · 个人密钥、生成确认和费用核对</strong></summary>
+<summary><strong>模型、个人密钥与费用核对</strong></summary>
 
 | 用途 | 项目已接入的模型系列举例 |
 | --- | --- |
-| 对话与镜头规划 | DeepSeek、Doubao Seed |
+| 对话、写作与创意策划 | DeepSeek、Doubao Seed |
 | 图像生成和编辑 | Seedream、Wan Image、Qwen Image、Z-Image |
-| 视频生成 | Seedance、Kling、Hailuo、Wan |
 | 语音、声音复刻和配乐 | Seed Audio、CosyVoice、Qwen TTS、火山 ICL、MiniMax Speech / Music |
+| 视频生成 | Seedance、Kling、Hailuo、Wan |
 
 可用模型、参考槽位与输出规格取决于账号权限和节点选项。团队画布中的成员各自配置个人密钥（BYOK）。在**设置 → 偏好**中可以切换**生成前确认**、**仅写参数**或**全自动**。仅写参数时由你手动触发素材生成，对话和分析仍可能产生费用。
 
@@ -108,7 +106,7 @@ npm run dev -- --host localhost
 
 ## 参与项目
 
-如果想留着下次拍片用，可以点仓库右上角的 **Star**。欢迎[分享你的工作流或反馈问题](https://github.com/zhangkaixuan01/Lumen/issues)。告诉我们你做到了哪一步、希望发生什么，附图前请遮住密钥和私人素材。
+如果 Lumen 对你的创作有帮助，欢迎点一个 **Star**，也欢迎[分享你的工作流或反馈问题](https://github.com/zhangkaixuan01/Lumen/issues)。反馈问题时请告诉我们你做到了哪一步、希望发生什么，附图前请遮住密钥和私人素材。
 
 准备改代码？从[架构入口](./docs/ARCHITECTURE.md)找到对应模块，再按[回归指南](./docs/STABILITY.md)验证改动。
 

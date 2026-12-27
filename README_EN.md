@@ -6,9 +6,9 @@
   <img src="./docs/assets/logo-lockup-dark.svg" height="54" alt="Lumen" />
 </picture>
 
-### From storyboard to final cut
+# Let the unseen surface
 
-Lumen is a self-hosted AI video studio with a director agent and a multitrack editor.
+**Images, audio and video on one AI canvas.**
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
@@ -18,27 +18,25 @@ Lumen is a self-hosted AI video studio with a director agent and a multitrack ed
 
 </div>
 
-Lumen is a self-hosted workspace for making images, videos, and audio. Ask the director agent to break a story into shots, or start with a photo or recording and connect nodes yourself. Scripts, references, generated versions, and timeline projects stay on the canvas so you can revisit a single shot.
+Lumen is an open-source AI creative studio you can host yourself. Start with an idea in the agent chat or drag your own material onto the infinite canvas. Edit each asset on its own or connect it to another node as a reference.
 
-## From a single shot to a finished cut
+## Create on the canvas
 
-| Creative decision | How to make it in Lumen |
-| --- | --- |
-| Keep a character consistent across scenes | Attach appearance and voice references to a character card. Use `@` for characters or nodes and `#` for styles. Set lighting and aspect ratio on the canvas. |
-| Change one detail in a frame | Mark a region, then crop, extend, repaint, cut out or relight it in Image Studio. Compare versions and lock the one you want to keep. |
-| Turn a keyframe into a video | Drag from the `+` port to a video node. Choose a first frame or reference, then check the model, settings and estimated cost. Group shots to run them in dependency order. |
-| Work with existing footage | Upload video to break it into shots, capture frames or trim it. Adjust pitch, speed and loudness or extract subtitles from audio. |
-| Review and deliver | Pin comments on a team canvas or review its contents before turning on a public read-only link. Export MP4, SRT or a project bundle with FCPXML and media. |
+- **Images** · Generate images from text or a reference. Crop, extend, repaint a region, remove the background or adjust lighting. Compare versions and download the original.
+- **Audio** · Generate voiceovers, music and sound effects or import a recording. Trim it, change speed and pitch, adjust loudness, add fades and export the audio.
+- **Video** · Generate video from text or keyframes, or import footage. Split scenes, capture frames and trim clips. Mix audio, add subtitles and export from a multitrack timeline.
+
+In canvas chat, type `@` to reference assets or characters and `#` to choose a style. Draft and revise copy in text nodes. Group connected nodes to run them in dependency order. Collaborators can pin comments on a team canvas. Review its contents before sharing a public read-only link.
 
 <details>
 <summary><strong>Models, API keys and costs</strong></summary>
 
 | Task | Examples of integrated model families |
 | --- | --- |
-| Chat and shot planning | DeepSeek, Doubao Seed |
+| Chat, writing and creative planning | DeepSeek, Doubao Seed |
 | Image generation and editing | Seedream, Wan Image, Qwen Image, Z-Image |
-| Video generation | Seedance, Kling, Hailuo, Wan |
 | Speech, voice cloning, and music | Seed Audio, CosyVoice, Qwen TTS, Volcengine ICL, MiniMax Speech / Music |
+| Video generation | Seedance, Kling, Hailuo, Wan |
 
 Available models, reference slots, and output sizes depend on the provider account and node settings. Each team member brings their own keys (BYOK). In preferences, choose whether to confirm media generation first, let the agent prepare parameters for manual generation, or run automatically. Chat and analysis can still incur charges in manual mode.
 
@@ -108,7 +106,7 @@ Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `databas
 
 ## Get involved
 
-**Star Lumen** to find it again for your next film. [Share your workflow or report a problem](https://github.com/zhangkaixuan01/Lumen/issues). Include what you tried and what you expected. Remove API keys and private media from screenshots.
+If Lumen helps you create, **give it a star** or [share your workflow](https://github.com/zhangkaixuan01/Lumen/issues). When reporting a problem, include what you tried and what you expected. Remove API keys and private media from screenshots.
 
 For code changes, start with the [architecture map (ZH)](./docs/ARCHITECTURE.md) and the [regression guide (ZH)](./docs/STABILITY.md). The [creator guide (ZH)](./docs/USER_GUIDE.md) covers editing, collaboration and troubleshooting.
 
