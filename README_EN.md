@@ -6,47 +6,49 @@
   <img src="./docs/assets/logo-lockup-dark.svg" height="54" alt="Lumen" />
 </picture>
 
-<br />
-<br />
+### From storyboard to final cut
 
-### Let the unseen surface.
+Lumen is a self-hosted AI video studio with a director agent and a multitrack editor.
 
-**Storyboard, generate media, and edit the final cut on one canvas.**
+[![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
-[![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
+[简体中文](./README.md) · **[15-second demo](./examples/night-florist/README_EN.md)** · [Run locally](#run-locally)
 
-[简体中文](./README.md) · **English** · [Creator guide (ZH)](./docs/USER_GUIDE.md) · [Changelog (ZH)](./docs/CHANGELOG.md) · [Run locally](#run-locally)
-
-<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen workspace with storyboard, image, and video nodes on the canvas and a director chat panel on the right" />
+[![The Lumen canvas shows the After Hours shot list and three connected frames. The close-up of the flower is selected.](./docs/assets/after-hours-canvas-en.jpg)](./examples/night-florist/README_EN.md)
 
 </div>
 
-Lumen is a self-hosted workspace for making images, videos, and audio. Ask the director agent to break a story into shots, or start with a photo or recording and connect nodes yourself. Scripts, references, generated versions, and timeline projects stay on the canvas so you can revisit a single shot.
+**“Move closer in shot two. Keep the rain and the walk home.”**
 
-## Try one shot
+Each shot lives on the infinite canvas alongside its script, references, generated takes and video clips. Select the second frame, circle the flower and ask the director agent for a tighter composition. Compare versions before taking your pick to the timeline.
 
-If you already have an account, add a personal API key in the model provider section of Settings. Start with a chat model and add image, video, or audio providers as needed. For a fresh installation, [run Lumen locally](#run-locally).
+## Cut a 15-second film
 
-> Plan a 15-second vertical film about a flower shop that opens at night. Write three shots, each with a framing choice, camera move, duration, and ambient sound. Give me just the storyboard and wait for me to choose a shot before generating images.
+*After Hours* has three shots and three lines of dialogue. Change the last line from “For me. I made it through today.” to “She comes home tomorrow.” Watch how that changes the walk home.
 
-1. Enter the prompt on the home page. Type `#` to choose a style or format. On the canvas, type `@` to reference a product photo, character, or another node.
-2. Set the canvas to `9:16` and describe the colors and lighting. Keep the default confirmation mode, select one shot, and check the model, dimensions, and estimated cost.
-3. Drag from the `+` port of your chosen keyframe to a video node. Pick a first-frame or reference slot supported by the model. Open Timeline Studio to edit pacing, narration, and subtitles, then export an MP4.
+[**Download the subtitled cut · MP4**](https://raw.githubusercontent.com/zhangkaixuan01/Lumen/main/examples/night-florist/after-hours-en.mp4) · [**Get the clips and follow the walkthrough →**](./examples/night-florist/README_EN.md)
 
-The [creator guide (Chinese)](./docs/USER_GUIDE.md) covers local edits, running a group of connected shots, resolving save conflicts, and checking an unconfirmed submission.
+- **No model key needed for this edit.** [Run Lumen](#run-locally), drop the three still-frame clips onto a blank canvas, open the timeline, paste the subtitles and export your cut.
+- **Want to try the director agent?** Bring your own chat model key (BYOK) under 设置 → 模型服务 (Settings → Model providers). Open a new canvas and paste the prompt below. Chat uses your provider quota.
 
-## Workspace
+> Plan a 15-second vertical short. On the way home late at night, someone notices a flower shop with the lights still on. Tell the story in three shots without showing faces. Give each shot a framing, action, duration and sound cue. Stop at the shot list until I choose a frame to make.
 
-| Goal | Tools |
+Ready to try a frame? Connect an image model and ask, “Generate one keyframe for shot two only.” With the default confirmation setting, you can review the shot, model and estimated cost before generation.
+
+[![Lumen's timeline with three clips, timed subtitles and a preview of the second shot.](./docs/assets/after-hours-timeline-en.jpg)](./examples/night-florist/README_EN.md)
+
+## From a single shot to a finished cut
+
+| Creative decision | How to make it in Lumen |
 | --- | --- |
-| Carry a look across shots | Set the aspect ratio, lighting, and camera direction on the canvas. Reuse character and voice references, or extract a style card from reference images. |
-| Explore variations | Mark a region on an image. Crop, extend, repaint, cut out, or relight it in Image Studio. Switch versions to compare results. |
-| Rework existing media | Break down a video into shots, capture frames, or trim clips. Adjust speed, pitch, and loudness or extract subtitles in Audio Studio. |
-| Deliver a cut | Arrange video, dialogue, sound effects, music, and subtitles. Export an MP4, an SRT file, or a project bundle with FCPXML. |
-| Review with a team | Organize projects in personal or team spaces and pin comments to the canvas. Review the contents before enabling a public read-only link. Turn it off when the review ends. |
+| Keep a character consistent across scenes | Attach appearance and voice references to a character card. Use `@` for characters or nodes and `#` for styles. Set lighting and aspect ratio on the canvas. |
+| Change one detail in a frame | Mark a region, then crop, extend, repaint, cut out or relight it in Image Studio. Compare versions and lock the one you want to keep. |
+| Turn a keyframe into a video | Drag from the `+` port to a video node. Choose a first frame or reference, then check the model, settings and estimated cost. Group shots to run them in dependency order. |
+| Work with existing footage | Upload video to break it into shots, capture frames or trim it. Adjust pitch, speed and loudness or extract subtitles from audio. |
+| Review and deliver | Pin comments on a team canvas or review its contents before turning on a public read-only link. Export MP4, SRT or a project bundle with FCPXML and media. |
 
-### Models and costs
+<details>
+<summary><strong>Models, API keys and costs</strong></summary>
 
 | Task | Examples of integrated model families |
 | --- | --- |
@@ -59,9 +61,14 @@ Available models, reference slots, and output sizes depend on the provider accou
 
 **If a submission goes unconfirmed, check its status and the provider’s activity log before trying again.** Another click may start a new paid job. Stopping a local wait or undoing a canvas edit cannot recall a request the provider has already accepted. Use estimates and usage logs to reconcile charges with your provider’s bill.
 
-### Integrations and usage
+</details>
+
+<details>
+<summary><strong>MCP tools, usage and agent evaluations</strong></summary>
 
 In Settings, open Connectors to configure a remote HTTP MCP service. Select the tools you need and decide whether writes require confirmation. Check usage at `#/audit`. Team and site-wide views depend on your role. Administrators can compare agent evaluations at `#/admin/evals`.
+
+</details>
 
 ## Run locally
 
@@ -115,6 +122,12 @@ Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `databas
 - With an empty users table and an initial password configured, sign in as `admin` and change the password when prompted. An explicitly empty value skips account creation. Changing this variable later cannot reset passwords or promote users.
 - If the page loads but jobs stay queued, check terminal 2 and the readiness endpoint. The [liveness endpoint](http://127.0.0.1:8000/api/v1/health) can respond while the worker is offline.
 - To stop, press `Ctrl+C` in each terminal and run `docker compose stop` in the repository root. Next time, run `docker compose up -d --wait` before starting the three processes.
+
+## Get involved
+
+**Star Lumen** to find it again for your next film. After trying the example, [share your workflow or report a problem](https://github.com/zhangkaixuan01/Lumen/issues). Include what you tried and what you expected. Remove API keys and private media from screenshots.
+
+For code changes, start with the [architecture map (ZH)](./docs/ARCHITECTURE.md) and the [regression guide (ZH)](./docs/STABILITY.md). The [creator guide (ZH)](./docs/USER_GUIDE.md) covers editing, collaboration and troubleshooting.
 
 ## Upgrades and maintenance
 

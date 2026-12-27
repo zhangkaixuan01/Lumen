@@ -1,0 +1,11 @@
+1
+00:00:00,800 --> 00:00:03,500
+Still open this late?
+
+2
+00:00:05,600 --> 00:00:08,500
+Who's it for?
+
+3
+00:00:11,300 --> 00:00:14,500
+For me. I made it through today.
