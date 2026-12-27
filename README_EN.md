@@ -12,30 +12,13 @@ Lumen is a self-hosted AI video studio with a director agent and a multitrack ed
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
-[简体中文](./README.md) · **[15-second demo](./examples/night-florist/README_EN.md)** · [Run locally](#run-locally)
+[简体中文](./README.md) · **[Run locally](#run-locally)** · [Creator guide (ZH)](./docs/USER_GUIDE.md)
 
-[![The Lumen canvas shows the After Hours shot list and three connected frames. The close-up of the flower is selected.](./docs/assets/after-hours-canvas-en.jpg)](./examples/night-florist/README_EN.md)
+<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen workspace with storyboard, image, and video nodes on the canvas and a director chat panel on the right" />
 
 </div>
 
-**“Move closer in shot two. Keep the rain and the walk home.”**
-
-Each shot lives on the infinite canvas alongside its script, references, generated takes and video clips. Select the second frame, circle the flower and ask the director agent for a tighter composition. Compare versions before taking your pick to the timeline.
-
-## Cut a 15-second film
-
-*After Hours* has three shots and three lines of dialogue. Change the last line from “For me. I made it through today.” to “She comes home tomorrow.” Watch how that changes the walk home.
-
-[**Download the subtitled cut · MP4**](https://raw.githubusercontent.com/zhangkaixuan01/Lumen/main/examples/night-florist/after-hours-en.mp4) · [**Get the clips and follow the walkthrough →**](./examples/night-florist/README_EN.md)
-
-- **No model key needed for this edit.** [Run Lumen](#run-locally), drop the three still-frame clips onto a blank canvas, open the timeline, paste the subtitles and export your cut.
-- **Want to try the director agent?** Bring your own chat model key (BYOK) under 设置 → 模型服务 (Settings → Model providers). Open a new canvas and paste the prompt below. Chat uses your provider quota.
-
-> Plan a 15-second vertical short. On the way home late at night, someone notices a flower shop with the lights still on. Tell the story in three shots without showing faces. Give each shot a framing, action, duration and sound cue. Stop at the shot list until I choose a frame to make.
-
-Ready to try a frame? Connect an image model and ask, “Generate one keyframe for shot two only.” With the default confirmation setting, you can review the shot, model and estimated cost before generation.
-
-[![Lumen's timeline with three clips, timed subtitles and a preview of the second shot.](./docs/assets/after-hours-timeline-en.jpg)](./examples/night-florist/README_EN.md)
+Lumen is a self-hosted workspace for making images, videos, and audio. Ask the director agent to break a story into shots, or start with a photo or recording and connect nodes yourself. Scripts, references, generated versions, and timeline projects stay on the canvas so you can revisit a single shot.
 
 ## From a single shot to a finished cut
 
@@ -125,7 +108,7 @@ Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `databas
 
 ## Get involved
 
-**Star Lumen** to find it again for your next film. After trying the example, [share your workflow or report a problem](https://github.com/zhangkaixuan01/Lumen/issues). Include what you tried and what you expected. Remove API keys and private media from screenshots.
+**Star Lumen** to find it again for your next film. [Share your workflow or report a problem](https://github.com/zhangkaixuan01/Lumen/issues). Include what you tried and what you expected. Remove API keys and private media from screenshots.
 
 For code changes, start with the [architecture map (ZH)](./docs/ARCHITECTURE.md) and the [regression guide (ZH)](./docs/STABILITY.md). The [creator guide (ZH)](./docs/USER_GUIDE.md) covers editing, collaboration and troubleshooting.
 

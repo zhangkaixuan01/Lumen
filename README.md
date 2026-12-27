@@ -12,30 +12,13 @@ A self-hosted AI video studio with a director agent and a multitrack editor. **[
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
-**[15 秒示例](./examples/night-florist/)** · [本地启动](#本地启动) · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md)
+**[本地启动](#本地启动)** · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md)
 
-[![Lumen 画布实拍。左边是《夜班花店》的分镜对白，右边依次是雨夜花店、系花和归途三个镜头，第二镜已选中。](./docs/assets/after-hours-canvas.jpg)](./examples/night-florist/)
+<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen 工作台，画布中的分镜、图像和视频节点与右侧的导演对话面板" />
 
 </div>
 
-**「第二镜再近一点。雨夜和背影都别动。」**
-
-Lumen 是一款可自行部署的开源 AI 影像工作台。每个镜头的脚本、参考图、生成版本和视频都留在同一张无限画布上。选中第二镜，圈出要改的花朵，让导演 Agent 试一版新构图。切换版本对比，选好后再放进时间线。
-
-## 用三段素材剪出《夜班花店》
-
-三个镜头，三句对白。试着把最后一句「送给今天的自己」换成「她明天就回来了」，看看同一个背影会讲出怎样的故事。
-
-[**下载带字幕样片 · MP4**](https://raw.githubusercontent.com/zhangkaixuan01/Lumen/main/examples/night-florist/after-hours-zh.mp4)　·　[**取用素材和操作步骤 →**](./examples/night-florist/)
-
-- **用现成素材试剪，无需模型密钥。** [启动 Lumen](#本地启动) 后，把示例中的三段静帧视频拖到空白画布，打开「分镜剪辑台」，粘贴字幕，导出自己的版本。
-- **请导演 Agent 写分镜。** 在「设置 → 模型服务」填入自己的对话模型密钥（BYOK），在新画布的对话框粘贴下面这段话。对话会使用模型额度。
-
-> 拍一支 15 秒的竖屏短片。一个晚归的人发现街角还有一家花店亮着灯。用三个镜头讲完，不出现正脸。每镜写清景别、动作、时长和声音。先只写分镜，等我选定试拍镜头。
-
-想试拍时，接入图像模型，再说「只为第二镜生成一张关键帧」。默认开启**生成前确认**，你可以在确认卡里核对镜头、模型和预估费用，再决定是否生成。
-
-[![Lumen 分镜剪辑台实拍。三段素材和三句字幕已排入时间线，播放头停在系花的特写上。](./docs/assets/after-hours-timeline.jpg)](./examples/night-florist/)
+Lumen 是可自行部署的多模态创作工作台。你可以让导演 Agent 把想法拆成镜头，也可以从一张图或一段录音开始，手动连接节点。脚本、参考素材、生成版本和剪辑工程都保留在画布上，便于单独修改一个镜头。
 
 ## 从一个镜头到整支片子
 
@@ -125,7 +108,7 @@ npm run dev -- --host localhost
 
 ## 参与项目
 
-如果想留着下次拍片用，可以点仓库右上角的 **Star**。试完示例后，欢迎[分享你的工作流或反馈问题](https://github.com/zhangkaixuan01/Lumen/issues)。告诉我们你做到了哪一步、希望发生什么，附图前请遮住密钥和私人素材。
+如果想留着下次拍片用，可以点仓库右上角的 **Star**。欢迎[分享你的工作流或反馈问题](https://github.com/zhangkaixuan01/Lumen/issues)。告诉我们你做到了哪一步、希望发生什么，附图前请遮住密钥和私人素材。
 
 准备改代码？从[架构入口](./docs/ARCHITECTURE.md)找到对应模块，再按[回归指南](./docs/STABILITY.md)验证改动。
 
