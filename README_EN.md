@@ -8,25 +8,31 @@
 
 # Let the unseen surface
 
-**Images, audio and video on one AI canvas.**
+**Built-in AI agent × AI-native canvas**<br />Create and edit images, audio and video in plain language.
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
 [简体中文](./README.md) · **[Run locally](#run-locally)** · [Creator guide (ZH)](./docs/USER_GUIDE.md)
 
-<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen workspace with storyboard, image, and video nodes on the canvas and a director chat panel on the right" />
+<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Illustration of Lumen with script, image, audio and video nodes on the canvas and the agent’s task progress on the right." />
 
 </div>
 
-Lumen is an open-source AI creative studio you can host yourself. Start with an idea in the agent chat or drag your own material onto the infinite canvas. Edit each asset on its own or connect it to another node as a reference.
+Lumen is an open-source creative studio you can host yourself. **You and the agent work on the same infinite canvas.** Give it a whole project or select a single node and ask for a change.
 
-## Create on the canvas
+## Work with the agent
+
+1. **Describe your goal.** Reference assets or characters with `@`, or mark a region, draw an arrow and leave a note. The agent uses those cues along with the connections between nodes and your canvas settings.
+2. **Review the plan on the canvas.** The agent can break a task into connected nodes, choose available models and fill in prompts and settings. You can edit each node directly.
+3. **Choose what runs.** By default, you review media generation requests first. Select the tasks you want to try. The agent calls tools in dependency order and puts the results on the canvas. Edit them yourself or assign a comment to the agent for another pass.
+
+## Images, audio and video
 
 - **Images** · Generate images from text or a reference. Crop, extend, repaint a region, remove the background or adjust lighting. Compare versions and download the original.
 - **Audio** · Generate voiceovers, music and sound effects or import a recording. Trim it, change speed and pitch, adjust loudness, add fades and export the audio.
 - **Video** · Generate video from text or keyframes, or import footage. Split scenes, capture frames and trim clips. Mix audio, add subtitles and export from a multitrack timeline.
 
-In canvas chat, type `@` to reference assets or characters and `#` to choose a style. Draft and revise copy in text nodes. Group connected nodes to run them in dependency order. Collaborators can pin comments on a team canvas. Review its contents before sharing a public read-only link.
+Use `#` to choose a style and character cards to reuse a look or voice. Group related nodes and invite teammates to pin comments on the canvas. Review its contents before sharing a public read-only link.
 
 <details>
 <summary><strong>Models, API keys and costs</strong></summary>

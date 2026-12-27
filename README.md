@@ -8,25 +8,33 @@
 
 # 让未知，自然浮现
 
-**在一张 AI 画布上创作图像、音频、视频。**
+**原生 AI Agent × AI 原生画布**<br />用自然语言创作和编辑图像、音频、视频。
 
 [![Stability](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml/badge.svg)](https://github.com/zhangkaixuan01/Lumen/actions/workflows/stability.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-111318?style=flat-square)](./LICENSE)
 
 [English](./README_EN.md) · **[本地启动](#本地启动)** · [创作者指南](./docs/USER_GUIDE.md) · [更新日志](./docs/CHANGELOG.md)
 
-<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen 工作台，画布中的分镜、图像和视频节点与右侧的导演对话面板" />
+<img src="./docs/assets/lumen-showcase.svg" width="100%" alt="Lumen 工作台示意图。左侧画布展示脚本、图像、音频和视频节点，右侧 Agent 面板展示任务进度。" />
 
 </div>
 
-Lumen 是一款可自行部署的开源 AI 创作工作台。你可以把想法写给 Agent，也可以把已有素材拖上无限画布。每份素材都能单独编辑，还可以通过连线作为其他节点的参考。
+Lumen 是一款可自行部署的开源创作工作台。**你和 Agent 在同一张无限画布上工作。** 你可以把整个创作任务交给它，也可以只选中一个节点，请它接着改。
 
-## 在画布上创作
+## 和 Agent 一起创作
+
+1. **说出目标，指明范围。** 用 `@` 引用素材或角色，也可以直接在画面上框选、画箭头、写批注。Agent 会结合这些标记、节点连线和画布设定理解你的要求。
+2. **让 Agent 搭好画布。** 它能拆解任务，创建并连接节点，为每一步选择可用模型、填写提示词和参数。你可以直接修改这些节点。
+3. **选择要生成的内容。** 默认在生成前确认。你可以只勾选想先试的任务，Agent 会按依赖顺序调用工具。结果回到画布后，你可以接手编辑，或把批注交给 Agent 继续修改。
+
+[了解 Agent 的生成模式与批注操作 →](./docs/USER_GUIDE.md#与-agent-协作)
+
+## 图像、音频、视频
 
 - **[图像](./docs/USER_GUIDE.md#图像)**　从文字或参考图起稿，在图像工坊裁剪、扩图、局部重绘、抠图或调整光线。比较不同版本，选定后下载原图。
 - **[音频](./docs/USER_GUIDE.md#音频)**　生成配音、音乐和音效，或导入已有录音。在音频工坊裁剪片段，调整速度、音高和响度，添加淡入淡出后导出。
 - **[视频](./docs/USER_GUIDE.md#视频)**　从文字或关键帧生成视频，或导入已有片段。拆分镜头、截帧、修剪，在多轨时间线上混音、加字幕并导出成片。
 
-在画布对话里输入 `@` 引用素材或角色，输入 `#` 选风格。你可以用文本节点起草文案，也可以将多个节点打组，按依赖顺序执行。团队成员可以在画布上定点批注，核对内容后也可开启公开只读链接。
+用 `#` 选取风格，用角色卡复用形象和音色。你可以把相关节点打组，交给团队成员在画布上定点批注。对外分享前，请先核对画布内容，再开启公开只读链接。
 
 <details>
 <summary><strong>模型、个人密钥与费用核对</strong></summary>
