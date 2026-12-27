@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentChangesetSummary,
+  GenerationOutcomes,
   NodeModality,
   ReceptionMessage,
 } from '@/types/canvas';
@@ -195,11 +196,22 @@ export function RelativeMessageTime({
 
 export function formatCostCny(cny: number): string {
   if (!Number.isFinite(cny) || cny <= 0) return '0.00';
-  if (cny < 0.01) return cny.toFixed(4);
-  return cny.toFixed(2);
+  if (cny < 0.00005) return '<0.0001';
+  return cny.toFixed(4).replace(/(\.\d{2}\d*?)0+$/, '$1');
 }
 
-export function buildChangesetSummaryParts(summary?: AgentChangesetSummary): string[] {
+export function generationOutcomeParts(counts?: GenerationOutcomes): string[] {
+  if (!counts) return [];
+  const parts = [];
+  if (counts.failed) parts.push(`生成失败 ${counts.failed}`);
+  if (counts.completed) parts.push(`生成成功 ${counts.completed}`);
+  if (counts.skipped) parts.push(`跳过 ${counts.skipped}`);
+  if (counts.cancelled) parts.push(`取消 ${counts.cancelled}`);
+  if (counts.pending) parts.push(`未结束 ${counts.pending}`);
+  return parts;
+}
+
+export function buildChangesetSummaryParts(summary?: AgentChangesetSummary, hasOutcomes = false): string[] {
   if (!summary) return [];
   const parts: string[] = [];
   if (summary.created > 0) parts.push(`新建 ${summary.created}`);
@@ -208,7 +220,7 @@ export function buildChangesetSummaryParts(summary?: AgentChangesetSummary): str
   if (summary.connected > 0) parts.push(`连线 ${summary.connected}`);
   if (summary.grouped > 0) parts.push(`打组 ${summary.grouped}`);
   if (summary.layout > 0) parts.push(`排版 ${summary.layout}`);
-  if (summary.generated > 0) parts.push(`生成 ${summary.generated}`);
+  if (!hasOutcomes && summary.generated > 0) parts.push(`生成请求 ${summary.generated}`);
   return parts;
 }
 

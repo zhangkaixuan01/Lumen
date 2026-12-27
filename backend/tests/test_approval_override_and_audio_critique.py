@@ -1610,9 +1610,9 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
     models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="ark-test")
 
     expected_anti_inspect_notice = (
-        "【本轮生成任务已完成，下方已自动附上生成结果的多模态审片报告（含画面关键帧/原生音画审听/逐句台词时间戳）；"
-        "若报告显示质量与台词无异常，请直接推进下一步（如合成字幕或交付），"
-        "严禁对同一节点重复调用 inspect(keyframes/video_audio) 浪费耗时】"
+        "【本轮生成任务已完成，仅根据实际提供的画面、音频或识别结果反馈，缺失的信息注明未知；"
+        "已有信息足以核对时请直接推进下一步，"
+        "不要对同一证据重复调用 inspect(keyframes/video_audio)】"
     )
 
     try:

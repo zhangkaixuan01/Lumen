@@ -149,7 +149,17 @@ export type TimelineRenderQuality = 'final' | 'proxy';
 export type TimelineSaveMode = 'update_node' | 'new_node' | 'export_only';
 export type TimelineJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
+export interface TimelineVideoMeasurement {
+  width: number | null;
+  height: number | null;
+  duration_sec: number | null;
+  in_sec?: number;
+  out_sec?: number;
+}
+
 export interface TimelineRenderQc {
+  video_sources?: TimelineVideoMeasurement[];
+  video_output?: TimelineVideoMeasurement;
   planned_duration_sec?: number;
   actual_duration_sec?: number;
   duration_drift_sec?: number;

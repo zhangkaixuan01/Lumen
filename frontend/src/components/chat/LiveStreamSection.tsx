@@ -170,7 +170,7 @@ export const LiveStreamSection = memo(function LiveStreamSection({
     activeRunCost &&
     activeRunCost.budgetCny &&
     activeRunCost.budgetCny > 0 &&
-    activeRunCost.spentCny / activeRunCost.budgetCny >= 0.8,
+    (activeRunCost.spentCny + (activeRunCost.reservedCny ?? 0)) / activeRunCost.budgetCny >= 0.8,
   );
 
   return (

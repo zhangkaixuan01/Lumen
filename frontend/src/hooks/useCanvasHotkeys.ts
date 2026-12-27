@@ -884,7 +884,6 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         const originCanvasId = useCanvasStore.getState().activeCanvasId;
         const uploadSpace = resolveActiveCanvasUploadSpace();
         const center = getViewportCenter();
-        let createdIdx = 0;
         for (let idx = 0; idx < files.length; idx += 1) {
           const file = files[idx];
           const check = validateMediaUploadFile(file);
@@ -923,7 +922,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                     : 'image/png');
             const nid = latestCanvas.addNode(
               mType,
-              { x: center.x + createdIdx * 44, y: center.y + createdIdx * 44 },
+              center,
               {
                 title: (file.name || '粘贴素材').slice(0, 32),
                 executionMode: 'manual',
@@ -935,7 +934,6 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                 }),
               },
             );
-            createdIdx += 1;
             if (nid) {
               useRuntimeStore.getState().setNodeRuntime(nid, { status: 'done', progress: 100 });
             }

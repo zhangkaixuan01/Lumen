@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic_ai.messages import (
@@ -29,6 +31,7 @@ from app.agents.context import (
 )
 from app.agents.deps import AgentDeps
 from app.agents.knowledge.catalog import get_builtin_style_card
+from app.agents.memory_lookup import is_canvas_memory_question, render_canvas_memory_lookup
 from app.agents.perception import (
     _detect_mime_type,
 )
@@ -39,7 +42,7 @@ from app.agents.turn_intent import (
 )
 from app.core.canvas_values import finite_coordinate as _safe_ann_float
 from app.core.canvas_values import sanitize_viewport_rect
-from app.models.canvas import CanvasNode
+from app.models.canvas import Canvas, CanvasNode
 from app.models.task import AgentRun
 
 _sanitize_viewport_rect = sanitize_viewport_rect
@@ -290,6 +293,110 @@ _STEER_REVIEW_KEYWORDS: tuple[str, ...] = (
     "巡检",
     "critique",
 )
+
+
+async def build_turn_blackboard(
+    builder: Callable[..., Awaitable[tuple[str, list[CanvasNode], AliasRegistry]]],
+    *,
+    deps: AgentDeps,
+    canvas: Canvas | None,
+    queued_steers: list[dict[str, Any]],
+    fresh_turn: bool,
+    focus_text: str,
+    omit_unchanged_guidance: bool,
+    custom_instructions: str,
+    canvas_memories: list[dict[str, Any]],
+    user_memories: list[dict[str, Any]],
+    folder_memories: list[dict[str, Any]],
+    folder_name: str | None,
+    production_bible: Any,
+    cost_line: str,
+    saved_refs: dict[str, str],
+    prev_injected_style_ids: list[str],
+    style_wake_mode: str,
+) -> tuple[str, list[CanvasNode], AliasRegistry, bool]:
+    """Choose scoped memory Q&A or the ordinary board, merging all selected inputs before routing."""
+    bb_selected_ids = list(deps.selected_node_ids)
+    for att_pre in deps.attachments[:6]:
+        if isinstance(att_pre, dict) and att_pre.get("node_id"):
+            nid_pre = str(att_pre["node_id"])
+            if nid_pre not in bb_selected_ids:
+                bb_selected_ids.append(nid_pre)
+    for qs_pre in queued_steers:
+        for sid_pre in list(qs_pre.get("selected_node_ids") or []):
+            if sid_pre and str(sid_pre) not in bb_selected_ids:
+                bb_selected_ids.append(str(sid_pre))
+        for s_att in list(qs_pre.get("attachments") or [])[:6]:
+            if isinstance(s_att, dict) and s_att.get("node_id"):
+                s_nid = str(s_att["node_id"])
+                if s_nid not in bb_selected_ids:
+                    bb_selected_ids.append(s_nid)
+    if deps.assigned_comment_ids and canvas is not None:
+        _cmt_map_pre = {
+            str(c.get("id") or "").strip(): c
+            for c in list((canvas.settings or {}).get("comments") or [])
+            if isinstance(c, dict) and str(c.get("id") or "").strip()
+        }
+        for _acid in deps.assigned_comment_ids:
+            _acmt = _cmt_map_pre.get(_acid)
+            _anid = str((_acmt or {}).get("node_id") or "").strip()
+            if _anid and _anid not in bb_selected_ids:
+                bb_selected_ids.append(_anid)
+
+    # A standalone question about enabled canvas memories has a single
+    # authoritative source. Never interpret an omitted resume delta as empty.
+    canvas_memory_only = (
+        fresh_turn
+        and not queued_steers
+        and canvas is not None
+        and not bb_selected_ids
+        and not deps.attachments
+        and not deps.explicit_character_ids
+        and not deps.explicit_style_card_ids
+        and not deps.assigned_comment_ids
+        and not deps.spatial_annotations
+        and not deps.point_anchor
+        and is_canvas_memory_question(focus_text)
+    )
+    if canvas_memory_only:
+        blackboard_str = render_canvas_memory_lookup(focus_text, canvas_memories)
+        return blackboard_str, [], AliasRegistry(), True
+
+    bb_sig = inspect.signature(builder)
+    bb_kwargs: dict[str, Any] = {
+        "db": deps.db,
+        "canvas": canvas,
+        "canvas_id": deps.canvas_id,
+        "thread_id": deps.thread_id,
+        "selected_node_ids": bb_selected_ids,
+        "focus_text": focus_text,
+        "touched_node_ids": [str(c.get("node_id")) for c in deps.changeset if c.get("node_id")],
+        "viewport_rect": deps.viewport_rect,
+        "active_node_ids": deps.active_node_ids,
+        "custom_instructions": "" if omit_unchanged_guidance else custom_instructions,
+        "memories": [] if omit_unchanged_guidance else canvas_memories,
+        "user_memories": [] if omit_unchanged_guidance else user_memories,
+        "folder_memories": [] if omit_unchanged_guidance else folder_memories,
+        "folder_name": folder_name,
+        "character_cards": deps.character_cards,
+        "learn_from_generations": True if omit_unchanged_guidance else deps.learn_from_generations,
+        "cost_summary_line": cost_line,
+        "saved_refs": saved_refs,
+    }
+    if "explicit_character_ids" in bb_sig.parameters:
+        bb_kwargs["explicit_character_ids"] = deps.explicit_character_ids
+    if "production_bible" in bb_sig.parameters:
+        bb_kwargs["production_bible"] = {} if omit_unchanged_guidance else production_bible
+    if "focused_node_ids" in bb_sig.parameters:
+        bb_kwargs["focused_node_ids"] = deps.focused_node_ids
+    if "deps" in bb_sig.parameters:
+        bb_kwargs["deps"] = deps
+    if "already_injected_style_card_ids" in bb_sig.parameters:
+        bb_kwargs["already_injected_style_card_ids"] = prev_injected_style_ids
+    if "style_wake_mode" in bb_sig.parameters:
+        bb_kwargs["style_wake_mode"] = style_wake_mode
+    board, nodes, aliases = await builder(**bb_kwargs)
+    return board, nodes, aliases, False
 
 
 def _compute_guidance_fingerprint(

@@ -1,3 +1,4 @@
+import { capturedFrameLabels, formatMediaTime } from '@/lib/mediaLabels';
 import { connectDerivedProvenanceEdge, submitStudioNode, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
   type PointerEvent as ReactPointerEvent,
@@ -78,13 +79,6 @@ const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_VERSIONS: NodeVersionItem[] = [];
 const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 type VideoPlaybackRate = (typeof VIDEO_PLAYBACK_RATES)[number];
-
-function formatTransportMmSs(rawSec: number): string {
-  const safe = Number.isFinite(rawSec) && rawSec > 0 ? Math.floor(rawSec) : 0;
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
 
 type ImageCompareViewMode = 'slider' | 'side_by_side';
 type LoupeViewMode = 'single' | 'slider' | 'side_by_side';
@@ -760,14 +754,16 @@ export function FullscreenMediaModal() {
   const handleCaptureCurrentFrameToCanvas = async () => {
     if (!canEditActiveCanvas || !isRealVideo || !displayUrl || capturingFrame) return;
     const originCanvasId = activeCanvasId;
-    const timeLabel = formatTransportMmSs(vidCurrentTime);
+    const { title: frameTitle, filename, label } = capturedFrameLabels(
+      node.data.title, 'current', mainVideoRef.current?.currentTime ?? vidCurrentTime,
+    );
     setCapturingFrame(true);
     const op = beginOperation(node.id);
     try {
       const file = await captureVideoFrameToFile(
         displayUrl,
         'current',
-        `${node.id}_frame_${Math.round(vidCurrentTime * 100)}.png`,
+        filename,
         mainVideoRef.current,
         { canvasId: originCanvasId, nodeId: node.id },
       );
@@ -842,8 +838,7 @@ export function FullscreenMediaModal() {
         curNodes,
         { w: targetCardW, h: targetCardH },
       );
-      const frameTitle = `${node.data.title || '视频'} · 抓拍帧 (${timeLabel})`;
-      const framePrompt = `来自视频「${node.data.title || '视频'}」(${timeLabel}) 的当前帧抓拍`;
+      const framePrompt = '来自视频「' + (node.data.title || '视频') + '」的' + label;
       if (!op.writable()) return;
       const newId = addNode('image', pos, {
         title: frameTitle,
@@ -1573,8 +1568,8 @@ export function FullscreenMediaModal() {
                     />
 
                     <span className="shrink-0 font-mono text-[11px] font-medium text-fg-muted tabular-nums">
-                      {formatTransportMmSs(vidCurrentTime)} /{' '}
-                      {formatTransportMmSs(
+                      {formatMediaTime(vidCurrentTime)} /{' '}
+                      {formatMediaTime(
                         vidDuration > 0
                           ? vidDuration
                           : Number(activeMeta?.duration ?? node.data.output?.duration ?? 0),

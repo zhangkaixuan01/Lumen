@@ -241,6 +241,8 @@ export function isReceptionMessageStructurallySame(
     prev.reasoning !== next.reasoning ||
     prev.runId !== next.runId ||
     prev.costCny !== next.costCny ||
+    prev.costBasis !== next.costBasis ||
+    !deepValueEqual(prev.generationOutcomes, next.generationOutcomes) ||
     prev.budgetCny !== next.budgetCny ||
     prev.hasUnpriced !== next.hasUnpriced ||
     prev.annotationCount !== next.annotationCount ||

@@ -718,3 +718,71 @@ def test_p3_3_all_video_clips_muted_treated_as_intentionally_silent(
     )
     assert res.path.is_file()
     assert res.qc["unexpected_silences"] == []
+
+
+def test_agent_qc_distinguishes_97_frame_source_from_96_frame_project(tmp_path: Path) -> None:
+    """Recreate the 480p source / four-second 720p timeline from the field test."""
+    from app.agents.ops.timeline_rules import _format_timeline_qc_for_agent
+
+    source = _make_video(tmp_path / "source.mp4", size="854x480", duration=4.04, freq_hz=None)
+    result = render_timeline_media_sync(
+        spec=TimelineSpec(
+            resolution="720p",
+            fps=24,
+            canvas_ratio="16:9",
+            video_clips=[TimelineVideoClip(clip_id="v1", node_id="n1", in_sec=0.0, out_sec=4.0)],
+        ),
+        media_paths={"n1": source},
+        work_dir=tmp_path / "output",
+    )
+    assert imageio_ffmpeg.count_frames_and_secs(str(source))[0] == 97
+    assert imageio_ffmpeg.count_frames_and_secs(str(result.path))[0] == 96
+    report = _format_timeline_qc_for_agent(result.qc)
+    assert "源视频1 854×480 4.04s" in report
+    assert "工程取段 0.000–4.000s" in report
+    assert "导出 1280×720 4.00s" in report
+    assert "像素尺寸有变化" in report
+    assert "未逐帧验证" in report
+    assert str(tmp_path) not in report
+
+
+def test_legacy_rough_cut_qc_compares_video_but_does_not_claim_audio_checks(tmp_path: Path) -> None:
+    from app.agents.ops.timeline_rules import _format_timeline_qc_for_agent
+    from app.services.rough_cut import render_rough_cut_media_sync
+
+    source = _make_video(tmp_path / "input.mp4", size="320x180", duration=1, freq_hz=None)
+    qc = {}
+    render_rough_cut_media_sync(
+        clip_paths=[source],
+        audio_path=None,
+        bgm_path=None,
+        bgm_volume_db=-12,
+        raw_subtitle_text="",
+        resolution="720p",
+        ratio="auto",
+        transition="cut",
+        work_dir=tmp_path,
+        qc=qc,
+    )
+    report = _format_timeline_qc_for_agent(qc)
+    assert "源视频1 320×180" in report
+    assert "导出 1280×720" in report
+    assert "意外静音" not in report
+
+
+def test_qc_does_not_invent_file_metadata_from_project_settings() -> None:
+    from app.agents.ops.timeline_rules import _format_timeline_qc_for_agent
+    from app.services.rough_cut import measured_video_spec
+
+    result = _format_timeline_qc_for_agent(
+        {
+            "video_sources": [measured_video_spec(0, 0, 0)],
+            "video_output": measured_video_spec(0, 0, 0),
+            "planned_duration_sec": 4,
+            "actual_duration_sec": 4,  # renderer fallback
+        }
+    )
+    assert "导出 尺寸未知 时长未知" in result
+    assert "源视频1 尺寸未知 时长未知" in result
+    assert "实际 4.00s" not in result
+    assert "像素尺寸有变化" not in result

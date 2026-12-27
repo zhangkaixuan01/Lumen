@@ -110,7 +110,7 @@ import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition, resolveViewportFlowRect } from '@/lib/viewportGeometry';
+import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
@@ -2161,8 +2161,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
-          const curNodes = useCanvasStore.getState().nodes;
-          const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
           const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
           const rawSrvMedia = (uploaded.media_type || '').trim().toLowerCase();
           const resolvedModality: NodeModality =
@@ -2181,7 +2179,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   ? 'text/markdown'
                   : 'image/png';
           const resolvedMime = file.type || fallbackMime;
-          const nid = addNode(resolvedModality, pos, {
+          const nid = addNode(resolvedModality, baseCenter, {
             title: cleanName,
             executionMode: 'manual',
             params: { is_uploaded: true, source: 'upload' },
@@ -3756,7 +3754,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       <button
                         type="button"
                         disabled={!canSend}
-                        title={hasActualLiveRun ? '发送插话（将在下一步处理）' : '发送 (Enter)'}
+                        title={hasActualLiveRun ? '发送插话（将在下一步处理）' : '发送 (Enter) · 对话和只读分析也可能产生模型费用'}
                         aria-label="发送"
                         onClick={(e) => {
                           e.stopPropagation();

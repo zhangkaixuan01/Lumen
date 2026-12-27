@@ -17,6 +17,12 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.audio_guardrails import (
+    check_spoken_script_length,
+    drop_stale_voice_bindings,
+    is_spoken_request,
+    reconcile_voice_params,
+)
 from app.agents.deps import RunCostTracker
 from app.agents.model_policy import resolve_seed_audio_1_5_task
 from app.core.events import CanvasEvent
@@ -34,7 +40,6 @@ from app.core.redis import (
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
-from app.models.thread import Message
 from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     allows_empty_generation_prompt,
@@ -47,6 +52,7 @@ from app.orchestration.direct_runner import (
     NodeLockLostError,
     execute_node_directly,
 )
+from app.orchestration.generation_outcomes import generation_outcomes
 from app.orchestration.lease import (
     _fresh_db_scope,
     _recompute_task_costs_ssot,
@@ -57,8 +63,10 @@ from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
 from app.orchestration.session_policy import dependent_scope
+from app.orchestration.video_pricing import load_video_quote_context
 from app.providers import ModelRegistry
 from app.providers.base import VendorPollingTimeoutError
+from app.services.run_costs import sync_run_reply_cost
 from app.storage import StorageProvider, get_storage_provider
 
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|412|413|422)\b")
@@ -601,9 +609,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
     if parent_run is not None:
         st = dict(parent_run.state or {})
         cost_obj = RunCostTracker.from_dict(st.get("cost"))
-        gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
-        cost_obj.generation_cny = gen_cny
-        cost_obj.reserved_cny = res_cny
+        await _recompute_task_costs_ssot(db, run_id, cost_obj)
         st["cost"] = cost_obj.to_dict()
         # Authoritative pruning of `waiting_approval_task_ids` under `AgentRun FOR UPDATE`
         # (removing ALL cascade-cancelled `bad_ids`, not just the root task) and safe exit
@@ -712,33 +718,15 @@ async def _cascade_cancel_dependents_and_sync_cost(
         cost_payload = cost_obj.to_dict()
         parent_tid = parent_run.thread_id
 
-        # For Rule-#8 fire-and-forget `completed` runs, sync updated cost back to the run's last assistant Message!
-        if parent_run.status == "completed" and parent_run.thread_id:
-            recent_asst = list(
-                (
-                    await db.scalars(
-                        select(Message)
-                        .where(
-                            Message.thread_id == parent_run.thread_id,
-                            Message.sender_role == "assistant",
-                        )
-                        .order_by(Message.created_at.desc(), Message.id.desc())
-                        .limit(20)
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            matching_msgs = [m for m in recent_asst if (m.metadata_json or {}).get("run_id") == run_id]
-            target_msg = next(
-                (m for m in matching_msgs if not (m.metadata_json or {}).get("interim_steer_reply")),
-                matching_msgs[0] if matching_msgs else None,
-            )
-            if target_msg is not None:
-                m_meta = dict(target_msg.metadata_json or {})
-                m_meta["cost_cny"] = cost_payload["spent_cny"]
-                m_meta["cost_breakdown"] = cost_payload["breakdown"]
-                target_msg.metadata_json = m_meta
-                flag_modified(target_msg, "metadata_json")
+        # Background tasks can settle after the assistant reply was persisted.
+        if parent_run.status in {"completed", "cancelled", "failed"}:
+            # A paid task may finish after the final reply (including a graceful stop).
+            # Persist the new counts and the cost in the same transaction.
+            st["generation_outcomes"] = await generation_outcomes(db, run_id)
+            parent_run.state = st
+            flag_modified(parent_run, "state")
+            reply_id, _ = await sync_run_reply_cost(db, parent_run, cost_payload)
+            cost_payload.update(reconciled=True, reply_id=reply_id, generation_outcomes=st["generation_outcomes"])
 
     await db.commit()
 
@@ -875,6 +863,7 @@ async def execute_generation_task(
         except (TypeError, ValueError):
             est_cny_check = 0.0
         live_est_cny = 0.0
+        video_quote: dict[str, Any] = {}
         if node is not None:
             node_cfg_hc = dict(node.config or {})
             modality_hc = node.node_type
@@ -882,12 +871,15 @@ async def execute_generation_task(
             eff_params_hc = dict(node_cfg_hc.get("params") or payload.get("params") or {})
             if isinstance(payload.get("params"), dict) and isinstance(node_cfg_hc.get("params"), dict):
                 eff_params_hc = {**dict(payload["params"]), **dict(node_cfg_hc["params"])}
-            if modality_hc == "audio" and not str(eff_params_hc.get("prompt") or "").strip():
+            if modality_hc == "audio":
                 live_prompt_hc = str(
                     node_cfg_hc.get("prompt") or task.instruction or payload.get("prompt") or ""
                 ).strip()
                 if live_prompt_hc:
                     eff_params_hc["prompt"] = live_prompt_hc
+            elif modality_hc == "video":
+                video_quote = (await load_video_quote_context(db, task.canvas_id, [node.id])).get(node.id, {})
+                eff_params_hc.update(video_quote)
             live_est_cny, _ = estimate_generation_cost_cny(modality_hc, eff_model_hc, eff_params_hc)
             est_cny_check = max(est_cny_check, float(live_est_cny))
         if (
@@ -1077,9 +1069,7 @@ async def execute_generation_task(
                 if parked_nodes_sse_hc:
                     _refresh_changeset_node_timestamps(st_hc, parked_nodes_sse_hc)
                 cost_hc = RunCostTracker.from_dict(st_hc.get("cost"))
-                gen_ssot, res_ssot = await _recompute_task_costs_ssot(db, run_id)
-                cost_hc.generation_cny = gen_ssot
-                cost_hc.reserved_cny = res_ssot
+                await _recompute_task_costs_ssot(db, run_id, cost_hc)
                 cost_dict_hc = cost_hc.to_dict()
                 st_hc["cost"] = cost_dict_hc
                 run_row.state = st_hc
@@ -1411,11 +1401,12 @@ async def execute_generation_task(
                 await db.rollback()
                 return {"status": "skipped", "task_id": task_id}
 
-            claim_payload = {
-                **dict(fresh_claim_row.result_payload or {}),
-                "provider_key": provider_key,
-                "started_at": started_at_iso,
-            }
+            claim_payload = dict(fresh_claim_row.result_payload or {})
+            claim_payload["provider_key"] = provider_key
+            # Retries resume this task. A fresh dispatch has its own TaskItem.
+            if not claim_payload.get("started_at"):
+                claim_payload["started_at"] = started_at_iso
+            claimed_progress = max(15, min(99, fresh_claim_row.progress))
             if effective_model_spec_pre:
                 claim_payload["model_spec"] = effective_model_spec_pre
 
@@ -1427,7 +1418,7 @@ async def execute_generation_task(
                     TaskItem.status.in_(("pending", "ready")),
                     TaskItem.result_payload["awaiting_approval"].as_boolean().is_not(True),
                 )
-                .values(status="running", progress=15, result_payload=claim_payload)
+                .values(status="running", progress=claimed_progress, result_payload=claim_payload)
             )
             await db.commit()
         finally:
@@ -1511,7 +1502,7 @@ async def execute_generation_task(
                     data={
                         "task_id": task.id,
                         "status": "running",
-                        "progress": 15,
+                        "progress": claimed_progress,
                         "started_at": payload.get("started_at") or started_at_iso,
                         "provider_key": provider_key,
                         "agent_name": payload.get("agent_name", "Agent"),
@@ -1537,8 +1528,20 @@ async def execute_generation_task(
             audio_task_1_5 = (
                 resolve_seed_audio_1_5_task(model_spec, params_to_run) if node.node_type == "audio" else None
             )
+            if node.node_type == "audio":
+                drop_stale_voice_bindings(params_to_run, node_cfg.get("params"))
+                reconcile_voice_params(
+                    params_to_run, payload.get("model_spec"), model_spec, payload.get("params") or {}
+                )
             if audio_task_1_5 == "dubbing":
                 prompt_to_run = ""
+            elif node.node_type == "audio" and is_spoken_request(model_spec, params_to_run):
+                # A cleared script is intentional. Never resurrect the previous
+                # draft or synthesize the node title if the node was edited.
+                prompt_to_run = str(node_cfg.get("prompt", task.instruction) or "").strip()
+                if not prompt_to_run:
+                    raise ValueError("朗读原文为空，请填写台词并重新确认生成")
+                check_spoken_script_length(prompt_to_run, model_spec)
             elif allows_empty_generation_prompt(node.node_type, model_spec, params_to_run):
                 if "prompt" in node_cfg and node_cfg.get("prompt") is not None:
                     prompt_to_run = str(node_cfg.get("prompt")).strip()
@@ -1560,6 +1563,8 @@ async def execute_generation_task(
                 if (node.node_type == "audio" and prompt_to_run)
                 else params_to_run
             )
+            if node.node_type == "video" and video_quote:
+                est_params_to_run = {**params_to_run, **video_quote}
             recomputed_est, _ = estimate_generation_cost_cny(node.node_type, model_spec, est_params_to_run)
             old_est = float(payload.get("estimated_cny") or 0.0)
             if abs(recomputed_est - old_est) > 1e-6 or model_spec != payload.get("model_spec"):
@@ -1569,9 +1574,7 @@ async def execute_generation_task(
                     )
                     if parent_run_chk is not None:
                         cost_chk = RunCostTracker.from_dict((parent_run_chk.state or {}).get("cost"))
-                        gen_chk, res_chk = await _recompute_task_costs_ssot(db, run_id)
-                        cost_chk.generation_cny = gen_chk
-                        cost_chk.reserved_cny = res_chk
+                        await _recompute_task_costs_ssot(db, run_id, cost_chk)
                         delta_est = recomputed_est - old_est
                         if not cost_chk.can_spend(delta_est):
                             task_cancelled_b = await is_task_cancelled(task_id)
@@ -1841,13 +1844,13 @@ async def execute_generation_task(
                         await pdb.commit()
 
             last_prog_sync_mono = 0.0
-            last_prog_pct = 15
+            last_prog_pct = claimed_progress
             last_prog_stage = ""
             task_started_at = str(payload.get("started_at") or started_at_iso)
 
             async def _on_task_progress(pct: int, msg: str) -> None:
                 nonlocal last_prog_sync_mono, last_prog_pct, last_prog_stage
-                clean_pct = max(0, min(99, int(pct)))
+                clean_pct = max(last_prog_pct, min(99, int(pct)))
                 clean_msg = str(msg or "").strip()[:240]
                 now_mono = time.monotonic()
                 stage_changed = bool(clean_msg) and clean_msg != last_prog_stage
@@ -2396,10 +2399,21 @@ async def execute_generation_task(
             ):
                 defer_sec = 3 * (2**transient_retries)
                 payload["transient_retries"] = transient_retries + 1
+                # A resumed provider job is still the same paid render.
+                retry_progress = task.progress if saved_ptid else 0
+                retry_stage = (
+                    "已停止后续，网络波动重试续查已扣费任务…"
+                    if is_graceful_land_exc
+                    else (
+                        f"云端服务瞬态波动，将在 {defer_sec}s 后自动重试"
+                        f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
+                    )
+                )
+                payload.update(stage=retry_stage, status_message=retry_stage)
                 tr_upd = await db.execute(
                     update(TaskItem)
                     .where(TaskItem.id == task_id, TaskItem.status == "running")
-                    .values(status="ready", progress=0, error_message=None, result_payload=payload)
+                    .values(status="ready", progress=retry_progress, error_message=None, result_payload=payload)
                 )
                 if (tr_upd.rowcount or 0) != 1:
                     await db.rollback()
@@ -2421,15 +2435,9 @@ async def execute_generation_task(
                         node_id=node_id_str,
                         data={
                             "status": "queued",
-                            "progress": 5,
-                            "message": (
-                                "已停止后续，网络波动重试续查已扣费任务…"
-                                if is_graceful_land_exc
-                                else (
-                                    f"云端服务瞬态波动，将在 {defer_sec}s 后自动重试"
-                                    f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
-                                )
-                            ),
+                            "task_id": task_id,
+                            "progress": retry_progress,
+                            "message": retry_stage,
                             **({"graceful_landing": True} if is_graceful_land_exc else {}),
                         },
                     ),
@@ -2444,7 +2452,10 @@ async def execute_generation_task(
                         data={
                             "task_id": task.id,
                             "status": "ready",
-                            "progress": 0,
+                            "progress": retry_progress,
+                            "started_at": payload.get("started_at"),
+                            "stage": retry_stage,
+                            "status_message": retry_stage,
                             "error": None,
                             "agent_name": payload.get("agent_name", "Agent"),
                             **({"graceful_landing": True} if is_graceful_land_exc else {}),

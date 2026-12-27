@@ -105,6 +105,7 @@ export interface RuntimeActiveRunSnapshot {
 }
 
 export interface RuntimeSnapshotResponse {
+  direct_started_at_by_node?: Record<string, string>;
   threads: ThreadItem[];
   messages_by_thread: Record<
     string,
@@ -195,6 +196,9 @@ export interface RuntimeSnapshotResponse {
     awaiting_approval?: boolean;
     superseded_unapproved?: boolean;
     graceful_landing?: boolean;
+    stage?: string;
+    status_message?: string;
+    started_at?: string;
     estimated_cny?: number;
     modality?: string;
     model_spec?: string | null;

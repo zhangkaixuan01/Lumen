@@ -464,11 +464,11 @@ export function NodeHeaderBar({
           {isBusy &&
             ((status === 'generating' || status === 'queued') && gracefulLanding ? (
               <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-warn">
-                · 收尾落盘中 {Math.max(8, progress)}%
+                · 收尾落盘中 {progress > 0 && `${progress}%`}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
-                · 生成中 {Math.max(8, progress)}%
+                · {status === 'queued' ? '排队中' : '生成中'} {progress > 0 && `${progress}%`}
               </span>
             ))}
           {status === 'failed' && !isBusy && (

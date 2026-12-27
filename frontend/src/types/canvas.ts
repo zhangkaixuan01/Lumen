@@ -636,8 +636,16 @@ export interface AgentCostBreakdown {
   tools: number;
 }
 
+export type AgentCostBasis = 'exact_usage' | 'pending' | 'estimated' | 'unpriced';
+export type GenerationOutcomes = Partial<Record<'completed' | 'failed' | 'cancelled' | 'skipped' | 'pending', number>>;
+
 export interface AgentCostState {
+  costBasis?: AgentCostBasis;
+  reconciled?: boolean;
+  replyId?: string;
+  generationOutcomes?: GenerationOutcomes;
   spentCny: number;
+  reservedCny?: number;
   budgetCny: number | null;
   breakdown: AgentCostBreakdown;
   hasUnpriced?: boolean;
@@ -764,8 +772,10 @@ export interface ReceptionMessage {
   runId?: string;
   steps?: AgentStepItem[];
   changesetSummary?: AgentChangesetSummary;
+  generationOutcomes?: GenerationOutcomes;
   reverted?: boolean;
   costCny?: number;
+  costBasis?: AgentCostBasis;
   costBreakdown?: AgentCostBreakdown;
   budgetCny?: number | null;
   hasUnpriced?: boolean;
@@ -806,6 +816,7 @@ export interface FloatingAgentReplyState {
   canRevert?: boolean;
   reverted?: boolean;
   changesetSummary?: AgentChangesetSummary;
+  generationOutcomes?: GenerationOutcomes;
 }
 
 export type EventType =

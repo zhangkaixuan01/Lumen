@@ -510,14 +510,53 @@ def _apply_timeline_render_version_compat(
         return overwritten
 
 
+def _format_video_measurements(qc: dict[str, Any]) -> str:
+    output = qc.get("video_output")
+    if not isinstance(output, dict):
+        return ""
+
+    def dimensions(probe: dict[str, Any]) -> str:
+        w, h = probe.get("width"), probe.get("height")
+        return f"{w}×{h}" if w and h else "尺寸未知"
+
+    def describe(probe: dict[str, Any]) -> str:
+        duration = probe.get("duration_sec")
+        return dimensions(probe) + (f" {duration:.2f}s" if duration else " 时长未知")
+
+    sources = qc.get("video_sources") or []
+    parts = ["文件探测：导出 " + describe(output)]
+    for i, source in enumerate(sources[:6], 1):
+        info = f"源视频{i} " + describe(source)
+        if source.get("in_sec") is not None and source.get("out_sec") is not None:
+            info += f"（工程取段 {source['in_sec']:.3f}–{source['out_sec']:.3f}s）"
+        parts.append(info)
+    if len(sources) > 6:
+        parts.append(f"另有 {len(sources) - 6} 段源视频未列出")
+    if any(
+        s.get("width")
+        and s.get("height")
+        and output.get("width")
+        and output.get("height")
+        and dimensions(s) != dimensions(output)
+        for s in sources
+    ):
+        parts.append("源视频与导出像素尺寸有变化")
+    if sources:
+        parts.append("时长为容器读数，未逐帧验证。按实测差异汇报，勿声称原片完整或规格不变")
+    return " · ".join(parts)
+
+
 def _format_timeline_qc_for_agent(qc: dict[str, Any] | None, report: Any = None) -> str:
     if not isinstance(qc, dict) or not qc:
         return ""
-    bits: list[str] = []
+    measurements = _format_video_measurements(qc)
+    bits: list[str] = [measurements] if measurements else []
     p_dur = qc.get("planned_duration_sec")
     a_dur = qc.get("actual_duration_sec")
     drift = qc.get("duration_drift_sec")
-    if isinstance(p_dur, (int, float)) and isinstance(a_dur, (int, float)):
+    if measurements and not qc["video_output"].get("duration_sec"):
+        bits.append("导出时长探测失败，任务时长仅供估算")
+    elif isinstance(p_dur, (int, float)) and isinstance(a_dur, (int, float)):
         drift_val = float(drift) if isinstance(drift, (int, float)) else (float(a_dur) - float(p_dur))
         bits.append(f"计划 {float(p_dur):.2f}s / 实际 {float(a_dur):.2f}s（偏差 {drift_val:+.2f}s）")
     elif isinstance(a_dur, (int, float)):
@@ -534,7 +573,7 @@ def _format_timeline_qc_for_agent(qc: dict[str, Any] | None, report: Any = None)
     if silences:
         sil_txt = "、".join(f"{float(s[0]):.2f}-{float(s[1]):.2f}s" for s in silences[:5])
         bits.append(f"⚠️意外静音段(>2s): {sil_txt}")
-    else:
+    elif "unexpected_silences" in qc:
         bits.append("意外静音(>2s) 无")
     clamped = [str(x).strip() for x in list(qc.get("clamped") or []) if str(x or "").strip()]
     if clamped:

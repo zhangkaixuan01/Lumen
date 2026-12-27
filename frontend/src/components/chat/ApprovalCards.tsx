@@ -1,3 +1,5 @@
+import { ApprovalContent, approvalPrompt, spokenScriptTooLong, videoEstimateHint } from './ApprovalContent';
+import { approvalReferences } from './approvalReferences';
 import { memo, type ReactNode, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -56,9 +58,13 @@ import {
   isSeedAudio15Model,
   isVoiceCloneAudioModel,
   isVolcengineIcl20Model,
+  isVerbatimTtsAudioTarget,
+  isSpokenAudioRequest,
+  isSeedanceVideoModel,
   isWan22S2vModel,
   isWan27ImageProModel,
   isWan30VideoModel,
+  shouldResetPresetVoice,
   resolveAudioPromptForModelSwitch,
   resolveCanonicalNodeModel,
   resolveTierTargetModel,
@@ -70,7 +76,6 @@ import {
   getImageModelSwitchBlockReason,
   getTextModelSwitchBlockReason,
   getVideoModelSwitchBlockReason,
-  isDerivedEdge,
   type VideoModelSwitchOptions,
   type VideoRefCounts,
 } from '@/lib/connectionValidator';
@@ -238,16 +243,19 @@ function resolveCompatibleAudioModels(
   let effPurpose: 'music' | 'voice' | 'sfx' | 'separate' | 'dubbing' = 'voice';
   const hasMusicParams =
     Boolean(String(mergedParams.lyrics ?? '').trim()) || mergedParams.is_instrumental === true;
-  const taskOrPurpose = rawTask || rawPurpose;
-  if (['separate', 'split', 'stem', 'stems'].includes(taskOrPurpose)) {
+  const taskOrPurpose = rawTask === 'generate' ? rawPurpose : rawTask || rawPurpose;
+  if (isMiniMaxSpeechModel(modelSpec)) {
+    effPurpose = 'voice';
+  } else if (['separate', 'split', 'stem', 'stems'].includes(taskOrPurpose)) {
     effPurpose = 'separate';
   } else if (['dubbing', 'dub', 'translate_dub'].includes(taskOrPurpose) || hasDubbingCfg) {
     effPurpose = 'dubbing';
-  } else if (rawPurpose === 'music' || isMiniMaxMusicModel(modelSpec) || hasMusicParams) {
+  } else if (['music', 'song', 'bgm'].includes(taskOrPurpose) || rawPurpose === 'music' || isMiniMaxMusicModel(modelSpec) || hasMusicParams) {
     effPurpose = 'music';
-  } else if (rawPurpose === 'sfx') {
+  } else if (['sfx', 'sound_effect'].includes(taskOrPurpose) || rawPurpose === 'sfx') {
     effPurpose = 'sfx';
   } else if (
+    isVerbatimTtsAudioTarget(modelSpec ?? '', rawPurpose) ||
     rawPurpose === 'voice' ||
     rawPurpose === 'tts' ||
     rawPurpose === 'speech' ||
@@ -597,6 +605,22 @@ function resolveNextCompatibleTextModel(
   return { nextModel: null, skippedReasons };
 }
 
+// A click updates the shared task list before the approval card re-renders.
+// Price against live edges without copying billing metadata into the saved patch.
+function estimateEditedTask(
+  task: TaskBoardItem,
+  modality: NodeModality,
+  model: string,
+  params: Record<string, unknown>,
+): number {
+  if (modality === 'video' && task.targetNodeId) {
+    const { nodes, edges } = useCanvasStore.getState();
+    const quote = approvalReferences(nodes, edges).videoQuoteByTargetId.get(task.targetNodeId);
+    if (quote) return estimateGenerationCostCny(modality, model, { ...params, ...quote });
+  }
+  return estimateGenerationCostCny(modality, model, params);
+}
+
 function applyTaskModelSwitch(
   task: TaskBoardItem,
   modality: 'image' | 'video' | 'audio' | 'text',
@@ -696,16 +720,8 @@ function applyTaskModelSwitch(
       paramDeletions.push('kling_mode');
     }
   } else if (modality === 'audio') {
-    const taskExtra = task as TaskBoardItem & {
-      prompt?: string;
-      instruction?: string;
-      summary?: string;
-    };
-    const nodePrompt =
-      curNode && curNode.type === 'mediaNode' ? String(curNode.data.prompt ?? '') : '';
-    const currentPrompt =
-      nodePrompt.trim() ||
-      String(taskExtra.prompt ?? mergedParams.prompt ?? mergedParams.text ?? '').trim();
+    const currentPrompt = approvalPrompt(task, mergedParams,
+      curNode?.type === 'mediaNode' ? curNode.data.prompt : undefined);
     prevCurrentPrompt = currentPrompt;
 
     const rawTaskType = String(mergedParams.audio_task_type ?? '').trim().toLowerCase();
@@ -730,7 +746,7 @@ function applyTaskModelSwitch(
       nextPromptPatch = promptSwitch.nextPrompt;
     }
 
-    const nextAudioCaps = getAudioModelCapabilities(canonicalNext);
+    const prevModel = curNode?.type === 'mediaNode' ? curNode.data.model ?? task.modelSpec : task.modelSpec;
     const nextIsVc = isVoiceCloneAudioModel(canonicalNext);
     const nextIsIcl = isVolcengineIcl20Model(canonicalNext);
     const nextIsCosyVc = isCosyVoiceAudioModel(canonicalNext);
@@ -775,7 +791,7 @@ function applyTaskModelSwitch(
         if (
           isPrivateCloneVoice ||
           (!nextIsSeed15 && isCustomSpeakerUri) ||
-          (presetProvider && presetProvider !== nextAudioCaps.provider) ||
+          shouldResetPresetVoice(rawVoice, prevModel, canonicalNext) ||
           (presetProvider && nextIsMiniMaxMusic)
         ) {
           addParamDeletion(vk);
@@ -825,21 +841,10 @@ function applyTaskModelSwitch(
     delete nextMergedParams[dk];
   }
 
-  let pricingParams = nextMergedParams;
-  if (modality === 'audio') {
-    if (nextPromptPatch !== undefined) {
-      pricingParams = {
-        ...nextMergedParams,
-        prompt: nextPromptPatch,
-        ...(nextMergedParams.text !== undefined ? { text: nextPromptPatch } : {}),
-      };
-    } else if (prevCurrentPrompt) {
-      pricingParams = {
-        ...nextMergedParams,
-        prompt: prevCurrentPrompt,
-      };
-    }
-  }
+  const pricedText = nextPromptPatch ?? prevCurrentPrompt;
+  const pricingParams = modality === 'audio' && pricedText
+    ? { ...nextMergedParams, prompt: pricedText, text: pricedText }
+    : nextMergedParams;
 
   const hasParamAdjustments =
     Object.keys(paramUpdates).length > 0 || paramDeletions.length > 0;
@@ -847,7 +852,7 @@ function applyTaskModelSwitch(
   const nextEst =
     modality === 'text'
       ? (task.estimatedCny ?? 0)
-      : estimateGenerationCostCny(modality, canonicalNext, pricingParams);
+      : estimateEditedTask(task, modality, canonicalNext, pricingParams);
   const taskPatch: Partial<TaskBoardItem> & Record<string, unknown> = {
     modelSpec: canonicalNext,
     estimatedCny: nextEst,
@@ -930,7 +935,7 @@ function applyTaskParamPatch(
   patch: Record<string, unknown>,
 ) {
   const nextParams = { ...mergedParams, ...patch };
-  const nextEst = estimateGenerationCostCny(modality, modelSpec, nextParams);
+  const nextEst = estimateEditedTask(task, modality, modelSpec, nextParams);
   useRuntimeStore.getState().updateTaskBoardItem(task.id, {
     params: nextParams,
     estimatedCny: nextEst,
@@ -979,6 +984,7 @@ function persistIclOverwriteConfirmIfNeeded(
 }
 
 interface ApprovalTaskItemCardProps {
+  videoHint?: string;
   task: TaskBoardItem;
   resolvedModality: NodeModality;
   effectiveModelSpec: string;
@@ -1018,6 +1024,7 @@ interface ApprovalTaskItemCardProps {
 }
 
 const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
+  videoHint,
   task,
   resolvedModality,
   effectiveModelSpec,
@@ -1573,6 +1580,11 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
         </div>
       </div>
 
+      {(audioCompat || resolvedModality === 'video') && (
+        <ApprovalContent model={effectiveModelSpec} prompt={effectivePrompt} title={task.title}
+          isVideo={resolvedModality === 'video'} videoHint={videoHint} purpose={audioCompat?.effPurpose} />
+      )}
+
       {/* Expandable Inline Item Settings Popover */}
       {settingsOpen && canOpenSettings && (
         <div
@@ -1918,7 +1930,8 @@ function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.ge
     const d = n.data;
     const mime = d.modality === 'image' ? String(d.output?.mime_type ?? '') : '';
     const url = d.modality === 'image' ? d.output?.url || d.output?.thumbnail_url || '' : '';
-    sig += `${n.id}|${d.modality}|${d.locked ? 1 : 0}|${d.model ?? ''}|${d.prompt ?? ''}|${mime}|${url}|${getApprovalParamsObjId(d.params)};`;
+    const duration = d.modality === 'video' ? d.output?.duration ?? '' : '';
+    sig += `${n.id}|${d.modality}|${d.locked ? 1 : 0}|${d.model ?? ''}|${d.prompt ?? ''}|${mime}|${url}|${duration}|${getApprovalParamsObjId(d.params)};`;
   }
   cachedApprovalNodesMetaVer = state.graphMetaVersion;
   cachedApprovalNodesLen = state.nodes.length;
@@ -1927,6 +1940,7 @@ function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.ge
 }
 
 interface ApprovalTaskPricingInfo {
+  videoHint?: string;
   modality: NodeModality;
   modelSpec: string;
   mergedParams: Record<string, unknown>;
@@ -1985,63 +1999,8 @@ function useWaitingApprovalBatchState(options: {
     audioInputCountByTargetId,
     upstreamRefCountsByTargetId,
     upstreamImageMimeByTargetId,
-  } = useMemo(() => {
-    const modalityByNodeId = new Map<string, NodeModality>();
-    const imageMimeByNodeId = new Map<string, string>();
-    for (const n of canvasNodes) {
-      if (n.type === 'mediaNode' && !n.hidden) {
-        modalityByNodeId.set(n.id, n.data.modality);
-        if (n.data.modality === 'image') {
-          const mime =
-            String(n.data.output?.mime_type ?? '').trim().toLowerCase() ||
-            inferImageMimeFromUrl(n.data.output?.url || n.data.output?.thumbnail_url) ||
-            '';
-          if (mime) imageMimeByNodeId.set(n.id, mime);
-        }
-      }
-    }
-    const videoTargets = new Set<string>();
-    const imageTargets = new Set<string>();
-    const audioCounts = new Map<string, number>();
-    const countsByTarget = new Map<string, VideoRefCounts>();
-    const imgMimeByTarget = new Map<string, string>();
-    for (const e of canvasEdges) {
-      if (isDerivedEdge(e)) continue;
-      const srcMod = modalityByNodeId.get(e.source);
-      if (!srcMod) continue;
-      const slot = typeof e.data?.slot === 'string' ? e.data.slot : '';
-      const isKeyframeVideoEdge =
-        srcMod === 'video' && (slot === 'first_frame' || slot === 'last_frame');
-      if (srcMod === 'video' && !isKeyframeVideoEdge) {
-        videoTargets.add(e.target);
-      } else if (srcMod === 'image' || isKeyframeVideoEdge) {
-        imageTargets.add(e.target);
-        if (!imgMimeByTarget.has(e.target) && srcMod === 'image') {
-          const srcMime = imageMimeByNodeId.get(e.source);
-          if (srcMime) imgMimeByTarget.set(e.target, srcMime);
-        }
-      } else if (srcMod === 'audio') {
-        audioCounts.set(e.target, (audioCounts.get(e.target) ?? 0) + 1);
-      }
-      if (srcMod === 'image' || srcMod === 'video' || srcMod === 'audio') {
-        let cur = countsByTarget.get(e.target);
-        if (!cur) {
-          cur = { images: 0, videos: 0, audios: 0 };
-          countsByTarget.set(e.target, cur);
-        }
-        if (srcMod === 'image' || isKeyframeVideoEdge) cur.images += 1;
-        else if (srcMod === 'video') cur.videos += 1;
-        else if (srcMod === 'audio') cur.audios += 1;
-      }
-    }
-    return {
-      videoInputTargetIds: videoTargets,
-      imageInputTargetIds: imageTargets,
-      audioInputCountByTargetId: audioCounts,
-      upstreamRefCountsByTargetId: countsByTarget,
-      upstreamImageMimeByTargetId: imgMimeByTarget,
-    };
-  }, [canvasEdges, canvasNodes]);
+    videoQuoteByTargetId,
+  } = useMemo(() => approvalReferences(canvasNodes, canvasEdges), [canvasEdges, canvasNodes]);
 
   const nodeInfoById = useMemo(() => {
     const map = new Map<
@@ -2193,14 +2152,19 @@ function useWaitingApprovalBatchState(options: {
         ...(nodeInfo?.params ?? {}),
         ...(taskOverride ?? {}),
       };
-      const pricingParams =
-        modality === 'audio' && nodeInfo?.prompt
-          ? {
-              ...mergedParams,
-              prompt: nodeInfo.prompt,
-              ...(mergedParams.text !== undefined ? { text: nodeInfo.prompt } : {}),
-            }
-          : mergedParams;
+      const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
+      const effectivePrompt = modality === 'audio'
+        ? approvalPrompt(taskExtra, mergedParams, nodeInfo?.prompt, modelSpec)
+        : String(nodeInfo?.prompt || taskExtra.prompt || taskExtra.instruction || mergedParams.prompt || '').trim();
+      const priceVoice = modality === 'audio' && isMiniMaxSpeechModel(modelSpec) && Boolean(effectivePrompt);
+      // Removing the last source edge also changes the rate, even though the
+      // node parameters remain the same and its videoQuote disappears.
+      const priceSeedance = modality === 'video' && nodeInfo && isSeedanceVideoModel(modelSpec);
+      const videoQuote = modality === 'video' && task.targetNodeId
+        ? videoQuoteByTargetId.get(task.targetNodeId) : undefined;
+      const pricingParams = modality === 'audio' && effectivePrompt
+        ? { ...mergedParams, prompt: effectivePrompt, text: effectivePrompt }
+        : videoQuote ? { ...mergedParams, ...videoQuote } : mergedParams;
       const modelChanged = Boolean(
         nodeInfo?.model &&
           resolveCanonicalNodeModel(modality, nodeInfo.model) !==
@@ -2212,21 +2176,12 @@ function useWaitingApprovalBatchState(options: {
         (Boolean(nodeInfo?.params) && haveParamsDiverged(mergedParams, task.params));
       const estimatedCny =
         (modality === 'image' || modality === 'video' || modality === 'audio') &&
-        (modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
+        (priceVoice || priceSeedance || videoQuote || modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
           ? estimateGenerationCostCny(modality, modelSpec, pricingParams)
           : typeof task.estimatedCny === 'number'
             ? task.estimatedCny
             : estimateGenerationCostCny(modality, modelSpec, pricingParams);
 
-      const taskExtra = task as TaskBoardItem & { instruction?: string; prompt?: string };
-      const effectivePrompt = String(
-        (nodeInfo?.prompt !== undefined ? nodeInfo.prompt : '') ||
-          taskExtra.prompt ||
-          taskExtra.instruction ||
-          mergedParams.prompt ||
-          (modality === 'audio' ? mergedParams.text : '') ||
-          '',
-      ).trim();
       const hasKnownEmptyPrompt = Boolean(nodeInfo !== undefined && !effectivePrompt);
       const videoSwitchOpts: VideoModelSwitchOptions | undefined =
         modality === 'video'
@@ -2267,6 +2222,7 @@ function useWaitingApprovalBatchState(options: {
         modelSpec,
         mergedParams,
         estimatedCny,
+        videoHint: modality === 'video' ? videoEstimateHint(modelSpec, pricingParams) : undefined,
         imageSwitchOpts,
         videoSwitchOpts,
         effectivePrompt,
@@ -2274,7 +2230,7 @@ function useWaitingApprovalBatchState(options: {
       });
     }
     return map;
-  }, [nodeInfoById, pendingTasks, taskParamOverrides, upstreamImageMimeByTargetId]);
+  }, [nodeInfoById, pendingTasks, taskParamOverrides, upstreamImageMimeByTargetId, videoQuoteByTargetId]);
 
   const unlockedSelectableTasks = pendingTasks.filter((t) => !lockedTaskIds.has(t.id));
   const allSelectableChecked =
@@ -2282,6 +2238,12 @@ function useWaitingApprovalBatchState(options: {
     unlockedSelectableTasks.every((t) => !uncheckedIds.has(t.id));
 
   const selectedCount = approvedTasks.length;
+  const invalidScript = approvedTasks.some((task) => {
+    const info = taskPricingById.get(task.id);
+    if (info?.modality !== 'audio') return false;
+    return spokenScriptTooLong(info.modelSpec, info.effectivePrompt) ||
+      (info.hasKnownEmptyPrompt && isSpokenAudioRequest(info.modelSpec, info.mergedParams));
+  });
   const selectedTotalCny = approvedTasks.reduce(
     (sum, t) => sum + (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0),
     0,
@@ -2416,7 +2378,10 @@ function useWaitingApprovalBatchState(options: {
             ),
           )
         : info.mergedParams;
-    const targetEst = estimateGenerationCostCny(info.modality, targetModel, targetParams);
+    const quote = info.modality === 'video' && t.targetNodeId ? videoQuoteByTargetId.get(t.targetNodeId) : undefined;
+    const targetEst = estimateGenerationCostCny(
+      info.modality, targetModel, quote ? { ...targetParams, ...quote } : targetParams,
+    );
     return acc + (targetEst - info.estimatedCny);
   }, 0);
 
@@ -2508,6 +2473,7 @@ function useWaitingApprovalBatchState(options: {
     unlockedSelectableTasks,
     allSelectableChecked,
     selectedCount,
+    invalidScript,
     selectedTotalCny,
     hasAnyPendingPrice,
     hasApprovedPrice,
@@ -2577,6 +2543,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     unlockedSelectableTasks,
     allSelectableChecked,
     selectedCount,
+    invalidScript,
     selectedTotalCny,
     hasAnyPendingPrice: hasAnyPrice,
     highCostApprovedCount,
@@ -2748,6 +2715,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               task={task}
               resolvedModality={resolvedModality}
               effectiveModelSpec={effectiveModelSpec}
+              videoHint={pricingInfo?.videoHint}
               mergedParams={pricingInfo?.mergedParams ?? {}}
               effectiveEstCny={effectiveEstCny}
               imageSwitchOpts={pricingInfo?.imageSwitchOpts}
@@ -2826,7 +2794,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
             )}
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || invalidScript}
+              title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
               onClick={() => {
                 if (selectedCount === 0) {
                   onReject(runId);
@@ -3538,6 +3507,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
     cascadedSkipIds,
     selectedTotalCny: totalEstCny,
     hasApprovedPrice: hasPrice,
+    invalidScript,
     highCostApprovedCount: floatingHighCostCount,
     isBatchHighCost: isFloatingBatchHighCost,
     taskPricingById,
@@ -3633,6 +3603,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                 task={task}
                 resolvedModality={resolvedModality}
                 effectiveModelSpec={pricingInfo?.modelSpec ?? ''}
+                videoHint={pricingInfo?.videoHint}
                 mergedParams={pricingInfo?.mergedParams ?? {}}
                 effectiveEstCny={pricingInfo?.estimatedCny ?? task.estimatedCny ?? 0}
                 imageSwitchOpts={pricingInfo?.imageSwitchOpts}
@@ -3777,7 +3748,8 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
             </button>
             <button
               type="button"
-              disabled={floatingIsBusy}
+              disabled={floatingIsBusy || invalidScript}
+              title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
               onClick={() => {
                 if (allExcludedByLock) {
                   onReject(approvalRunId);

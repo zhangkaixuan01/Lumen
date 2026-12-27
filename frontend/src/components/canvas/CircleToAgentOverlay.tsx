@@ -25,6 +25,7 @@ import {
   uploadAssetFile,
 } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { annotationNoteBox } from '@/lib/dockPlacement';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
@@ -1369,7 +1370,8 @@ export function CircleToAgentOverlay({
       activeStrokeCleanup?.();
       activeStrokeCleanup = null;
 
-      const startPt = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      // The flow origin follows animated sidebars. Read it for each event, but never snap artwork to the node grid.
+      const startPt = screenToFlowPosition({ x: e.clientX, y: e.clientY }, { snapToGrid: false });
       const collected: FlowPoint[] = [startPt];
       let rafId: number | null = null;
       let dirty = false;
@@ -1394,7 +1396,7 @@ export function CircleToAgentOverlay({
       };
 
       const onMove = (ev: PointerEvent) => {
-        const nextPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+        const nextPt = screenToFlowPosition({ x: ev.clientX, y: ev.clientY }, { snapToGrid: false });
         const prev = collected[collected.length - 1];
         if (dist(prev, nextPt) * zoomRef.current >= 3) {
           collected.push(nextPt);
@@ -1561,9 +1563,6 @@ export function CircleToAgentOverlay({
     return <div ref={stageRef} className="hidden" />;
   }
 
-  const stageW = stageSize.w;
-  const stageH = stageSize.h;
-
   const activeColorMeta =
     STUDIO_SWATCHES.find((sw) => sw.color.toUpperCase() === brushColor.toUpperCase()) ??
     STUDIO_SWATCHES[1];
@@ -1632,8 +1631,10 @@ export function CircleToAgentOverlay({
         const by = badgeFlow.y * zoom + ty;
 
         const noteFlow = getNoteAnchorFlowPosition(mark);
-        const nx = Math.max(64, Math.min(noteFlow.x * zoom + tx, Math.max(64, stageW - 304)));
-        const ny = Math.max(56, Math.min(noteFlow.y * zoom + ty, Math.max(56, stageH - 216)));
+        const noteBox = annotationNoteBox(
+          { x: noteFlow.x * zoom + tx, y: noteFlow.y * zoom + ty },
+          stageSize,
+        );
 
         const isEditing = activeMarkId === mark.id;
         const isExpandedCard = isEditing && (noteFocused || mark.note.length > 0);
@@ -1680,11 +1681,11 @@ export function CircleToAgentOverlay({
               <div
                 data-annotate-ui="true"
                 onClick={(e) => e.stopPropagation()}
-                style={{ left: nx, top: ny }}
+                style={noteBox}
                 className="lumen-anim-popover-tl pointer-events-auto absolute z-20 flex flex-col items-start gap-1.5"
               >
                 {!isExpandedCard && (
-                  <Badge tone="accent" className="max-w-[264px] truncate shadow-lm-sm">
+                  <Badge tone="accent" className="max-w-full truncate shadow-lm-sm">
                     {targetSummaryLabel}
                   </Badge>
                 )}
@@ -1692,7 +1693,7 @@ export function CircleToAgentOverlay({
                 {!isExpandedCard ? (
                   <div
                     onClick={() => setNoteFocused(true)}
-                    className="flex h-10 w-[264px] items-center justify-between gap-2 rounded-[10px] border border-line-strong bg-elevated px-3 shadow-lm-lg cursor-text"
+                    className="flex h-10 w-[264px] max-w-full items-center justify-between gap-2 rounded-[10px] border border-line-strong bg-elevated px-3 shadow-lm-lg cursor-text"
                   >
                     <input
                       type="text"
@@ -1726,7 +1727,7 @@ export function CircleToAgentOverlay({
                     </IconButton>
                   </div>
                 ) : (
-                  <div className="flex w-[288px] flex-col gap-2 rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg">
+                  <div className="flex w-full flex-col gap-2 rounded-[12px] border border-line-strong bg-elevated p-3 shadow-lm-lg">
                     <div className="truncate text-[11px] font-medium text-accent">
                       {targetSummaryLabel}
                     </div>

@@ -290,8 +290,8 @@ def test_pricing_tariffs_downgrade_billing_and_high_cost_guard() -> None:
     assert estimate_generation_cost_cny(
         "audio",
         "minimax:speech-2.8-hd",
-        {"prompt": "你好" * 500},  # 1000 chars -> ¥0.70
-    )[0] == pytest.approx(0.7, rel=1e-3)
+        {"prompt": "你好" * 500},  # 1,000 Han characters -> 2,000 billing units
+    )[0] == pytest.approx(1.4, rel=1e-3)
     assert estimate_generation_cost_cny("image", "dashscope:qwen-image-3.0-pro", {})[0] == pytest.approx(0.5, rel=1e-3)
 
     # `doubao-seed-evolving`: text input ¥3/M, audio input ¥45/M, cache hit ¥0.15/M, output ¥15/M

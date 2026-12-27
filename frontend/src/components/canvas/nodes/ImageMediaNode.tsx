@@ -1,3 +1,4 @@
+import { markImageInView } from '@/lib/generationTiming';
 import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
 import {
@@ -1330,6 +1331,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 decoding="async"
                 draggable={false}
                 onLoad={(e) => {
+                  markImageInView(id, data.output?.active_version, e.currentTarget);
                   const nw = e.currentTarget.naturalWidth;
                   const nh = e.currentTarget.naturalHeight;
                   if (nw > 0 && nh > 0) {
@@ -1455,7 +1457,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               <span className="truncate">
                 {(status === 'generating' || status === 'queued') && runtime?.gracefulLanding
                   ? '收尾落盘中（已停后续）'
-                  : `生成中 ${Math.max(8, progress)}%`}
+                  : `生成中${progress > 0 ? ' ' + progress + '%' : ''}`}
               </span>
             </div>
           )}

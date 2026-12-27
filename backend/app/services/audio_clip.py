@@ -47,7 +47,6 @@ from app.models.canvas import CanvasEdge, CanvasNode
 from app.orchestration.audio_subtitles import (
     _build_subtitle_markdown,
     _extract_dialogue_for_subtitle_fallback,
-    _format_srt_ts,
 )
 from app.providers import TextGenerationRequest
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
@@ -57,6 +56,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.subtitle_timing import SubtitleTimingError, has_timing, parse_timed_text
 from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
 from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
@@ -103,21 +103,6 @@ _MIME_TO_AUDIO_EXT: dict[str, str] = {
 }
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _GENERIC_UPLOAD_PREFIXES = ("本地上传", "上传素材", "Uploaded", "uploaded:")
-_TIMED_LINE_RE = re.compile(
-    r"^\s*(?:[-*•]\s+)?(?:\[(?P<spk>spk\d+|说话人[^\]]{0,16})\])?\s*"
-    r"\[\s*(?P<st>[0-9:.,]+)\s*s?\s*(?:-|~|–|—|-->|to)\s*(?P<ed>[0-9:.,]+)\s*s?\s*\]\s*"
-    r"(?P<txt>.+?)\s*$",
-    re.IGNORECASE,
-)
-_TIMED_COLON_SEC_RE = re.compile(
-    r"^\s*(?:[-*•]\s+)?(?:\[(?P<spk>spk\d+|说话人[^\]]{0,16})\])?\s*"
-    r"\[\s*(?P<st>\d+(?:\.\d+)?)\s*s\s*[:：]\s*(?P<ed>\d+(?:\.\d+)?)\s*s\s*\]\s*"
-    r"(?P<txt>.+?)\s*$",
-    re.IGNORECASE,
-)
-_SRT_ARROW_RE = re.compile(
-    r"^\s*(?P<st>(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*(?P<ed>(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*$"
-)
 _NON_SPEECH_REPLIES = frozenset(
     {
         "",
@@ -150,13 +135,7 @@ def _is_non_speech_reply(raw_text: str) -> bool:
     stripped = s.strip(" \t\r\n\"'“”‘’「」『』（）()【】[]`.,。，！!？?；;：:")
     if not stripped or stripped in _NON_SPEECH_REPLIES:
         return True
-    if (
-        len(stripped) <= 40
-        and "-->" not in s
-        and not _TIMED_LINE_RE.search(s)
-        and not _TIMED_COLON_SEC_RE.search(s)
-        and _NON_SPEECH_REFUSAL_RE.search(stripped)
-    ):
+    if len(stripped) <= 40 and not has_timing(s) and _NON_SPEECH_REFUSAL_RE.search(stripped):
         return True
     return False
 
@@ -577,25 +556,6 @@ def _has_timed_raw_subtitle(raw_sub: Any) -> bool:
     return False
 
 
-def _parse_ts_token_to_seconds(tok: str) -> float | None:
-    s = (tok or "").strip().rstrip("sS").replace(",", ".")
-    if not s:
-        return None
-    parts = s.split(":")
-    try:
-        if len(parts) == 1:
-            val = float(parts[0])
-        elif len(parts) == 2:
-            val = int(parts[0]) * 60 + float(parts[1])
-        elif len(parts) == 3:
-            val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-        else:
-            return None
-    except ValueError:
-        return None
-    return val if val >= 0.0 else None
-
-
 def _parse_ark_timed_lines_to_srt_markdown(
     raw_text: str,
     *,
@@ -612,67 +572,7 @@ def _parse_ark_timed_lines_to_srt_markdown(
         if _is_non_speech_reply(cleaned):
             return "", ""
 
-    parsed: list[tuple[str, float, float, str]] = []
-    lines = cleaned.splitlines()
-    if any(_SRT_ARROW_RE.match(ln) for ln in lines):
-        i = 0
-        while i < len(lines):
-            m_arr = _SRT_ARROW_RE.match(lines[i])
-            if not m_arr:
-                i += 1
-                continue
-            st_v = _parse_ts_token_to_seconds(m_arr.group("st"))
-            ed_v = _parse_ts_token_to_seconds(m_arr.group("ed"))
-            i += 1
-            txt_parts: list[str] = []
-            while i < len(lines) and lines[i].strip():
-                if _SRT_ARROW_RE.match(lines[i]):
-                    break
-                if lines[i].strip().isdigit() and i + 1 < len(lines) and _SRT_ARROW_RE.match(lines[i + 1]):
-                    break
-                txt_parts.append(lines[i].strip())
-                i += 1
-            seg_t = " ".join(txt_parts).strip()
-            if st_v is not None and ed_v is not None and seg_t:
-                parsed.append(("", st_v, ed_v, seg_t))
-    else:
-        for ln in lines:
-            s_ln = ln.strip()
-            if not s_ln:
-                continue
-            m = _TIMED_LINE_RE.match(s_ln) or _TIMED_COLON_SEC_RE.match(s_ln)
-            if not m:
-                continue
-            st_v = _parse_ts_token_to_seconds(m.group("st"))
-            ed_v = _parse_ts_token_to_seconds(m.group("ed"))
-            seg_t = (m.group("txt") or "").strip()
-            spk = (m.group("spk") or "").strip()
-            if st_v is not None and ed_v is not None and seg_t:
-                parsed.append((spk, st_v, ed_v, seg_t))
-
-    if not parsed:
-        return "", ""
-
-    max_ts = max(max(st, ed) for _, st, ed, _ in parsed)
-    scale_ms = total_duration > 0.0 and max_ts > max(total_duration * 2.5, 10.0)
-    distinct_spks = {spk.lower() for spk, _, _, _ in parsed if spk}
-    include_spk = len(distinct_spks) > 1
-
-    srt_lines = ["# 音频字幕 (SRT 时间轴)\n"]
-    plain_lines: list[str] = []
-    for idx, (spk, st_s, ed_s, seg_t) in enumerate(parsed, start=1):
-        if scale_ms:
-            st_s /= 1000.0
-            ed_s /= 1000.0
-        if ed_s <= st_s:
-            ed_s = st_s + 0.2
-        spk_display = re.sub(r"^spk(\d+)$", r"说话人\1", spk, flags=re.IGNORECASE) if spk else ""
-        display_t = f"[{spk_display}] {seg_t}" if (include_spk and spk_display) else seg_t
-        srt_lines.append(f"{idx}")
-        srt_lines.append(f"{_format_srt_ts(st_s)} --> {_format_srt_ts(ed_s)}")
-        srt_lines.append(f"{display_t}\n")
-        plain_lines.append(seg_t)
-    return "\n".join(srt_lines), "\n".join(plain_lines)
+    return parse_timed_text(cleaned, total_duration)
 
 
 def _extract_subtitle_summary_snippet(srt_md: str, fallback: str = "") -> str:
@@ -1047,7 +947,8 @@ async def _run_ark_tier2_subtitle_extraction(
                 return srt_md, plain_txt or align_source
             if not clean_known and raw_out and not fallback_plain_out:
                 fallback_plain_out = raw_out
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, SubtitleTimingError):
+            # Never treat corrupt timecodes as plain dialogue or charge for a second model.
             raise
         except Exception as exc:
             logger.warning("Tier 2 subtitle alignment/ASR (%s) failed: %s", spec, exc)
@@ -1135,7 +1036,7 @@ async def extract_subtitles_via_ark_waterfall(
                 eff_probed_dur = pd_f
         except (TypeError, ValueError):
             eff_probed_dur = 0.0
-    if eff_probed_dur <= 0.0 and local_fallback_path is not None and local_fallback_path.is_file():
+    if probed_duration is None and local_fallback_path is not None and local_fallback_path.is_file():
         try:
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
             eff_probed_dur = await asyncio.to_thread(probe_audio_duration_sync, ffmpeg_exe, local_fallback_path)
@@ -1143,9 +1044,9 @@ async def extract_subtitles_via_ark_waterfall(
             eff_probed_dur = 0.0
     if eff_probed_dur <= 0.0:
         try:
-            eff_probed_dur = max(0.5, float(aout.get("duration") or 2.4))
+            eff_probed_dur = max(0.0, float(aout.get("duration") or 0))
         except (TypeError, ValueError):
-            eff_probed_dur = 2.4
+            eff_probed_dur = 0.0
 
     hint_txt = (dialogue_hint or "").strip()
     out_txt = str(aout.get("transcript") or aout.get("text") or "").strip()
@@ -1159,7 +1060,7 @@ async def extract_subtitles_via_ark_waterfall(
         purpose_norm = "voice"
     is_music_or_sfx = purpose_norm in ("music", "sfx", "bgm")
     is_sa15_node = is_seed_audio_1_5_model(str(aout.get("model_id") or node_cfg.get("model") or ""))
-    has_timed_transcript = bool(out_txt and (_TIMED_LINE_RE.search(out_txt) or _TIMED_COLON_SEC_RE.search(out_txt)))
+    has_timed_transcript = has_timing(out_txt)
 
     known_dialogue = ""
     if hint_txt:
@@ -1169,9 +1070,7 @@ async def extract_subtitles_via_ark_waterfall(
     elif not is_music_or_sfx and cfg_prompt and not _is_generic_upload_prompt(cfg_prompt):
         known_dialogue = cfg_prompt
 
-    has_timed_known = bool(
-        known_dialogue and (_TIMED_LINE_RE.search(known_dialogue) or _TIMED_COLON_SEC_RE.search(known_dialogue))
-    )
+    has_timed_known = has_timing(known_dialogue)
     clean_known_summary = (
         _extract_dialogue_for_subtitle_fallback(known_dialogue, force_strip=True)
         if (known_dialogue and (is_sa15_node or has_timed_known))
@@ -1182,32 +1081,42 @@ async def extract_subtitles_via_ark_waterfall(
     dialogue_text = clean_known_summary
 
     # Tier 1: Direct reuse of Seed Audio 1.5 native SRT or Seed Audio 1.0 real timed sentences
+    if hint_txt and has_timed_known:
+        # An explicit timed transcript can be validated locally, without realigning it.
+        return _parse_ark_timed_lines_to_srt_markdown(hint_txt, total_duration=eff_probed_dur)
     if not hint_txt:
-        srt_tgt = str(aout.get("subtitle_srt") or "").strip()
-        srt_src = str(aout.get("subtitle_source_srt") or "").strip()
-        if srt_tgt and srt_src:
-            srt_md = f"# 翻配双语字幕 (SRT)\n\n## 目标语言字幕\n\n{srt_tgt}\n\n## 源语言字幕\n\n{srt_src}\n"
-        elif srt_tgt:
-            srt_md = srt_tgt + "\n" if srt_tgt.startswith("#") else f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
-        elif srt_src:
-            srt_md = srt_src + "\n" if srt_src.startswith("#") else f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
-        else:
-            raw_sub = aout.get("subtitle")
-            if _has_timed_raw_subtitle(raw_sub):
-                srt_md = _build_subtitle_markdown(
-                    known_dialogue,
-                    raw_subtitle=raw_sub,
-                    total_duration=eff_probed_dur,
-                    strip_stage_directions=is_sa15_node,
-                )
-            elif (not is_music_or_sfx or has_timed_transcript) and out_txt:
-                parsed_srt, parsed_plain = _parse_ark_timed_lines_to_srt_markdown(
-                    out_txt,
-                    total_duration=eff_probed_dur,
-                )
-                if parsed_srt:
-                    srt_md = parsed_srt
-                    dialogue_text = parsed_plain
+
+        def native_track(key: str) -> str:
+            track = str(aout.get(key) or "").strip()
+            if not track:
+                return ""
+            formatted, _ = _parse_ark_timed_lines_to_srt_markdown(track, total_duration=eff_probed_dur)
+            if not formatted:
+                raise SubtitleTimingError("缺少有效时间码", track)
+            return formatted.partition("\n\n")[2].strip()
+
+        # Validate the two native tracks separately: both can start at zero.
+        srt_tgt = native_track("subtitle_srt")
+        srt_src = native_track("subtitle_source_srt")
+        if srt_tgt or srt_src:
+            if srt_tgt and srt_src:
+                srt_md = f"# 翻配双语字幕 (SRT)\n\n## 目标语言字幕\n\n{srt_tgt}\n\n## 源语言字幕\n\n{srt_src}\n"
+            elif srt_tgt:
+                srt_md = f"# 音频字幕 (SRT 时间轴)\n\n{srt_tgt}\n"
+            else:
+                srt_md = f"# 音频源语言字幕 (SRT 时间轴)\n\n{srt_src}\n"
+            return srt_md, dialogue_text or _extract_subtitle_summary_snippet(srt_md, base_title)
+
+        raw_sub = aout.get("subtitle")
+        if _has_timed_raw_subtitle(raw_sub):
+            srt_md = _build_subtitle_markdown(
+                known_dialogue,
+                raw_subtitle=raw_sub,
+                total_duration=eff_probed_dur,
+                strip_stage_directions=is_sa15_node,
+            )
+        elif has_timed_transcript:
+            return _parse_ark_timed_lines_to_srt_markdown(out_txt, total_duration=eff_probed_dur)
 
     # Tier 2: Volcengine Ark `doubao-seed-2-1-lite-260915` or Bailian `qwen3.8-omni-flash` alignment / diarized ASR
     wf_settings = getattr(models, "settings", None) if models is not None else None
@@ -1252,15 +1161,21 @@ async def extract_subtitles_via_ark_waterfall(
 
     # Tier 3: Deterministic duration-weighted SRT fallback (skip music/sfx prompt, strip 1.5 cues)
     if not srt_md:
-        if not dialogue_text:
+        if not dialogue_text or (not hint_txt and _is_non_speech_reply(dialogue_text)):
             return "", ""
         raw_sub_fb = aout.get("subtitle") if not hint_txt else None
         srt_md = _build_subtitle_markdown(
             known_dialogue or dialogue_text,
             raw_subtitle=raw_sub_fb,
-            total_duration=eff_probed_dur,
+            # An estimated length is useful for distributing untimed dialogue,
+            # but must never constrain a valid timed track on a legacy node.
+            total_duration=eff_probed_dur or 2.4,
             strip_stage_directions=is_sa15_node,
         )
+    # Validate native sentence metadata and duration-weighted fallback too.
+    srt_md, _ = parse_timed_text(srt_md, eff_probed_dur)
+    if not srt_md:
+        return "", ""
     if not dialogue_text:
         dialogue_text = _extract_subtitle_summary_snippet(srt_md, base_title)
     return srt_md, dialogue_text
@@ -1430,7 +1345,7 @@ async def execute_node_audio_clip(
                                 node=node_snapshot,
                                 audio_url=audio_url,
                                 dialogue_hint=payload.dialogue_hint or "",
-                                probed_duration=eff_probed_dur,
+                                probed_duration=probed_dur,
                                 local_fallback_path=src_path,
                                 media=media,
                                 work_dir=tmpdir,

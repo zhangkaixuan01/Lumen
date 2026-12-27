@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -10,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.agents.audio_guardrails import filter_voice_id_for_audio_provider
 from app.agents.character_cards import (
     VOICE_PRESET_MAP,
 )
@@ -19,6 +19,8 @@ from app.models.canvas import CanvasEdge, CanvasNode
 from app.services.tts_prompt_sanitizer import sanitize_verbatim_tts_prompt
 
 _coerce_bool = parse_provider_flag
+_filter_voice_id_for_audio_provider = filter_voice_id_for_audio_provider
+_sanitize_verbatim_tts_for_engine = sanitize_verbatim_tts_prompt
 
 
 MAX_SPAWNED_LAYER_NODES = 20
@@ -502,114 +504,6 @@ _SEEDANCE_CONTROL_BOILERPLATE_RE = re.compile(
     r"|【未采用素材】[^\r\n【]*\s*"
     r"|【生成目标】[：:]?\s*"
 )
-_MINIMAX_PARALINGUISTIC_TAG_RE = re.compile(
-    r"\((?:laughs|sighs|gasps|coughs|chuckle)\)|<#\d+(?:\.\d+)?#>",
-    re.IGNORECASE,
-)
-_VOLC_ONLY_AUDIO_VOICE_PREFIXES = (
-    "speaker://",
-    "file://",
-    "zh_",
-    "icl_",
-    "s_",
-    "saturn_",
-    "uranus_",
-    "bv",
-    "en_female_",
-    "en_male_",
-    "multi_",
-)
-_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES = (
-    "chinese (mandarin)_",
-    "chinese (yue)_",
-    "cantonese_",
-    "english_",
-    "japanese_",
-    "korean_",
-    "male-qn-",
-    "female-",
-    "presenter_",
-    "audiobook_",
-)
-_MINIMAX_ONLY_AUDIO_VOICE_EXACT = frozenset(
-    {
-        "clever_boy",
-        "cute_boy",
-        "lovely_girl",
-        "cartoon_pig",
-        "bingjiao_dd",
-        "junlang_nanyou",
-        "chunzhen_xuedi",
-        "lengdan_xiongzhang",
-        "badao_shaoye",
-        "tianxin_xiaoling",
-        "qiaopi_mengmei",
-        "wumei_yujie",
-        "diadia_xuemei",
-        "danya_xuejie",
-    }
-)
-_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
-
-
-def _filter_voice_id_for_audio_provider(
-    voice_id: str | None,
-    provider_name: str | None,
-    *,
-    is_voice_clone_model: bool | None = None,
-) -> str | None:
-    """Strip cross-vendor incompatible `voice_id` tokens before provider dispatch."""
-    v = (voice_id or "").strip()
-    if not v:
-        return None
-    vlow = v.lower()
-    pname = (provider_name or "").strip().lower()
-    if pname == "minimax":
-        if (
-            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
-            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
-            or vlow.startswith("vcl_")
-        ):
-            return None
-    elif pname == "volcengine":
-        if (
-            vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
-            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
-            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
-            or (is_voice_clone_model is False and vlow.startswith("vcl_"))
-        ):
-            return None
-    elif pname == "dashscope":
-        if (
-            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
-            or vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
-            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
-        ):
-            return None
-    return v
-
-
-def _sanitize_verbatim_tts_for_engine(
-    raw_prompt: str | None,
-    *,
-    preserve_paralinguistic_tags: bool,
-) -> str:
-    """Sanitize spoken TTS prompt while preserving or stripping MiniMax paralinguistic tags."""
-    sig = inspect.signature(sanitize_verbatim_tts_prompt)
-    if "preserve_paralinguistic_tags" in sig.parameters:
-        cleaned = sanitize_verbatim_tts_prompt(
-            raw_prompt,
-            preserve_paralinguistic_tags=preserve_paralinguistic_tags,
-        )
-    else:
-        cleaned = sanitize_verbatim_tts_prompt(raw_prompt)
-    text_out = cleaned or (raw_prompt or "")
-    if not preserve_paralinguistic_tags and text_out:
-        stripped = _MINIMAX_PARALINGUISTIC_TAG_RE.sub("", text_out)
-        stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
-        if stripped:
-            text_out = stripped
-    return text_out
 
 
 def _is_processed_thumbnail_url(url: str | None) -> bool:

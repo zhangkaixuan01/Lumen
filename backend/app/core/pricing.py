@@ -64,11 +64,6 @@ def _is_4k_image_size(size_raw: Any) -> bool:
 
 GENERATION_ESTIMATE_CNY: dict[str, float] = {
     "text": 0.02,
-    "image": 0.25,
-    "image:4k": 0.35,
-    "video:draft": 1.00,
-    "video:5s": 2.50,
-    "video:10s": 4.80,
     "audio": 0.08,
 }
 
@@ -192,6 +187,89 @@ def _coerce_bounded_seconds(
     return max(min_sec, min(max_sec, parsed))
 
 
+def _seedream_tier(model: str) -> str:
+    if "flash" in model:
+        return "flash"
+    if "5-5" in model or "5.5" in model:
+        return "5.5"
+    if "5-0-pro" in model or "5.0-pro" in model:
+        return "5.0-pro"
+    if "5-0" in model or "5.0" in model:
+        return "5.0-lite"
+    return "default"
+
+
+def _seedance_task_type(params: dict[str, Any]) -> str:
+    return str(params.get("omni_reference_task_type") or params.get("video_mode") or "").strip().lower()
+
+
+def _seedance_tariff(model: str, params: dict[str, Any]) -> tuple[str, bool, float]:
+    """Shared dispatch for quotes and token settlement, including legacy model names."""
+    version = re.search(r"seedance-?(1[-.]5|2[-.][06])", model)
+    tier = version[1].replace("-", ".") if version else "2.5"
+    if tier != "2.6" and any(k in model for k in ("flash", "fast", "mini", "lite")):
+        tier += "-flash"
+    has_video = bool(
+        params.get("reference_videos")
+        or params.get("reference_video_urls")
+        or params.get("reference_video_url")
+        or _coerce_bool(params.get("video_input"))
+        or _seedance_task_type(params) in ("edit", "extend")
+    )
+    rates = SEEDANCE_CNY_PER_MILLION_TOKENS[tier]
+    mode = "with_video" if has_video else "no_video"
+    if "no_audio" in rates and params.get("generate_audio") is not None and not _coerce_bool(params["generate_audio"]):
+        mode = "no_audio"
+    return tier, has_video, rates[mode]
+
+
+# Nominal pixel budgets for adaptive and landscape/portrait outputs. The field
+# sample measured 854 x 480 x 97 / 1024 = 38,830 tokens at four seconds.
+# Different aspect ratios and reference lengths can change actual vendor usage.
+_SEEDANCE_FRAME_PIXELS = {
+    "480p": 854 * 480,
+    "720p": 1280 * 720,
+    "1080p": 1920 * 1080,
+    "4k": 3840 * 2160,
+}
+
+
+def _quote_seedance(model: str, params: dict[str, Any], resolution: str, duration: Any) -> float:
+    tier, has_video, rate = _seedance_tariff(model, params)
+    maximum = 15 if tier.startswith("2.0") else 30
+    seconds = max(4, min(maximum, _coerce_duration_sec(duration, default=5, auto_duration=10)))
+    draft = _coerce_bool(params.get("is_draft", params.get("draft")))
+    if str(params.get("draft_task_id") or "").strip() and tier == "2.5":
+        resolution = "4k" if resolution == "4k" else "1080p"
+    elif tier == "2.6" and resolution == "480p":
+        resolution = "720p"
+    elif draft and tier.startswith("2.5"):
+        resolution = "480p"
+    elif tier.endswith("-flash") and resolution in ("1080p", "4k"):
+        resolution = "720p"
+
+    # The adapter strips custom frame counts. Use the sample's 24 fps.
+    # Unknown reference durations use an equal-length clip as an estimate.
+    frames = 24 * seconds + 1
+    if has_video:
+        source = _safe_positive_float(params.get("reference_video_duration"))
+        input_frames = math.ceil(24 * min(source or seconds, maximum))
+        if source and _seedance_task_type(params) == "edit":
+            frames = max(4 * 24, input_frames) + 1
+        frames += input_frames
+    pixels = _SEEDANCE_FRAME_PIXELS.get(resolution, _SEEDANCE_FRAME_PIXELS["720p"])
+    tokens = pixels * frames // 1024
+    return round(tokens * rate / 1_000_000, 4)
+
+
+_HAN_CHARACTER = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]")
+
+
+def estimate_minimax_speech_characters(text: str) -> int:
+    """Field-calibrated quote: Han characters weigh two, punctuation and other code points one."""
+    return len(text) + sum(1 for _ in _HAN_CHARACTER.finditer(text))
+
+
 def estimate_generation_cost_cny(
     modality: str,
     model_spec: str | None = None,
@@ -239,14 +317,7 @@ def estimate_generation_cost_cny(
             return round(unit_ds * mult_ds, 4), False
 
         size = str(p.get("size") or p.get("resolution") or "2K").upper()
-        if "flash" in mspec:
-            unit = 0.16
-        elif _is_4k_image_size(size):
-            unit = GENERATION_ESTIMATE_CNY["image:4k"]
-        elif "1K" in size:
-            unit = 0.18
-        else:
-            unit = GENERATION_ESTIMATE_CNY["image"]
+        unit = SEEDREAM_CNY_PER_IMAGE[_seedream_tier(mspec)][1 if _is_4k_image_size(size) else 0]
         seq_opt = p.get("sequential_image_generation_options") or p.get("sequential_count")
         mult = 1
         if isinstance(seq_opt, dict) and seq_opt.get("max_images") is not None:
@@ -295,12 +366,6 @@ def estimate_generation_cost_cny(
             or p.get("duration_sec")
             or p.get("audio_duration")
             or p.get("estimated_duration")
-        )
-        is_audio_drive = bool(
-            _coerce_bool(p.get("audio_drive"))
-            or _coerce_bool(p.get("has_slot_audio_drive"))
-            or p.get("reference_audios")
-            or (raw_audio_dur is not None and str(raw_audio_dur).strip() != "")
         )
 
         # 1. Kuaishou Kling (`kling-v3`, `kling-v3-omni`, `kling-4.5-preview`)
@@ -414,67 +479,8 @@ def estimate_generation_cost_cny(
                 rate = WAN3_VIDEO_CNY_PER_SECOND[tier_wan]["720p"]
             return round(rate * dur, 4), False
 
-        is_flash_vid = "flash" in mspec
-        is_seedance_20 = (
-            "seedance-2-0" in mspec or "seedance-2.0" in mspec or "seedance2.0" in mspec or "seedance2-0" in mspec
-        )
-        is_seedance_26 = (
-            "seedance-2-6" in mspec or "seedance-2.6" in mspec or "seedance2.6" in mspec or "seedance2-6" in mspec
-        )
-        if is_seedance_26 and res_str == "480p":
-            res_str = "720p"
-        max_seedance_dur = 15 if is_seedance_20 else 30
-        has_draft_upscale = bool(str(p.get("draft_task_id") or "").strip())
-        is_draft_flag = (not is_seedance_26) and _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
-        if has_explicit_dur:
-            dur = max(
-                4,
-                min(
-                    max_seedance_dur,
-                    _coerce_duration_sec(p.get("duration"), default=5, auto_duration=10),
-                ),
-            )
-        elif raw_audio_dur is not None and str(raw_audio_dur).strip() != "":
-            dur = max(
-                4,
-                min(
-                    max_seedance_dur,
-                    _coerce_duration_sec(raw_audio_dur, default=5, auto_duration=10),
-                ),
-            )
-        else:
-            dur = 5
-
-        if not has_draft_upscale and ((is_draft_flag and not is_seedance_20) or res_str == "480p"):
-            # Scale 480p / draft linearly at ¥0.20/s (5s = ¥1.0, 10s = ¥2.0, 30s = ¥6.0)
-            draft_base = GENERATION_ESTIMATE_CNY["video:draft"] * (dur / 5.0)
-            if is_audio_drive:
-                draft_base *= 1.15
-            return round(draft_base * 0.6 if is_flash_vid else draft_base, 4), False
-
-        if has_draft_upscale and res_str not in ("1080p", "4k"):
-            res_str = "1080p"
-
-        if is_flash_vid:
-            # Linear ¥0.30/s (5s = ¥1.5, 10s = ¥3.0, 30s = ¥9.0); Flash max resolution is 720p
-            base = 0.30 * dur
-        elif dur >= 8:
-            # Linear ¥0.48/s (10s = ¥4.8, 15s = ¥7.2, 30s = ¥14.4)
-            base = GENERATION_ESTIMATE_CNY["video:10s"] * (dur / 10.0)
-        else:
-            # Linear ¥0.50/s (4s = ¥2.0, 5s = ¥2.5, 6s = ¥3.0, 7s = ¥3.5)
-            base = GENERATION_ESTIMATE_CNY["video:5s"] * (dur / 5.0)
-
-        if not is_flash_vid:
-            if res_str == "4k":
-                base *= 2.0
-            elif res_str == "1080p":
-                base *= 1.25
-        if p.get("generate_audio") is not None and not _coerce_bool(p.get("generate_audio")):
-            base *= 0.85
-        if is_audio_drive:
-            base *= 1.15
-        return round(base, 4), False
+        duration = p.get("duration") if has_explicit_dur else raw_audio_dur
+        return _quote_seedance(mspec, p, res_str, duration), False
     if mod == "audio":
         if (
             "music-3" in mspec
@@ -489,9 +495,10 @@ def estimate_generation_cost_cny(
         ):
             sp_tier = "speech-2.8-turbo" if "turbo" in mspec else "speech-2.8-hd"
             rate_1k = MINIMAX_SPEECH_CNY_PER_1K_CHARS[sp_tier]
-            text_mm = str(p.get("text") or p.get("prompt") or "").strip()
+            text_mm = str(p.get("prompt") or p.get("text") or "").strip()
             if text_mm:
-                return round(max(0.0001, (len(text_mm) / 1000.0) * rate_1k), 4), False
+                chars = estimate_minimax_speech_characters(text_mm)
+                return round((chars / 1000.0) * rate_1k, 4), False
             return round(MINIMAX_SPEECH_ESTIMATE_FLOOR_CNY, 4), False
 
         from app.providers.dashscope.audio import (
@@ -1471,16 +1478,7 @@ def calculate_actual_cost_cny(
             )
         eff_count = gen_imgs if gen_imgs > 0 else max(1, safe_media_count)
         is_4k = _is_4k_image_size(p.get("size") or p.get("resolution") or "2K")
-        if "flash" in mid:
-            tier = "flash"
-        elif "5-5" in mid or "5.5" in mid:
-            tier = "5.5"
-        elif "5-0-pro" in mid or "5.0-pro" in mid:
-            tier = "5.0-pro"
-        elif "5-0" in mid or "5.0" in mid:
-            tier = "5.0-lite"
-        else:
-            tier = "default"
+        tier = _seedream_tier(mid)
         unit = SEEDREAM_CNY_PER_IMAGE[tier][1 if is_4k else 0]
         cost = round(eff_count * unit, 6)
         return ActualCostBreakdown(
@@ -1779,31 +1777,9 @@ def calculate_actual_cost_cny(
         tool_u = u.get("tool_usage") if isinstance(u.get("tool_usage"), dict) else {}
         ws_calls = _safe_int(tool_u.get("web_search") or u.get("web_search_calls"), 0)
         eff_dur = _safe_positive_float(u.get("duration")) or safe_caller_dur
-        has_video_in = bool(
-            p.get("reference_videos")
-            or p.get("reference_video_urls")
-            or _coerce_bool(p.get("video_input"))
-            or str(p.get("omni_reference_task_type") or "").lower() in ("edit", "extend")
-        )
         u_volc_meta = u.get("metadata") if isinstance(u.get("metadata"), dict) else {}
         eff_volc_mid = str(u.get("served_model") or u_volc_meta.get("served_model") or mid).strip().lower()
-        is_15 = any(k in eff_volc_mid for k in ("seedance-1-5", "seedance-1.5", "seedance1.5", "seedance1-5"))
-        is_20 = any(k in eff_volc_mid for k in ("seedance-2-0", "seedance-2.0", "seedance2.0", "seedance2-0"))
-        is_26 = any(k in eff_volc_mid for k in ("seedance-2-6", "seedance-2.6", "seedance2.6", "seedance2-6"))
-        is_fast = any(k in eff_volc_mid for k in ("flash", "fast", "mini", "lite"))
-        if is_15:
-            tier_key = "1.5-flash" if is_fast else "1.5"
-        elif is_20:
-            tier_key = "2.0-flash" if is_fast else "2.0"
-        elif is_26:
-            tier_key = "2.6"
-        else:
-            tier_key = "2.5-flash" if is_fast else "2.5"
-        tier_rates = SEEDANCE_CNY_PER_MILLION_TOKENS[tier_key]
-        if is_15 and p.get("generate_audio") is not None and not _coerce_bool(p.get("generate_audio")):
-            rate_per_1m = tier_rates["no_audio"]
-        else:
-            rate_per_1m = tier_rates["with_video" if has_video_in else "no_video"]
+        tier_key, has_video_in, rate_per_1m = _seedance_tariff(eff_volc_mid, p)
         if comp_tok > 0:
             tok_cost = (comp_tok / 1_000_000.0) * rate_per_1m
             ws_cost = ws_calls * VOLCENGINE_WEB_SEARCH_CNY_PER_CALL
@@ -1825,7 +1801,8 @@ def calculate_actual_cost_cny(
                 media_count=max(1, safe_media_count),
                 duration_sec=eff_dur,
             )
-        est, _ = estimate_generation_cost_cny("video", model_spec, p)
+        estimate_params = {**p, "duration": eff_dur} if eff_dur else p
+        est, _ = estimate_generation_cost_cny("video", eff_volc_mid, estimate_params)
         return ActualCostBreakdown(
             cost_cny=round(est, 6),
             cost_basis="estimated",
@@ -1916,23 +1893,12 @@ def calculate_actual_cost_cny(
         ):
             sp_tier = "speech-2.8-turbo" if "turbo" in mid else "speech-2.8-hd"
             rate_1k = MINIMAX_SPEECH_CNY_PER_1K_CHARS[sp_tier]
-            vendor_mm_chars = _safe_int(
-                u.get("characters")
-                if u.get("characters") is not None
-                else (
-                    u.get("usage_characters")
-                    if u.get("usage_characters") is not None
-                    else (
-                        u.get("character_count")
-                        if u.get("character_count") is not None
-                        else (
-                            extra_mm_aud.get("usage_characters")
-                            if extra_mm_aud.get("usage_characters") is not None
-                            else extra_mm_aud.get("word_count")
-                        )
-                    )
-                ),
-                0,
+            vendor_mm_chars = _first_positive_int(
+                u.get("usage_characters"),
+                extra_mm_aud.get("usage_characters"),
+                u.get("characters"),
+                u.get("character_count"),
+                extra_mm_aud.get("word_count"),
             )
             if status != "success" and vendor_mm_chars <= 0:
                 return ActualCostBreakdown(
@@ -1954,16 +1920,17 @@ def calculate_actual_cost_cny(
                     media_count=max(1, safe_media_count),
                     duration_sec=eff_mm_dur,
                 )
-            text_mm_p = str(p.get("text") or p.get("prompt") or "").strip()
-            if text_mm_p:
-                cost_sp_est = round((len(text_mm_p) / 1000.0) * rate_1k, 6)
+            text_mm_p = str(p.get("prompt") or p.get("text") or "").strip()
+            estimated_chars = _safe_int(u.get("estimated_characters")) or estimate_minimax_speech_characters(text_mm_p)
+            if estimated_chars:
+                cost_sp_est = round((estimated_chars / 1000.0) * rate_1k, 6)
                 return ActualCostBreakdown(
                     cost_cny=cost_sp_est,
                     cost_basis="estimated",
                     pricing_detail={
                         "meter": "minimax_speech_text_length",
                         "model_tier": sp_tier,
-                        "characters": len(text_mm_p),
+                        "characters": estimated_chars,
                         "rate_cny_per_1k_chars": rate_1k,
                     },
                     media_count=max(1, safe_media_count),

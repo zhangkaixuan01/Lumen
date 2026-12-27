@@ -208,9 +208,7 @@ async def cancel_agent_run_in_tx(
     if cancelled_cfms:
         st["pending_confirmations"] = pending_cfms
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
-    gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
-    cost_obj.generation_cny = gen_cny
-    cost_obj.reserved_cny = res_cny
+    await _recompute_task_costs_ssot(db, run.id, cost_obj)
     st["cost"] = cost_obj.to_dict()
     run.state = st
     run.status = "cancelled"

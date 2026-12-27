@@ -267,3 +267,28 @@ export function getVoicePresetProvider(voiceId?: unknown): 'volcengine' | 'minim
   }
   return null;
 }
+
+// Both Seed versions accept the built-in aliases and their resolved speaker IDs.
+// Arbitrary speaker IDs and reference URIs are specific to their source model.
+const sharedSeedSpeakers = new Set([
+  ...AUDIO_VOICE_OPTIONS.map(({ id }) => id),
+  'zh_female_vv_uranus_bigtts', 'zh_male_m191_uranus_bigtts',
+  'zh_male_taocheng_uranus_bigtts', 'zh_female_tianmeitaozi_uranus_bigtts',
+]);
+
+export function shouldResetPresetVoice(voiceId: string, from: string | undefined, to: string): boolean {
+  const voice = voiceId.trim();
+  if (!voice || voice === 'auto') return false;
+  const provider = getVoicePresetProvider(voice);
+  if (provider && provider !== getAudioModelCapabilities(to).provider) return true;
+  if (!from) return false;
+  const previous = resolveCanonicalNodeModel('audio', from);
+  const next = resolveCanonicalNodeModel('audio', to);
+  if (previous === next) return false;
+  if (getAudioModelCapabilities(previous).provider !== getAudioModelCapabilities(next).provider) {
+    return !provider;
+  }
+  const seedPair = (previous === 'volcengine:seed-audio-1.0' && isSeedAudio15Model(next)) ||
+    (next === 'volcengine:seed-audio-1.0' && isSeedAudio15Model(previous));
+  return seedPair && !sharedSeedSpeakers.has(voice);
+}

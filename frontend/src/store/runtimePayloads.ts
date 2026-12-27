@@ -2,6 +2,8 @@ import { normalizePairedStyleIdsAndTitles } from './styleReferences';
 import type { RuntimeSnapshotResponse } from '@/lib/api';
 import {
   type AgentChangesetSummary,
+  type AgentCostBasis,
+  type GenerationOutcomes,
   type AgentClientAction,
   type AgentConfirmDisplayItem,
   type AgentConfirmItem,
@@ -24,6 +26,21 @@ import {
 /* ==========================================================================
    Null-safe payload parsers (shared by hydrateFromSnapshot & useCanvasStream)
    ========================================================================== */
+
+export function parseGenerationOutcomes(raw: unknown): GenerationOutcomes | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const counts: GenerationOutcomes = {};
+  for (const key of ['completed', 'failed', 'cancelled', 'skipped', 'pending'] as const) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) counts[key] = value;
+  }
+  return Object.keys(counts).length ? counts : undefined;
+}
+
+export function parseCostBasis(raw: unknown): AgentCostBasis | undefined {
+  return raw === 'exact_usage' || raw === 'pending' || raw === 'estimated' || raw === 'unpriced'
+    ? raw : undefined;
+}
 
 export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -289,10 +306,18 @@ export function parseCostState(raw: unknown): AgentCostState | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   const spent = Number(r.spent_cny ?? r.spentCny ?? 0) || 0;
+  const reserved = Number(r.reserved_cny ?? r.reservedCny);
   const budgetRaw = r.budget_cny ?? r.budgetCny;
   const budget = typeof budgetRaw === 'number' ? budgetRaw : null;
   return {
     spentCny: spent,
+    ...(Number.isFinite(reserved) && reserved > 0 ? { reservedCny: reserved } : {}),
+    costBasis: parseCostBasis(r.cost_basis ?? r.costBasis),
+    ...(r.reconciled === true ? {
+      reconciled: true,
+      replyId: typeof r.reply_id === 'string' ? r.reply_id : undefined,
+      generationOutcomes: parseGenerationOutcomes(r.generation_outcomes),
+    } : {}),
     budgetCny: budget,
     breakdown: parseCostBreakdown(r.breakdown),
     hasUnpriced: Boolean(r.has_unpriced ?? r.hasUnpriced),
@@ -735,6 +760,8 @@ export function parseServerThreadMessage(
     steps: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
     changesetSummary,
     reverted: isReverted || undefined,
+    generationOutcomes: parseGenerationOutcomes(meta.generation_outcomes),
+    costBasis: parseCostBasis(meta.cost_basis),
     costCny: typeof meta.cost_cny === 'number' ? meta.cost_cny : undefined,
     costBreakdown,
     budgetCny:

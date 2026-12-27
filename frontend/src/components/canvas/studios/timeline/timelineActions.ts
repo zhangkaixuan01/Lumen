@@ -10,6 +10,7 @@ import {
   genId,
   pickSfxLane,
   round3,
+  splitVideoClip,
 } from './timelineMath';
 import {
   TIMELINE_LIMITS,
@@ -22,7 +23,21 @@ import {
   type TimelineVideoClip,
 } from './types';
 
-export type ActionResult = { spec: TimelineSpec; select?: TimelineSelection; message?: string } | { error: string };
+export type ActionResult =
+  | { spec: TimelineSpec; select?: TimelineSelection; message?: string; pauseAt?: number }
+  | { error: string };
+
+export function splitAtPlayhead(spec: TimelineSpec, clipId: string, at: number): ActionResult {
+  const rightId = genId('v', collectAllIds(spec));
+  const result = splitVideoClip(spec, clipId, at, rightId);
+  if ('error' in result) return result;
+  return {
+    spec: result.spec,
+    select: { kind: 'video', id: rightId },
+    message: result.warnings[0],
+    pauseAt: at,
+  };
+}
 
 export function addVideoClip(
   spec: TimelineSpec,

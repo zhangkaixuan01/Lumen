@@ -1344,7 +1344,7 @@ const FlowStage = memo(function FlowStage({
             className="!m-0 !mr-3 !mb-15"
           >
             <div
-              className={`origin-bottom-right flex w-[224px] flex-col gap-1.5 rounded-[14px] border border-line-strong/70 bg-elevated/90 p-2 shadow-lm-md backdrop-blur-xl transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
+              className={`origin-bottom-right flex w-[224px] max-w-[calc(var(--lumen-stage-w,100vw)-24px)] flex-col gap-1.5 rounded-[14px] border border-line-strong/70 bg-elevated/90 p-2 shadow-lm-md backdrop-blur-xl transition-[opacity,transform] duration-180 ease-[var(--ease-out-smooth)] ${
                 minimapPresence.active
                   ? 'translate-y-0 scale-100 opacity-100'
                   : 'pointer-events-none translate-y-1.5 scale-98 opacity-0'
@@ -1358,7 +1358,7 @@ const FlowStage = memo(function FlowStage({
                 maskStrokeColor="var(--lm-accent)"
                 maskStrokeWidth={1.5}
                 style={{ width: 206, height: 120 }}
-                className="!relative !inset-auto !m-0 !overflow-hidden !rounded-[10px] !border !border-line"
+                className="!relative !inset-auto !m-0 max-w-full !overflow-hidden !rounded-[10px] !border !border-line"
               />
             </div>
           </Panel>
@@ -2379,7 +2379,7 @@ function CanvasInner() {
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const nid = addNode(
           check.modality,
-          { x: basePos.x + idx * 48, y: basePos.y + idx * 48 },
+          basePos,
           {
             title: file.name.slice(0, 32),
             executionMode: 'manual',
@@ -3264,16 +3264,7 @@ function CanvasInner() {
                 const doHighlight = viewportSuggestion.highlight !== false;
                 setViewportSuggestion(null);
                 if (doHighlight) pulseFlashingNodes(ids);
-                const curNodes = useCanvasStore.getState().nodes;
-                const existingIds = ids.filter((id) => curNodes.some((n) => n.id === id));
-                if (existingIds.length > 0) {
-                  void fitView({
-                    nodes: existingIds.map((id) => ({ id })),
-                    padding: 0.28,
-                    maxZoom: DEFAULT_CANVAS_ZOOM,
-                    duration: 420,
-                  });
-                }
+                requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
               }}
               className="!h-6 !px-2.5 !text-[11px]"
             >

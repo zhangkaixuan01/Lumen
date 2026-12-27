@@ -669,6 +669,8 @@ test('profile saves block overlapping edits and leave the next change saveable',
   await page.goto('/#canvas/' + (await created.json()).id);
   // The workspace also has an account menu while the deep link is still loading.
   await expect(page.getByRole('main').getByRole('button', { name: 'Profile', exact: true })).toBeVisible();
+  const more = page.getByRole('button', { name: '更多画布操作' });
+  if (await more.isVisible()) await more.click();
   await page.getByRole('button', { name: '工作区回归', exact: true }).click();
   await page.getByRole('button', { name: '设置', exact: true }).first().click();
   const dialog = page.getByRole('dialog', { name: '设置' });
@@ -743,4 +745,46 @@ test('a delayed sharing response stays on its original canvas', async ({ page, r
   await expect(page.getByText('公开只读已开启')).toHaveCount(0);
   expect((await request.get('/api/v1/canvases/' + first + '/shared')).status()).toBe(200);
   expect((await request.get('/api/v1/canvases/' + next + '/shared')).status()).toBe(404);
+});
+
+test('mixed uploads stay separated after fit and reload', async ({ page, request }, testInfo) => {
+  const { headers } = await login(page, request);
+  const create = await request.post('/api/v1/canvases', { headers, data: { title: '混合上传' } });
+  expect(create.ok()).toBeTruthy();
+  const { id } = await create.json();
+  const names = ['spectrum.png', 'shore-3s.wav', 'chart-4s5.mp4'];
+  const files = names.map((name) => testInfo.outputPath(name));
+  const ffmpeg = execFileSync('.venv/bin/python',
+    ['-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+    { cwd: '../backend', encoding: 'utf8' }).trim();
+  const fixture = (input: string, output: string, ...args: string[]) =>
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', input, ...args, output]);
+  fixture('smptebars=size=640x360', files[0], '-frames:v', '1');
+  fixture('anoisesrc=color=pink:d=3:r=24000:amplitude=0.12:seed=722', files[1],
+    '-af', 'afade=t=in:st=0:d=1.2,afade=t=out:st=1.5:d=1.5', '-c:a', 'pcm_s16le');
+  fixture('testsrc2=duration=4.5:size=640x360:rate=24', files[2],
+    '-an', '-c:v', 'libx264', '-preset', 'fast', '-pix_fmt', 'yuv420p', '-movflags', '+faststart');
+  await page.goto('/#canvas/' + id);
+  const cards = page.locator('.react-flow__node');
+  const checkLayout = async () => {
+    await expect(cards).toHaveCount(3);
+    await page.getByRole('button', { name: '适应画布', exact: true }).click();
+    await expect.poll(async () => cards.evaluateAll((nodes) => {
+      const boxes = nodes.map(node => node.getBoundingClientRect());
+      return boxes.length === 3 && boxes.every((a, i) => a.width > 0 && a.height > 0 &&
+        boxes.slice(i + 1).every(b => a.right < b.left || b.right < a.left ||
+          a.bottom < b.top || b.bottom < a.top));
+    })).toBe(true);
+  };
+  const saved = new Set<string>();
+  page.on('response', (res) => {
+    if (res.request().method() === 'POST' && res.url().endsWith('/canvases/' + id + '/nodes') && res.ok()) {
+      saved.add(res.request().postDataJSON().title);
+    }
+  });
+  await page.locator('[data-creation-rail] input[type=file]').setInputFiles(files);
+  await expect.poll(() => saved.size).toBe(3);
+  await checkLayout();
+  await page.reload();
+  await checkLayout();
 });

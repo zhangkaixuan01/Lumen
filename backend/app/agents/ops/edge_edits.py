@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.audio_guardrails import reconcile_voice_params
 from app.agents.model_policy import clamp_video_params_for_model
 from app.agents.model_selection import resolve_audio_smart_default_with_cards, resolve_smart_default_node_model
 from app.agents.ops.batch_context import BatchContext
@@ -294,6 +295,7 @@ async def dispatch_connect(batch: BatchContext, idx: int, raw_op: dict[str, Any]
             refreshed_conn_video_m = cand_vid_auto_m
 
     eff_target_model_upgrade = val_res.upgrade_target_model or refreshed_conn_audio_m or refreshed_conn_video_m
+    cleared_voice = False
     if eff_target_model_upgrade or params_patch:
         if await _check_node_writable(dst, batch.deps) is None:
             dst_before_up = _node_snapshot(dst)
@@ -331,7 +333,11 @@ async def dispatch_connect(batch: BatchContext, idx: int, raw_op: dict[str, Any]
                                 ce_fix.edge_meta = em_fix
                                 flag_modified(ce_fix, "edge_meta")
                                 batch.upserted_edges[ce_fix.id] = ce_fix
-            if params_patch or (dst.node_type == "video" and eff_target_model_upgrade):
+            if dst.node_type == "audio" and eff_target_model_upgrade:
+                cleared_voice = reconcile_voice_params(
+                    d_params_up, prev_dst_model_low, eff_target_model_upgrade, dcfg_up.get("params") or {}, params_patch
+                )
+            if params_patch or cleared_voice or (dst.node_type == "video" and eff_target_model_upgrade):
                 dcfg_up["params"] = d_params_up
             dst.config = dcfg_up
             flag_modified(dst, "config")
@@ -347,6 +353,8 @@ async def dispatch_connect(batch: BatchContext, idx: int, raw_op: dict[str, Any]
             )
 
     notice_suffix = f"（{val_res.notice}）" if val_res.notice else ""
+    if cleared_voice:
+        notice_suffix += "（已移除旧模型音色，请核对或重选音色）"
 
     if dup_edge is not None:
         before_meta = copy.deepcopy(dict(dup_edge.edge_meta or {}))

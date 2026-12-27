@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   buildChangesetSummaryParts,
+  generationOutcomeParts,
   formatCostCny,
   formatHm,
   getModalityIcon,
@@ -619,9 +620,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
   const stepCount = displaySteps.length;
   const hasReasoning = Boolean(m.reasoning && m.reasoning.trim());
-  const changesetParts = buildChangesetSummaryParts(m.changesetSummary);
+  const outcomes = generationOutcomeParts(m.generationOutcomes);
+  const changesetParts = buildChangesetSummaryParts(m.changesetSummary, outcomes.length > 0);
   const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
-  const hasCost = typeof m.costCny === 'number' && m.costCny > 0;
+  const hasCost = typeof m.costCny === 'number' &&
+    (m.costCny > 0 || m.hasUnpriced || m.costBasis === 'pending' || m.costBasis === 'unpriced');
   const isCostWarning = Boolean(
     hasCost &&
       typeof m.budgetCny === 'number' &&
@@ -629,12 +632,12 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       m.costCny! / m.budgetCny >= 0.8,
   );
   const hasThinkingDuration = typeof m.thinkingSeconds === 'number';
-  const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost;
+  const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost || outcomes.length > 0;
   const canRevert = Boolean(hasChangeset && m.runId);
   const isRevertingThis = isReverting;
 
-  const factualSegments: string[] = [];
-  if (stepCount > 0) factualSegments.push(`已完成 ${stepCount} 步`);
+  const factualSegments = [...outcomes];
+  if (stepCount > 0) factualSegments.push(`执行 ${stepCount} 步`);
   factualSegments.push(...changesetParts);
 
   const primarySummaryText =
@@ -644,24 +647,29 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         ? `已思考 ${m.thinkingSeconds}s`
         : '';
 
+  const costLabel = m.hasUnpriced || m.costBasis === 'unpriced' ? '部分计价'
+    : m.costBasis === 'exact_usage' ? '用量核算'
+    : m.costBasis === 'pending' ? '待核算' : '预估';
   const costTitle = m.hasUnpriced
     ? '部分未知模型费用未计入估算'
     : m.budgetCny
       ? `单次预算上限 ¥${formatCostCny(m.budgetCny)}`
-      : '本次任务预估花费';
+      : `${costLabel}，以供应商账单为准`;
 
   const showAgentHeader = !prevMessage || prevMessage.role !== 'assistant' || showTimeSep;
 
   const summaryLabelInner = (
     <>
-      {hasFactualSummaryBar ? (
+      {m.generationOutcomes?.failed ? (
+        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
+      ) : hasFactualSummaryBar ? (
         <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" strokeWidth={1.75} />
       ) : (
         <Brain className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
       )}
       {primarySummaryText ? (
         <>
-          <span className="truncate">{primarySummaryText}</span>
+          <span className="truncate" title={primarySummaryText}>{primarySummaryText}</span>
           {hasCost && (
             <span
               title={costTitle}
@@ -671,7 +679,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   : 'text-fg-faint'
               }`}
             >
-              · 约 ¥{formatCostCny(m.costCny!)}
+              · {costLabel} ¥{formatCostCny(m.costCny!)}
               {m.hasUnpriced ? '*' : ''}
             </span>
           )}
@@ -685,7 +693,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               : 'text-fg-faint'
           }`}
         >
-          本次调用约 ¥{formatCostCny(m.costCny!)}
+          {costLabel} ¥{formatCostCny(m.costCny!)}
           {m.hasUnpriced ? '*' : ''}
         </span>
       ) : null}

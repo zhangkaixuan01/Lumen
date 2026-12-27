@@ -15,7 +15,7 @@ import { Badge, Chip, EmptyState, IconButton, Kbd } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
-import { useCanvasStore } from '@/store/useCanvasStore';
+import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenNode } from '@/types/canvas';
 
@@ -32,7 +32,6 @@ const MODALITY_LABELS: Record<string, string> = {
 export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string) => void }) {
   const open = useRuntimeStore((s) => s.searchModalOpen);
   const setOpen = useRuntimeStore((s) => s.setSearchModalOpen);
-  const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const nodes = useCanvasStore((s) => (open ? s.nodes : EMPTY_NODES));
 
   const [q, setQ] = useState('');
@@ -88,8 +87,22 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
   const safeCursor = matches.length > 0 ? Math.min(cursor, matches.length - 1) : 0;
 
   const jumpToNode = (id: string) => {
+    if (!useRuntimeStore.getState().canvasInteractiveLocked) {
+      runWithoutTemporalHistory(() => {
+        useCanvasStore.setState((s) => ({
+          nodes: s.nodes.map((node) =>
+            Boolean(node.selected) === (node.id === id) ? node : { ...node, selected: node.id === id },
+          ),
+          // Delete acts on the combined selection. Do not leave an unrelated
+          // edge selected after jumping to another node.
+          edges: s.edges.some((edge) => edge.selected)
+            ? s.edges.map((edge) => edge.selected ? { ...edge, selected: false } : edge)
+            : s.edges,
+          graphMetaVersion: s.graphMetaVersion + 1,
+        }));
+      });
+    }
     onFocusNode(id);
-    pulseHighlightNode(id);
     setOpen(false);
   };
 
@@ -284,7 +297,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                 <button
                   key={m.id}
                   ref={(el) => {
-                    if (active) el?.scrollIntoView({ block: 'nearest' });
+                    if (active) el?.scrollIntoView?.({ block: 'nearest' });
                   }}
                   type="button"
                   onMouseEnter={() => setCursor(idx)}

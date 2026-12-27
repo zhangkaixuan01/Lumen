@@ -41,7 +41,7 @@ from typing import Any, Literal
 import imageio_ffmpeg
 
 from app.services.image_studio import SubprocessCancelToken, run_ffmpeg_killable
-from app.services.rough_cut import resolve_rough_cut_canvas_size
+from app.services.rough_cut import measured_video_spec, resolve_rough_cut_canvas_size
 from app.services.timeline_spec import (
     MIN_CLIP_SEC,
     MIN_XFADE_SEC,
@@ -2091,7 +2091,22 @@ def render_timeline_media_sync(
             f"限幅前音频峰值达 {peak_db_pre_lim:+.1f}dB（共 {clip_count_clipped} 个窗口超 0dBFS，已由限幅器保护）"
         )
 
+    # Compare the files, not just the requested project duration against the result.
+    video_sources = []
+    for clip in resolved_spec.video_clips:
+        if clip.media_type == "image":
+            continue
+        source = probed_by_key[clip.node_id]
+        video_sources.append(
+            {
+                **measured_video_spec(source.width, source.height, source.duration_sec),
+                "in_sec": clip.in_sec,
+                "out_sec": clip.out_sec,
+            }
+        )
     qc: dict[str, Any] = {
+        "video_sources": video_sources,
+        "video_output": measured_video_spec(final_probe.width, final_probe.height, final_probe.duration_sec),
         "planned_duration_sec": planned_rounded,
         "actual_duration_sec": actual_dur,
         "duration_drift_sec": drift,

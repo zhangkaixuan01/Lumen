@@ -1264,6 +1264,9 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
             assert hit_retry is not None
             assert hit_retry["status"] == "ready"
             assert hit_retry["graceful_landing"] is True
+            assert hit_retry["started_at"] == hit["started_at"] == retry_task_ev.data["started_at"]
+            assert hit_retry["progress"] >= hit["progress"] > 0
+            assert hit_retry["status_message"] == retry_node_ev.data["message"]
 
             r_stop_retry = await client.post(
                 "/api/v1/canvases/cvs_vg_1/runs/run_vg_1/stop",
@@ -1277,6 +1280,14 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
         res_resume = await execute_generation_task(task_id="tsk_vg_1", models=fake_models, storage=storage)
         assert res_resume["status"] == "completed"
         assert res_resume.get("graceful_landed") is True
+        assert {
+            e.data.get("started_at")
+            for e in published
+            if e.type == "task.item.updated"
+            and e.data.get("task_id") == "tsk_vg_1"
+            and e.data.get("status") == "running"
+            and e.data.get("started_at")
+        } == {hit["started_at"]}
         assert create_calls == 1
         assert resume_calls == 1
 

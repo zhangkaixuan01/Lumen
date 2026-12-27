@@ -1253,7 +1253,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px] tabular-nums text-fg-muted">
                     <span className="truncate">{runtime?.message || '正在生成内容'}</span>
                     <span className="shrink-0 font-medium text-accent">
-                      生成中 {Math.max(8, progress)}%
+                      生成中 {progress > 0 && `${progress}%`}
                     </span>
                   </div>
                 ))}
@@ -1276,7 +1276,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                   <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-fg-muted">
                     <span className="truncate">{runtime?.message || '正在生成内容'}</span>
                     <span className="shrink-0 font-medium text-accent">
-                      生成中 {Math.max(8, progress)}%
+                      生成中 {progress > 0 && `${progress}%`}
                     </span>
                   </div>
                 ))}

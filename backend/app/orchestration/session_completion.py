@@ -149,6 +149,7 @@ async def conclude_run(
             deps.changeset,
             deps.steps,
             latest_confirmations,
+            (refreshed_run.state or {}).get("generation_outcomes"),
         )
         msg = Message(
             thread_id=conclude_thread_id,
@@ -163,7 +164,9 @@ async def conclude_run(
                 "search_sources": deps.search_sources,
                 "steps": deps.steps,
                 "changeset_summary": changeset_summary,
+                "generation_outcomes": (refreshed_run.state or {}).get("generation_outcomes"),
                 "folded_action_log": folded_log,
+                "cost_basis": cost_dict.get("cost_basis"),
                 "cost_cny": cost_dict["spent_cny"],
                 "cost_breakdown": cost_dict["breakdown"],
                 "budget_cny": deps.cost.budget_cny,
@@ -228,6 +231,8 @@ async def conclude_run(
                     "search_sources": deps.search_sources,
                     "steps": deps.steps,
                     "changeset_summary": changeset_summary,
+                    "generation_outcomes": msg.metadata_json.get("generation_outcomes"),
+                    "cost_basis": cost_dict.get("cost_basis"),
                     "cost_cny": cost_dict["spent_cny"],
                     "cost_breakdown": cost_dict["breakdown"],
                     "budget_cny": deps.cost.budget_cny,

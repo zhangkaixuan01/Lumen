@@ -981,10 +981,8 @@ async def start_reception_run(
                     cancelled_task_ids=cancelled_task_ids,
                     cancelled_node_ids=cancelled_node_ids,
                 )
-            gen_cny, res_cny = await _recompute_task_costs_ssot(db, active_run.id)
             cost_obj = RunCostTracker.from_dict(st.get("cost"))
-            cost_obj.generation_cny = gen_cny
-            cost_obj.reserved_cny = res_cny
+            await _recompute_task_costs_ssot(db, active_run.id, cost_obj)
             st["cost"] = cost_obj.to_dict()
             active_run.state = st
             flag_modified(active_run, "state")
@@ -1572,9 +1570,7 @@ async def stop_reception_run(
                         )
                     ]
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
-                gen_cny, res_cny = await _recompute_task_costs_ssot(db, run.id)
-                cost_obj.generation_cny = gen_cny
-                cost_obj.reserved_cny = res_cny
+                await _recompute_task_costs_ssot(db, run.id, cost_obj)
                 st["cost"] = cost_obj.to_dict()
                 run.state = st
                 flag_modified(run, "state")

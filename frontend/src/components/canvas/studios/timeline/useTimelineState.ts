@@ -2,13 +2,14 @@
  * Timeline Studio editing state: immutable 50-step undo/redo, selection, track M/S, revision tracking,
  * 3s idle autosave (PUT / POST timeline-draft), 409 conflict + remote (Agent) update detection.
  */
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   createTimelineDraftApi,
   fetchTimelineSnapshotApi,
   isTimelineConflictError,
   saveTimelineDraftApi,
 } from '@/api/timeline';
+import type { TimelinePlaybackApi } from './useTimelinePlayback';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import {
   coerceTimelineSpec,
@@ -29,10 +30,22 @@ const HISTORY_LIMIT = 50;
 const AUTOSAVE_IDLE_MS = 3000;
 const COALESCE_MS = 1200;
 
+// Local editing context belongs to the undo stack, never to the persisted TimelineSpec.
+interface EditFocus {
+  time: number;
+  selection: TimelineSelection;
+}
+
+interface HistoryEntry {
+  spec: TimelineSpec;
+  focus: EditFocus;
+}
+
 interface HistoryState {
   present: TimelineSpec;
-  past: TimelineSpec[];
-  future: TimelineSpec[];
+  past: HistoryEntry[];
+  future: HistoryEntry[];
+  restore: EditFocus | null;
   /** increments on every content change (commit / undo / redo / reset) */
   seq: number;
   /** seq value that is known to be persisted on the server */
@@ -42,11 +55,18 @@ interface HistoryState {
 }
 
 type HistoryAction =
-  | { type: 'commit'; updater: (s: TimelineSpec) => TimelineSpec; key: string | null; now: number }
+  | {
+      type: 'commit';
+      focus: EditFocus;
+      restore: EditFocus | null;
+      updater: (s: TimelineSpec) => TimelineSpec;
+      key: string | null;
+      now: number;
+    }
   | { type: 'backfill'; updater: (s: TimelineSpec) => TimelineSpec }
-  | { type: 'undo' }
-  | { type: 'redo' }
-  | { type: 'reset'; spec: TimelineSpec; keepHistory: boolean; clean: boolean }
+  | { type: 'undo'; focus: EditFocus }
+  | { type: 'redo'; focus: EditFocus }
+  | { type: 'reset'; spec: TimelineSpec; previousFocus: EditFocus | null; clean: boolean }
   | { type: 'markSaved'; seq: number };
 
 function finalizeSpec(next: TimelineSpec): TimelineSpec {
@@ -71,10 +91,11 @@ function historyReducer(state: HistoryState, action: HistoryAction): HistoryStat
         state.past.length > 0;
       const past = coalesce
         ? state.past
-        : [...state.past, state.present].slice(-HISTORY_LIMIT);
+        : [...state.past, { spec: state.present, focus: action.focus }].slice(-HISTORY_LIMIT);
       return {
         ...state,
         present: next,
+        restore: action.restore,
         past,
         future: [],
         seq: state.seq + 1,
@@ -100,9 +121,10 @@ function historyReducer(state: HistoryState, action: HistoryAction): HistoryStat
       const prev = state.past[state.past.length - 1];
       return {
         ...state,
-        present: prev,
+        present: prev.spec,
+        restore: prev.focus,
         past: state.past.slice(0, -1),
-        future: [state.present, ...state.future].slice(0, HISTORY_LIMIT),
+        future: [{ spec: state.present, focus: action.focus }, ...state.future].slice(0, HISTORY_LIMIT),
         seq: state.seq + 1,
         coalesceKey: null,
       };
@@ -112,8 +134,9 @@ function historyReducer(state: HistoryState, action: HistoryAction): HistoryStat
       const [next, ...rest] = state.future;
       return {
         ...state,
-        present: next,
-        past: [...state.past, state.present].slice(-HISTORY_LIMIT),
+        present: next.spec,
+        restore: next.focus,
+        past: [...state.past, { spec: state.present, focus: action.focus }].slice(-HISTORY_LIMIT),
         future: rest,
         seq: state.seq + 1,
         coalesceKey: null,
@@ -123,7 +146,10 @@ function historyReducer(state: HistoryState, action: HistoryAction): HistoryStat
       const seq = state.seq + 1;
       return {
         present: action.spec,
-        past: action.keepHistory ? [...state.past, state.present].slice(-HISTORY_LIMIT) : [],
+        restore: null,
+        past: action.previousFocus
+          ? [...state.past, { spec: state.present, focus: action.previousFocus }].slice(-HISTORY_LIMIT)
+          : [],
         future: [],
         seq,
         savedSeq: action.clean ? seq : state.savedSeq,
@@ -177,6 +203,7 @@ export function useTimelineState({
 }: UseTimelineStateArgs) {
   const [hist, dispatch] = useReducer(historyReducer, undefined, () => ({
     present: createEmptySpec(),
+    restore: null,
     past: [],
     future: [],
     seq: 0,
@@ -194,6 +221,23 @@ export function useTimelineState({
   const [remoteUpdate, setRemoteUpdate] = useState<RemoteUpdateInfo | null>(null);
   const [selection, setSelection] = useState<TimelineSelection>(null);
   const [trackMix, setTrackMix] = useState<TrackMixMap>(DEFAULT_TRACK_MIX);
+
+  const playbackRef = useRef<Pick<TimelinePlaybackApi, 'getTime' | 'pause' | 'seek'> | null>(null);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const currentFocus = useCallback((): EditFocus => ({
+    time: playbackRef.current?.getTime() ?? 0,
+    selection: selectionRef.current,
+  }), []);
+
+  // Seek only after playback sees the restored layout. Seeking before it could
+  // incorrectly clamp the old cursor to the end of a shorter replacement.
+  useLayoutEffect(() => {
+    if (!hist.restore) return;
+    setSelection(hist.restore.selection);
+    playbackRef.current?.pause();
+    playbackRef.current?.seek(hist.restore.time);
+  }, [hist.restore]);
 
   const spec = hist.present;
   const normalizedDraftTitle = draftTitle.trim();
@@ -285,7 +329,7 @@ export function useTimelineState({
       dispatch({
         type: 'reset',
         spec: finalized,
-        keepHistory: false,
+        previousFocus: null,
         clean: opts.markClean !== false,
       });
       saveStateRef.current = 'idle';
@@ -355,18 +399,31 @@ export function useTimelineState({
   );
 
   const commit = useCallback(
-    (updater: (s: TimelineSpec) => TimelineSpec, opts?: { coalesceKey?: string }) => {
-      dispatch({ type: 'commit', updater, key: opts?.coalesceKey ?? null, now: Date.now() });
+    (
+      updater: (s: TimelineSpec) => TimelineSpec,
+      opts?: { coalesceKey?: string; select?: TimelineSelection; pauseAt?: number },
+    ) => {
+      const focus = currentFocus();
+      const selection = opts?.select === undefined ? focus.selection : opts.select;
+      dispatch({
+        type: 'commit',
+        focus,
+        restore: opts?.pauseAt === undefined ? null : { time: opts.pauseAt, selection },
+        updater,
+        key: opts?.coalesceKey ?? null,
+        now: Date.now(),
+      });
+      if (opts?.select !== undefined && opts.pauseAt === undefined) setSelection(opts.select);
     },
-    [],
+    [currentFocus],
   );
 
   const backfillDurations = useCallback((updater: (s: TimelineSpec) => TimelineSpec) => {
     dispatch({ type: 'backfill', updater });
   }, []);
 
-  const undo = useCallback(() => dispatch({ type: 'undo' }), []);
-  const redo = useCallback(() => dispatch({ type: 'redo' }), []);
+  const undo = useCallback(() => dispatch({ type: 'undo', focus: currentFocus() }), [currentFocus]);
+  const redo = useCallback(() => dispatch({ type: 'redo', focus: currentFocus() }), [currentFocus]);
 
   const saveNow = useCallback(async (): Promise<boolean> => {
     const readSaveState = (): TimelineSaveState => saveStateRef.current;
@@ -591,7 +648,7 @@ export function useTimelineState({
         return;
       }
       setBaseRevision(rev);
-      dispatch({ type: 'reset', spec: finalizedRemote, keepHistory: true, clean: true });
+      dispatch({ type: 'reset', spec: finalizedRemote, previousFocus: currentFocus(), clean: true });
       setRemoteUpdate(null);
       return;
     }
@@ -616,13 +673,13 @@ export function useTimelineState({
     const ru = remoteUpdate;
     if (!ru) return;
     setBaseRevision(ru.revision);
-    dispatch({ type: 'reset', spec: finalizeSpec(ru.spec), keepHistory: true, clean: true });
+    dispatch({ type: 'reset', spec: finalizeSpec(ru.spec), previousFocus: currentFocus(), clean: true });
     setRemoteUpdate(null);
     setConflictRevision(null);
     saveStateRef.current = 'idle';
     setSaveState('idle');
     setSaveError(null);
-  }, [remoteUpdate, setBaseRevision]);
+  }, [currentFocus, remoteUpdate, setBaseRevision]);
 
   /** Resolve a 409: reload authoritative server version, or overwrite it with the local spec. */
   const resolveConflict = useCallback(
@@ -674,7 +731,7 @@ export function useTimelineState({
               dispatch({
                 type: 'reset',
                 spec: finalizeSpec(authoritative),
-                keepHistory: true,
+                previousFocus: currentFocus(),
                 clean: true,
               });
               setRemoteUpdate(null);
@@ -710,7 +767,7 @@ export function useTimelineState({
       setSaveError(null);
       await saveNowRef.current();
     },
-    [conflictRevision, remoteUpdate, setBaseRevision, setSavedTitle],
+    [conflictRevision, currentFocus, remoteUpdate, setBaseRevision, setSavedTitle],
   );
 
   const toggleTrackMute = useCallback((id: keyof TrackMixMap) => {
@@ -731,6 +788,7 @@ export function useTimelineState({
     spec,
     layout,
     commit,
+    playbackRef,
     backfillDurations,
     undo,
     redo,

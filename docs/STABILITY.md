@@ -17,6 +17,12 @@ uv run --frozen alembic check
 
 升级前先排空旧版媒体任务并停止旧 Worker。第二轮把媒体配额调整为同一 Redis 库的所有 Worker 共享。混跑旧版和新版 Worker 会破坏这一约束。重新连接的 PATCH 增加了端点与关联修改，更新已有时间轴标题需要原始标题，请在 API 与 Worker 就绪后再发布前端。
 
+## 语音与用量自检
+
+在 Worker 的 `backend` 目录用 `.venv/bin/python -c 'from python_socks.async_.asyncio import Proxy; import websockets; print("WebSocket + SOCKS OK")'` 检查语音识别的代理依赖。这一步只加载模块，不连接供应商。若缺少模块，请按锁文件同步 Worker 依赖。服务端返回 403 时，另行核对对应语音资源、应用和音色授权。
+
+按运行核费时，分别检查预留、生成调用、对话和分析工具。运行结束后，迟到用量会更新运行和回复金额。手动提取字幕等独立调用可能没有运行号，按调用记录另计。检查恢复流程时可在隔离环境运行 `pytest -n0 tests/test_run_costs.py tests/test_generation_progress.py`，覆盖迟到结算、崩溃遗留记录和任务恢复。
+
 ## 编辑与协作约定
 
 - 前端根据实际改动构造 PATCH。标题、提示词等会带上 `expected` 中的原值。同一字段已变化时返回 409，客户端请求重新同步。其他集成应采用同样的条件写入方式。未附条件的旧客户端仍可以提交一般字段。

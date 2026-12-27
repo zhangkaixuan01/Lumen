@@ -61,6 +61,7 @@ import {
   removeOfflineItems,
   removeSelected,
   setTransition,
+  splitAtPlayhead,
   updateAudioClip,
   updateCue,
   updateVideoClip,
@@ -72,13 +73,13 @@ import {
   collectAllIds,
   formatSec,
   formatTimecode,
+  formatVideoMeasurement,
   normalizeSpecClient,
   parseSrtToCues,
   realignUpdatedRefs,
   round2,
   round3,
   serializeCuesToSrt,
-  splitVideoClip,
   validateSpecForRender,
 } from './timelineMath';
 import { useTimelineStudio } from './TimelineStudioContext';
@@ -1250,11 +1251,7 @@ export function ClipInspectorPanel({
           className="w-full"
           disabled={!canSplitHere}
           onClick={() =>
-            runAction((s) => {
-              const res = splitVideoClip(s, clip.clip_id, playback.getTime());
-              if ('error' in res) return res;
-              return { spec: res.spec };
-            })
+            runAction((s) => splitAtPlayhead(s, clip.clip_id, playback.getTime()))
           }
           icon={<Scissors className="h-3.5 w-3.5" />}
           title={canSplitHere ? '在当前播放头处将此镜头一分为二' : '请先将播放头移入本镜画面区间内'}
@@ -1999,7 +1996,11 @@ export function ClipInspectorPanel({
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 成片渲染完成
               </span>
-              {renderJob.result.duration_sec ? (
+              {renderJob.result.qc?.video_output ? (
+                <span className="font-mono text-[11px] text-fg-muted tabular-nums">
+                  {formatVideoMeasurement(renderJob.result.qc.video_output)}
+                </span>
+              ) : renderJob.result.duration_sec ? (
                 <span className="font-mono text-[11px] text-fg-muted tabular-nums">
                   {round2(renderJob.result.duration_sec)}s · {renderJob.result.width}×{renderJob.result.height}
                 </span>
@@ -2014,6 +2015,20 @@ export function ClipInspectorPanel({
 
             {renderJob.result.qc && (
               <div className="space-y-0.5 text-[11px] text-fg-muted">
+                {renderJob.result.qc.video_sources?.length ? (
+                  <details className="rounded-md bg-panel/75 px-2 py-1">
+                    <summary className="cursor-pointer">核对源视频与导出规格</summary>
+                    {renderJob.result.qc.video_sources.map((source, i) => (
+                      <div key={i} className="mt-1 tabular-nums">
+                        源视频 {i + 1} · {formatVideoMeasurement(source)}
+                        {source.in_sec != null && source.out_sec != null && (
+                          <div>取段 {formatTimecode(source.in_sec)} – {formatTimecode(source.out_sec)}</div>
+                        )}
+                      </div>
+                    ))}
+                    <p className="mt-1 text-fg-faint">时长来自媒体文件，未逐帧比对。</p>
+                  </details>
+                ) : null}
                 {typeof renderJob.result.qc.clip_count_clipped === 'number' &&
                   renderJob.result.qc.clip_count_clipped > 0 && (
                     <div className="text-warn">

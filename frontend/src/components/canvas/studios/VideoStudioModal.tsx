@@ -1,3 +1,4 @@
+import { capturedFrameLabels } from '@/lib/mediaLabels';
 import { captureMediaTarget } from '../nodes/shared/mediaTarget';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
@@ -466,11 +467,13 @@ export function VideoStudioModal() {
     setBusyMessage('正在提取高清视频帧...');
     const op = beginOperation(activeNode.id);
     try {
-      const label = mode === 'first' ? '首帧截图' : mode === 'last' ? '尾帧截图' : '当前帧截图';
+      const { title, label, filename } = capturedFrameLabels(
+        activeNode.data.title, mode, videoRef.current?.currentTime,
+      );
       const file = await captureVideoFrameToFile(
         activeVideoUrl,
         mode,
-        `${activeNode.id}_${mode}.png`,
+        filename,
         videoRef.current,
         { canvasId: originCanvasId, nodeId: activeNode.id },
       );
@@ -513,7 +516,7 @@ export function VideoStudioModal() {
         { w: targetCardW, h: targetCardH },
       );
       const nid = addNode('image', pos, {
-        title: `${activeNode.data.title} · ${label}`,
+        title,
         executionMode: 'manual',
         prompt: `来自视频「${activeNode.data.title}」的${label}`,
         params: {
@@ -831,7 +834,7 @@ export function VideoStudioModal() {
           const frameFile = await captureVideoFrameToFile(
             activeVideoUrl,
             'last',
-            `${activeNode.id}_extend_last_frame.png`,
+            capturedFrameLabels(activeNode.data.title, 'last').filename,
             videoRef.current,
             { canvasId: originCanvasId, nodeId: activeNode.id },
           );

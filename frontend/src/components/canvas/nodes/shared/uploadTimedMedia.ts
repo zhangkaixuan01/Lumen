@@ -20,7 +20,7 @@ export async function uploadTimedMedia(
   const video = initial.modality === 'video';
   const { setNodeRuntime } = useRuntimeStore.getState();
   setNodeRuntime(id, {
-    status: 'generating', progress: 40, message: video ? '上传视频中...' : '上传音频中...',
+    status: 'generating', progress: 40, startedAt: new Date().toISOString(), message: video ? '上传视频中...' : '上传音频中...',
   });
   const token = Symbol();
   activeUploads.set(id, token);

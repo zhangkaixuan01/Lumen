@@ -21,7 +21,7 @@ import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useCanvasStore } from '@/store/useCanvasStore';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
+import { getLastCanvasInteractionAt, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { NodeModality } from '@/types/canvas';
 
 export interface CanvasCreationRailProps {
@@ -154,7 +154,8 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
 
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
     const baseCenter = getViewportCenter();
-    let createdCount = 0;
+    const startedAt = Date.now();
+    const createdIds: string[] = [];
     for (let i = 0; i < files.length; i += 1) {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const file = files[i];
@@ -167,10 +168,8 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         const asset = await uploadAssetApi(file, resolveActiveCanvasUploadSpace());
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const modality: NodeModality = check.modality;
-        const curNodes = useCanvasStore.getState().nodes;
-        const pos = findNonOverlappingPosition(baseCenter, curNodes, i);
         const cleanTitle = file.name.replace(/\.[^.]+$/, '').slice(0, 40) || '上传素材';
-        const nid = addNode(modality, pos, {
+        const nid = addNode(modality, baseCenter, {
           title: cleanTitle,
           executionMode: 'manual',
           params: { is_uploaded: true, source: 'upload' },
@@ -182,7 +181,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         });
         if (nid) {
           setNodeRuntime(nid, { status: 'done', progress: 100 });
-          createdCount += 1;
+          createdIds.push(nid);
         }
       } catch (err) {
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
@@ -190,8 +189,17 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
       }
     }
     if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-    if (createdCount > 0) {
-      showToast(`已导入 ${createdCount} 个素材节点`, 'success');
+    if (createdIds.length > 0) {
+      showToast(`已导入 ${createdIds.length} 个素材节点`, 'success');
+      const runtime = useRuntimeStore.getState();
+      if (
+        createdIds.length > 1 &&
+        runtime.canvasToolMode === 'select' &&
+        !runtime.localEditingNodeId &&
+        getLastCanvasInteractionAt() <= startedAt
+      ) {
+        runtime.requestViewportFocus({ nodeIds: createdIds, ts: Date.now() });
+      }
     }
   };
 

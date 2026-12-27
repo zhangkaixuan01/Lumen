@@ -43,6 +43,7 @@ import {
   removeSelected,
   reorderVideo,
   setTransition,
+  splitAtPlayhead,
   toggleMuteSelected,
   updateAudioClip,
   updateCue,
@@ -61,7 +62,6 @@ import {
   round2,
   round3,
   snapTime,
-  splitVideoClip,
 } from './timelineMath';
 import {
   TIMELINE_DND_MIME,
@@ -498,12 +498,7 @@ export function TimelineTracksPanel() {
       return;
     }
     const cid = targetClipId;
-    runAction((s) => {
-      const res = splitVideoClip(s, cid, t);
-      if ('error' in res) return res;
-      if (res.warnings.length > 0) notify(res.warnings[0], 'info');
-      return { spec: res.spec };
-    });
+    runAction((s) => splitAtPlayhead(s, cid, t));
   }, [layout, notify, playback, runAction, selection]);
 
   const handleAddCueAtPlayhead = useCallback(() => {

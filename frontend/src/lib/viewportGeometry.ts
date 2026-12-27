@@ -1,6 +1,6 @@
 import type { WheelEvent as ReactWheelEvent } from 'react';
-import { nodeSize } from './flowGeometry';
-import type { LumenNode } from '@/types/canvas';
+import { fitNaturalMediaDims, MAX_MEDIA_CARD_SIZE, nodeSize } from './flowGeometry';
+import type { LumenNode, MediaNodeData, NodeModality } from '@/types/canvas';
 
 /**
  * Normalize Shift+Wheel across Windows/Linux and macOS so horizontal panning works consistently:
@@ -122,8 +122,41 @@ const FOOTER_BELOW_CLEARANCE = 22;
 const AABB_GAP_X = 22;
 const AABB_GAP_Y = 20;
 
+// Uploaded images and videos can expand after their poster or media metadata loads.
+// Reserve space before insertion, without moving cards the user already arranged.
+function uploadCardSize(modality: NodeModality, data: Partial<MediaNodeData>) {
+  if (modality === 'audio') return { w: 336, h: 196 };
+  if (modality === 'text') return { w: data.cardWidth ?? 248, h: data.cardHeight ?? 278 };
+  if (data.cardWidth && data.cardHeight) return { w: data.cardWidth, h: data.cardHeight };
+  const { width, height } = data.output ?? {};
+  return width && height && width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height)
+    ? fitNaturalMediaDims(width, height)
+    : undefined;
+}
+
+const UNKNOWN_MEDIA_SIZE = { w: MAX_MEDIA_CARD_SIZE, h: MAX_MEDIA_CARD_SIZE };
+
+export function placeUploadedNode(
+  base: { x: number; y: number },
+  nodes: LumenNode[],
+  modality: NodeModality,
+  patch: Partial<MediaNodeData>,
+) {
+  const size = uploadCardSize(modality, patch);
+  const persistSize = size && (modality === 'image' || modality === 'video');
+  return {
+    position: findNonOverlappingPosition(base, nodes, size ?? UNKNOWN_MEDIA_SIZE),
+    patch: persistSize ? { ...patch, cardWidth: size.w, cardHeight: size.h } : patch,
+  };
+}
+
 function getNodeAabb(node: LumenNode): { left: number; right: number; top: number; bottom: number } {
-  const { width: w, height: cardH } = nodeSize(node);
+  let { width: w, height: cardH } = nodeSize(node);
+  if (node.type === 'mediaNode' && node.data.params?.is_uploaded) {
+    const size = uploadCardSize(node.data.modality, node.data) ?? UNKNOWN_MEDIA_SIZE;
+    w = Math.max(w, size.w);
+    cardH = Math.max(cardH, size.h);
+  }
   const x = Number.isFinite(node.position.x) ? node.position.x : 0;
   const y = Number.isFinite(node.position.y) ? node.position.y : 0;
   return {

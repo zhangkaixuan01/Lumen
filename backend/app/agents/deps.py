@@ -30,6 +30,9 @@ class RunCostTracker:
     tools_cny: float = 0.0
     reserved_cny: float = 0.0
     has_unpriced: bool = False
+    cost_basis: str = "estimated"
+    auxiliary_cny: float = 0.0
+    unaudited_llm_cny: float = 0.0
 
     @property
     def spent_cny(self) -> float:
@@ -66,6 +69,9 @@ class RunCostTracker:
                 "tools": round(self.tools_cny, 6),
             },
             "has_unpriced": self.has_unpriced,
+            "cost_basis": self.cost_basis,
+            "auxiliary_cny": self.auxiliary_cny,
+            "unaudited_llm_cny": self.unaudited_llm_cny,
         }
 
     @classmethod
@@ -83,6 +89,9 @@ class RunCostTracker:
             tools_cny=float(raw_tools or 0.0),
             reserved_cny=float(d.get("reserved_cny") or 0.0),
             has_unpriced=bool(d.get("has_unpriced", False)),
+            cost_basis=str(d.get("cost_basis") or "estimated"),
+            auxiliary_cny=float(d.get("auxiliary_cny") or 0.0),
+            unaudited_llm_cny=float(d.get("unaudited_llm_cny") or 0.0),
         )
 
 

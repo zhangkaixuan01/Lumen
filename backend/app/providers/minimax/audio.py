@@ -21,6 +21,8 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import Settings
+from app.core.model_catalog import MINIMAX_SPEECH_MAX_CHARACTERS
+from app.core.pricing import estimate_minimax_speech_characters
 from app.providers._async_utils import (
     _close_client_safely,
     _current_loop_id,
@@ -597,7 +599,8 @@ class MiniMaxAudioProvider(AudioProvider):
         clean_text = str(req.text or "").strip()
         if not clean_text:
             raise ValueError("MiniMax Speech 2.8 语音合成文本不能为空")
-        capped_text = clean_text[:10_000]
+        if len(clean_text) > MINIMAX_SPEECH_MAX_CHARACTERS:
+            raise ValueError(f"MiniMax Speech 单次朗读最多 {MINIMAX_SPEECH_MAX_CHARACTERS} 字符，请拆分台词后重试。")
 
         params = dict(req.params or {})
         eff_voice_id = resolve_minimax_voice_id(req.voice_id or str(params.get("voice_id") or ""))
@@ -642,7 +645,7 @@ class MiniMaxAudioProvider(AudioProvider):
 
         payload: dict[str, Any] = {
             "model": wire_model,
-            "text": capped_text,
+            "text": clean_text,
             "stream": False,
             "output_format": "hex",
             "voice_setting": voice_setting,
@@ -821,10 +824,12 @@ class MiniMaxAudioProvider(AudioProvider):
 
             await _safe_progress(on_progress, 85, "MiniMax 语音合成完成，正在转存至对象存储...")
 
-            usage_obj: dict[str, Any] = {
-                **extra_info,
-                "characters": char_count if char_count > 0 else len(payload["text"]),
-            }
+            usage_obj = dict(extra_info)
+            if char_count > 0:
+                usage_obj["characters"] = char_count
+            else:
+                # Keep local estimates distinguishable from metered usage.
+                usage_obj["estimated_characters"] = estimate_minimax_speech_characters(payload["text"])
             if duration_sec is not None:
                 usage_obj["duration"] = duration_sec
 

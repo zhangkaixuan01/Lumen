@@ -73,6 +73,22 @@ export const HIGH_COST_APPROVAL_THRESHOLD_CNY = 10;
 /** Centralized CNY estimation tariffs (verified 2026-12; exact vendor usage settles post-completion). */
 export const DOMESTIC_MODELS_TARIFF_VERIFIED_DATE = '2026-12';
 export const ESTIMATED_TARIFF_CNY = {
+  seedreamPerImg: {
+    '5.5': [0.28, 0.35],
+    '5.0-pro': [0.30, 0.38],
+    '5.0-lite': [0.22, 0.30],
+    flash: [0.12, 0.18],
+    default: [0.25, 0.35],
+  },
+  seedancePerMillion: {
+    '2.6': { noVideo: 70, withVideo: 42 },
+    '2.5': { noVideo: 70, withVideo: 42 },
+    '2.5-flash': { noVideo: 37, withVideo: 22 },
+    '2.0': { noVideo: 46, withVideo: 28 },
+    '2.0-flash': { noVideo: 28, withVideo: 18 },
+    '1.5': { noVideo: 16, withVideo: 16, noAudio: 8 },
+    '1.5-flash': { noVideo: 10, withVideo: 10, noAudio: 5 },
+  },
   dashscopeImagePerImg: 0.5,
   minimaxSpeechHdPer1kChars: 0.7,
   minimaxSpeechTurboPer1kChars: 0.4,
@@ -120,6 +136,72 @@ function is4kImageSize(rawSize: unknown): boolean {
   return s.includes('3840') || s.includes('4096');
 }
 
+function seedreamTier(spec: string): keyof typeof ESTIMATED_TARIFF_CNY.seedreamPerImg {
+  if (spec.includes('flash')) return 'flash';
+  if (/5[-.]5/.test(spec)) return '5.5';
+  if (/5[-.]0-pro/.test(spec)) return '5.0-pro';
+  if (/5[-.]0/.test(spec)) return '5.0-lite';
+  return 'default';
+}
+
+const seedanceFramePixels: Readonly<Record<string, number>> = {
+  '480p': 854 * 480,
+  '720p': 1280 * 720,
+  '1080p': 1920 * 1080,
+  '4k': 3840 * 2160,
+};
+
+function quoteSeedance(
+  spec: string,
+  p: Record<string, unknown>,
+  resolution: string,
+  duration: unknown,
+  draft: boolean,
+): number {
+  const fast = /flash|fast|mini|lite/.test(spec);
+  const tier = isSeedance26Model(spec) ? '2.6'
+    : isSeedance20Model(spec) ? fast ? '2.0-flash' : '2.0'
+    : /seedance-?1[-.]5/.test(spec) ? fast ? '1.5-flash' : '1.5'
+    : fast ? '2.5-flash' : '2.5';
+  const rates = ESTIMATED_TARIFF_CNY.seedancePerMillion[tier];
+  const taskType = String(p.omni_reference_task_type || p.video_mode || '').trim().toLowerCase();
+  const hasVideo = [p.reference_videos, p.reference_video_urls, p.reference_video_url]
+    .some(v => Array.isArray(v) ? v.length > 0 : Boolean(v)) ||
+    coerceParamBool(p.video_input) ||
+    ['edit', 'extend'].includes(taskType);
+  const rate = 'noAudio' in rates && p.generate_audio != null && !coerceParamBool(p.generate_audio)
+    ? rates.noAudio
+    : hasVideo ? rates.withVideo : rates.noVideo;
+  const max = tier.startsWith('2.0') ? 15 : 30;
+  const seconds = Math.max(4, Math.min(max, coerceDurationSec(duration, 5, 10)));
+  if (tier === '2.5' && String(p.draft_task_id || '').trim()) {
+    resolution = resolution === '4k' ? '4k' : '1080p';
+  } else if (tier === '2.6' && resolution === '480p') {
+    resolution = '720p';
+  } else if (draft && tier.startsWith('2.5')) {
+    resolution = '480p';
+  } else if (tier.endsWith('-flash') && ['1080p', '4k'].includes(resolution)) {
+    resolution = '720p';
+  }
+  // Use the same 24 fps + endpoint and reference duration policy as the backend.
+  let frames = 24 * seconds + 1;
+  if (hasVideo) {
+    const source = numericParam(p.reference_video_duration);
+    const inputFrames = Math.ceil(24 * Math.min(source > 0 ? source : seconds, max));
+    if (source > 0 && taskType === 'edit') {
+      frames = Math.max(4 * 24, inputFrames) + 1;
+    }
+    frames += inputFrames;
+  }
+  const pixels = Object.hasOwn(seedanceFramePixels, resolution)
+    ? seedanceFramePixels[resolution]
+    : seedanceFramePixels['720p'];
+  const tokens = Math.floor(pixels * frames / 1024);
+  return roundQuote(tokens * rate / 1_000_000);
+}
+
+const hanCharacter = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{2fa1f}\u{30000}-\u{323af}]/u;
+
 /** Exact frontend mirror of `backend/app/core/pricing.py:estimate_generation_cost_cny`. */
 export function estimateGenerationCostCny(
   modality: NodeModalityKey,
@@ -135,12 +217,13 @@ export function estimateGenerationCostCny(
       return ESTIMATED_TARIFF_CNY.minimaxMusicPerSong;
     }
     if (isMiniMaxSpeechModel(normalizedSpec)) {
-      const textSample = String(p.text || p.prompt || '').trim();
+      const textSample = String(p.prompt || p.text || '').trim();
       const rate1k = isMiniMaxSpeechTurboModel(normalizedSpec)
         ? ESTIMATED_TARIFF_CNY.minimaxSpeechTurboPer1kChars
         : ESTIMATED_TARIFF_CNY.minimaxSpeechHdPer1kChars;
       if (textSample) {
-        return roundQuote(Math.max(0.0001, (Array.from(textSample).length / 1000) * rate1k));
+        const chars = Array.from(textSample).reduce((n, ch) => n + (hanCharacter.test(ch) ? 2 : 1), 0);
+        return roundQuote((chars / 1000) * rate1k);
       }
       // Without text the server uses its minimum estimate regardless of duration.
       return 0.05;
@@ -252,14 +335,7 @@ export function estimateGenerationCostCny(
     }
 
     const size = String(p.size || p.resolution || '2K').toUpperCase();
-    let unit = 0.25;
-    if (mspec.includes('flash')) {
-      unit = 0.16;
-    } else if (is4kImageSize(size)) {
-      unit = 0.35;
-    } else if (size.includes('1K')) {
-      unit = 0.18;
-    }
+    const unit = ESTIMATED_TARIFF_CNY.seedreamPerImg[seedreamTier(mspec)][is4kImageSize(size) ? 1 : 0];
     const options = p.sequential_image_generation_options;
     const seqOpt = options && typeof options === 'object' && Object.keys(options).length === 0
       ? p.sequential_count
@@ -290,21 +366,12 @@ export function estimateGenerationCostCny(
     // Estimate persisted inputs the way core/pricing.py reads them. Clamping to
     // the current UI options would change the tier for older nodes.
     const draft = coerceParamBool(p.is_draft === undefined ? p.draft : p.is_draft);
-    let resStr = String(p.resolution || '720p').trim().toLowerCase();
+    const resStr = String(p.resolution || '720p').trim().toLowerCase();
     const hasExplicitDur =
       p.duration !== undefined && p.duration !== null && String(p.duration).trim() !== '';
     const rawAudioDur = p.audio_drive_duration || p.duration_sec || p.audio_duration || p.estimated_duration;
     const hasRawAudioDur =
       rawAudioDur !== undefined && rawAudioDur !== null && String(rawAudioDur).trim() !== '';
-    const hasRefAudios = Array.isArray(p.reference_audios)
-      ? p.reference_audios.length > 0
-      : Boolean(p.reference_audios);
-    const isAudioDrive = Boolean(
-      coerceParamBool(p.audio_drive) ||
-        coerceParamBool(p.has_slot_audio_drive) ||
-        hasRefAudios ||
-        hasRawAudioDur,
-    );
 
     if (isWan22S2vModel(normalizedSpec)) {
       // S2V bills fractional seconds from the driving audio before node duration.
@@ -409,61 +476,7 @@ export function estimateGenerationCostCny(
       return roundQuote(rate * dur);
     }
 
-    const isFlashVid = mspec.includes('flash');
-    const isSeedance20 = isSeedance20Model(normalizedSpec);
-    const isSeedance26 = isSeedance26Model(normalizedSpec);
-    const maxSeedanceDur = isSeedance20 ? 15 : 30;
-    const hasDraftUpscale = Boolean(String(p.draft_task_id || '').trim());
-
-    let dur = 5;
-    if (hasExplicitDur) {
-      dur = Math.max(4, Math.min(maxSeedanceDur, coerceDurationSec(p.duration, 5, 10)));
-    } else if (hasRawAudioDur) {
-      dur = Math.max(4, Math.min(maxSeedanceDur, coerceDurationSec(rawAudioDur, 5, 10)));
-    }
-
-    if (isSeedance26 && resStr === '480p') {
-      resStr = '720p';
-    }
-
-    if (
-      !isSeedance26 &&
-      !hasDraftUpscale &&
-      ((draft && !isSeedance20) || resStr === '480p')
-    ) {
-      // Scale 480p / draft linearly at ¥0.20/s (5s = ¥1.0, 10s = ¥2.0, 30s = ¥6.0)
-      let draftBase = 1.0 * (dur / 5.0);
-      if (isAudioDrive) draftBase *= 1.15;
-      return roundQuote(isFlashVid ? draftBase * 0.6 : draftBase);
-    }
-
-    if (hasDraftUpscale && resStr !== '1080p' && resStr !== '4k') {
-      resStr = '1080p';
-    }
-
-    let base: number;
-    if (isFlashVid) {
-      // Linear ¥0.30/s (5s = ¥1.5, 10s = ¥3.0, 30s = ¥9.0); Flash max resolution is 720p
-      base = 0.3 * dur;
-    } else if (dur >= 8) {
-      // Linear ¥0.48/s (8s = ¥3.84, 10s = ¥4.8, 15s = ¥7.2, 30s = ¥14.4)
-      base = 4.8 * (dur / 10.0);
-    } else {
-      // Linear ¥0.50/s (4s = ¥2.0, 5s = ¥2.5, 6s = ¥3.0, 7s = ¥3.5)
-      base = 2.5 * (dur / 5.0);
-    }
-
-    if (!isFlashVid) {
-      if (resStr === '4k') base *= 2.0;
-      else if (resStr === '1080p') base *= 1.25;
-    }
-    if (p.generate_audio != null && !coerceParamBool(p.generate_audio)) {
-      base *= 0.85;
-    }
-    if (isAudioDrive) {
-      base *= 1.15;
-    }
-    return roundQuote(base);
+    return quoteSeedance(mspec, p, resStr, durationInput, draft);
   }
   return 0;
 }

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import math
 import re
 from collections.abc import Iterable
@@ -14,10 +13,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.agents.audio_guardrails import (
+    check_spoken_script_length,
+    drop_stale_voice_bindings,
+    extract_spoken_script_for_target,
+    is_minimax_music_spec,
+    is_spoken_request,
+    is_verbatim_tts_audio_target,
+    reconcile_voice_params,
+)
 from app.agents.deps import RunCostTracker
 from app.agents.model_policy import (
     clamp_video_params_for_model,
-    is_voice_clone_audio_model,
     resolve_seed_audio_1_5_task,
 )
 from app.agents.ops.edge_rollback import remove_auto_edges
@@ -43,79 +50,14 @@ from app.orchestration.node_status_utils import (
 )
 from app.orchestration.session_policy import dependent_scope
 from app.orchestration.session_policy import requires_high_cost_approval as requires_high_cost_approval
+from app.orchestration.video_pricing import load_video_quote_context
 from app.providers.registry import get_registry_for_credentials
-from app.services.tts_prompt_sanitizer import extract_spoken_script_for_verbatim_tts
 
 if TYPE_CHECKING:
     from app.models.user import User
 
 _ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION = require_user_credentials_for_generation
 
-
-_NON_VERBATIM_SEED_AUDIO_10_PURPOSES = (
-    "music",
-    "sfx",
-    "bgm",
-    "sound_effect",
-    "separate",
-    "split",
-    "stem",
-    "stems",
-    "dubbing",
-    "dub",
-    "translate_dub",
-)
-
-
-_MINIMAX_PARALINGUISTIC_TAG_RE = re.compile(
-    r"\((?:laughs|sighs|gasps|coughs|chuckle)\)|<#\d+(?:\.\d+)?#>",
-    re.IGNORECASE,
-)
-_VOLC_ONLY_VOICE_PREFIXES = (
-    "speaker://",
-    "file://",
-    "zh_",
-    "en_female_",
-    "en_male_",
-    "multi_",
-    "icl_",
-    "vcl_",
-    "s_",
-    "saturn_",
-    "uranus_",
-    "bv",
-)
-_MINIMAX_ONLY_VOICE_PREFIXES = (
-    "chinese (mandarin)_",
-    "chinese (yue)_",
-    "cantonese_",
-    "english_",
-    "japanese_",
-    "korean_",
-    "male-qn-",
-    "female-",
-    "presenter_",
-    "audiobook_",
-)
-_MINIMAX_ONLY_VOICE_EXACT = frozenset(
-    {
-        "clever_boy",
-        "cute_boy",
-        "lovely_girl",
-        "cartoon_pig",
-        "bingjiao_dd",
-        "junlang_nanyou",
-        "chunzhen_xuedi",
-        "lengdan_xiongzhang",
-        "badao_shaoye",
-        "tianxin_xiaoling",
-        "qiaopi_mengmei",
-        "wumei_yujie",
-        "diadia_xuemei",
-        "danya_xuejie",
-    }
-)
-_BAILIAN_ONLY_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
 
 _APPROVAL_WHITELISTED_PARAM_KEYS: frozenset[str] = frozenset({"size", "resolution", "ratio", "duration"})
 _EXPLICIT_4K_DIM_RE = re.compile(r"^\s*(\d+)\s*[xX*×]\s*(\d+)\s*$")
@@ -258,81 +200,11 @@ def allows_empty_generation_prompt(
     if mod == "audio":
         if resolve_seed_audio_1_5_task(model_spec, p) in ("dubbing", "separate"):
             return True
-        if "music-3" in m_low or m_low.startswith("minimax:music-"):
+        if is_minimax_music_spec(model_spec):
             return _coerce_param_bool(p.get("is_instrumental")) or bool(str(p.get("lyrics") or "").strip())
         return False
     if mod == "image":
         return _coerce_param_bool(p.get("layer_decomposition"))
-    return False
-
-
-def _is_cross_provider_incompatible_voice_id(raw_voice_id: Any, target_model: str | None) -> bool:
-    vid = str(raw_voice_id or "").strip()
-    tm = str(target_model or "").strip().lower()
-    if not vid or not tm:
-        return False
-    vlow = vid.lower()
-    if tm.startswith("minimax:"):
-        return vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES) or vlow.startswith(_BAILIAN_ONLY_VOICE_PREFIXES)
-    if tm.startswith("volcengine:"):
-        return (
-            vlow.startswith(_MINIMAX_ONLY_VOICE_PREFIXES)
-            or vlow in _MINIMAX_ONLY_VOICE_EXACT
-            or vlow.startswith(_BAILIAN_ONLY_VOICE_PREFIXES)
-        )
-    if tm.startswith("dashscope:"):
-        return (
-            vlow.startswith(_VOLC_ONLY_VOICE_PREFIXES)
-            or vlow.startswith(_MINIMAX_ONLY_VOICE_PREFIXES)
-            or vlow in _MINIMAX_ONLY_VOICE_EXACT
-        )
-    return False
-
-
-def _extract_spoken_script_for_target(
-    raw_prompt: str | None,
-    norm_model: str | None,
-) -> tuple[str, bool]:
-    """Extract spoken TTS script while preserving or stripping MiniMax paralinguistic tags per engine."""
-    is_minimax_speech = bool(norm_model and str(norm_model).strip().lower().startswith("minimax:speech-"))
-    sig = inspect.signature(extract_spoken_script_for_verbatim_tts)
-    if "preserve_paralinguistic_tags" in sig.parameters:
-        cleaned, was_ext = extract_spoken_script_for_verbatim_tts(
-            raw_prompt,
-            preserve_paralinguistic_tags=is_minimax_speech,
-        )
-    else:
-        cleaned, was_ext = extract_spoken_script_for_verbatim_tts(raw_prompt)
-    if not is_minimax_speech and cleaned:
-        stripped = _MINIMAX_PARALINGUISTIC_TAG_RE.sub("", cleaned)
-        stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
-        if stripped and stripped != cleaned:
-            return stripped, True
-    return cleaned, was_ext
-
-
-def _is_verbatim_tts_audio_target(
-    modality: str,
-    norm_model: str | None,
-    merged_params: dict[str, Any] | None,
-) -> bool:
-    if str(modality or "").strip().lower() != "audio" or not norm_model:
-        return False
-    norm_low = str(norm_model).strip().lower()
-    if (
-        is_voice_clone_audio_model(norm_model)
-        or norm_low == "deepseek:deepseek-tts"
-        or norm_low.startswith("minimax:speech-")
-    ):
-        return True
-    if norm_low == "volcengine:seed-audio-1.0":
-        mp = merged_params if isinstance(merged_params, dict) else {}
-        raw_task = str(mp.get("audio_task_type") or "").strip().lower()
-        raw_purp = str(mp.get("purpose") or "").strip().lower()
-        eff_p = raw_purp if raw_task in ("", "generate") else (raw_task or raw_purp)
-        return (
-            eff_p not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES and raw_purp not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
-        )
     return False
 
 
@@ -622,6 +494,16 @@ async def approve_run_pending_generations(
         eff_mod = nd_ov.node_type if nd_ov is not None else str((pt.result_payload or {}).get("modality") or "image")
         override_raw = clean_task_models.get(pt.id)
         param_patch_ov = normalize_modality_approval_param_patch(eff_mod, clean_task_params.get(pt.id))
+        if eff_mod == "audio" and nd_ov is not None:
+            audio_cfg = nd_ov.config or {}
+            audio_task = pt.result_payload or {}
+            audio_model = override_raw or audio_cfg.get("model") or audio_task.get("model_spec")
+            audio_params = {**(audio_task.get("params") or {}), **(audio_cfg.get("params") or {})}
+            if is_spoken_request(audio_model, audio_params):
+                script = str(audio_cfg.get("prompt", pt.instruction or audio_task.get("prompt")) or "").strip()
+                if not script:
+                    raise ValueError(f"节点「{nd_ov.title}」的朗读原文为空，请填写台词再确认")
+                check_spoken_script_length(script, audio_model)
         if override_raw:
             prev_m_raw = (
                 str((pt.result_payload or {}).get("model_spec") or "").strip()
@@ -664,13 +546,16 @@ async def approve_run_pending_generations(
             pl_p_patch.update(param_patch_ov)
             pl_ov["params"] = pl_p_patch
 
-        if eff_mod == "audio" and isinstance(pl_ov.get("params"), dict):
-            pl_p_ov = dict(pl_ov["params"])
-            if _is_cross_provider_incompatible_voice_id(pl_p_ov.get("voice_id"), norm_m):
-                pl_p_ov.pop("voice_id", None)
-                pl_ov["params"] = pl_p_ov
-
         nd_existing_params = dict(((nd_ov.config or {}) if nd_ov is not None else {}).get("params") or {})
+        if eff_mod == "audio":
+            # A node edit may already have changed the model/voice before approval.
+            # Clean BOTH copies: the worker merges task params with node overrides.
+            previous_voice_params = dict(pl_ov.get("params") or {})
+            pl_p_ov = dict(previous_voice_params)
+            reconcile_voice_params(pl_p_ov, prev_m, norm_m, previous_voice_params)
+            reconcile_voice_params(nd_existing_params, prev_m, norm_m, previous_voice_params or nd_existing_params)
+            if previous_voice_params:
+                pl_ov["params"] = pl_p_ov
         if param_patch_ov:
             nd_existing_params.update(param_patch_ov)
         pre_combined_p_ov = {
@@ -729,16 +614,16 @@ async def approve_run_pending_generations(
                 nd_lbl_ov = ((nd_ov.title if nd_ov is not None else "") or pt.title or pt.id).strip()
                 raise ValueError(f"节点「{nd_lbl_ov}」当前提示词为空，切换至 {norm_m} 前请先填写生成提示词")
 
-        is_verbatim_audio_target = _is_verbatim_tts_audio_target(eff_mod, norm_m, merged_p_ov)
+        is_verbatim_audio_target = is_verbatim_tts_audio_target(eff_mod, norm_m, merged_p_ov)
         pl_extracted_prompt: str | None = None
         if is_verbatim_audio_target:
             if "prompt" in pl_ov and isinstance(pl_ov.get("prompt"), str):
-                cleaned_pl_p, pl_was_ext = _extract_spoken_script_for_target(pl_ov.get("prompt"), norm_m)
+                cleaned_pl_p, pl_was_ext = extract_spoken_script_for_target(pl_ov.get("prompt"), norm_m)
                 if pl_was_ext and cleaned_pl_p:
                     pl_ov["prompt"] = cleaned_pl_p
                     pl_extracted_prompt = cleaned_pl_p
             if pt.instruction:
-                cleaned_inst, inst_was_ext = _extract_spoken_script_for_target(pt.instruction, norm_m)
+                cleaned_inst, inst_was_ext = extract_spoken_script_for_target(pt.instruction, norm_m)
                 if inst_was_ext and cleaned_inst:
                     pt.instruction = cleaned_inst
                     if pl_extracted_prompt is None:
@@ -792,16 +677,14 @@ async def approve_run_pending_generations(
                     cfg_changed = True
 
             if eff_mod == "audio" and isinstance(ncfg_ov.get("params"), dict):
-                nd_p_ov = dict(ncfg_ov["params"])
-                if _is_cross_provider_incompatible_voice_id(nd_p_ov.get("voice_id"), norm_m):
-                    nd_p_ov.pop("voice_id", None)
-                    ncfg_ov["params"] = nd_p_ov
+                if nd_existing_params != ncfg_ov["params"]:
+                    ncfg_ov["params"] = nd_existing_params
                     cfg_changed = True
 
             if is_verbatim_audio_target:
                 raw_nd_p = ncfg_ov.get("prompt")
                 if isinstance(raw_nd_p, str) and raw_nd_p.strip():
-                    cleaned_nd_p, nd_was_ext = _extract_spoken_script_for_target(raw_nd_p, norm_m)
+                    cleaned_nd_p, nd_was_ext = extract_spoken_script_for_target(raw_nd_p, norm_m)
                     if nd_was_ext and cleaned_nd_p:
                         if ncfg_ov.get("prompt") != cleaned_nd_p:
                             ncfg_ov["prompt"] = cleaned_nd_p
@@ -879,10 +762,13 @@ async def approve_run_pending_generations(
                             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     cost_obj = RunCostTracker.from_dict(state.get("cost"))
-    gen_cny, res_cny = await _recompute_task_costs_ssot(db, locked_run.id)
-    cost_obj.generation_cny = gen_cny
-    cost_obj.reserved_cny = res_cny
+    await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
 
+    video_quotes = await load_video_quote_context(
+        db,
+        locked_run.canvas_id,
+        [n.id for task in to_approve if (n := nodes_by_id.get(task.target_node_id or "")) and n.node_type == "video"],
+    )
     est_approved = 0.0
     recomputed_ests: list[float] = []
     approve_nodes: list[CanvasNode | None] = []
@@ -894,41 +780,23 @@ async def approve_run_pending_generations(
             ncfg = dict(nd.config or {})
             merged_p = {**dict(pl.get("params") or {}), **dict(ncfg.get("params") or {})}
             eff_model = ncfg.get("model") or pl.get("model_spec")
-            pricing_p = (
-                {
-                    **merged_p,
-                    "prompt": str(ncfg.get("prompt") or pt.instruction or pl.get("prompt") or ""),
-                }
-                if nd.node_type == "audio" and "prompt" not in merged_p
-                else merged_p
-            )
-            est, _ = estimate_generation_cost_cny(nd.node_type, eff_model, pricing_p)
+            if nd.node_type == "audio":
+                # The live script supersedes any prompt saved in old parameters.
+                merged_p["prompt"] = str(ncfg.get("prompt", pt.instruction or pl.get("prompt")) or "")
+            elif nd.node_type == "video":
+                merged_p.update(video_quotes.get(nd.id, {}))
+            est, _ = estimate_generation_cost_cny(nd.node_type, eff_model, merged_p)
         else:
             eff_mod_none = str(pl.get("modality") or "").strip().lower()
-            if eff_mod_none and pl.get("user_overrode_model"):
+            if eff_mod_none and (pl.get("user_overrode_model") or pt.id in clean_task_params):
                 merged_p_none = dict(pl.get("params") or {})
-                pricing_p_none = (
-                    {
-                        **merged_p_none,
-                        "prompt": str(pl.get("prompt") or pt.instruction or ""),
-                    }
-                    if eff_mod_none == "audio" and "prompt" not in merged_p_none
-                    else merged_p_none
-                )
-                est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), pricing_p_none)
+                if eff_mod_none == "audio":
+                    merged_p_none["prompt"] = str(
+                        pl.get("prompt") or pt.instruction or merged_p_none.get("prompt") or ""
+                    )
+                est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), merged_p_none)
             else:
                 est = float(pl.get("estimated_cny") or 0.0)
-                if eff_mod_none and pt.id in clean_task_params:
-                    merged_p_none = dict(pl.get("params") or {})
-                    pricing_p_none = (
-                        {
-                            **merged_p_none,
-                            "prompt": str(pl.get("prompt") or pt.instruction or ""),
-                        }
-                        if eff_mod_none == "audio" and "prompt" not in merged_p_none
-                        else merged_p_none
-                    )
-                    est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), pricing_p_none)
         recomputed_ests.append(est)
         est_approved += est
 
@@ -947,7 +815,10 @@ async def approve_run_pending_generations(
     for pt in to_cancel:
         reason_msg = skip_reasons.get(pt.id, "已跳过生成")
         pt_pl = dict(pt.result_payload or {})
+        if to_approve:
+            pt_pl["approval_peer_task_id"] = to_approve[0].id
         pt_pl["awaiting_approval"] = False
+        pt_pl["approval_skipped"] = True
         if pt_pl.get("counted_turn_audio_voice_dispatch") is True:
             pt_pl["counted_turn_audio_voice_dispatch"] = False
             voice_dispatch_refunds += 1
@@ -1002,9 +873,7 @@ async def approve_run_pending_generations(
     state["waiting_approval_task_ids"] = []
 
     if not to_approve:
-        gen_cny_after, res_cny_after = await _recompute_task_costs_ssot(db, locked_run.id)
-        cost_obj.generation_cny = gen_cny_after
-        cost_obj.reserved_cny = res_cny_after
+        await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
         state["cost"] = cost_obj.to_dict()
 
         remaining_b1_ids = list(state.get("active_generation_task_ids") or [])
@@ -1182,6 +1051,8 @@ async def approve_run_pending_generations(
                 clean_ncfg_p.pop("mask_url", None)
                 clean_ncfg_p.pop("mask_bbox_pct", None)
                 pl["params"] = {**dict(pl.get("params") or {}), **clean_ncfg_p}
+                if nd.node_type == "audio":
+                    drop_stale_voice_bindings(pl["params"], clean_ncfg_p)
                 if "confirm_overwrite" in ncfg["params"]:
                     persisted_params = dict(ncfg["params"])
                     persisted_params.pop("confirm_overwrite", None)
@@ -1202,9 +1073,7 @@ async def approve_run_pending_generations(
 
     await db.flush()
     _refresh_changeset_node_timestamps(state, [*queued_nodes, *model_patched_nodes])
-    gen_cny_fin, res_cny_fin = await _recompute_task_costs_ssot(db, locked_run.id)
-    cost_obj.generation_cny = gen_cny_fin
-    cost_obj.reserved_cny = res_cny_fin
+    await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
     state["cost"] = cost_obj.to_dict()
     state["active_generation_task_ids"] = list(
         dict.fromkeys([*list(state.get("active_generation_task_ids") or []), *approved_ids])
@@ -1409,6 +1278,7 @@ async def reject_run_pending_generations(
     for pt in scoped_tasks:
         pt_pl = dict(pt.result_payload or {})
         pt_pl["awaiting_approval"] = False
+        pt_pl["approval_skipped"] = True
         if pt_pl.get("counted_turn_audio_voice_dispatch") is True:
             pt_pl["counted_turn_audio_voice_dispatch"] = False
             voice_dispatch_refunds += 1
@@ -1476,10 +1346,8 @@ async def reject_run_pending_generations(
                 )
             ).all()
         )
-    gen_cny, res_cny = await _recompute_task_costs_ssot(db, locked_run.id)
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
-    cost_obj.generation_cny = gen_cny
-    cost_obj.reserved_cny = res_cny
+    await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
     st["cost"] = cost_obj.to_dict()
     b1_suffix = (
         f"（注意：前序批次仍有 {len(live_b1_rows)} 项生成任务正在后台运行："

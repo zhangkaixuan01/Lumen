@@ -1,5 +1,7 @@
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useStore, useStoreApi } from '@xyflow/react';
+import { clearDockLeft } from '@/lib/dockPlacement';
+import type { LumenNode } from '@/types/canvas';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
@@ -28,7 +30,7 @@ export function useToolbarViewportLayout(
   enabled: boolean,
   toolbarRef: RefObject<HTMLDivElement | null>,
 ): ClampedToolbarLayout {
-  const rfStore = useStoreApi();
+  const rfStore = useStoreApi<LumenNode>();
   const isCompactZoom = useStore((s) => (enabled ? s.transform[2] < 0.45 : false));
   const [offsetX, setOffsetX] = useState(0);
   const [offsetY, setOffsetY] = useState(0);
@@ -93,10 +95,12 @@ export function useToolbarViewportLayout(
     let maxBottom = window.innerHeight - EDGE_MARGIN_PX;
 
     if (stageRect && stageRect.width > 0) {
-      minLeft = Math.max(0, stageRect.left) + EDGE_MARGIN_PX;
-      maxRight = Math.min(maxRight, Math.min(window.innerWidth, stageRect.right) - EDGE_MARGIN_PX);
+      // Leave room for the creation rail when its column is wide enough.
+      const railInset = cvs.canEditActiveCanvas && stageRect.width >= toolbarWidth + 80 ? 64 : EDGE_MARGIN_PX;
+      minLeft = Math.max(0, stageRect.left) + railInset;
+      maxRight = Math.min(window.innerWidth, stageRect.right) - EDGE_MARGIN_PX;
       minTop = Math.max(0, stageRect.top) + 52;
-      maxBottom = Math.min(window.innerHeight, stageRect.bottom) - EDGE_MARGIN_PX;
+      maxBottom = Math.min(window.innerHeight, stageRect.bottom) - 56;
     } else {
       const leftInset = rt.sidebarCollapsed ? 0 : rt.sidebarWidth;
       minLeft = leftInset + EDGE_MARGIN_PX;
@@ -156,6 +160,23 @@ export function useToolbarViewportLayout(
       }
     }
 
+    if (stageRect && toolbarHeight > 60) {
+      const rf = rfStore.getState();
+      // Never move the active text field on account of a background insert.
+      if (el.contains(document.activeElement)) {
+        const anchored = naturalLeft + currentOffsetXRef.current;
+        if (anchored >= minLeft && anchored + toolbarWidth <= effectiveMaxRight) {
+          nextOffsetX = currentOffsetXRef.current;
+        }
+      } else {
+        const localLeft = naturalLeft - stageRect.left;
+        nextOffsetX = clearDockLeft(
+          localLeft + nextOffsetX, clampedTop - stageRect.top, toolbarWidth, toolbarHeight,
+          minLeft - stageRect.left, effectiveMaxRight - stageRect.left, rf.nodes, rf.transform,
+        ) - localLeft;
+      }
+    }
+
     const roundedX = Math.round(nextOffsetX);
     if (Math.abs(roundedX - currentOffsetXRef.current) >= 1) {
       currentOffsetXRef.current = roundedX;
@@ -179,7 +200,7 @@ export function useToolbarViewportLayout(
       nearBottomRef.current = nextNearBottom;
       setNearBottomViewport(nextNearBottom);
     }
-  }, [enabled, toolbarRef]);
+  }, [enabled, toolbarRef, rfStore]);
 
   const scheduleMeasure = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -236,18 +257,6 @@ export function useToolbarViewportLayout(
     let lastTy = initialState.transform[1];
     let lastZoom = initialState.transform[2];
     let lastNodesRef = initialState.nodes;
-    const readSelectedPosKey = (nodes: typeof initialState.nodes): string => {
-      let key = '';
-      for (let i = 0; i < nodes.length; i += 1) {
-        const n = nodes[i];
-        if (n.selected) {
-          key += `${n.id}:${n.position.x},${n.position.y};`;
-        }
-      }
-      return key;
-    };
-    let lastSelectedPosKey = readSelectedPosKey(initialState.nodes);
-
     const unsubRf = rfStore.subscribe((state) => {
       const [tx, ty, zoom] = state.transform;
       let changed = tx !== lastTx || ty !== lastTy || zoom !== lastZoom;
@@ -258,11 +267,7 @@ export function useToolbarViewportLayout(
       }
       if (state.nodes !== lastNodesRef) {
         lastNodesRef = state.nodes;
-        const nextPosKey = readSelectedPosKey(state.nodes);
-        if (nextPosKey !== lastSelectedPosKey) {
-          lastSelectedPosKey = nextPosKey;
-          changed = true;
-        }
+        changed = true;
       }
       if (changed) {
         scheduleMeasure();

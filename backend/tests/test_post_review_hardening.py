@@ -972,8 +972,8 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
             t1_row = await db.get(TaskItem, t1_id)
             t2_row = await db.get(TaskItem, t2_id)
             assert t1_row is not None and t2_row is not None
-            assert t1_row.result_payload["estimated_cny"] == 1.5
-            assert t2_row.result_payload["estimated_cny"] == 2.5
+            assert t1_row.result_payload["estimated_cny"] == 4.0293
+            assert t2_row.result_payload["estimated_cny"] == 7.623
 
         # Now user clicks "全切 Flash" on the approval card and approves via HTTP API!
         token = create_access_token("usr_tier")
@@ -1005,9 +1005,9 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
             assert v2_after.config["model_source"] == "user"
             assert t2_after.result_payload["model_spec"] == "volcengine:doubao-seedance-2-5-flash"
             assert t2_after.result_payload["user_overrode_model"] == "volcengine:doubao-seedance-2-5-flash"
-            assert t2_after.result_payload["estimated_cny"] == 1.5
-            # Total reserved_cny recomputed to 1.5 + 1.5 = 3.0 (down from 4.0)!
-            assert run_after.state["cost"]["reserved_cny"] == 3.0
+            assert t2_after.result_payload["estimated_cny"] == 4.0293
+            # Both Flash clips reserve 121 frames of 720p at ¥37 per million tokens.
+            assert run_after.state["cost"]["reserved_cny"] == 8.0586
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

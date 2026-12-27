@@ -31,6 +31,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { CanvasOverflowActions } from './CanvasOverflowActions';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { NotificationBellPopover } from '@/components/common/NotificationBellPopover';
 import { useRequestEditModalStore } from '@/components/common/RequestEditPermissionModal';
@@ -584,28 +585,32 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   }, [collaborators, currentUser]);
 
   const secondaryBtnCls =
-    'inline-flex h-7 items-center gap-1.5 rounded-full px-2 @[920px]/stage:px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer';
+    'inline-flex h-7 items-center gap-1.5 rounded-full px-2 @[1160px]/stage:px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer';
 
   const activePinList = openPinGroup ? (pinGroups.get(openPinGroup) ?? []) : [];
 
   return (
     <div
       style={{ zIndex: LAYERS.CANVAS_CHROME }}
-      className={`pointer-events-none absolute inset-x-0 top-2.5 flex items-center justify-between gap-2 pr-3 transition-[padding] duration-[180ms] ease-[var(--ease-out-smooth)] ${
-        sidebarCollapsed ? 'pl-56' : 'pl-3'
+      className={`pointer-events-none absolute inset-x-0 top-2.5 flex items-start justify-between gap-2 pr-3 transition-[padding] duration-[180ms] ease-[var(--ease-out-smooth)] ${
+        sidebarCollapsed ? 'pl-56 @max-[520px]/stage:pl-3' : 'pl-3'
       }`}
     >
       {/* Left Cluster: Project / Canvas Breadcrumb + Read-Only Status Badge + Pin Color Filter Chips */}
-      <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2">
-        <div className="flex h-8.5 max-w-[min(360px,46vw)] items-center gap-1.5 rounded-full border border-line-strong/70 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl select-none">
-          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-          <span
-            title={breadcrumbProjectName}
-            className="max-w-[132px] truncate font-medium text-fg-muted"
-          >
-            {breadcrumbProjectName}
-          </span>
-          <span className="shrink-0 text-fg-faint">/</span>
+      <div className={`pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 ${sidebarCollapsed ? '@max-[520px]/stage:mt-11' : ''}`}>
+        <div className="flex h-8.5 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line-strong/70 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl select-none">
+          {!sidebarCollapsed && (
+            <div className="hidden min-w-0 items-center gap-1.5 @[760px]/stage:flex">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+              <span
+                title={breadcrumbProjectName}
+                className="max-w-[132px] truncate font-medium text-fg-muted"
+              >
+                {breadcrumbProjectName}
+              </span>
+              <span className="shrink-0 text-fg-faint">/</span>
+            </div>
+          )}
           {renamingCanvasTitle && canEditActiveCanvas ? (
             <input
               type="text"
@@ -637,7 +642,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                 }
               }}
               onClick={(e) => e.stopPropagation()}
-              className="h-6 min-w-[84px] w-36 max-w-[180px] rounded-[6px] border border-accent bg-panel px-1.5 text-[12px] font-semibold text-fg outline-none"
+              className="h-6 min-w-0 w-36 max-w-full rounded-[6px] border border-accent bg-panel px-1.5 text-[12px] font-semibold text-fg outline-none"
             />
           ) : (
             <button
@@ -702,7 +707,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           <div
             ref={pinWrapRef}
             data-topbar-popover="true"
-            className="relative flex h-8.5 items-center gap-0.5 rounded-full border border-line-strong/70 bg-elevated/88 px-2 shadow-lm-md backdrop-blur-xl"
+            className="relative flex min-h-8.5 max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-line-strong/70 bg-elevated/88 px-2 shadow-lm-md backdrop-blur-xl"
           >
             {Array.from(pinGroups.entries()).map(([color, list]) => {
               const isOpen = openPinGroup === color;
@@ -735,7 +740,8 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       </div>
 
       {/* Right Cluster: Unified Floating Capsule Chrome Bar */}
-      <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2 py-1 shadow-lm-md backdrop-blur-xl select-none">
+      <div className="pointer-events-auto relative flex shrink-0 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2 py-1 shadow-lm-md backdrop-blur-xl select-none">
+        <CanvasOverflowActions side="top">
         {showCollabButton && (
           <>
             <div ref={collabWrapRef} data-topbar-popover="true" className="relative flex items-center">
@@ -797,7 +803,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             className={secondaryBtnCls}
           >
             <Clapperboard className="h-4 w-4 shrink-0" />
-            <span className="@[920px]/stage:inline hidden">分镜剪辑台</span>
+            <span className="@[1160px]/stage:inline hidden">分镜剪辑台</span>
             {playableVideoCount > 0 && (
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-control px-1 text-[11px] leading-none font-medium text-fg tabular-nums">
                 {playableVideoCount}
@@ -822,7 +828,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           className={secondaryBtnCls}
         >
           <LayoutTemplate className="h-4 w-4 shrink-0" />
-          <span className="@[920px]/stage:inline hidden">模板</span>
+          <span className="@[1160px]/stage:inline hidden">模板</span>
         </button>
 
         {/* Character Cards */}
@@ -833,7 +839,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           className={secondaryBtnCls}
         >
           <UserRound className="h-4 w-4 shrink-0" />
-          <span className="@[920px]/stage:inline hidden">角色卡</span>
+          <span className="@[1160px]/stage:inline hidden">角色卡</span>
           {characterCardCount > 0 && (
             <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-accent-soft px-1 text-[11px] leading-none font-semibold text-accent tabular-nums">
               {characterCardCount}
@@ -850,7 +856,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             className={secondaryBtnCls}
           >
             <MessageSquare className="h-4 w-4 shrink-0" />
-            <span className="@[920px]/stage:inline hidden">批注</span>
+            <span className="@[1160px]/stage:inline hidden">批注</span>
             {unresolvedCommentCount > 0 && (
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-warn/16 px-1 text-[11px] leading-none font-semibold text-warn tabular-nums">
                 {unresolvedCommentCount}
@@ -867,7 +873,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           className={secondaryBtnCls}
         >
           <Search className="h-4 w-4 shrink-0" />
-          <span className="@[920px]/stage:inline hidden">搜索</span>
+          <span className="@[1160px]/stage:inline hidden">搜索</span>
         </button>
 
         <span className="mx-0.5 h-4 w-px bg-line" />
@@ -881,9 +887,17 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           title="分享与协作"
           className="!px-2 text-fg"
         >
-          <span className="@[920px]/stage:inline hidden">分享</span>
+          <span className="@[1160px]/stage:inline hidden">分享</span>
         </Button>
 
+        {/* Notification Bell & User Account Avatar */}
+        {isAuthenticated && <NotificationBellPopover variant="canvas" />}
+        {isAuthenticated && (
+          <div className="pl-0.5">
+            <UserAccountPopover variant="avatar" />
+          </div>
+        )}
+        </CanvasOverflowActions>
         {/* Right Agent Panel Toggle */}
         <IconButton
           size="sm"
@@ -899,14 +913,6 @@ export const CanvasTopBar = memo(function CanvasTopBar({
             <span className="pointer-events-none absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-accent ring-1 ring-elevated" />
           )}
         </IconButton>
-
-        {/* Notification Bell & User Account Avatar */}
-        {isAuthenticated && <NotificationBellPopover variant="canvas" />}
-        {isAuthenticated && (
-          <div className="pl-0.5">
-            <UserAccountPopover variant="avatar" />
-          </div>
-        )}
       </div>
 
       {/* Portaled Pin Group Dropdown */}

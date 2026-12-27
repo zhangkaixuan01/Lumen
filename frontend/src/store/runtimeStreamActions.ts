@@ -271,6 +271,8 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
                 updatedMsg.changesetSummary &&
                 updatedMsg.changesetSummary.total > 0,
             ),
+            changesetSummary: updatedMsg.changesetSummary,
+            generationOutcomes: updatedMsg.generationOutcomes,
             reverted: updatedMsg.reverted,
           };
         }
@@ -326,7 +328,8 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
         const streamRunId =
           stream?.runId && stream.runId !== 'pending' ? stream.runId : undefined;
         const runId = explicitRunId || streamRunId || undefined;
-        const costFromRun = runId ? state.runCostByRunId[runId] : undefined;
+        const currentCost = runId ? state.runCostByRunId[runId] : undefined;
+        const costFromRun = currentCost?.replyId && currentCost.replyId !== msg.id ? undefined : currentCost;
 
         const resolvedSteps: AgentStepItem[] | undefined =
           msg.steps && msg.steps.length > 0
@@ -365,10 +368,17 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
               : stream?.clientActions && stream.clientActions.length > 0
                 ? stream.clientActions
                 : undefined,
+          costBasis: msg.costBasis ?? costFromRun?.costBasis,
           costCny: msg.costCny ?? costFromRun?.spentCny,
           costBreakdown: msg.costBreakdown ?? costFromRun?.breakdown,
           budgetCny: msg.budgetCny !== undefined ? msg.budgetCny : costFromRun?.budgetCny,
           hasUnpriced: msg.hasUnpriced ?? costFromRun?.hasUnpriced,
+          ...(costFromRun?.reconciled ? {
+            costCny: costFromRun.spentCny, costBreakdown: costFromRun.breakdown,
+            costBasis: costFromRun.costBasis, budgetCny: costFromRun.budgetCny,
+            hasUnpriced: costFromRun.hasUnpriced,
+            generationOutcomes: costFromRun.generationOutcomes ?? msg.generationOutcomes,
+          } : {}),
         };
 
         const existing = state.messagesByThread[threadId] ?? [];

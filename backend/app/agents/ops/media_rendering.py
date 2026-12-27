@@ -644,10 +644,10 @@ async def render_media_jobs(
                                         event_loop=stage_b_loop,
                                     )
                                     dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
-                                    fallback_d = _safe_float(a_out_spec.get("duration"), 5.0)
+                                    fallback_d = _safe_float(a_out_spec.get("duration"), 0.0)
                                     if fallback_d > 3600.0:
                                         fallback_d /= 1000.0
-                                    eff_d = dur if dur > 0 else max(3.0, fallback_d)
+                                    eff_d = dur if dur > 0 else max(0.0, fallback_d)
                                     return in_path, eff_d
 
                                 existing_srt_tgt = str(a_out_spec.get("subtitle_srt") or "").strip()
@@ -1164,8 +1164,10 @@ async def render_media_jobs(
                                     built_spec_dict,
                                 )
 
+                            rough_qc: dict[str, Any] = {}
                             out_b, out_dur, out_w, out_h, out_ratio = render_rough_cut_media_sync(
                                 return_path=True,
+                                qc=rough_qc,
                                 clip_paths=c_paths,
                                 audio_path=a_path,
                                 bgm_path=b_path,
@@ -1180,7 +1182,7 @@ async def render_media_jobs(
                                 node_ratio_hints=rc_ratio_hints,
                                 node_dim_hints=rc_dim_hints,
                             )
-                            return out_b, out_dur, out_w, out_h, out_ratio, None, built_spec_dict
+                            return out_b, out_dur, out_w, out_h, out_ratio, rough_qc, built_spec_dict
 
                         (
                             rc_path,

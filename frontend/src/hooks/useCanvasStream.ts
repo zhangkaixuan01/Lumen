@@ -1,3 +1,5 @@
+import { clearGenerationTimings, markGeneration } from '@/lib/generationTiming';
+import { hasOtherLiveTask, liveProgress, taskStart } from '@/lib/taskProgress';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { recordsWithId } from './canvasStream/snapshotRules';
@@ -37,6 +39,8 @@ import {
   parseConfirmItem,
   parseCostBreakdown,
   parseCostState,
+  parseCostBasis,
+  parseGenerationOutcomes,
   parseEntityLinks,
   parseThreadContextUsage,
   setLatestStreamId,
@@ -396,6 +400,9 @@ export function useCanvasStream(canvasId: string) {
     );
     const { scheduleReconcile, runReconcile } = reconcile;
     const acceptManualEvent = createManualEventGuard(() => scheduleReconcile(150));
+    // A paid output is usable before Agent review. Ignore late progress for
+    // exactly that task, without blocking a new edit on the same card.
+    const deliveredTaskByNode = new Map<string, string>();
 
     let unsubscribe: (() => void) | null = null;
     let connectDelayTimer: number | null = null;
@@ -644,6 +651,9 @@ export function useCanvasStream(canvasId: string) {
             prevStepCount + 1,
           );
           if (threadId && stepItem) {
+            if (stepItem.tool === 'perceive' && stepItem.status === 'done') {
+              markGeneration('perceive', runId, stepItem.nodeIds[0]);
+            }
             useChatStreamStore.getState().upsertStreamingStep(threadId, runId, stepItem);
           }
           wakeUpFromWaitingGeneration(
@@ -700,7 +710,11 @@ export function useCanvasStream(canvasId: string) {
               runtime.pulseFlashingNodes(nodeIds);
             }
             const idleMs = Date.now() - getLastCanvasInteractionAt();
-            if (idleMs >= 3000) {
+            if (
+              idleMs >= 3000 &&
+              !runtime.localEditingNodeId &&
+              runtime.canvasToolMode === 'select'
+            ) {
               runtime.setViewportSuggestion(null);
               runtime.requestViewportFocus({ nodeIds, highlight, ts: Date.now() });
             } else {
@@ -837,6 +851,8 @@ export function useCanvasStream(canvasId: string) {
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           const runId = resolveEventRunId(evt, threadId, runtime);
           const parsedCost = parseCostState(evt.data);
+          // Reconciliation can arrive after another run starts. Never infer its owner.
+          if (parsedCost?.reconciled && !extractExplicitRunId(evt)) return;
           if (runId && parsedCost) {
             runtime.setRunCost(runId, parsedCost);
           }
@@ -979,6 +995,7 @@ export function useCanvasStream(canvasId: string) {
               : Boolean(evt.data.error || (errorCode && !isNonFatalStopCode));
 
           if (threadId && (reply || evt.data.changeset_summary || evt.data.client_actions || isError)) {
+            if (!isInterim && reply) markGeneration('reply', runId);
             const rawSec = evt.data.thinking_seconds;
             const thinkingSeconds =
               rawSec === null
@@ -999,6 +1016,7 @@ export function useCanvasStream(canvasId: string) {
                   .filter((x): x is AgentStepItem => Boolean(x))
               : undefined;
             const changesetSummary = parseChangesetSummary(evt.data.changeset_summary);
+            const generationOutcomes = parseGenerationOutcomes(evt.data.generation_outcomes);
             const suggestions = Array.isArray(evt.data.suggestions)
               ? evt.data.suggestions
                   .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -1055,6 +1073,8 @@ export function useCanvasStream(canvasId: string) {
               runId,
               steps: steps && steps.length > 0 ? steps : undefined,
               changesetSummary,
+              generationOutcomes,
+              costBasis: parseCostBasis(evt.data.cost_basis),
               costCny: typeof evt.data.cost_cny === 'number' ? evt.data.cost_cny : undefined,
               costBreakdown,
               budgetCny:
@@ -1090,6 +1110,7 @@ export function useCanvasStream(canvasId: string) {
                   ? false
                   : Boolean(runId && changesetSummary && changesetSummary.total > 0),
                 changesetSummary,
+                generationOutcomes,
               });
             }
           } else if (threadId && matchedStream) {
@@ -1160,6 +1181,13 @@ export function useCanvasStream(canvasId: string) {
               effectiveStatus === 'failed' ||
               effectiveStatus === 'cancelled';
             const isLive = effectiveStatus === 'running' || effectiveStatus === 'ready';
+            const targetNodeId =
+              (typeof evt.node_id === 'string' && evt.node_id) || existingTask?.targetNodeId;
+            if (isLive && (
+              existingTask?.status === 'completed' || existingTask?.status === 'failed' ||
+              existingTask?.status === 'cancelled' ||
+              (targetNodeId && deliveredTaskByNode.get(targetNodeId) === taskId)
+            )) return;
             const rawModality = evt.data.modality;
             const modality: NodeModality | undefined =
               rawModality === 'text' ||
@@ -1178,22 +1206,11 @@ export function useCanvasStream(canvasId: string) {
               typeof evt.data.status_message === 'string' && evt.data.status_message.trim()
                 ? evt.data.status_message.trim()
                 : rawStage;
-            const rawStartedAt =
-              typeof evt.data.started_at === 'string' && evt.data.started_at.trim()
-                ? evt.data.started_at.trim()
-                : undefined;
-            const effectiveStartedAt =
-              rawStartedAt ??
-              existingTask?.startedAt ??
-              (effectiveStatus === 'running'
-                ? evt.timestamp || new Date().toISOString()
-                : undefined);
-            const nextProgress =
-              typeof evt.data.progress === 'number'
-                ? evt.data.progress
-                : status === 'completed'
-                  ? 100
-                  : undefined;
+            const effectiveStartedAt = taskStart(evt.data.started_at, existingTask?.startedAt);
+            const nextProgress = isLive
+              ? liveProgress(evt.data.progress, existingTask?.progress)
+              : status === 'completed' ? 100
+                : typeof evt.data.progress === 'number' ? evt.data.progress : undefined;
             const nextGracefulLanding = isTerminal
               ? false
               : typeof evt.data.graceful_landing === 'boolean'
@@ -1234,25 +1251,17 @@ export function useCanvasStream(canvasId: string) {
             });
 
             // Cross-sync target canvas node runtime so node card & TaskBoard never disagree
-            const targetNodeId =
-              (typeof evt.node_id === 'string' && evt.node_id) || existingTask?.targetNodeId;
             if (targetNodeId) {
               const prevNodeRt = runtime.nodeRuntime[targetNodeId];
               if (isLive) {
                 const syncedNodeStatus: NodeStatus =
                   effectiveStatus === 'running' ? 'generating' : 'queued';
-                const syncedStage = rawStage ?? prevNodeRt?.stage;
-                const syncedMessage = rawStatusMsg ?? rawStage ?? prevNodeRt?.message;
-                const syncedProgress =
-                  nextProgress !== undefined
-                    ? nextProgress
-                    : (prevNodeRt?.progress ?? existingTask?.progress ?? 0);
                 runtime.setNodeRuntime(targetNodeId, {
                   status: syncedNodeStatus,
-                  progress: syncedProgress,
-                  ...(syncedMessage !== undefined ? { message: syncedMessage } : {}),
-                  ...(syncedStage !== undefined ? { stage: syncedStage } : {}),
-                  ...(effectiveStartedAt ? { startedAt: effectiveStartedAt } : {}),
+                  progress: nextProgress,
+                  message: rawStatusMsg ?? existingTask?.statusMessage,
+                  stage: rawStage ?? existingTask?.stage,
+                  startedAt: effectiveStartedAt,
                   lockedByAgent: true,
                   ...(nextGracefulLanding !== undefined
                     ? { gracefulLanding: nextGracefulLanding || undefined }
@@ -1260,6 +1269,7 @@ export function useCanvasStream(canvasId: string) {
                 });
               } else if (
                 status === 'cancelled' &&
+                !hasOtherLiveTask(runtime.taskBoard, targetNodeId, taskId) &&
                 prevNodeRt &&
                 (prevNodeRt.status === 'generating' ||
                   prevNodeRt.status === 'queued' ||
@@ -1289,10 +1299,14 @@ export function useCanvasStream(canvasId: string) {
             }
           }
         } else if (evt.type === 'node.status' && evt.node_id) {
-          const plan = planNodeStatus(
-            evt, runtime.nodeRuntime[evt.node_id], runtime.taskBoard, () => new Date().toISOString(),
-          );
+          const plan = planNodeStatus(evt, runtime.nodeRuntime[evt.node_id], runtime.taskBoard);
+          if (plan?.runtime.lockedByAgent && typeof evt.data.task_id === 'string' &&
+              deliveredTaskByNode.get(evt.node_id) === evt.data.task_id) return;
           if (!plan) return;
+          if (!plan.runtime.lockedByAgent && !evt.data.direct_job_id &&
+              hasOtherLiveTask(runtime.taskBoard, evt.node_id,
+                typeof evt.data.task_id === 'string' ? evt.data.task_id : undefined,
+                extractExplicitRunId(evt))) return;
           // A paid task can finish after cancellation. Only a live, non-landing
           // progress event must not lock the card again for a terminated run.
           if (plan.runtime.lockedByAgent && !plan.runtime.gracefulLanding &&
@@ -1303,15 +1317,25 @@ export function useCanvasStream(canvasId: string) {
           for (const update of plan.updates) runtime.updateTaskBoardItem(update.id, update.patch);
         } else if (evt.type === 'node.output' && evt.node_id) {
           const current = canvasStore.nodes.find((n) => n.id === evt.node_id);
+          // A paid result may land after cancellation. Keep its version but
+          // do not overwrite a retry's prompt or unlock its card.
+          const outputTaskId = typeof evt.data.task_id === 'string' ? evt.data.task_id : undefined;
+          const retryActive = Boolean(outputTaskId &&
+            hasOtherLiveTask(runtime.taskBoard, evt.node_id, outputTaskId) &&
+            !runtime.taskBoard.some((t) => t.id === outputTaskId && t.status === 'running'));
           const plan = planNodeOutput(
             evt.data,
             current?.type === 'mediaNode' ? current.data : undefined,
-            runtime.localEditingNodeId === evt.node_id || canvasStore.hasPendingNodeMutation(evt.node_id),
+            retryActive || runtime.localEditingNodeId === evt.node_id || canvasStore.hasPendingNodeMutation(evt.node_id),
           );
           if (!plan || !acceptManualEvent(evt.node_id, evt.data, true)) return;
+          if (typeof evt.data.task_id === 'string') {
+            deliveredTaskByNode.set(evt.node_id, evt.data.task_id);
+          }
+          markGeneration('output', evt.run_id ?? undefined, evt.node_id, plan.patch.output?.active_version);
           canvasStore.updateNodeData(evt.node_id, plan.patch, false);
           if (plan.toast) runtime.showToast(plan.toast, 'success');
-          runtime.setNodeRuntime(evt.node_id, plan.runtime);
+          if (!retryActive) runtime.setNodeRuntime(evt.node_id, plan.runtime);
         } else if (evt.type === 'run.started' && evt.run_id) {
           if (isRunTerminated(evt.run_id)) return;
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
@@ -2081,6 +2105,7 @@ export function useCanvasStream(canvasId: string) {
 
     return () => {
       disposed = true;
+      clearGenerationTimings();
       lifetime.abort();
       if (connectDelayTimer !== null && typeof window !== 'undefined') {
         window.clearTimeout(connectDelayTimer);

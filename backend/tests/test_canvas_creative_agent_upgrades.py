@@ -979,6 +979,13 @@ async def test_multi_team_asset_isolation_smart_selective_cascade_and_fanin_reco
             assert t_ka.status == "cancelled"
             assert t_vdep.status == "cancelled"  # cascaded!
             assert t_kb.status == "ready"
+            from app.orchestration.generation_outcomes import generation_outcomes, skipped_in_batch
+
+            assert (await generation_outcomes(db, run_ap.id))["skipped"] == 2
+            note = await skipped_in_batch(db, run_ap.id, approved)
+            assert "2 项已跳过" in note and "原审批已结束" in note
+            assert t_ka.title in note and t_vdep.title in note
+            assert await skipped_in_batch(db, run_ap.id, ["unrelated"]) == ""
             assert k_a.status == "idle"  # cleared `needs_review` yellow badge!
             assert v_dep.status == "idle"
             assert (run_ap.state or {}).get("unapproved_spent_cny") == 0.0

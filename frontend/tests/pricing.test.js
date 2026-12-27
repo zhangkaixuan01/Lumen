@@ -23,6 +23,14 @@ it('matches the backend quotes for all supported model families and Unicode text
           }
         }
         test({ duration: 5, resolution: '1080p', generate_audio: false });
+        test({ duration: 4, resolution: '480p', generate_audio: false });
+        test({ duration: 6, reference_videos: ['input'] });
+        test({ duration: 6, reference_videos: [] });
+        test({ duration: 6, video_input: true });
+        test({ duration: 4, video_input: true, reference_video_duration: 10.5 });
+        test({ duration: -1, omni_reference_task_type: 'edit', reference_video_duration: 4.25 });
+        test({ duration: 8, omni_reference_task_type: 'extend' });
+        test({ duration: 9, draft_task_id: 'prior', resolution: '480p', draft: true });
         test({ duration: 13, audio_drive: true, generate_audio: false });
         test({ duration: 6, draft_task_id: false, resolution: '720p' });
         test({ duration_sec: 7.5, audio_duration: 12 });
@@ -50,6 +58,8 @@ it('matches the backend quotes for all supported model families and Unicode text
         test({ estimated_duration: 90, voice_clone_id: 'cached' });
         test({ text: '', prompt: '测试🎬'.repeat(125) });
         test({ text: '音'.repeat(23) });
+        test({ text: 'old', prompt: '寄给明天：愿你醒来，还听得见海。' });
+        test({ text: '𠀀あ愛㐀豈😀, 123' });
         test({ purpose: 'split', input_duration: 'auto', duration_ms: 45670 });
         test({ purpose: 'separate', stem_count: -1, estimated_stems: 5, upstream_duration: 70 });
         test({ purpose: 'separate', duration_ms: 45670 });
@@ -105,3 +115,40 @@ print(json.dumps({
   );
   expect(mismatches).toEqual([]);
 }, 20_000);
+
+
+it('quotes the field sample generation tasks at approval precision', () => {
+  expect(m.estimateGenerationCostCny('video', 'volcengine:doubao-seedance-2-5-flash', {
+    duration: 4, resolution: '480p', ratio: '16:9', generate_audio: false,
+  })).toBe(1.4367);
+  expect(m.estimateGenerationCostCny('image', 'volcengine:doubao-seedream-5-0-flash', {
+    size: '2816x1584',
+  })).toBe(0.12);
+  expect(m.estimateGenerationCostCny('audio', 'minimax:speech-2.8-turbo', {
+    prompt: '寄给明天：愿你醒来，还听得见海。', text: 'old',
+  })).toBe(0.0116);
+});
+
+it('counts connected video duration once and excludes derived and frame-only edges', async () => {
+  const { approvalReferences } = await import('@/components/chat/approvalReferences');
+  const source = (id, duration) => ({
+    id, type: 'mediaNode', data: { modality: 'video', output: { duration } },
+  });
+  const refs = approvalReferences(
+    [source('src', 4.5), source('src2', 6000), source('src3')],
+    [
+      { source: 'src', target: 'result' },
+      { source: 'src', target: 'result', data: { slot: 'reference' } },
+      { source: 'src2', target: 'result', data: { slot: 'video_ref' } },
+      { source: 'src', target: 'frame', data: { slot: 'first_frame' } },
+      { source: 'src2', target: 'frame', data: { slot: 'last_frame' } },
+      { source: 'src', target: 'derived', data: { relation: 'derived' } },
+      { source: 'src3', target: 'pending' },
+    ],
+  );
+  expect(Object.fromEntries(refs.videoQuoteByTargetId)).toEqual({
+    result: { video_input: true, reference_video_duration: 10.5 },
+    pending: { video_input: true },
+  });
+  expect(refs.imageInputTargetIds.has('frame')).toBe(true);
+});

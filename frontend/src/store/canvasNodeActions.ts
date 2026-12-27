@@ -5,7 +5,7 @@ import { resolveSmartDefaultNodeModel } from '@/config/models/selection';
 import { createCanvasNodeApi, updateCanvasNodeApi } from '@/lib/api';
 import { SEED_AUDIO_1_5_MODEL_ID } from '@/lib/connectionValidator';
 import { nodeSize } from '@/lib/flowGeometry';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { findNonOverlappingPosition, placeUploadedNode } from '@/lib/viewportGeometry';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { MediaNodeData } from '@/types/canvas';
@@ -15,7 +15,7 @@ import {
   resolveAspectAwareTargetDimensions,
 } from './canvasMapping';
 import { nodeVersionSwitchSeq, nodePatchQueue } from './canvasSession';
-import { buildNewMediaNode } from './canvasNodeFactory';
+import { buildNewMediaNode, isUploadPatch } from './canvasNodeFactory';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 import { stopStaleAudioForNode } from './canvasPlayback';
 
@@ -49,7 +49,12 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
         x: 240 + (existingNodes.length % 4) * 290,
         y: 160 + Math.floor(existingNodes.length / 4) * 270,
       };
-      const { node, apiPayload } = buildNewMediaNode(existingNodes, modality, pos, initialPatch);
+      const placement = initialPatch && isUploadPatch(initialPatch)
+        ? placeUploadedNode(pos, existingNodes, modality, initialPatch)
+        : { position: pos, patch: initialPatch };
+      const { node, apiPayload } = buildNewMediaNode(
+        existingNodes, modality, placement.position, placement.patch,
+      );
       const nodeId = node.id;
 
       set((state) => {

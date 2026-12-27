@@ -13,6 +13,13 @@ import {
   remapTimelineSpecNodeIds,
 } from './canvasMapping';
 
+export function isUploadPatch(patch?: Partial<MediaNodeData>): boolean {
+  return Boolean(
+    patch?.params?.is_uploaded || patch?.params?.source === 'upload' ||
+      patch?.output?.source === 'upload' || patch?.output?.is_uploaded,
+  );
+}
+
 export function buildNewMediaNode(
   existingNodes: LumenNode[],
   modality: NodeModality,
@@ -28,13 +35,7 @@ export function buildNewMediaNode(
   const title = resolveUniqueDefaultTitle(existingNodes, rawTitle);
   const pinColors =
     initialPatch?.pinColors ?? (initialPatch?.pinColor ? [initialPatch.pinColor] : []);
-  const rawOutput = initialPatch?.output as Record<string, unknown> | undefined;
-  const isUploadedAsset = Boolean(
-    initialPatch?.params?.is_uploaded ||
-      initialPatch?.params?.source === 'upload' ||
-      rawOutput?.source === 'upload' ||
-      rawOutput?.is_uploaded,
-  );
+  const isUploadedAsset = isUploadPatch(initialPatch);
   const pStatus = useRuntimeStore.getState().providerStatus;
   const mediaTier = usePreferencesStore.getState().mediaQualityTier;
   const explicitNormalizedModel = initialPatch?.model

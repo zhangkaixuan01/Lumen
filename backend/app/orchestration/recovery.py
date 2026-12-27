@@ -7,7 +7,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import String, cast, func, select, update
+from sqlalchemy import String, case, cast, func, select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.deps import RunCostTracker
@@ -52,6 +52,7 @@ from app.orchestration.task_executor import (
     _cascade_cancel_dependents_and_sync_cost,
     _try_wake_run_if_ready,
 )
+from app.services.run_costs import reconcile_finished_run
 
 MAX_CRASH_RECOVERY_ATTEMPTS = 3
 WAITING_APPROVAL_TTL_HOURS = 24
@@ -858,9 +859,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 ar_st.pop("in_flight_steers", None)
                 ar_st["lease_epoch"] = int(ar_st.get("lease_epoch") or 0) + 1
                 ar_cost = RunCostTracker.from_dict(ar_st.get("cost"))
-                exp_gen, exp_res = await _recompute_task_costs_ssot(db, ar.id)
-                ar_cost.generation_cny = exp_gen
-                ar_cost.reserved_cny = exp_res
+                await _recompute_task_costs_ssot(db, ar.id, ar_cost)
                 ar_st["cost"] = ar_cost.to_dict()
                 ar.state = ar_st
                 ar.status = "cancelled"
@@ -1056,9 +1055,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                 )
                 st["lease_epoch"] = int(st.get("lease_epoch") or 0) + 1
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
-                gen_cny, res_cny = await _recompute_task_costs_ssot(db, r.id)
-                cost_obj.generation_cny = gen_cny
-                cost_obj.reserved_cny = res_cny
+                await _recompute_task_costs_ssot(db, r.id, cost_obj)
                 cost_dict = cost_obj.to_dict()
                 st["cost"] = cost_dict
                 r.state = st
@@ -1090,6 +1087,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                             "cost_breakdown": cost_dict["breakdown"],
                             "budget_cny": cost_obj.budget_cny,
                             "has_unpriced": cost_obj.has_unpriced,
+                            "cost_basis": cost_obj.cost_basis,
                         },
                     )
                     db.add(err_msg_row)
@@ -1166,6 +1164,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                                 "cost_breakdown": cost_dict["breakdown"],
                                 "budget_cny": cost_obj.budget_cny,
                                 "has_unpriced": cost_obj.has_unpriced,
+                                "cost_basis": cost_obj.cost_basis,
                             },
                         ),
                     )
@@ -1348,24 +1347,38 @@ async def recover_orphaned_work() -> dict[str, int]:
                 if a_rid and await _check_run_lease_fail_closed(a_rid):
                     continue
                 audit_ids_to_fail.append(a_id)
-            for a_id in audit_ids_to_fail:
-                audit_upd = await db.execute(
+            if audit_ids_to_fail:
+                # Resume/finish may have won while we checked the Redis leases.
+                # Reconcile only the rows we actually closed, after the commit.
+                healed_runs = await db.scalars(
                     update(UsageAuditLog)
                     .where(
-                        UsageAuditLog.id == a_id,
+                        UsageAuditLog.id.in_(audit_ids_to_fail),
                         UsageAuditLog.status == "running",
+                        func.coalesce(UsageAuditLog.updated_at, UsageAuditLog.started_at) < audit_orphan_cutoff,
                     )
                     .values(
                         status="failed",
                         error_code="worker_crash_orphan",
                         error_message="Worker interrupted before completing audit record",
                         completed_at=now,
+                        # A new audit starts with a zero placeholder. The crash
+                        # tells us nothing about whether the provider charged.
+                        cost_basis=case(
+                            (UsageAuditLog.cost_basis == "zero", "unknown"),
+                            else_=UsageAuditLog.cost_basis,
+                        ),
                     )
+                    .returning(UsageAuditLog.run_id)
                 )
-                if (audit_upd.rowcount or 0) == 1:
-                    healed_audits += 1
-            if healed_audits > 0:
+                run_ids = list(healed_runs)
                 await db.commit()
+                healed_audits = len(run_ids)
+                for run_id in dict.fromkeys(rid for rid in run_ids if rid):
+                    try:
+                        await reconcile_finished_run(factory, run_id)
+                    except Exception as exc:
+                        logger.warning("Orphaned audit cost reconciliation failed for %s: %s", run_id, exc)
             elif db.in_transaction():
                 await db.rollback()
         except Exception:

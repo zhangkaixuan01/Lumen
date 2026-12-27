@@ -171,6 +171,15 @@ def _probe_clip_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, fl
     return has_audio, dur, vw, vh
 
 
+def measured_video_spec(width: int, height: int, duration_sec: float) -> dict[str, int | float | None]:
+    """File measurements only. Never substitute a project setting or a planned duration."""
+    return {
+        "width": width if width > 0 else None,
+        "height": height if height > 0 else None,
+        "duration_sec": duration_sec if duration_sec > 0 else None,
+    }
+
+
 def _probe_clip_info_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
     """Return `(has_audio_stream, duration_seconds)` (backward-compatible helper)."""
     has_audio, dur, _, _ = _probe_clip_details_sync(ffmpeg_exe, clip_path)
@@ -225,6 +234,7 @@ def _run_ffmpeg_pipeline_sync(
     transition: Literal["cut", "fade"] = "cut",
     clip_audio_mode: Literal["keep", "duck", "mute"] = "duck",
     clip_voiceover_paths: list[Path | None] | None = None,
+    qc: dict[str, Any] | None = None,
 ) -> tuple[Path, float]:
     """Normalize clips (with freeze-frame narration protection), concat, and mix VO + ducked BGM."""
     base_vf = (
@@ -784,7 +794,9 @@ def _run_ffmpeg_pipeline_sync(
                     err_tail = (mres.stderr or "").strip()[-300:]
                     raise RuntimeError(f"双轨闪避混音合成失败：{err_tail}")
 
-    _, final_dur = _probe_clip_info_sync(ffmpeg_exe, final_path)
+    _, final_dur, final_w, final_h = _probe_clip_details_sync(ffmpeg_exe, final_path)
+    if qc is not None:
+        qc["video_output"] = measured_video_spec(final_w, final_h, final_dur)
     total_dur = final_dur if final_dur > 0 else max(1.0, fallback_dur_sum, global_vo_dur)
     return final_path, total_dur
 
@@ -852,12 +864,17 @@ def render_rough_cut_media_sync(
     node_ratio_hints: list[str] | None = None,
     node_dim_hints: list[tuple[int, int]] | None = None,
     return_path: bool = False,
+    qc: dict[str, Any] | None = None,
 ) -> tuple[bytes | Path, float, int, int, str]:
     """Lock-free synchronous worker pipeline returning `(mp4_bytes, total_dur, w, h, resolved_ratio)`."""
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     clip_dims: list[tuple[int, int]] = []
+    if qc is not None:
+        qc["video_sources"] = []
     for cp in clip_paths:
-        _, _, vw, vh = _probe_clip_details_sync(ffmpeg_exe, cp)
+        _, source_dur, vw, vh = _probe_clip_details_sync(ffmpeg_exe, cp)
+        if qc is not None:
+            qc["video_sources"].append(measured_video_spec(vw, vh, source_dur))
         if vw > 0 and vh > 0:
             clip_dims.append((vw, vh))
 
@@ -886,6 +903,7 @@ def render_rough_cut_media_sync(
         transition=transition,
         clip_audio_mode=clip_audio_mode,
         clip_voiceover_paths=clip_voiceover_paths,
+        qc=qc,
     )
     if raw_subtitle_text.strip():
         final_path = _burn_subtitles_on_rough_cut_sync(
@@ -895,6 +913,9 @@ def render_rough_cut_media_sync(
             raw_subtitle_text=raw_subtitle_text,
             work_dir=work_dir,
         )
+        if qc is not None:
+            _, final_dur, final_w, final_h = _probe_clip_details_sync(ffmpeg_exe, final_path)
+            qc["video_output"] = measured_video_spec(final_w, final_h, final_dur)
     return (final_path if return_path else final_path.read_bytes()), total_dur, target_w, target_h, resolved_ratio
 
 

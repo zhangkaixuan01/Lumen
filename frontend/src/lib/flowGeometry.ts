@@ -5,6 +5,41 @@ import type { LumenNode } from '@/types/canvas';
 
 export const VIRTUALIZE_ABOVE = 55;
 
+export const MAX_MEDIA_CARD_SIZE = 420;
+
+export function fitNaturalMediaDims(
+  nw: number,
+  nh: number,
+  fallback = { w: 256, h: 256 },
+): { w: number; h: number } {
+  if (!nw || !nh) return fallback;
+  const aspect = nw / nh;
+  const targetArea = 76000;
+  let w = Math.sqrt(targetArea * aspect);
+  let h = w / aspect;
+  const MAX_W = MAX_MEDIA_CARD_SIZE;
+  const MAX_H = MAX_MEDIA_CARD_SIZE;
+  const MIN_W = 160;
+  const MIN_H = 120;
+  if (w > MAX_W) {
+    w = MAX_W;
+    h = w / aspect;
+  }
+  if (h > MAX_H) {
+    h = MAX_H;
+    w = h * aspect;
+  }
+  if (w < MIN_W) {
+    w = MIN_W;
+    h = w / aspect;
+  }
+  if (h < MIN_H) {
+    h = MIN_H;
+    w = h * aspect;
+  }
+  return { w: Math.round(w), h: Math.round(h) };
+}
+
 function initialNodeSize(node: LumenNode) {
   if (node.type === 'groupNode') {
     return { width: Number(node.style?.width ?? 560), height: Number(node.style?.height ?? 340) };

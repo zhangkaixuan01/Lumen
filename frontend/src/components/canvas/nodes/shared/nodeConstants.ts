@@ -283,38 +283,7 @@ export function useIsSingleSelected(selected?: boolean): boolean {
   });
 }
 
-export function fitNaturalMediaDims(
-  nw: number,
-  nh: number,
-  fallback = { w: 256, h: 256 },
-): { w: number; h: number } {
-  if (!nw || !nh) return fallback;
-  const aspect = nw / nh;
-  const targetArea = 76000;
-  let w = Math.sqrt(targetArea * aspect);
-  let h = w / aspect;
-  const MAX_W = 420;
-  const MAX_H = 420;
-  const MIN_W = 160;
-  const MIN_H = 120;
-  if (w > MAX_W) {
-    w = MAX_W;
-    h = w / aspect;
-  }
-  if (h > MAX_H) {
-    h = MAX_H;
-    w = h * aspect;
-  }
-  if (w < MIN_W) {
-    w = MIN_W;
-    h = w / aspect;
-  }
-  if (h < MIN_H) {
-    h = MIN_H;
-    w = h * aspect;
-  }
-  return { w: Math.round(w), h: Math.round(h) };
-}
+export { fitNaturalMediaDims } from '@/lib/flowGeometry';
 
 export function resolveNodePinColors(data: {
   pinColors?: Exclude<PinColor, null>[];

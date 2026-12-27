@@ -361,16 +361,14 @@ def _build_subtitle_markdown(
     tot_dur = _safe_num(total_duration, 0.0)
     total_chars = max(1, sum(len(c) for c in clauses))
     cur_sec = 0.0
+    # Reserve space for every remaining clause. The previous per-cue minimum
+    # could push the last line beyond the end, especially on very short clips.
+    min_cue = min(0.1, tot_dur / len(clauses))
     for idx, cl in enumerate(clauses, start=1):
-        if tot_dur > 0.4 and tot_dur >= len(clauses) * 0.12:
-            if idx == len(clauses):
-                end_sec = max(cur_sec + 0.1, tot_dur)
-            else:
-                dur = tot_dur * (len(cl) / total_chars)
-                end_sec = min(tot_dur, max(cur_sec + 0.1, cur_sec + dur))
-        elif tot_dur > 0.4:
-            dur = max(0.3, tot_dur / len(clauses))
-            end_sec = cur_sec + dur
+        if tot_dur > 0.0:
+            latest = tot_dur - (len(clauses) - idx) * min_cue
+            dur = max(min_cue, tot_dur * len(cl) / total_chars)
+            end_sec = tot_dur if idx == len(clauses) else min(latest, cur_sec + dur)
         else:
             dur = max(1.8, min(6.0, len(cl) * 0.28))
             end_sec = cur_sec + dur

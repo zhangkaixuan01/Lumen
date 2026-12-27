@@ -22,15 +22,16 @@ SKILL_INDEX_LINES = (
 SKILL_CARDS: dict[str, str] = {
     "image_edit": (
         "【Skill · image_edit 图像生成、交互编辑、透明底/拆层与工坊精修规范】\n"
+        "- 图片价格按本次模型、尺寸和张数读取审批预估，完成后按用量记录核对。不要承诺固定单价。\n"
         "- 模型 (`model`，须带 `<provider>:` 前缀；省略时按已配置密钥与档位智能分层)：\n"
-        '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与最多14图一致性，约 ¥0.25）\n'
+        '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与最多14图一致性）\n'
         '  - `"volcengine:doubao-seedream-5-0-pro"`'
-        '（5.0 Pro：上限 2K、独占 `optimize_prompt_options:{mode:"fast"}`，约 ¥0.25）\n'
-        '  - `"volcengine:doubao-seedream-5-0-flash"`（5.0 Flash：上限 2K、批量草稿极速低成本，约 ¥0.16）\n'
+        '（5.0 Pro：上限 2K、独占 `optimize_prompt_options:{mode:"fast"}`）\n'
+        '  - `"volcengine:doubao-seedream-5-0-flash"`（5.0 Flash：上限 2K、批量草稿极速低成本）\n'
         '  - `"dashscope:qwen-image-3.0-pro"`（百炼 Qwen-Image 3.0 Pro：中英长字排版/电商海报字体首选，'
-        "上限 `2K`、最多 **3 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层，约 ¥0.20）\n"
+        "上限 `2K`、最多 **3 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层）\n"
         '  - `"dashscope:wan2.7-image-pro"`（百炼万相 Wan 2.7 Image Pro：`4K` 写实摄影质感与多主体一致性，'
-        "最多 **4 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层，约 ¥0.25）\n"
+        "最多 **4 张**参考图，仅需 `dashscope_api_key`，不支持透明底/拆层）\n"
         "- `params` 核心参数：\n"
         '  - `ratio`: `"1:1"|"16:9"|"9:16"|"4:3"|"3:4"|"3:2"|"2:3"|"4:5"|"21:9"`'
         '（默认 `"16:9"`）；原生支持 14 语种文字渲染（复杂中文海报优先 `qwen-image-3.0-pro` 或 `5.5`）。\n'
@@ -240,7 +241,7 @@ SKILL_CARDS: dict[str, str] = {
         "**已正式支持纯器乐背景音乐与纯环境音效（无需台词，BGM 仅纯器乐禁人声歌唱，绝不擅编台词）**；"
         "不支持纯方言；支持 ≤6 音频/音色 + 1 视频(≤1080p)、分轨(`separate`)与翻配(`dubbing`)。\n"
         '  - `"volcengine:seed-audio-1.0"`（**1.0，豆包语音 Key**）：'
-        "**20 语种（含印尼语/瑞典语）**、纯配乐/纯 SFX/单人口播，最长 2 分钟（约 ¥0.08）；"
+        "**20 语种（含印尼语/瑞典语）**、纯配乐/纯 SFX/单人口播，最长 2 分钟；"
         "纯配音写干净台词，连参考音频勿同传 `voice_id`。\n"
         '  - `"minimax:speech-2.8-hd"` / `"minimax:speech-2.8-turbo"`'
         "（**MiniMax Speech 2.8 情感与副语言配音，0 媒体参考线**）："
@@ -343,6 +344,9 @@ SKILL_CARDS: dict[str, str] = {
         '  - 单场景连续声画优先 `extend_video(mode="native")`，'
         '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
+        "  - 用户要求完整保留原片或原分辨率时，先核对源文件规格与工程取段。"
+        "若当前导出档位或取段无法满足，先说明差异并确认。渲染后按 QC 分列源片与导出尺寸、时长，"
+        "注明缩放或截取。未知写未知，禁止从画幅、工程时长推断原片同规格或逐帧完整。\n"
         "  - **新建成片** → 一律调用 `export_rough_cut`"
         "（自动生成带 `config.timeline_spec` r1 的可精修成片工程节点）：\n"
         '    `{op:"export_rough_cut", ref?, video_targets:[...]'

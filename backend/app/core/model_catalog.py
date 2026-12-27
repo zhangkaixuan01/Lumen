@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+MINIMAX_SPEECH_MAX_CHARACTERS = 10_000
+
 NODE_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
     "image": (
         ("volcengine:doubao-seedream-5-5-261028", "Seedream 5.5"),

@@ -1,0 +1,326 @@
+"""Shared policy for spoken scripts and audio model changes before dispatch."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from typing import Any
+
+from app.agents.character_cards import VOICE_PRESET_MAP
+from app.agents.model_policy import is_voice_clone_audio_model
+from app.core.model_catalog import MINIMAX_SPEECH_MAX_CHARACTERS, normalize_node_model_spec
+from app.models.canvas import CanvasNode
+from app.providers.volcengine.audio import is_seed_audio_1_5_model
+from app.services.tts_prompt_sanitizer import extract_spoken_script_for_verbatim_tts
+
+_NON_VERBATIM_SEED_AUDIO_10_PURPOSES = (
+    "music",
+    "sfx",
+    "bgm",
+    "song",
+    "sound_effect",
+    "separate",
+    "split",
+    "stem",
+    "stems",
+    "dubbing",
+    "dub",
+    "translate_dub",
+)
+
+
+_VOLC_ONLY_AUDIO_VOICE_PREFIXES = (
+    "speaker://",
+    "file://",
+    "zh_",
+    "icl_",
+    "s_",
+    "saturn_",
+    "uranus_",
+    "bv",
+    "en_female_",
+    "en_male_",
+    "multi_",
+)
+_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES = (
+    "chinese (mandarin)_",
+    "chinese (yue)_",
+    "cantonese_",
+    "english_",
+    "japanese_",
+    "korean_",
+    "male-qn-",
+    "female-",
+    "presenter_",
+    "audiobook_",
+)
+_MINIMAX_ONLY_AUDIO_VOICE_EXACT = frozenset(
+    {
+        "clever_boy",
+        "cute_boy",
+        "lovely_girl",
+        "cartoon_pig",
+        "bingjiao_dd",
+        "junlang_nanyou",
+        "chunzhen_xuedi",
+        "lengdan_xiongzhang",
+        "badao_shaoye",
+        "tianxin_xiaoling",
+        "qiaopi_mengmei",
+        "wumei_yujie",
+        "diadia_xuemei",
+        "danya_xuejie",
+    }
+)
+_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES = ("cosyvoice-", "qwen-tts-vc-", "qwen3-tts-")
+
+
+def filter_voice_id_for_audio_provider(
+    voice_id: str | None,
+    provider_name: str | None,
+    *,
+    is_voice_clone_model: bool | None = None,
+) -> str | None:
+    """Strip cross-vendor incompatible `voice_id` tokens before provider dispatch."""
+    v = (voice_id or "").strip()
+    if not v:
+        return None
+    vlow = v.lower()
+    pname = (provider_name or "").strip().lower()
+    if pname == "minimax":
+        if (
+            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith("vcl_")
+        ):
+            return None
+    elif pname == "volcengine":
+        if (
+            vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
+            or vlow.startswith(_BAILIAN_ONLY_AUDIO_VOICE_PREFIXES)
+            or (is_voice_clone_model is False and vlow.startswith("vcl_"))
+        ):
+            return None
+    elif pname == "dashscope":
+        if (
+            vlow.startswith(_VOLC_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow.startswith(_MINIMAX_ONLY_AUDIO_VOICE_PREFIXES)
+            or vlow in _MINIMAX_ONLY_AUDIO_VOICE_EXACT
+        ):
+            return None
+    return v
+
+
+def extract_spoken_script_for_target(raw_prompt: str | None, norm_model: str | None) -> tuple[str, bool]:
+    """Apply the same TTS sanitizer as the audio engine, before the user approves."""
+    return extract_spoken_script_for_verbatim_tts(
+        raw_prompt,
+        preserve_paralinguistic_tags=str(norm_model or "").lower().startswith("minimax:speech-"),
+    )
+
+
+def is_verbatim_tts_audio_target(
+    modality: str,
+    norm_model: str | None,
+    merged_params: dict[str, Any] | None,
+) -> bool:
+    if str(modality or "").strip().lower() != "audio" or not norm_model:
+        return False
+    norm_low = str(norm_model).strip().lower()
+    if (
+        is_voice_clone_audio_model(norm_model)
+        or norm_low == "deepseek:deepseek-tts"
+        or norm_low.startswith("minimax:speech-")
+    ):
+        return True
+    if norm_low == "volcengine:seed-audio-1.0":
+        mp = merged_params if isinstance(merged_params, dict) else {}
+        raw_task = str(mp.get("audio_task_type") or "").strip().lower()
+        raw_purp = str(mp.get("purpose") or "").strip().lower()
+        eff_p = raw_purp if raw_task in ("", "generate") else (raw_task or raw_purp)
+        return (
+            eff_p not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES and raw_purp not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
+        )
+    return False
+
+
+_VOICE_KEYS = ("voice_id", "voice_type", "speaker", "voice")
+_CLONE_KEYS = ("speaker_id", "voice_clone_id", "voice_reference_audio_url")
+_SHARED_SEED_PRESETS = frozenset((*VOICE_PRESET_MAP, *VOICE_PRESET_MAP.values()))
+
+
+def drop_stale_voice_bindings(merged: dict[str, Any], node_params: dict[str, Any] | None) -> None:
+    """A saved node carries the full voice selection, including deliberate removals.
+
+    An ordinary dict merge revives old task aliases and clone bindings. Keep the
+    task-only fallback for legacy nodes without a parameter snapshot.
+    """
+    if isinstance(node_params, dict):
+        for key in (*_VOICE_KEYS, *_CLONE_KEYS):
+            if key not in node_params:
+                merged.pop(key, None)
+
+
+def reconcile_voice_params(
+    params: dict[str, Any],
+    previous_model: str | None,
+    target_model: str | None,
+    previous_params: dict[str, Any],
+    patch: dict[str, Any] | None = None,
+) -> bool:
+    """Keep compatible presets and intentional replacements, not incidental carry-over.
+
+    A provider match alone is insufficient: Seed Audio 1.0 and 1.5 do
+    not necessarily provision the same raw speaker IDs for an account.
+    """
+    if patch is not None and any(k in patch for k in _VOICE_KEYS):
+        # An explicit change/clear via one alias must not revive a stale sibling.
+        for key in _VOICE_KEYS:
+            if key not in patch:
+                params.pop(key, None)
+    if not target_model:
+        return False
+    old = (normalize_node_model_spec("audio", previous_model)[0] or previous_model) if previous_model else ""
+    new = normalize_node_model_spec("audio", target_model)[0] or target_model
+    if old == new or not old:
+        return False
+    seed_transition = (old == "volcengine:seed-audio-1.0" and is_seed_audio_1_5_model(new)) or (
+        is_seed_audio_1_5_model(old) and new == "volcengine:seed-audio-1.0"
+    )
+    old_ids = {str(previous_params.get(k) or "").strip() for k in _VOICE_KEYS}
+    previous_provider, next_provider = old.partition(":")[0], new.partition(":")[0]
+    clone_target = is_voice_clone_audio_model(new)
+    removed = False
+    for key in _VOICE_KEYS:
+        voice = str(params.get(key) or "").strip()
+        if not voice or voice.lower() == "auto":
+            continue
+        inherited = voice in old_ids
+        if (
+            filter_voice_id_for_audio_provider(voice, next_provider, is_voice_clone_model=clone_target) is None
+            or (inherited and seed_transition and voice not in _SHARED_SEED_PRESETS)
+            or (inherited and previous_provider != next_provider)
+            or (inherited and clone_target != is_voice_clone_audio_model(old))
+            or new.startswith("minimax:music-")
+        ):
+            params.pop(key, None)
+            removed = True
+    if not clone_target:
+        for key in _CLONE_KEYS:
+            if key in params and params[key] == previous_params.get(key):
+                params.pop(key)
+                removed = True
+    return removed
+
+
+# Only unambiguous, single, directly quoted instructions qualify. A title,
+# quoted mood or arbitrary example in the message must not supply TTS text.
+_EXACT_DIRECTIVE = re.compile(
+    r"(?<![不别勿用要])(?:只(?:朗读|读|念)|逐字(?:朗读|读|念|配音)|原样(?:朗读|读|念)|照读|"
+    r"read\s+(?:only|verbatim))\s*"
+    r"(?:[^，。；\n“「『\"]{0,20}(?:原句|原文|台词|旁白|这句|这句话|内容))?\s*[:：]?\s*"
+    r'(?:“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)")',
+    re.IGNORECASE,
+)
+# More than one quoted line makes the intended boundaries ambiguous. Do
+# not mistake the first piece of a list for the complete requested script.
+_MORE_QUOTED_COPY = re.compile(
+    r'^(?:[\s，、,。；;：:.!?！？]|以及|和|与|及|跟|再|然后|还有|或者|或|并|and\b|or\b|then\b)*[“「『"]',
+    re.IGNORECASE,
+)
+_TITLE_DIRECTIVE = re.compile(r"(?:^|[\s，。；,.!：:])(?:请|帮我|只|就|直接|逐字|原样)*(?:朗读|读|念)(?:节点)?标题")
+
+
+def validate_spoken_script(
+    prompt: str,
+    title: str | None,
+    user_text: str,
+    *,
+    single_voice: bool,
+    verbatim: bool,
+) -> str | None:
+    """Return an actionable tool error instead of approving guesses about user copy."""
+    if not prompt:
+        return "朗读原文为空。请从用户指定的原稿读取完整台词写入 prompt，不能用标题代替。"
+    exact = None
+    if single_voice:
+        quotes = list(_EXACT_DIRECTIVE.finditer(user_text))
+        if len(quotes) == 1:
+            hit = quotes[0]
+            if not _MORE_QUOTED_COPY.match(user_text[hit.end() :]):
+                exact = next(x for x in hit.groups() if x).strip()
+    if exact and (prompt != exact if verbatim else exact not in prompt):
+        return "朗读内容与用户指定的逐字原文不一致，请核对引文及标点并重新填写 prompt。"
+    if prompt == str(title or "").strip() and not (
+        exact == prompt or user_text.strip() == prompt or _TITLE_DIRECTIVE.search(user_text)
+    ):
+        return "朗读内容仅为节点标题。请核对并补齐台词，若用户确实只想朗读标题，请先确认。"
+    return None
+
+
+def is_minimax_music_spec(model: str | None) -> bool:
+    # Approval overrides may still be short names (e.g. "music-3.0").
+    normalized = normalize_node_model_spec("audio", model)[0] if model else None
+    low = str(normalized or model or "").strip().lower().replace("_", "-")
+    return "music-3" in low or low.startswith("minimax:music-")
+
+
+def is_spoken_request(model: str | None, params: dict[str, Any]) -> bool:
+    if is_minimax_music_spec(model):
+        return False
+    normalized = normalize_node_model_spec("audio", model)[0] if model else None
+    if str(normalized or model or "").startswith("minimax:speech-"):
+        # direct_audio always routes Speech to TTS, even after switching away from music.
+        return True
+    return all(
+        str(params.get(k) or "").strip().lower() not in _NON_VERBATIM_SEED_AUDIO_10_PURPOSES
+        for k in ("purpose", "audio_task_type")
+    )
+
+
+def check_spoken_script_length(prompt: str, model: str | None) -> None:
+    """Apply the provider limit before accepting the task."""
+    if len(prompt) <= MINIMAX_SPEECH_MAX_CHARACTERS or not model:
+        return
+    normalized = normalize_node_model_spec("audio", model)[0] or model
+    if normalized.startswith("minimax:speech-"):
+        script, _ = extract_spoken_script_for_target(prompt, normalized)
+        if len(script.strip()) > MINIMAX_SPEECH_MAX_CHARACTERS:
+            raise ValueError(
+                f"MiniMax Speech 单次朗读最多 {MINIMAX_SPEECH_MAX_CHARACTERS} 字符，请拆分台词以免被截断。"
+            )
+
+
+def prepare_agent_audio(
+    node: CanvasNode,
+    model: str | None,
+    params: dict[str, Any],
+    patch: Any,
+    prompt: str,
+) -> tuple[str, bool]:
+    """Normalize a script and voice before validating the entire resolved batch."""
+    cfg = node.config or {}
+    removed = reconcile_voice_params(
+        params, cfg.get("model"), model, cfg.get("params") or {}, patch if isinstance(patch, dict) else None
+    )
+    if is_spoken_request(model, params) and is_verbatim_tts_audio_target("audio", model, params):
+        prompt, _ = extract_spoken_script_for_target(prompt, model)
+    return prompt, removed
+
+
+def validate_audio_batch(
+    items: Iterable[tuple[CanvasNode, str | None, dict[str, Any], str]], user_text: str
+) -> list[int]:
+    """Only other spoken tasks can make a quoted instruction ambiguous."""
+    spoken = [
+        (idx, node.title, prompt, model, is_verbatim_tts_audio_target("audio", model, params))
+        for idx, (node, model, params, prompt) in enumerate(items)
+        if node.node_type == "audio" and is_spoken_request(model, params)
+    ]
+    for _, title, prompt, model, verbatim in spoken:
+        check_spoken_script_length(prompt, model)
+        problem = validate_spoken_script(prompt, title, user_text, single_voice=len(spoken) == 1, verbatim=verbatim)
+        if problem:
+            raise ValueError(f"配音节点「{title}」{problem}")
+    return [idx for idx, *_ in spoken]

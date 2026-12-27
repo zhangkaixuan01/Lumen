@@ -1,3 +1,4 @@
+import { formatMediaTime } from '@/lib/mediaLabels';
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -11,17 +12,7 @@ export const WAVEFORM_BAR_HEIGHTS: readonly number[] = [
   26, 48, 34, 72, 54, 88, 42, 78, 94, 58, 38, 82, 64, 96, 50, 74, 44, 86, 62, 40, 70, 52, 36, 28,
 ];
 
-export function formatAudioTime(rawSec: number): string {
-  if (!Number.isFinite(rawSec) || rawSec <= 0) return '00:00';
-  if (rawSec < 1) {
-    const tenths = Math.max(1, Math.round(rawSec * 10));
-    return tenths >= 10 ? '1.0s' : `0.${tenths}s`;
-  }
-  const total = Math.floor(rawSec);
-  const mins = Math.floor(total / 60);
-  const secs = total % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
+export const formatAudioTime = formatMediaTime;
 
 export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
   nodeId,
@@ -155,8 +146,8 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
           tabIndex={0}
           aria-label="音频进度条"
           aria-valuemin={0}
-          aria-valuemax={Math.round(effectiveDuration || 0)}
-          aria-valuenow={Math.round(currentTime)}
+          aria-valuemax={effectiveDuration || 0}
+          aria-valuenow={Math.min(currentTime, effectiveDuration || 0)}
           onPointerDown={handleWaveformPointerDown}
           onPointerMove={handleWaveformPointerMove}
           onPointerUp={handleWaveformPointerEnd}
@@ -236,7 +227,7 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
               </span>
             ) : (
               <span className="tabular-nums text-[11px] font-medium text-accent">
-                生成中 {Math.max(8, progress)}%
+                生成中 {progress > 0 && `${progress}%`}
               </span>
             )
           ) : (

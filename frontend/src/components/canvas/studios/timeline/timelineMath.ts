@@ -3,6 +3,7 @@
  * layout (xfade overlap / fade_black / hold), magnetic anchors, split, normalization, snapping,
  * SRT, smart initial spec builder and source-anchor → timeline mapping.
  */
+import type { TimelineVideoMeasurement } from '@/api/timeline';
 import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 import {
   getTextNodeBody,
@@ -79,13 +80,22 @@ export function isXfade(type: TimelineTransitionType): boolean {
   return XFADE_TRANSITIONS.has(type);
 }
 
+export function formatVideoMeasurement(probe: TimelineVideoMeasurement): string {
+  const { width, height, duration_sec: duration } = probe;
+  const size = width && height ? `${width}×${height}` : '尺寸未知';
+  const time = duration && Number.isFinite(duration) ? `${duration.toFixed(2)}s` : '时长未知';
+  return `${size} · ${time}`;
+}
+
 export function formatTimecode(sec: number, withCentis = true): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const m = Math.floor(safe / 60);
-  const s = Math.floor(safe % 60);
+  // Derive all fields from the same rounded tick. 2.01 must not display as 2.00.
+  const ticks = withCentis ? Math.round(safe * 100) : Math.floor(safe) * 100;
+  const m = Math.floor(ticks / 6000);
+  const s = Math.floor(ticks / 100) % 60;
   const base = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   if (!withCentis) return base;
-  const cs = Math.floor((safe - Math.floor(safe)) * 100);
+  const cs = ticks % 100;
   return `${base}.${String(cs).padStart(2, '0')}`;
 }
 

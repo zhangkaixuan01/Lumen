@@ -119,6 +119,8 @@ export function AudioStudioModal() {
 
   // Tab 2: Extract SRT Subtitles state
   const [textHint, setTextHint] = useState('');
+  const initialTranscript = useRef('');
+  const [subtitleError, setSubtitleError] = useState('');
 
   const node = nodes.find(
     (n): n is LumenMediaNode =>
@@ -192,7 +194,12 @@ export function AudioStudioModal() {
     setPitchSemitones(0);
     setOutputFormat(curNode?.data.params?.format === 'mp3' ? 'mp3' : 'wav');
     const rawOut = curNode?.data.output as
-      | (NonNullable<LumenMediaNode['data']['output']> & { subtitle_text?: unknown })
+      | (NonNullable<LumenMediaNode['data']['output']> & {
+          subtitle_text?: unknown;
+          subtitle_srt?: unknown;
+          subtitle_source_srt?: unknown;
+          subtitle?: unknown;
+        })
       | undefined;
     const rawHint =
       (typeof rawOut?.subtitle_text === 'string' && rawOut.subtitle_text.trim()) ||
@@ -200,7 +207,15 @@ export function AudioStudioModal() {
       rawOut?.text ||
       curNode?.data.prompt ||
       '';
-    setTextHint(extractSpokenScriptForVerbatimTts(String(rawHint)).text);
+    // Leave untouched transcripts to the server so native timing and bilingual
+    // tracks take precedence. A supplied hint explicitly overrides those tracks.
+    const displayedHint = extractSpokenScriptForVerbatimTts(String(rawHint)).text;
+    const hasNativeTrack = rawOut?.subtitle_srt || rawOut?.subtitle_source_srt || rawOut?.subtitle;
+    initialTranscript.current = hasNativeTrack
+      ? displayedHint.trim()
+      : String(rawOut?.transcript || rawOut?.text || curNode?.data.prompt || '').trim();
+    setTextHint(displayedHint);
+    setSubtitleError('');
     setClonePanelOpen(false);
     setCloneName((curNode?.data.title || '自定义音色').slice(0, 32));
     setCloneModel(DEFAULT_VOICE_CLONE_MODEL);
@@ -393,19 +408,21 @@ export function AudioStudioModal() {
   const handleExtractSubtitles = async () => {
     if (!guardWritable() || busy || enrollingClone) return;
     setBusy(true);
+    setSubtitleError('');
     const op = beginOperation(activeNode.id);
     try {
+      const hint = textHint.trim();
       const res = await clipAudioNodeApi(activeNode.id, {
         mode: 'extract_subtitles',
-        dialogue_hint: textHint.trim() || null,
+        dialogue_hint: hint && hint !== initialTranscript.current ? hint : null,
         save_to_canvas: true,
       }, op.signal);
-      await finalizeAudioClipSuccess(op, res, '已在右侧生成时间轴对齐的 SRT 字幕节点');
+      if (!res.node_id || !res.subtitle_text?.trim()) throw new Error('未收到有效的字幕节点，请检查台词后重试。');
+      await finalizeAudioClipSuccess(op, res, '已生成 SRT 字幕节点，请预览并核对时间轴');
     } catch (err) {
       if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提取 SRT 字幕节点失败';
-      showToast(msg, 'warning');
-      setComposerBanner({ kind: 'error', text: msg });
+      setSubtitleError(msg);
     } finally {
       if (op.ownsPanel()) setBusy(false);
     }
@@ -1094,17 +1111,29 @@ export function AudioStudioModal() {
             ) : (
               <div className="space-y-3.5">
                 <div className="text-[14px] font-semibold text-fg">
-                  提取时间轴对齐 SRT 字幕节点
+                  提取 SRT 字幕
                 </div>
 
                 <Textarea
                   rows={7}
+                  aria-label="字幕台词或 SRT"
                   disabled={busy}
                   value={textHint}
-                  onChange={(e) => setTextHint(e.target.value)}
-                  placeholder="粘贴或编辑配音台词脚本（按句/换行自动对齐音频总时长生成标准 SRT 字幕；若已配置语音转写服务也可留空直接识别）..."
+                  onChange={(e) => {
+                    setTextHint(e.target.value);
+                    setSubtitleError('');
+                  }}
+                  placeholder="粘贴台词或 SRT 字幕，留空时使用音频原有内容或自动识别…"
                   className="resize-none"
                 />
+                <p className="text-xs leading-relaxed text-fg-muted">
+                  优先复用已有时间轴。识别或对齐台词可能调用模型并产生费用，按实际用量计费。无法对齐时会按台词长度估算时间。
+                </p>
+                {subtitleError && (
+                  <p role="alert" className="whitespace-pre-wrap break-words text-xs leading-relaxed text-danger">
+                    {subtitleError}
+                  </p>
+                )}
               </div>
             )}
 
@@ -1130,7 +1159,7 @@ export function AudioStudioModal() {
                   icon={<Captions className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  生成相连 SRT 字幕节点
+                  {subtitleError ? '重试提取字幕' : '生成相连 SRT 字幕节点'}
                 </Button>
               )}
 

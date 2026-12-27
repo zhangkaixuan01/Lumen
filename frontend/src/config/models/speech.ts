@@ -1,4 +1,4 @@
-import { isMiniMaxSpeechModel, isVoiceCloneAudioModel } from './names';
+import { isMiniMaxMusicModel, isMiniMaxSpeechModel, isVoiceCloneAudioModel } from './names';
 import { tryNormalizeNodeModel } from './normalization';
 
 /* ==========================================================================
@@ -202,6 +202,7 @@ export function extractSpokenScriptForVerbatimTts(
 
 const NON_VERBATIM_SEED10_PURPOSES = new Set([
   'music',
+  'song',
   'sfx',
   'bgm',
   'sound_effect',
@@ -213,6 +214,15 @@ const NON_VERBATIM_SEED10_PURPOSES = new Set([
   'dub',
   'translate_dub',
 ]);
+
+// Spoken generation still needs text for instruction-based models such as Seed
+// Audio 1.5. The absence of verbatim TTS does not make the prompt optional.
+export function isSpokenAudioRequest(model: string, params: Record<string, unknown>): boolean {
+  if (isMiniMaxSpeechModel(model)) return true;
+  return !isMiniMaxMusicModel(model) && [params.purpose, params.audio_task_type].every(
+    value => !NON_VERBATIM_SEED10_PURPOSES.has(String(value ?? '').trim().toLowerCase()),
+  );
+}
 
 const MINIMAX_TTS_PARALINGUISTIC_TAG_RE =
   /<#\d+(?:\.\d+)?#>|\((?:laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|whistles|sneezes|crying|applause|yawns)\)/gi;

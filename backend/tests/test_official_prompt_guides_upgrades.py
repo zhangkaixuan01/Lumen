@@ -485,42 +485,30 @@ def test_pricing_seedance_durations_resolutions_draft_and_auto_adaptive() -> Non
     flash = "volcengine:doubao-seedance-2-5-flash"
     s20 = "volcengine:doubao-seedance-2-0"
 
-    # Exact baseline preservation: 5s 720p = 2.5 (Flagship) / 1.5 (Flash)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 5, "resolution": "720p"}) == (2.5, False)
-    assert estimate_generation_cost_cny("video", flash, {"duration": 5, "resolution": "720p"}) == (1.5, False)
-
-    # Linear duration ladder
-    assert estimate_generation_cost_cny("video", flag, {"duration": 4, "resolution": "720p"}) == (2.0, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 8, "resolution": "720p"}) == (3.84, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 10, "resolution": "720p"}) == (4.8, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 15, "resolution": "720p"}) == (7.2, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 30, "resolution": "720p"}) == (14.4, False)
-
-    # Seedance 2.0 caps duration at 15s
-    assert estimate_generation_cost_cny("video", s20, {"duration": 30, "resolution": "720p"}) == (7.2, False)
-
-    # Adaptive durations: -1, "auto", "adaptive" (case-insensitive) -> 10s
-    for auto_tok in (-1, "-1", "auto", "AUTO", "adaptive", "Adaptive"):
-        assert estimate_generation_cost_cny("video", flag, {"duration": auto_tok, "resolution": "720p"}) == (4.8, False)
-        assert estimate_generation_cost_cny("video", flash, {"duration": auto_tok, "resolution": "720p"}) == (
-            3.0,
-            False,
+    # 720p = 900 tokens/frame. The endpoint frame is part of the generated media.
+    def quote(model: str, duration: int | str, resolution: str = "720p", **extra: object) -> float:
+        price, unpriced = estimate_generation_cost_cny(
+            "video", model, {"duration": duration, "resolution": resolution, **extra}
         )
+        assert not unpriced
+        return price
 
-    # Resolutions: 480p / 1080p / 4k
-    assert estimate_generation_cost_cny("video", flag, {"duration": 5, "resolution": "480p"}) == (1.0, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 5, "resolution": "1080p"}) == (3.125, False)
-    assert estimate_generation_cost_cny("video", flag, {"duration": 5, "resolution": "4k"}) == (5.0, False)
-    # Flash does not apply 1080p/4k multipliers (max 720p)
-    assert estimate_generation_cost_cny("video", flash, {"duration": 5, "resolution": "4k"}) == (1.5, False)
+    for seconds in (4, 5, 8, 10, 15, 30):
+        tokens = (seconds * 24 + 1) * 900
+        assert quote(flag, seconds) == round(tokens * 70 / 1_000_000, 4)
+        assert quote(flash, seconds) == round(tokens * 37 / 1_000_000, 4)
+    assert quote(s20, 30) == quote(s20, 15) == 14.9454
 
-    # draft_task_id upscale overrides is_draft=True and 480p/720p -> 1080p
-    assert estimate_generation_cost_cny(
-        "video", flag, {"duration": 5, "resolution": "480p", "is_draft": True, "draft_task_id": "cgt-draft-1"}
-    ) == (3.125, False)
-    assert estimate_generation_cost_cny(
-        "video", flag, {"duration": 5, "resolution": "4k", "draft_task_id": "cgt-draft-1"}
-    ) == (5.0, False)
+    for adaptive in (-1, "-1", "auto", "AUTO", "adaptive", "Adaptive"):
+        assert quote(flag, adaptive) == quote(flag, 10)
+        assert quote(flash, adaptive) == quote(flash, 10)
+
+    assert quote(flag, 5, "480p") == 3.3906
+    assert quote(flag, 5, "1080p") == 17.1517
+    assert quote(flag, 5, "4k") == 68.607
+    assert quote(flash, 5, "4k") == quote(flash, 5, "720p")
+    assert quote(flag, 5, "480p", is_draft=True, draft_task_id="cgt-draft-1") == quote(flag, 5, "1080p")
+    assert quote(flag, 5, "4k", draft_task_id="cgt-draft-1") == quote(flag, 5, "4k")
 
 
 # ---------------------------------------------------------------------------
@@ -2312,7 +2300,7 @@ async def test_p1_4_video_output_metadata_coercion_happywan_and_p2_11_need_live_
         "video", "seedance2.0", {"duration": 5, "is_draft": True, "resolution": "720p"}
     )
     cost_s20_720, _ = estimate_generation_cost_cny("video", "seedance2-0", {"duration": 5, "resolution": "720p"})
-    assert cost_s20_draft_ignored == cost_s20_720 == 2.5
+    assert cost_s20_draft_ignored == cost_s20_720 == 5.0094
 
     storage = _make_storage(tmp_path)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'p1_4_vid.db'}")

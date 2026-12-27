@@ -1,3 +1,6 @@
+import { useGenerationNow } from '@/hooks/useGenerationNow';
+import { elapsedSeconds } from '@/lib/taskProgress';
+import { capturedFrameLabels, formatMediaDuration } from '@/lib/mediaLabels';
 import { UnconfirmedSubmission } from '@/api/canvasElements';
 import { isDerivedEdge } from '@/lib/edgeMetadata';
 import { prepareDraftUpscale } from './videoDraftActions';
@@ -276,8 +279,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [extractingAudio, setExtractingAudio] = useState(false);
   const [cancellingGen, setCancellingGen] = useState(false);
   const [probedResolution, setProbedResolution] = useState<string>('');
-  const [busyElapsedSec, setBusyElapsedSec] = useState<number>(0);
-  const busyStartMsRef = useRef<number | null>(null);
   const promptDirtyRef = useRef(false);
   const localPromptRef = useRef(data.prompt ?? '');
   const latestServerPromptRef = useRef(data.prompt ?? '');
@@ -550,43 +551,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
     return undefined;
   });
-  const runtimeMeta = runtime as
-    | (typeof runtime & { stage?: string; startedAt?: number | string })
-    | undefined;
-  const activeTaskMeta = activeNodeTask as
-    | (typeof activeNodeTask & { stage?: string; startedAt?: number | string })
-    | undefined;
-  const externalStartMs = useMemo(() => {
-    const raw = runtimeMeta?.startedAt ?? activeTaskMeta?.startedAt;
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-      return raw < 1e12 ? raw * 1000 : raw;
-    }
-    if (typeof raw === 'string' && raw.trim()) {
-      const parsed = Date.parse(raw);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-    return null;
-  }, [runtimeMeta?.startedAt, activeTaskMeta?.startedAt]);
-
-  useEffect(() => {
-    if (!isBusy) {
-      busyStartMsRef.current = null;
-      setBusyElapsedSec(0);
-      return;
-    }
-    if (externalStartMs !== null) {
-      busyStartMsRef.current = externalStartMs;
-    } else if (busyStartMsRef.current === null) {
-      busyStartMsRef.current = Date.now();
-    }
-    const tick = () => {
-      const start = busyStartMsRef.current ?? Date.now();
-      setBusyElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
-    };
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [isBusy, externalStartMs]);
+  const busyNow = useGenerationNow(isBusy && Boolean(runtime?.startedAt || activeNodeTask?.startedAt));
+  const busyElapsedSec = elapsedSeconds(busyNow, runtime?.startedAt, activeNodeTask?.startedAt);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
   const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
@@ -1859,7 +1825,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           const frameFile = await captureVideoFrameToFile(
             videoUrl,
             'last',
-            `${id}_last_frame.png`,
+            capturedFrameLabels(data.title, 'last').filename,
             null,
             { canvasId: originCanvasId, nodeId: id },
           );
@@ -2165,8 +2131,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     probedResolution ||
     '';
   const completedOutputDuration = Number(data.output?.duration) || videoDuration || 0;
-  const realDurationLabel =
-    completedOutputDuration > 0 ? `${Math.max(1, Math.round(completedOutputDuration))}s` : '';
+  const realDurationLabel = formatMediaDuration(completedOutputDuration);
   const videoCornerBadgeText = isUploadedVideo
     ? realOutputResolution && realDurationLabel
       ? `${realOutputResolution} · ${realDurationLabel}`
@@ -2184,7 +2149,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             : `${Math.max(1, Math.round(duration))}s`)
       }`;
 
-  const rawStageText = String(runtimeMeta?.stage || activeTaskMeta?.stage || '').toLowerCase();
+  const rawStageText = String(runtime?.stage || activeNodeTask?.stage || '').toLowerCase();
   const isGracefulLandingBusy =
     (status === 'generating' || status === 'queued') && Boolean(runtime?.gracefulLanding);
   const busyStageLabel = isGracefulLandingBusy
@@ -2200,7 +2165,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         ? '排队中'
         : '渲染中';
   const busyModelLabel = activeModelMeta?.label || '视频生成';
-  const busyElapsedLabel = formatBusyElapsed(busyElapsedSec);
+  const busyElapsedLabel = busyElapsedSec === null
+    ? busyStageLabel === '排队中' ? '等待开始' : '正在同步进度…'
+    : formatBusyElapsed(busyElapsedSec);
 
   return (
     <div
@@ -2737,10 +2704,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 <span className={isGracefulLandingBusy ? 'text-warn' : 'text-accent'}>
                   {busyStageLabel}
                 </span>
-                <span className="tabular-nums text-fg-muted">{Math.max(8, progress)}%</span>
+                {progress > 0 && <span className="tabular-nums text-fg-muted">{progress}%</span>}
               </div>
               <div className="flex items-center gap-2 text-[11px] tabular-nums text-fg-faint">
-                <span>已耗时 {busyElapsedLabel}</span>
+                <span>{busyElapsedSec !== null && '已耗时 '}{busyElapsedLabel}</span>
                 {runtime?.message && !runtime.message.includes('排队') && (
                   <span className="max-w-[160px] truncate">· {runtime.message}</span>
                 )}
@@ -2833,7 +2800,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   <span className="truncate">
                     {isGracefulLandingBusy
                       ? `收尾落盘中 · ${busyElapsedLabel}`
-                      : `${busyStageLabel} ${Math.max(8, progress)}% · ${busyElapsedLabel}`}
+                      : `${busyStageLabel}${progress > 0 ? ' ' + progress + '%' : ''} · ${busyElapsedLabel}`}
                   </span>
                 </>
               )}

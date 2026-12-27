@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node, sanitize_reply_aliases
+from app.agents.audio_guardrails import is_spoken_request, prepare_agent_audio, validate_audio_batch
 from app.agents.canvas_ops import (
     MODALITY_BADGES,
     _as_str_list,
@@ -65,7 +66,6 @@ from app.agents.tools.common import (
 from app.core.canvas_values import _safe_float, _safe_int
 from app.core.events import CanvasEvent
 from app.core.model_catalog import format_node_model_label, normalize_node_model_spec
-from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import (
     get_arq_pool,
@@ -83,11 +83,13 @@ from app.models.task import TaskItem
 from app.models.voice_clone import UserVoiceClone
 from app.orchestration.approvals import (
     HIGH_COST_APPROVAL_THRESHOLD_CNY,
+    allows_empty_generation_prompt,
     requires_high_cost_approval,
 )
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.orchestration.video_pricing import reference_video_context
 from app.storage.base import cleanup_orphan_storage_keys
 
 MAX_GENERATE_BATCH_ITEMS = 24
@@ -161,11 +163,6 @@ def _is_wan22_s2v_spec(raw_model: Any) -> bool:
     return "wan2.2-s2v" in low or "wan-2.2-s2v" in low or low in ("s2v", "dashscope:s2v")
 
 
-def _is_minimax_music_spec(raw_model: Any) -> bool:
-    low = str(raw_model or "").strip().lower().replace("_", "-")
-    return "music-3.0" in low or "music-3-0" in low or low.startswith("minimax:music-")
-
-
 def _compute_effective_prompt_for_node(
     raw_it: dict[str, Any],
     nd_it: CanvasNode,
@@ -185,13 +182,10 @@ def _compute_effective_prompt_for_node(
     if audio_task_1_5 == "dubbing":
         return ""
     if not raw_prompt:
-        if audio_task_1_5 == "separate":
+        if nd_it.node_type == "audio" and is_spoken_request(cand_m, merged_p):
+            # Metadata is never an implicit spoken script.
             return existing_prompt
-        if (
-            nd_it.node_type == "audio"
-            and _is_minimax_music_spec(cand_m)
-            and (bool(str(merged_p.get("lyrics") or "").strip()) or _coerce_param_bool(merged_p.get("is_instrumental")))
-        ):
+        if nd_it.node_type == "audio" and allows_empty_generation_prompt("audio", cand_m, merged_p):
             return existing_prompt
         return existing_prompt or str(nd_it.title or "").strip()
     if (
@@ -814,6 +808,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 `volcengine:seed-icl-2.0`(火山 ICL 2.0 复刻，需 S_ 槽位) | \
 `volcengine:doubao-seed-audio-1-5-261128`(Seed Audio 1.5 6min/纯配乐与音效/多人对话/分轨/翻配，走方舟 Key) | \
 `volcengine:seed-audio-1.0`(2min 经典配乐/音效/配音，走豆包语音 Key)。
+        - 逐字配音必须在 prompt 填完整台词，不得用节点标题代替。保留原文标点和换行。\
+切换音频引擎时重新核对音色，无法确认兼容的原始音色 ID 不要沿用。
         - 手动模式（manual）：只写入提示词与参数，不执行生成；
         - 生成前确认模式（smart，默认）：每次付费媒体生成都会先挂起等待用户审批，\
 用户可在审批卡中自由勾选全部、部分或单个节点，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；
@@ -995,6 +991,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 upstream_node_types[ur.id] = ur.node_type
                 upstream_nodes_by_id[ur.id] = ur
 
+        # Reuse the graph already loaded for model selection. These are
+        # quote-only inputs and must never be saved as generation parameters.
+        video_quotes = reference_video_context(
+            (edge.target_node_id, src.id, edge.edge_meta, (src.output or {}).get("duration"))
+            for edge in cvs_edges_all
+            if (src := upstream_nodes_by_id.get(edge.source_node_id)) and src.node_type == "video"
+        )
         batch_mod_counts: dict[str, int] = {}
         for _, nd in resolved_items:
             batch_mod_counts[nd.node_type] = batch_mod_counts.get(nd.node_type, 0) + 1
@@ -1265,6 +1268,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     if (nd_it.node_type == "video" and has_lf_edge_it and not merged_p_it.get("last_frame_url"))
                     else merged_p_it
                 )
+                if nd_it.node_type == "video" and nd_it.id in video_quotes:
+                    route_p_it = {**route_p_it, **video_quotes[nd_it.id]}
                 chosen_m = resolve_smart_default_node_model(
                     nd_it.node_type,
                     media_tier=eff_tier,
@@ -1293,6 +1298,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     deepseek_enabled=has_deepseek_cfg,
                 )
             return chosen_m, True
+
+        script_request = deps.latest_user_text or deps.goal or ""
+        cleared_voice = False
 
         eff_gen_mode = normalize_generation_mode(getattr(deps, "generation_mode", "smart"))
         if eff_gen_mode == "manual":
@@ -1350,10 +1358,12 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             explicit_char_ids=item_manual_cids,
                             remaining_budget_cny=deps.cost.remaining_cny,
                         )
-                        if nd.node_type == "video" and manual_m:
-                            clamp_video_params_for_model(manual_m, merged_manual_p)
-                        eff_manual_prompt = _compute_effective_prompt(
-                            raw, nd, eff_model=manual_m, eff_params=merged_manual_p
+                        eff_manual_prompt, _ = prepare_agent_audio(
+                            nd,
+                            manual_m,
+                            merged_manual_p,
+                            raw_p_manual,
+                            _compute_effective_prompt(raw, nd, eff_model=manual_m, eff_params=merged_manual_p),
                         )
                     else:
                         eff_manual_prompt = _compute_effective_prompt(raw, nd, eff_params=merged_manual_p)
@@ -1386,7 +1396,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     )
                     if manual_audio_task == "dubbing":
                         cfg["prompt"] = ""
-                    elif raw.get("prompt"):
+                    elif raw.get("prompt") or (
+                        nd.node_type == "audio" and is_spoken_request(manual_m, merged_manual_p)
+                    ):
                         cfg["prompt"] = eff_manual_prompt
                     if manual_m:
                         cfg["model"] = manual_m
@@ -1416,6 +1428,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             **({"tool_call_id": tc_id} if tc_id else {}),
                         }
                     )
+                validate_audio_batch(
+                    (
+                        (nd, nd.config.get("model"), nd.config.get("params") or {}, nd.config.get("prompt") or "")
+                        for nd in updated_nodes
+                    ),
+                    script_request,
+                )
                 await lock_turn(deps)
                 await db.commit()
             except BaseException as exc:
@@ -1584,9 +1603,14 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         explicit_char_ids=item_cids_i,
                         remaining_budget_cny=rem_bgt,
                     )
-                    if nd.node_type == "video" and model_cand:
-                        clamp_video_params_for_model(model_cand, merged_p)
-                    prompt_val_i = _compute_effective_prompt(raw, nd, eff_model=model_cand, eff_params=merged_p)
+                    prompt_val_i, removed = prepare_agent_audio(
+                        nd,
+                        model_cand,
+                        merged_p,
+                        raw_p,
+                        _compute_effective_prompt(raw, nd, eff_model=model_cand, eff_params=merged_p),
+                    )
+                    cleared_voice |= removed
                 else:
                     prompt_val_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
                     item_cids_i = _resolve_item_character_ids(
@@ -1617,40 +1641,27 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 ephemeral_inpaint_list.append(ep_inpaint)
                 resolved_models_list.append((model_cand, model_is_auto))
                 pricing_p_i = {**merged_p, "prompt": prompt_val_i} if nd.node_type == "audio" else merged_p
+                if nd.node_type == "video" and nd.id in video_quotes:
+                    pricing_p_i = {**merged_p, **video_quotes[nd.id]}
                 est, unpriced = estimate_generation_cost_cny(nd.node_type, model_cand, pricing_p_i)
                 if unpriced:
                     batch_has_unpriced = True
                 per_item_est.append(est)
                 batch_est += est
 
-            non_voice_tokens = (
-                "separate",
-                "split",
-                "stem",
-                "stems",
-                "dubbing",
-                "dub",
-                "translate_dub",
-                "music",
-                "sfx",
-                "bgm",
-                "sound_effect",
-            )
-            voice_audio_task_indices: list[int] = []
-            for it_idx, ((_raw_v, nd_v), (m_v, _), p_v) in enumerate(
-                zip(resolved_items, resolved_models_list, merged_params_list, strict=False)
-            ):
-                if nd_v.node_type != "audio":
-                    continue
-                t15_v = resolve_seed_audio_1_5_task(m_v, p_v)
-                raw_task_v = str(p_v.get("audio_task_type") or "").strip().lower()
-                raw_purp_v = str(p_v.get("purpose") or "").strip().lower()
-                if (
-                    t15_v not in ("separate", "dubbing")
-                    and raw_task_v not in non_voice_tokens
-                    and raw_purp_v not in non_voice_tokens
-                ):
-                    voice_audio_task_indices.append(it_idx)
+            try:
+                voice_audio_task_indices = validate_audio_batch(
+                    (
+                        (nd, model, params, text)
+                        for (_, nd), (model, _), params, text in zip(
+                            resolved_items, resolved_models_list, merged_params_list, item_prompts_list, strict=True
+                        )
+                    ),
+                    script_request,
+                )
+            except ValueError as err:
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                return f"无法派发生成：{err}"
             is_single_audio_voice_dispatch = len(voice_audio_task_indices) == 1
             counted_voice_item_idx = voice_audio_task_indices[0] if is_single_audio_voice_dispatch else -1
 
@@ -1673,7 +1684,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 idx_e for idx_e, est_v in enumerate(per_item_est) if requires_high_cost_approval(est_v)
             }
             has_high_cost_guard = bool(high_cost_indices)
-            needs_approval = (eff_gen_mode != "auto") or has_high_cost_guard
+            needs_approval = (eff_gen_mode != "auto") or has_high_cost_guard or cleared_voice
 
             async def _abort_missing_keys(missing_msgs: list[str]) -> str:
                 await emit_step(
@@ -2797,6 +2808,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 "请明确提示用户因单任务预估费用超过 ¥10.0 已挂起等待确认，"
                 "用户可在审批卡中核对费用、调整参数或切换模型后再确认开始。" + overflow_notice
             )
+        elif cleared_voice:
+            approval_out = "已移除旧模型音色，本批等待用户审批，请提醒用户核对或重选音色后再批准。"
         else:
             approval_out = smart_out
         base_dispatched_out = (
@@ -2807,6 +2820,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if needs_approval:
             deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
             new_note = _build_sanitized_approval_plan_note(deps, plan_note, created_tasks)
+            if cleared_voice:
+                new_note = "已移除旧模型音色，请核对或重选音色后再批准。" + new_note
             if eff_gen_mode == "auto" and has_high_cost_guard:
                 hc_notice = f"⚠️ 单任务预估费用 > ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:g}，已触发高额保护等待确认"
                 if new_note and hc_notice not in new_note:

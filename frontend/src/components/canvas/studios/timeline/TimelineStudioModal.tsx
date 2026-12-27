@@ -427,6 +427,8 @@ export function TimelineStudioModal() {
     loop,
   });
 
+  state.playbackRef.current = playback;
+
   const anchorRefs = useMemo(() => {
     const seen = new Set<string>();
     const list: { nodeId: string; url: string }[] = [];
@@ -483,10 +485,7 @@ export function TimelineStudioModal() {
         showToast(res.error, 'warning');
         return false;
       }
-      state.commit(() => res.spec, opts);
-      if (res.select !== undefined) {
-        state.setSelection(res.select);
-      }
+      state.commit(() => res.spec, { ...opts, select: res.select, pauseAt: res.pauseAt });
       if (res.message) {
         showToast(res.message, 'info');
       }
@@ -1243,7 +1242,7 @@ export function TimelineStudioModal() {
               icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
               title={
                 canEdit
-                  ? '先保存当前草稿，再把 @成片节点 + 当前播放头秒数 + 选中片段注入 Agent 对话框'
+                  ? '保存草稿并将成片、播放头和选中片段带入对话。发送后即使只做分析也可能产生模型费用'
                   : '只读画布无法发起 AI 协助精剪'
               }
             >

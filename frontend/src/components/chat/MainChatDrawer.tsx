@@ -2136,9 +2136,7 @@ export function MainChatDrawer({
     }
     if (resolvedAssets.length > 0) {
       const basePos = submittedAnchor ?? resolveViewportFlowCenter();
-      resolvedAssets.forEach(({ item, asset }, idx) => {
-        const curNodes = useCanvasStore.getState().nodes;
-        const pos = findNonOverlappingPosition(basePos, curNodes, idx);
+      resolvedAssets.forEach(({ item, asset }) => {
         const cleanTitle =
           item.file.name.replace(/\.[^.]+$/, '').slice(0, 28) || '上传素材';
         const rawSrvMedia = (asset.media_type || '').trim().toLowerCase();
@@ -2163,7 +2161,7 @@ export function MainChatDrawer({
           mimeType: resolvedMime,
           prompt: `上传素材: ${item.file.name}`,
         });
-        const nid = addNode(resolvedModality, pos, {
+        const nid = addNode(resolvedModality, basePos, {
           title: cleanTitle,
           executionMode: 'manual',
           params: { is_uploaded: true, source: 'upload' },

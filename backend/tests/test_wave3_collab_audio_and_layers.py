@@ -840,6 +840,19 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
             assert sub_res2.status_code == 200
             assert sub_res2.json()["node_id"] == s1["node_id"]
 
+            # A malformed user paste cannot replace v2, even if the first cue is valid.
+            invalid = await client.post(
+                f"/api/v1/nodes/{aud_nid}/audio-clip",
+                headers=h_alice,
+                json={
+                    "mode": "extract_subtitles",
+                    "dialogue_hint": "1\n00:00:00,240 --> 00:00:00,410\n寄[0.41-0.54]给",
+                    "save_to_canvas": True,
+                },
+            )
+            assert invalid.status_code == 400
+            assert "片段预览" in invalid.json()["detail"]
+
             async with session_factory() as db:
                 sub_nd = await db.get(CanvasNode, s1["node_id"])
                 assert sub_nd is not None

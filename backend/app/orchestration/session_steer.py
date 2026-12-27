@@ -269,10 +269,8 @@ async def replace_approval_if_steered(db: AsyncSession, run: AgentRun, lease_epo
                     cancelled_task_ids=c_tids,
                     cancelled_node_ids=c_nids,
                 )
-            gen_wa, res_wa = await _recompute_task_costs_ssot(sdb, run_id)
             cost_wa = RunCostTracker.from_dict(wa_st.get("cost"))
-            cost_wa.generation_cny = gen_wa
-            cost_wa.reserved_cny = res_wa
+            await _recompute_task_costs_ssot(sdb, run_id, cost_wa)
             wa_cost_payload = cost_wa.to_dict()
             wa_st["cost"] = wa_cost_payload
             wa_run.status = "running"

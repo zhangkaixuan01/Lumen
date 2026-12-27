@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
@@ -17,6 +18,7 @@ from app.agents.context import (
 )
 from app.agents.ops.changeset import is_mcp_confirm_executing_stale
 from app.models.canvas import Canvas
+from app.models.direct_job import DirectJob
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
@@ -296,7 +298,6 @@ async def build_canvas_runtime_snapshot(
 
     # Read-only snapshot: never mutate Run/Task/Node state on GET /bootstrap or GET /runtime!
     # Orphan cleanup is exclusively owned by leader-locked `cron_recover_orphaned_work`.
-    _ = graph_preloaded
 
     run_thread_map = {r.id: r.thread_id for r in recent_run_rows}
     latest_run = recent_run_rows[0] if recent_run_rows else None
@@ -345,6 +346,14 @@ async def build_canvas_runtime_snapshot(
             run_thread_map[str(er_id)] = er_tid
     for ti in t_items:
         meta = dict(ti.result_payload or {})
+        live_fields = {}
+        if ti.status in ("ready", "running"):
+            # Same projection as task.item.updated. Never start the clock at
+            # task creation: it may have waited for user approval for hours.
+            for field in ("started_at", "stage", "status_message"):
+                value = meta.get(field)
+                if isinstance(value, str) and value.strip():
+                    live_fields[field] = value.strip()
         tasks_out.append(
             {
                 "id": ti.id,
@@ -358,6 +367,7 @@ async def build_canvas_runtime_snapshot(
                 "target_node_id": ti.target_node_id,
                 "status": ti.status,
                 "progress": ti.progress,
+                **live_fields,
                 "error": ti.error_message,
                 "awaiting_approval": ti.status == "pending" and bool(meta.get("awaiting_approval")),
                 "superseded_unapproved": bool(meta.get("superseded_unapproved")),
@@ -370,6 +380,22 @@ async def build_canvas_runtime_snapshot(
                 "depends_on": list(ti.depends_on or []),
             }
         )
+
+    # Manual generation has no TaskItem. Only bootstrap needs the reservation
+    # time for active cards. Do not load the graph on runtime-only requests.
+    direct_starts: dict[str, str] = {}
+    if graph_preloaded:
+        active_ids = {n.id for n in canvas.nodes if n.status in ("queued", "generating")}
+        active_ids.difference_update(t.target_node_id for t in t_items if t.status in ("ready", "running"))
+        if active_ids:
+            rows = await db.execute(
+                select(DirectJob.node_id, DirectJob.created_at).where(
+                    DirectJob.node_id.in_(active_ids), DirectJob.status.in_(("queued", "running"))
+                )
+            )
+            for node_id, created in rows:
+                if node_id:
+                    direct_starts[node_id] = (created if created.tzinfo else created.replace(tzinfo=UTC)).isoformat()
 
     active_runs_payload: list[dict[str, Any]] = []
     for ar in active_runs:
@@ -560,4 +586,5 @@ async def build_canvas_runtime_snapshot(
         "pending_confirmations": all_pending_confirmations,
         "thread_context_usage": thread_context_usage,
         "tasks": tasks_out,
+        **({"direct_started_at_by_node": direct_starts} if direct_starts else {}),
     }

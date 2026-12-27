@@ -1,3 +1,4 @@
+import { formatSpeechRate } from './audioParams';
 import { SegmentedControl, Slider, Switch } from '@/components/ui';
 import {
   AUDIO_DIALOGUE_ENHANCEMENT_OPTIONS, type AudioFormat, type AudioDialogueEnhancement,
@@ -112,13 +113,13 @@ export function AudioTuningPanel({
               <div className="flex items-center justify-between text-[12px]">
                 <span className="text-fg-muted">语速</span>
                 <span className="font-medium tabular-nums text-fg">
-                  {isSpeedLockedByVideo ? '1.0x (原速)' : `${speedRatio.toFixed(1)}x`}
+                  {isSpeedLockedByVideo ? '1.0x (原速)' : formatSpeechRate(speedRatio)}
                 </span>
               </div>
               <Slider
                 min={0.5}
                 max={2.0}
-                step={0.1}
+                step={0.01}
                 value={isSpeedLockedByVideo ? 1.0 : speedRatio}
                 disabled={isSpeedLockedByVideo}
                 ariaLabel="语速"

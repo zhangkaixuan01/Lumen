@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Unlock,
 } from 'lucide-react';
+import { CanvasOverflowActions } from './CanvasOverflowActions';
 import { IconButton, Kbd, SegmentedControl, Switch } from '@/components/ui';
 import { DEFAULT_GENERATION_MODE } from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -138,7 +139,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
         type="button"
         onClick={() => void zoomTo(0.82, { duration: 200 })}
         title="点击重置缩放至 82%"
-        className="inline-flex h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
+        className="inline-flex @max-[248px]/stage:hidden h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
       >
         <ZoomPercentLabel />
       </button>
@@ -161,8 +162,8 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
         <Maximize2 className="h-3.5 w-3.5" />
       </IconButton>
 
-      <span className="mx-0.5 h-4 w-px bg-line" />
-
+      <span className="mx-0.5 h-4 w-px bg-line @max-[396px]/stage:hidden" />
+      <CanvasOverflowActions side="bottom">
       {/* MiniMap Toggle (M) */}
       <IconButton
         size="sm"
@@ -202,7 +203,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
       )}
 
       {/* Canvas Preferences Popover */}
-      <div ref={settingsRef} className="relative flex items-center">
+      <div ref={settingsRef} className="relative flex items-center @max-[396px]/stage:static">
         <IconButton
           size="sm"
           active={settingsOpen}
@@ -217,7 +218,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
         {settingsOpen && (
           <div
             style={{ zIndex: LAYERS.INLINE_POPOVER }}
-            className="lumen-anim-popover-up absolute right-0 bottom-[calc(100%+10px)] w-[308px] rounded-[18px] border border-line-strong/80 bg-elevated/96 p-4 text-[12px] text-fg shadow-lm-lg backdrop-blur-2xl"
+            className="lumen-anim-popover-up absolute right-0 bottom-[calc(100%+10px)] w-[308px] max-w-[calc(var(--lumen-stage-w,100vw)-28px)] max-h-[calc(100vh-180px)] overflow-y-auto rounded-[18px] border border-line-strong/80 bg-elevated/96 p-4 text-[12px] text-fg shadow-lm-lg backdrop-blur-2xl"
           >
             <div className="mb-2.5 px-0.5 text-[13px] font-semibold text-fg">画布偏好</div>
 
@@ -343,6 +344,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
       >
         <HelpCircle className="h-4 w-4" />
       </IconButton>
+      </CanvasOverflowActions>
     </div>
   );
 });

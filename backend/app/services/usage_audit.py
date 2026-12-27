@@ -170,6 +170,20 @@ def _get_session_factory() -> async_sessionmaker[AsyncSession]:
     return _custom_session_factory or db_mod.get_session_factory()
 
 
+async def _after_audit_commit(run_id: str | None) -> None:
+    """Never roll back the audit (or fail user work) due to a late run update."""
+    if not run_id:
+        return
+    from app.services.run_costs import reconcile_finished_run
+
+    try:
+        await asyncio.wait_for(
+            reconcile_finished_run(_get_session_factory(), run_id), timeout=_AUDIT_COMMIT_TIMEOUT_SEC
+        )
+    except Exception as exc:
+        logger.warning("Late cost reconciliation failed for %s: %s", run_id, exc)
+
+
 def _track_pending_audit_task(task: asyncio.Task[Any]) -> None:
     _PENDING_AUDIT_TASKS.add(task)
     task.add_done_callback(_PENDING_AUDIT_TASKS.discard)
@@ -962,11 +976,11 @@ class AuditHandle:
         audit_id = self.audit_id
         first_token_ms = self.first_token_ms
 
-        async def _commit_finish() -> None:
+        async def _commit_finish() -> str | None:
             async with _get_session_factory()() as db:
-                row = await db.get(UsageAuditLog, audit_id)
+                row = await db.get(UsageAuditLog, audit_id, with_for_update=True)
                 if row is None or row.status == "success":
-                    return
+                    return None
                 row.status = status[:24]
                 row.completed_at = completed_at
                 row.latency_ms = latency_ms
@@ -992,22 +1006,34 @@ class AuditHandle:
                         row.error_code = err_c
                     if err_m:
                         row.error_message = err_m
-                row.input_tokens = breakdown.input_tokens
-                row.cache_read_tokens = breakdown.cache_read_tokens
-                row.output_tokens = breakdown.output_tokens
-                row.reasoning_tokens = breakdown.reasoning_tokens
-                row.billing_tokens = breakdown.billing_tokens
-                row.media_count = breakdown.media_count
-                row.duration_sec = breakdown.duration_sec
-                row.vendor_usage = clean_usage
-                row.cost_cny = cost_decimal
-                row.cost_basis = breakdown.cost_basis
-                row.pricing_detail = clean_pricing
+                # A retry of the same vendor task may only observe delivery
+                # status. Never downgrade its previously metered usage to a
+                # polling error or a fallback estimate.
+                preserve_meter = (
+                    row.cost_basis == "exact_usage"
+                    and row.cost_cny > 0
+                    and (breakdown.cost_basis != "exact_usage" or cost_decimal <= 0)
+                )
+                if not preserve_meter:
+                    row.input_tokens = breakdown.input_tokens
+                    row.cache_read_tokens = breakdown.cache_read_tokens
+                    row.output_tokens = breakdown.output_tokens
+                    row.reasoning_tokens = breakdown.reasoning_tokens
+                    row.billing_tokens = breakdown.billing_tokens
+                    row.media_count = breakdown.media_count
+                    row.duration_sec = breakdown.duration_sec
+                    row.vendor_usage = clean_usage
+                    row.cost_cny = cost_decimal
+                    row.cost_basis = breakdown.cost_basis
+                    row.pricing_detail = clean_pricing
+                run_id = row.run_id
                 await db.commit()
+                return run_id
 
         async def _run_bounded() -> None:
             try:
-                await asyncio.wait_for(_commit_finish(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
+                run_id = await asyncio.wait_for(_commit_finish(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
+                await _after_audit_commit(run_id)
             except Exception as exc:
                 logger.warning("Audit finish DB commit failed for %s: %s", audit_id, exc)
 
@@ -1228,7 +1254,8 @@ async def resume_audit_by_vendor_task(
                     stmt = stmt.where(UsageAuditLog.provider == prov)
                     if eff_nid:
                         stmt = stmt.where(UsageAuditLog.node_id == eff_nid)
-                stmt = stmt.order_by(UsageAuditLog.started_at.desc()).limit(1)
+                # Serialize resume against finish so a stale retry cannot reopen a settled charge.
+                stmt = stmt.order_by(UsageAuditLog.started_at.desc()).limit(1).with_for_update()
                 row = await db.scalar(stmt)
                 if row is None:
                     return None
@@ -1544,6 +1571,7 @@ async def record_completed_audit(
     async def _run_bounded() -> None:
         try:
             await asyncio.wait_for(_commit_record(), timeout=_AUDIT_COMMIT_TIMEOUT_SEC)
+            await _after_audit_commit(eff_rid)
         except Exception as exc:
             logger.warning("Audit record_completed_audit DB commit failed (%s/%s): %s", category, mid, exc)
 

@@ -153,9 +153,7 @@ async def _publish_cancelled_tasks_and_sync_run_costs(
         for ar in affected_runs:
             st = dict(ar.state or {})
             cost_obj = RunCostTracker.from_dict(st.get("cost"))
-            gen_cny, res_cny = await _recompute_task_costs_ssot(db, ar.id)
-            cost_obj.generation_cny = gen_cny
-            cost_obj.reserved_cny = res_cny
+            await _recompute_task_costs_ssot(db, ar.id, cost_obj)
             st["cost"] = cost_obj.to_dict()
             ar.state = st
             flag_modified(ar, "state")

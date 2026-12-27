@@ -267,9 +267,7 @@ async def job_run_reception(
                 st = dict(fresh_run.state or {})
                 cp_targets = pop_run_messages_checkpoint_meta(st)
                 cost_obj = RunCostTracker.from_dict(st.get("cost"))
-                gen_cny, res_cny = await _recompute_task_costs_ssot(db, run_id)
-                cost_obj.generation_cny = gen_cny
-                cost_obj.reserved_cny = res_cny
+                await _recompute_task_costs_ssot(db, run_id, cost_obj)
                 cost_dict = cost_obj.to_dict()
                 st["cost"] = cost_dict
                 st["queued_steers"] = []
@@ -307,6 +305,7 @@ async def job_run_reception(
                             "cost_breakdown": cost_dict["breakdown"],
                             "budget_cny": cost_obj.budget_cny,
                             "has_unpriced": cost_obj.has_unpriced,
+                            "cost_basis": cost_obj.cost_basis,
                         },
                     )
                     db.add(err_msg_row)
@@ -382,6 +381,7 @@ async def job_run_reception(
                                     "cost_breakdown": cost_dict["breakdown"],
                                     "budget_cny": cost_obj.budget_cny,
                                     "has_unpriced": cost_obj.has_unpriced,
+                                    "cost_basis": cost_obj.cost_basis,
                                 },
                             ),
                         )

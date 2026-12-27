@@ -84,7 +84,7 @@ import {
   getMissingProviderHintForNodeModel,
   getShortNodeModelLabel,
   getVoiceOptionsForAudioModel,
-  getVoicePresetProvider,
+  shouldResetPresetVoice,
   isCosyVoiceAudioModel,
   isMiniMaxMusicModel,
   isMiniMaxSpeechModel,
@@ -113,7 +113,7 @@ import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CharacterCardItem, LumenEdge, LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
-import { planAudioParams, type AudioChange } from './audioParams';
+import { formatSpeechRate, planAudioParams, type AudioChange } from './audioParams';
 import { useVoiceCloneList } from './audioVoiceClones';
 import {
   resolveAudioVoiceFromParams,
@@ -1018,7 +1018,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           ? '自适应'
           : [
               supportsSpeedSlider && !isSpeedLockedByVideo && speedRatio !== 1.0
-                ? `${speedRatio.toFixed(1)}x`
+                ? formatSpeechRate(speedRatio)
                 : '',
               supportsPitchSlider && pitch !== 0 ? `音调${pitch > 0 ? '+' : ''}${pitch}` : '',
               subtitlesOn ? '字幕' : '',
@@ -2232,7 +2232,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       {runtime?.message || '正在合成音频...'}
                     </span>
                     <span className="shrink-0 font-medium text-accent">
-                      {Math.max(8, progress)}%
+                      {progress > 0 && `${progress}%`}
                     </span>
                   </div>
                 ))}
@@ -2713,15 +2713,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 localPromptRef.current = nextPromptPatch;
                                 setLocalPrompt(nextPromptPatch);
                               }
-                              const curVoiceProvider =
-                                voiceId && voiceId !== 'auto'
-                                  ? getVoicePresetProvider(voiceId)
-                                  : null;
                               const nextVoice = involvesVc
                                 ? nextIsVc
                                   ? ''
                                   : 'auto'
-                                : curVoiceProvider && curVoiceProvider !== nextCaps.provider
+                                : shouldResetPresetVoice(voiceId, selectedModel, m.id)
                                   ? 'auto'
                                   : !nextIs15 &&
                                       (voiceId.startsWith('speaker://') ||

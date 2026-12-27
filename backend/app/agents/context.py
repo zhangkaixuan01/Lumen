@@ -2226,16 +2226,20 @@ def _format_scoped_memory_line(item: dict[str, Any], idx: int) -> str:
     return f"- [{mid}] ({cat}) {txt}"
 
 
+def _enabled_memory_items(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [
+        m
+        for m in (items or [])
+        if isinstance(m, dict) and m.get("enabled", True) is not False and str(m.get("text") or "").strip()
+    ]
+
+
 def _select_newest_memory_lines(
     items: list[dict[str, Any]] | None,
     token_budget: int,
 ) -> tuple[list[str], int]:
     """Filter enabled non-empty items and select newest-first within `token_budget`, preserving chronological order."""
-    enabled_items = [
-        m
-        for m in (items or [])
-        if isinstance(m, dict) and m.get("enabled", True) is not False and str(m.get("text") or "").strip()
-    ]
+    enabled_items = _enabled_memory_items(items)
     if token_budget <= 0 or not enabled_items:
         return [], 0
 
@@ -2264,10 +2268,7 @@ def _render_scoped_memory_guidance(
 ) -> str:
     """Render `<memory-guidance>` with precedence law and independent `2000` / `3000` token budgets."""
     raw_ci = _escape_memory_guidance_tags((custom_instructions or "").strip())
-    has_enabled_user_mems = any(
-        isinstance(m, dict) and m.get("enabled", True) is not False and str(m.get("text") or "").strip()
-        for m in (user_memories or [])
-    )
+    has_enabled_user_mems = bool(_enabled_memory_items(user_memories))
     if raw_ci:
         ci_cap = (
             min(MAX_USER_MEMORY_TOKENS, 1_400)

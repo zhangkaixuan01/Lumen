@@ -8,7 +8,6 @@ import {
   resolveEffectiveGenerationMode,
   syncUserGenerationModePreference,
 } from '@/lib/generationModeSync';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
 import {
@@ -138,10 +137,8 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         }
         const modality = inferModalityFromUpload(file, asset.media_type);
         const resolvedMime = resolveFallbackMimeType(file, modality);
-        const curNodes = useCanvasStore.getState().nodes;
-        const pos = findNonOverlappingPosition({ x: 220, y: 180 }, curNodes, i);
         const cleanTitle = file.name.replace(/\.[^.]+$/, '') || '参考素材';
-        const newId = useCanvasStore.getState().addNode(modality, pos, {
+        const newId = useCanvasStore.getState().addNode(modality, { x: 220, y: 180 }, {
           title: cleanTitle,
           executionMode: 'manual',
           params: { is_uploaded: true, source: 'upload' },

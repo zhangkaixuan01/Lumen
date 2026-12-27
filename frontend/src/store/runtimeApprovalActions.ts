@@ -201,12 +201,26 @@ export function createRuntimeApprovalActions(context: RuntimeActionContext): Act
       }),
 
     setRunCost: (runId, cost) =>
-      set((state) => ({
-        runCostByRunId: {
-          ...state.runCostByRunId,
-          [runId]: cost,
-        },
-      })),
+      set((state) => {
+        const previous = state.runCostByRunId[runId];
+        if (previous?.reconciled && !cost.reconciled) return state;
+        const runCostByRunId = { ...state.runCostByRunId, [runId]: cost };
+        if (!cost.reconciled) return { runCostByRunId };
+        for (const [thread, messages] of Object.entries(state.messagesByThread)) {
+          let idx = messages.length - 1;
+          while (idx >= 0 && (messages[idx].role !== 'assistant' || messages[idx].runId !== runId ||
+            (cost.replyId && messages[idx].id !== cost.replyId))) idx--;
+          if (idx < 0) continue;
+          const updated = messages.slice();
+          updated[idx] = {
+            ...messages[idx], costCny: cost.spentCny, costBreakdown: cost.breakdown,
+            generationOutcomes: cost.generationOutcomes ?? messages[idx].generationOutcomes,
+            costBasis: cost.costBasis, budgetCny: cost.budgetCny, hasUnpriced: cost.hasUnpriced,
+          };
+          return { runCostByRunId, messagesByThread: { ...state.messagesByThread, [thread]: updated } };
+        }
+        return { runCostByRunId };
+      }),
 
     addQueuedSteer: (steer) =>
       set((state) => {

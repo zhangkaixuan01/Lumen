@@ -25,6 +25,7 @@ from app.agents.turn_intent import (
 )
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
+from app.orchestration.generation_outcomes import skipped_in_batch
 from app.orchestration.session_context import (
     _build_model_override_wake_notice,
     _classify_drained_steer_probe_or_unsafe,
@@ -392,6 +393,9 @@ async def review_completed_generations(
     )
     done_nodes, rep_lines = await _summarize_completed_generations(db, deps, existing_nodes, t_rows)
     all_gen_succeeded = bool(t_rows) and all(tr.status == "completed" for tr in t_rows)
+    skip_note = await skipped_in_batch(db, run.id, [t.id for t in t_rows])
+    if skip_note:
+        rep_lines.append(skip_note)
     turn_has_spatial_annotations = bool(deps.spatial_annotations or steer_anns_now)
     deps.active_generation_task_ids = []
     steer_note_lines, _, steer_trans_gd = _format_queued_steers_notes(
@@ -483,13 +487,18 @@ async def review_completed_generations(
                 perceived_node_ids_in_turn.add(_pgn.id)
     wake_parts.append(blackboard_str)
     gd_wake_header = (
-        "【本轮生成任务已完成，下方已自动附上生成结果的多模态审片报告（含画面关键帧/原生音画审听/逐句台词时间戳）；"
-        "若报告显示质量与台词无异常，请直接推进下一步（如合成字幕或交付），"
-        "严禁对同一节点重复调用 inspect(keyframes/video_audio) 浪费耗时】"
+        "【本轮生成任务已完成，仅根据实际提供的画面、音频或识别结果反馈，缺失的信息注明未知；"
+        "已有信息足以核对时请直接推进下一步，"
+        "不要对同一证据重复调用 inspect(keyframes/video_audio)】"
         f"（当前花费约 ¥{deps.cost.spent_cny:.2f}）"
         if has_media_context
         else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】"
     )
+    if not all_gen_succeeded:
+        gd_wake_header = (
+            "【本批任务已返回，含未成功项】仅按下列逐项状态总结，失败与取消不计作成果。"
+            "没有新产出时明确告知，勿将旧版本当作本次结果。"
+        )
     wake_parts.append(f"{gd_wake_header}\n" + "\n".join(rep_lines))
     if perception.context_block:
         wake_parts.append(perception.context_block)

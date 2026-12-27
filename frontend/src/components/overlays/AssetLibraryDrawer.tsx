@@ -593,6 +593,11 @@ export function AssetLibraryDrawer({
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const styleChipsScrollRef = useRef<HTMLDivElement | null>(null);
   const isImeComposingRef = useRef(false);
+  const [composing, setCompositionActive] = useState(false);
+  const setComposing = useCallback((active: boolean) => {
+    isImeComposingRef.current = active;
+    setCompositionActive(active);
+  }, []);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
   const creatingFolderRef = useRef(false);
   const cancellingFolderRef = useRef(false);
@@ -659,7 +664,7 @@ export function AssetLibraryDrawer({
       setSelectedAssetIds([]);
       setSelectedTemplateIds([]);
       setStyleEditorState({ open: false, mode: 'create', card: null });
-      isImeComposingRef.current = false;
+      setComposing(false);
       setSearchKw('');
       setCommittedSearchKw('');
       submittedSearchKwRef.current = '';
@@ -760,12 +765,13 @@ export function AssetLibraryDrawer({
       if (tab === 'assets') {
         const scopedTeamId = scope === 'team' ? teamId || null : null;
         const [flds, list] = await Promise.all([
-          fetchAssetFoldersApi(scope, scopedTeamId),
+          fetchAssetFoldersApi(scope, scopedTeamId, ctrl.signal),
           fetchAssetsApi({
             mediaType: filter || undefined,
             spaceType: scope,
             teamId: scopedTeamId,
             folder,
+            signal: ctrl.signal,
             savedOnly: true,
             q: effectiveKw || undefined,
           }),
@@ -804,6 +810,7 @@ export function AssetLibraryDrawer({
         const list = await fetchAssetsApi({
           mediaType: filter || undefined,
           canvasId: histScope === 'current' ? canvasId : undefined,
+          signal: ctrl.signal,
           savedOnly: false,
           q: effectiveKw || undefined,
         });
@@ -918,7 +925,7 @@ export function AssetLibraryDrawer({
   useEffect(() => {
     if (prevTabRef.current !== activeTab) {
       prevTabRef.current = activeTab;
-      isImeComposingRef.current = false;
+      setComposing(false);
       setSearchKw('');
       setCommittedSearchKw('');
       submittedSearchKwRef.current = '';
@@ -956,17 +963,20 @@ export function AssetLibraryDrawer({
   ]);
 
   useEffect(() => {
-    if (!assetDrawerOpen || activeTab !== 'styles') return;
+    // Templates are filtered locally. Never send incomplete IME input to the server.
+    if (!assetDrawerOpen || activeTab === 'templates' || composing) return;
     const nextKw = committedSearchKw.trim();
     if (nextKw === submittedSearchKwRef.current) return;
-    const hasWarmCards =
-      styleCards.length > 0 || knownStyleCardsRef.current.size > 0;
+    const silent = activeTab === 'styles' &&
+      (styleCards.length > 0 || knownStyleCardsRef.current.size > 0);
     const timer = window.setTimeout(() => {
+      // Enter and the clear button submit immediately, superseding this timer.
+      if (isImeComposingRef.current || nextKw === submittedSearchKwRef.current) return;
       submittedSearchKwRef.current = nextKw;
-      void reloadCurrentTabRef.current(nextKw, { silent: hasWarmCards });
+      void reloadCurrentTabRef.current(nextKw, { silent });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [committedSearchKw, assetDrawerOpen, activeTab, styleCards.length]);
+  }, [committedSearchKw, assetDrawerOpen, activeTab, composing, styleCards.length]);
 
   const activePresetStyleId = productionBible?.preset_style_id?.trim() || '';
   const activePresetFormatId = productionBible?.preset_format_id?.trim() || '';
@@ -1368,7 +1378,7 @@ export function AssetLibraryDrawer({
             setEditTemplateName('');
             setEditTemplateDesc('');
             setEditTemplateTags('');
-            isImeComposingRef.current = false;
+            setComposing(false);
             setSearchKw('');
             setCommittedSearchKw('');
             submittedSearchKwRef.current = '';
@@ -1514,10 +1524,10 @@ export function AssetLibraryDrawer({
                 type="text"
                 value={searchKw}
                 onCompositionStart={() => {
-                  isImeComposingRef.current = true;
+                  setComposing(true);
                 }}
                 onCompositionEnd={(e) => {
-                  isImeComposingRef.current = false;
+                  setComposing(false);
                   setSearchKw(e.currentTarget.value);
                   setCommittedSearchKw(e.currentTarget.value);
                 }}
@@ -1555,7 +1565,7 @@ export function AssetLibraryDrawer({
                 <button
                   type="button"
                   onClick={() => {
-                    isImeComposingRef.current = false;
+                    setComposing(false);
                     setSearchKw('');
                     setCommittedSearchKw('');
                     submittedSearchKwRef.current = '';
@@ -1631,10 +1641,10 @@ export function AssetLibraryDrawer({
               type="text"
               value={searchKw}
               onCompositionStart={() => {
-                isImeComposingRef.current = true;
+                setComposing(true);
               }}
               onCompositionEnd={(e) => {
-                isImeComposingRef.current = false;
+                setComposing(false);
                 setSearchKw(e.currentTarget.value);
                 setCommittedSearchKw(e.currentTarget.value);
               }}
@@ -1655,7 +1665,7 @@ export function AssetLibraryDrawer({
               <button
                 type="button"
                 onClick={() => {
-                  isImeComposingRef.current = false;
+                  setComposing(false);
                   setSearchKw('');
                   setCommittedSearchKw('');
                 }}
@@ -1706,10 +1716,10 @@ export function AssetLibraryDrawer({
               type="text"
               value={searchKw}
               onCompositionStart={() => {
-                isImeComposingRef.current = true;
+                setComposing(true);
               }}
               onCompositionEnd={(e) => {
-                isImeComposingRef.current = false;
+                setComposing(false);
                 const val = e.currentTarget.value;
                 setSearchKw(val);
                 setCommittedSearchKw(val);
@@ -1746,7 +1756,7 @@ export function AssetLibraryDrawer({
               <button
                 type="button"
                 onClick={() => {
-                  isImeComposingRef.current = false;
+                  setComposing(false);
                   setSearchKw('');
                   setCommittedSearchKw('');
                   submittedSearchKwRef.current = '';

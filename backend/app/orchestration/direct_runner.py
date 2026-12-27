@@ -203,6 +203,7 @@ async def _publish_result(
         CanvasEvent(
             type="node.output",
             canvas_id=canvas_id,
+            run_id=run_id,
             node_id=node_id,
             data={
                 "status": "done",
@@ -600,6 +601,8 @@ async def execute_node_directly(
     audit_stack = contextlib.ExitStack()
 
     owner = direct_jobs.event_owner(direct_job_id, direct_job_created_at)
+    if task_id:
+        owner["task_id"] = task_id
     prepared: str | None = None
     graceful_landing_active = False
     graceful_landing_last_checked_mono: float = 0.0

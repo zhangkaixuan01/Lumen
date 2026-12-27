@@ -495,3 +495,140 @@ it('keeps a completed bootstrap when a missed manual attempt sends progress and 
   await vi.advanceTimersByTimeAsync(3000);
   expect(boot).toHaveBeenCalledTimes(2);
 });
+
+it('restores server timing and progress across reload, reconnect, retries and a new edit', () => {
+  const rt = useRuntimeStore.getState();
+  const start = '2026-12-27T12:04:53.662+08:00';
+  const task = {
+    id: 'first', title: 'first', run_id: 'r', target_node_id: 'n', assigned_agent: 'video_agent',
+    status: 'running', progress: 31, started_at: start, stage: '渲染', status_message: '云端处理中',
+  };
+  const snap = { threads: [], messages_by_thread: {}, latest_run: null, tasks: [task] };
+  rt.hydrateFromSnapshot(snap, { n: 'generating' });
+  const state = useRuntimeStore.getState;
+  expect(state().nodeRuntime.n).toMatchObject({
+    status: 'generating', startedAt: start, progress: 31, stage: '渲染', message: '云端处理中',
+  });
+  expect(state().taskBoard[0]).toMatchObject({ startedAt: start, progress: 31 });
+  const newTime = '2026-12-27T12:05:27.483+08:00';
+  emit('task.item.updated', {
+    task_id: 'first', status: 'running', started_at: newTime, progress: 15,
+  }, { run_id: 'r' });
+  emit('node.status', { task_id: 'first', status: 'generating', progress: 12 }, { run_id: 'r' });
+  expect(state().nodeRuntime.n).toMatchObject({ startedAt: start, progress: 31 });
+  const reconcile = (change: Partial<typeof task>) => rt.hydrateFromSnapshot({
+    ...snap, tasks: [{ ...task, ...change }],
+  }, { n: 'generating' }, { preserveTransientUi: true });
+  reconcile({ progress: 19, started_at: '' });
+  expect(state().nodeRuntime.n).toMatchObject({ startedAt: start, progress: 31 });
+  reconcile({ progress: 67, stage: '合成' });
+  expect(state().nodeRuntime.n).toMatchObject({ startedAt: start, progress: 67, stage: '合成' });
+  reconcile({ id: 'second', progress: 10, started_at: newTime });
+  expect(state().nodeRuntime.n).toMatchObject({ startedAt: newTime, progress: 10 });
+  expect(state().taskBoard[0]).toMatchObject({ startedAt: newTime, progress: 10 });
+});
+
+it('avoids restarting missing clocks and uses direct reservation time when present', () => {
+  const rt = useRuntimeStore.getState();
+  const snap = { threads: [], messages_by_thread: {}, latest_run: null, tasks: [] };
+  const start = '2026-12-27T04:04:53.662Z';
+  rt.hydrateFromSnapshot(snap, { n: 'queued' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.startedAt).toBeUndefined();
+  rt.hydrateFromSnapshot({
+    ...snap, direct_started_at_by_node: { n: start },
+  }, { n: 'generating' });
+  expect(useRuntimeStore.getState().nodeRuntime.n.startedAt).toBe(start);
+  emit('node.status', {
+    status: 'generating', progress: 48, direct_job_id: 'receipt',
+    direct_job_created_us: Date.parse(start) * 1000,
+  });
+  expect(useRuntimeStore.getState().nodeRuntime.n).toMatchObject({ startedAt: start, progress: 48 });
+  rt.hydrateFromSnapshot({
+    ...snap, tasks: [{ id: 't', run_id: 'r', assigned_agent: 'video_agent', target_node_id: 'n',
+      title: 'video', status: 'running', progress: 26, started_at: 'not-a-clock' }],
+  }, { n: 'generating' });
+  expect(useRuntimeStore.getState().taskBoard[0].startedAt).toBeUndefined();
+  expect(useRuntimeStore.getState().nodeRuntime.n.startedAt).toBeUndefined();
+});
+
+it('makes the new output available during agent review, ignoring late progress for that task', () => {
+  const ids = { run_id: 'r' };
+  useRuntimeStore.setState({ taskBoard: [{
+    id: 't', title: 'video', runId: 'r', targetNodeId: 'n', status: 'running', progress: 99,
+  }] });
+  emit('node.output', { task_id: 't', output: { url: 'finished.mp4', active_version: 6 } }, ids);
+  emit('node.status', { task_id: 't', status: 'generating', progress: 55 }, ids);
+  emit('task.item.updated', { task_id: 't', status: 'running', progress: 83 }, ids);
+  expect(node().data.output?.url).toBe('finished.mp4');
+  expect(useRuntimeStore.getState().nodeRuntime.n).toMatchObject({ status: 'done', lockedByAgent: false });
+  emit('task.item.updated', { task_id: 't', status: 'completed' }, ids);
+  emit('task.item.updated', { task_id: 't', status: 'running', progress: 99 }, ids);
+  expect(useRuntimeStore.getState().taskBoard[0]).toMatchObject({ status: 'completed', progress: 100 });
+  emit('task.item.updated', { task_id: 'next', status: 'running', progress: 12 }, ids);
+  expect(useRuntimeStore.getState().nodeRuntime.n).toMatchObject({ status: 'generating', progress: 12 });
+});
+
+it('keeps task outcomes and reconciles late usage only against the matching reply', () => {
+  const owner = { run_id: 'voice', thread_id: 'vo' };
+  useRuntimeStore.setState({ messagesByThread: {}, runCostByRunId: {} });
+  emit('reception.message.done', {
+    id: 'v', reply: '未产出', cost_basis: 'pending', cost_cny: 0.50878,
+    generation_outcomes: { failed: 2, cancelled: 1 },
+  }, owner);
+  const reply = () => useRuntimeStore.getState().messagesByThread.vo?.[0];
+  expect(reply()?.generationOutcomes).toEqual({ failed: 2, cancelled: 1 });
+  expect(reply()?.costBasis).toBe('pending');
+  const newId = 'another-run';
+  useRuntimeStore.getState().setActiveRun(newId, 'running', 'vo');
+  const final = { reconciled: true, cost_basis: 'exact_usage', spent_cny: 1.468898,
+    breakdown: { llm: 0.02878, generation: 1.43671, tools: 0.003408 } };
+  emit('run.cost', final, owner);
+  emit('run.cost', { spent_cny: 0.50 }, owner);
+  emit('run.cost', final, { thread_id: 'vo' });
+  expect(reply()?.costCny).toBe(1.468898);
+  expect(reply()?.costBreakdown?.tools).toBe(0.003408);
+  expect(reply()?.costBasis).toBe('exact_usage');
+  expect(useRuntimeStore.getState().runCostByRunId[newId]).toBeUndefined();
+  expect(useRuntimeStore.getState().activeRunId).toBe(newId);
+});
+
+it('keeps the retry locked when the old attempt is cancelled or fails after the handoff', () => {
+  const state = useRuntimeStore.getState;
+  const base = { title: '旁白', runId: 'voice', targetNodeId: 'n' };
+  useRuntimeStore.setState({ taskBoard: [
+    { ...base, id: 'old', status: 'running', progress: 20 },
+    { ...base, id: 'retry', status: 'ready', progress: 0 },
+  ] });
+  emit('task.item.updated', { task_id: 'retry', status: 'running', progress: 33 }, { run_id: 'voice' });
+  emit('task.item.updated', { task_id: 'old', status: 'cancelled' }, { run_id: 'voice' });
+  expect(state().taskBoard[0].status).toBe('cancelled');
+  const retry = { status: 'generating', progress: 33, lockedByAgent: true };
+  expect(state().nodeRuntime.n).toMatchObject(retry);
+  emit('node.status', { task_id: 'old', status: 'failed', message: '迟到失败' }, { run_id: 'voice' });
+  emit('node.status', { status: 'idle' }, { run_id: 'previous-run' });
+  expect(state().nodeRuntime.n).toMatchObject(retry);
+  emit('node.output', {
+    task_id: 'old', prompt: '过时的请求', output: { url: 'paid.mp4', active_version: 6 },
+  }, { run_id: 'voice' });
+  expect(node().data.output?.url).toBe('paid.mp4');
+  expect(node().data.prompt).toBe('draft');
+  expect(state().nodeRuntime.n).toMatchObject(retry);
+  emit('node.status', { task_id: 'retry', status: 'failed', message: '本次失败' }, { run_id: 'voice' });
+  expect(state().nodeRuntime.n).toMatchObject({ status: 'failed', lockedByAgent: false, message: '本次失败' });
+});
+
+it('replaces pending delivery counts on the final reply without touching an interim reply', () => {
+  const owner = { run_id: 'late', thread_id: 'thread' };
+  useRuntimeStore.setState({ messagesByThread: {}, runCostByRunId: {} });
+  emit('reception.message.done', { id: 'fin', reply: '处理中', generation_outcomes: { pending: 1 } }, owner);
+  const state = useRuntimeStore.getState();
+  const fin = state.messagesByThread.thread[0];
+  useRuntimeStore.setState({ messagesByThread: { thread: [fin, { ...fin, id: 'interim' }] } });
+  emit('run.cost', {
+    reconciled: true, reply_id: 'fin', spent_cny: 1.4, generation_outcomes: { completed: 1 },
+  }, owner);
+  const [updated, interim] = useRuntimeStore.getState().messagesByThread.thread;
+  expect(updated).toMatchObject({ costCny: 1.4, generationOutcomes: { completed: 1 } });
+  expect(updated.generationOutcomes?.pending).toBeUndefined();
+  expect(interim).toEqual({ ...fin, id: 'interim' });
+});

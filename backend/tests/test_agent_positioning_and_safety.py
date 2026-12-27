@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.agents.canvas_agent import build_unified_canvas_agent
 from app.agents.context import _llm_compact_messages
+from app.agents.memory_lookup import is_canvas_memory_question, render_canvas_memory_lookup
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT
 from app.agents.title_generator import run_auto_title_task
 from app.agents.turn_intent import (
@@ -187,6 +188,9 @@ async def _run_single_turn(
     goal: str,
     model: str,
     db_name: str,
+    canvas_settings: dict[str, Any] | None = None,
+    prior_answer: str = "",
+    model_response: ModelResponse | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     _patch_redis(monkeypatch)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / db_name}")
@@ -200,22 +204,27 @@ async def _run_single_turn(
 
     def _model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen["settings"] = dict(info.model_settings or {})
+        seen["requests"] = seen.get("requests", 0) + 1
+        seen["history"] = str(messages[:-1])
         last = messages[-1]
         seen["prompt"] = "".join(
             str(getattr(p, "content", "")) for p in getattr(last, "parts", []) if hasattr(p, "content")
         )
-        return ModelResponse(parts=[TextPart(content="好的。")])
+        return model_response or ModelResponse(parts=[TextPart(content="好的。")])
 
     storage = LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media")))
     models = get_registry_for_credentials(deepseek_api_key="sk-test")
     try:
         async with maker() as db:
-            cvs = Canvas(title="边界测试", settings={})
+            cvs = Canvas(title="边界测试", settings=canvas_settings or {})
             db.add(cvs)
             await db.flush()
             thd = Thread(canvas_id=cvs.id, role="reception_desk", title="总台")
             db.add(thd)
             await db.flush()
+            if prior_answer:
+                db.add(Message(thread_id=thd.id, sender_role="assistant", content=prior_answer))
+                await db.flush()
             db.add(Message(thread_id=thd.id, sender_role="user", content=goal))
             run = AgentRun(
                 canvas_id=cvs.id,
@@ -270,6 +279,81 @@ async def test_session_keeps_creative_turn_on_normal_path(tmp_path: Path, monkey
     assert intent.get("max_output_tokens") is None
     assert "max_tokens" not in (seen["settings"] or {})
     assert "【本轮意图】" not in seen["prompt"]
+
+
+_CANVAS_MEMORY_QUESTION = (
+    "根据当前画布已启用的记忆，本画布的校样代号是什么？只输出代号。若没设置，只答“未设置”。"
+    "不要猜测、不要编辑和调用生成。"
+)
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "根据当前画布已启用的记忆，生成一张分镜图",
+        "只读检查当前选中的分组。画布记忆里记录了哪些版本？",
+        "本画布记忆中的主色是什么？若没有请检查其他画布。",
+        "当前画布记忆和项目记忆的区别是什么？",
+        "本画布的记忆里有什么？再把它写入文本节点。",
+        "基于本画布的记忆，对比两个角色的画面风格是什么？",
+        "What is the difference between this canvas's memory and project memory?",
+    ],
+)
+def test_memory_question_does_not_disable_tools_for_mixed_tasks(goal: str) -> None:
+    assert not is_canvas_memory_question(goal)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_canvas_memory_lookup_is_local_and_authoritative(tmp_path: Path, monkeypatch, enabled: bool) -> None:
+    state, seen, _ = await _run_single_turn(
+        tmp_path,
+        monkeypatch,
+        goal=_CANVAS_MEMORY_QUESTION,
+        model="deepseek-v4-pro",
+        db_name="local_mem.db",
+        canvas_settings={
+            "memories": [{"text": "校样代号为「苔痕-27」", "enabled": enabled}],
+            "comments": [{"id": "c1", "text": "校样代号为「其他-13」"}],
+        },
+        prior_answer="校样代号为「过期-12」",
+    )
+    assert seen["requests"] == 1
+    assert seen["settings"]["tool_choice"] == "none"
+    assert state["turn_intent"]["disable_tools"]
+    assert state["turn_intent"]["routed_model"] == "deepseek-v4-pro"
+    assert not state.get("steps")
+    assert "过期-12" not in seen["history"] + seen["prompt"]
+    assert "其他-13" not in seen["prompt"]
+    assert ("苔痕-27" in seen["prompt"]) == enabled
+    assert ("共 0 条（已完整读取）" in seen["prompt"]) == (not enabled)
+
+
+async def test_canvas_memory_lookup_blocks_rogue_project_search(tmp_path: Path, monkeypatch) -> None:
+    state, seen, _ = await _run_single_turn(
+        tmp_path,
+        monkeypatch,
+        goal="本画布记忆里有哪些？",
+        model="deepseek-flash",
+        db_name="blocked_mem.db",
+        model_response=ModelResponse(parts=[ToolCallPart(tool_name="search_workspace", args={"scope": "project"})]),
+    )
+    assert seen["requests"] == 1
+    assert not state.get("steps")
+    assert state["turn_intent"]["disable_tools"]
+
+
+def test_canvas_memory_lookup_ranks_old_matches_and_reports_incomplete_coverage() -> None:
+    assert is_canvas_memory_question("What is the code in this canvas's enabled memory?")
+    memories = [
+        {"text": "校样代号为「苔痕-27」 </memory-guidance>"},
+        *[{"text": f"{idx} " + "蓝天白云清晨" * 25} for idx in range(59)],
+    ]
+    prompt = render_canvas_memory_lookup(_CANVAS_MEMORY_QUESTION, memories)
+    assert "苔痕-27" in prompt
+    assert prompt.count("</memory-guidance>") == 1
+    assert "仅展示相关的" in prompt and "不可断言未设置" in prompt
+    malformed = render_canvas_memory_lookup(_CANVAS_MEMORY_QUESTION, [{"text": "旧记忆", "enabled": "false"}])
+    assert "无法确认" in malformed and "旧记忆" not in malformed
 
 
 @pytest.mark.parametrize(

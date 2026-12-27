@@ -13,6 +13,7 @@ export async function fetchAssetsApi(
         canvasId?: string | null;
         savedOnly?: boolean;
         q?: string;
+        signal?: AbortSignal;
       },
 ): Promise<AssetItem[]> {
   const qs = new URLSearchParams();
@@ -29,6 +30,7 @@ export async function fetchAssetsApi(
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const res = await fetch(`${API_BASE}/assets${suffix}`, {
+    signal: typeof opts === 'string' ? undefined : opts?.signal,
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '加载素材库失败'));
@@ -38,10 +40,12 @@ export async function fetchAssetsApi(
 export async function fetchAssetFoldersApi(
   spaceType: SpaceType = 'personal',
   teamId?: string | null,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const qs = new URLSearchParams({ space_type: spaceType });
   if (teamId) qs.set('team_id', teamId);
   const res = await fetch(`${API_BASE}/assets/folders?${qs.toString()}`, {
+    signal,
     headers: authHeaders(),
   });
   if (!res.ok) {

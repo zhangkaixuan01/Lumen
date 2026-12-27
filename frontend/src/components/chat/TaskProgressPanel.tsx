@@ -1,3 +1,5 @@
+import { useGenerationNow } from '@/hooks/useGenerationNow';
+import { elapsedSeconds, hasOtherLiveTask } from '@/lib/taskProgress';
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
@@ -26,7 +28,7 @@ import {
   InlineWaitingApprovalBanner,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
-import { formatCostCny } from '@/components/chat/chatHelpers';
+import { formatCostCny, generationOutcomeParts } from '@/components/chat/chatHelpers';
 import type { SendPromptOptions } from '@/components/chat/ChatMessageCard';
 import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
@@ -113,12 +115,6 @@ function formatElapsedMmSs(elapsedSec: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function parseIsoMs(raw?: string): number | null {
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : null;
 }
 
 function normalizeEllipsis(text: string): string {
@@ -473,7 +469,7 @@ export function LiveStreamProgressCard({
           </span>
         </div>
 
-        {activeRunCost && activeRunCost.spentCny > 0 && (
+        {activeRunCost && (activeRunCost.spentCny > 0 || activeRunCost.reservedCny || activeRunCost.hasUnpriced) && (
           <div className="flex items-center gap-1.5">
             <span
               title={
@@ -489,7 +485,8 @@ export function LiveStreamProgressCard({
                   : 'border-line bg-control text-fg-muted'
               }`}
             >
-              约 ¥{formatCostCny(activeRunCost.spentCny)}
+              {activeRunCost.costBasis === 'exact_usage' ? '已核算' : '约'} ¥{formatCostCny(activeRunCost.spentCny)}
+              {activeRunCost.reservedCny ? ` + 预留 ¥${formatCostCny(activeRunCost.reservedCny)}` : ''}
               {activeRunCost.budgetCny ? ` / ¥${formatCostCny(activeRunCost.budgetCny)}` : ''}
               {activeRunCost.hasUnpriced ? '*' : ''}
             </span>
@@ -796,6 +793,32 @@ export function LiveStreamProgressCard({
   );
 }
 
+// Subscribe to just the availability of this card. Results can be opened
+// while the Agent is still checking the media or streaming its final reply.
+function TaskResultPreview({ nodeId, title }: { nodeId: string; title: string }) {
+  const canPreview = useCanvasStore((s) => {
+    const node = s.nodes.find((n) => n.id === nodeId);
+    return node?.type === 'mediaNode' &&
+      (node.data.modality === 'image' || node.data.modality === 'video') &&
+      Boolean(node.data.output?.url);
+  });
+  if (!canPreview) return null;
+  return (
+    <button
+      type="button"
+      aria-label={`预览「${title}」当前主版本`}
+      title="预览当前主版本，可下载或对比已有版本"
+      className="rounded px-1 py-0.5 text-[11px] font-medium text-accent hover:bg-control cursor-pointer"
+      onClick={(e) => {
+        e.stopPropagation();
+        useRuntimeStore.getState().openFullscreenNode(nodeId, false);
+      }}
+    >
+      预览
+    </button>
+  );
+}
+
 export const TaskBoardPanel = memo(function TaskBoardPanel({
   title,
   tasks,
@@ -917,15 +940,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     [bgLandingTasks, progressListTasks],
   );
 
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  useEffect(() => {
-    if (!hasAnyLiveTimerTask || typeof window === 'undefined') return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [hasAnyLiveTimerTask]);
+  const nowMs = useGenerationNow(hasAnyLiveTimerTask);
 
   const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
   const [forceStoppingBg, setForceStoppingBg] = useState(false);
@@ -965,6 +980,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
       const results = await Promise.allSettled(
         runIdsSnapshot.map((rid) => forceStopRunApi(effectiveCanvasId, rid)),
       );
+      if (useCanvasStore.getState().activeCanvasId !== effectiveCanvasId) return;
       const succeededRunIds = new Set<string>();
       let firstError: string | null = null;
       let abandonedCount = 0;
@@ -986,6 +1002,8 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
         let localResetCount = 0;
         for (const tk of tasksSnapshot) {
           if (!tk.runId || !succeededRunIds.has(tk.runId)) continue;
+          const currentTask = useRuntimeStore.getState().taskBoard.find((t) => t.id === tk.id);
+          if (currentTask?.status === 'completed' || currentTask?.status === 'failed') continue;
           localResetCount += 1;
           rt.updateTaskBoardItem(tk.id, {
             status: 'cancelled',
@@ -993,8 +1011,9 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             stage: '',
             statusMessage: '',
           });
-          if (tk.targetNodeId) {
-            const curNodeRt = rt.nodeRuntime[tk.targetNodeId];
+          const live = useRuntimeStore.getState();
+          if (tk.targetNodeId && !hasOtherLiveTask(live.taskBoard, tk.targetNodeId, tk.id)) {
+            const curNodeRt = live.nodeRuntime[tk.targetNodeId];
             if (
               curNodeRt &&
               (curNodeRt.gracefulLanding ||
@@ -1041,6 +1060,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
       const rt = useRuntimeStore.getState();
       try {
         const res = await cancelTaskItemApi(effectiveCanvasId, task.runId, task.id);
+        if (useCanvasStore.getState().activeCanvasId !== effectiveCanvasId) return;
         const resolvedTaskStatus: TaskBoardItem['status'] =
           res.status === 'completed' || res.status === 'failed' || res.status === 'cancelled'
             ? res.status
@@ -1053,8 +1073,9 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           statusMessage: '',
         });
         const targetNodeId = task.targetNodeId || res.node_id || undefined;
-        if (targetNodeId) {
-          const curNodeRt = rt.nodeRuntime[targetNodeId];
+        const live = useRuntimeStore.getState();
+        if (targetNodeId && !hasOtherLiveTask(live.taskBoard, targetNodeId, task.id)) {
+          const curNodeRt = live.nodeRuntime[targetNodeId];
           if (
             curNodeRt &&
             (curNodeRt.gracefulLanding ||
@@ -1119,11 +1140,10 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
         ? nodeRt.progress
         : task.progress;
     const stageText = isLive ? resolveStageText(task, nodeRt, effectiveProgress) : '';
-    const startedMs =
-      parseIsoMs(task.startedAt) ?? (isNodeLive ? parseIsoMs(nodeRt?.startedAt) : null);
-    const elapsedSec =
-      isLive && startedMs !== null ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
-    const elapsedLabel = isLive && startedMs !== null ? formatElapsedMmSs(elapsedSec) : null;
+    const elapsedSec = isLive
+      ? elapsedSeconds(nowMs, task.startedAt, isNodeLive ? nodeRt?.startedAt : undefined)
+      : null;
+    const elapsedLabel = elapsedSec !== null ? formatElapsedMmSs(elapsedSec) : null;
 
     const canAbandon =
       !readOnly &&
@@ -1131,7 +1151,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
       (isRunning || isReady || isGracefulLanding);
     const isCancelling = Boolean(cancellingIds[task.id]);
     const isVideoTask = isVideoTaskItem(task);
-    const isSlowTask = isLive && elapsedSec >= 90;
+    const isSlowTask = elapsedSec !== null && elapsedSec >= 90;
     const showSwitchEngine = !readOnly && isSlowTask;
     const heavyVideoDurationHint = isLive ? resolveHeavyVideoDurationHint(task) : null;
     const taskModelShortLabel = resolveTaskShortModelLabel(task);
@@ -1144,6 +1164,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
         tabIndex={0}
         onClick={() => onSelectTask(task)}
         onKeyDown={(e) => {
+          if (e.defaultPrevented || e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelectTask(task);
@@ -1192,6 +1213,9 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           </div>
 
           <div className="ml-1 flex shrink-0 items-center gap-1.5">
+            {isCompleted && task.targetNodeId && nodeRt?.status === 'done' && (
+              <TaskResultPreview nodeId={task.targetNodeId} title={displayTaskTitle} />
+            )}
             {heavyVideoDurationHint && (
               <span
                 title={heavyVideoDurationHint}
@@ -1362,7 +1386,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold text-fg">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
               <span className="truncate tabular-nums">
-                已完成生成 ({headerProgressStats.completed}/{headerProgressStats.denom}) · Agent 正在审片总结…
+                生成完成 ({headerProgressStats.completed}/{headerProgressStats.denom}) · Agent 正在整理结果…
               </span>
             </div>
           ) : (
@@ -1715,10 +1739,11 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   );
   const hasChangesetTotal = Boolean(summary && summary.total > 0);
   const isPureGenerationRun = Boolean(summary && summary.generated > 0 && !hasNonGenChanges);
-  const headerTitle =
+  const outcomes = generationOutcomeParts(card.generationOutcomes);
+  const headerTitle = outcomes.length ? outcomes.join(' · ') :
     (card.completedCount ?? 0) > 0
       ? isPureGenerationRun
-        ? `已完成 ${card.completedCount} 项生成`
+        ? `提交 ${card.completedCount} 项生成请求`
         : `已完成 ${card.completedCount} 项变更`
       : hasChangesetTotal
         ? `已完成 ${summary!.total} 项变更`
@@ -1746,7 +1771,9 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
         }`}
       >
         <div className="flex min-w-0 items-center gap-2">
-          {showCheckIcon ? (
+          {card.generationOutcomes?.failed ? (
+            <AlertCircle className="h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
+          ) : showCheckIcon ? (
             <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" strokeWidth={1.75} />
           ) : (
             <Sparkles className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />

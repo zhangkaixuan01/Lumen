@@ -19,11 +19,13 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import summarize_changeset
 from app.agents.context import prune_large_run_observations
-from app.agents.deps import AgentDeps
+from app.agents.deps import AgentDeps, RunCostTracker
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.redis import delete_run_messages_checkpoint, save_run_messages_checkpoint
-from app.models.task import AgentRun, TaskItem
+from app.models.task import AgentRun
+from app.orchestration.generation_outcomes import generation_outcomes, outcome_labels
+from app.services.run_costs import refresh_run_cost
 
 if TYPE_CHECKING:
     from app.models.thread import Message
@@ -345,6 +347,7 @@ def _build_folded_action_log(
     changeset: list[dict[str, Any]],
     steps: list[dict[str, Any]],
     pending_confirmations: list[dict[str, Any]] | None = None,
+    outcomes: dict[str, int] | None = None,
 ) -> str:
     summary = summarize_changeset(changeset)
     parts: list[str] = []
@@ -355,10 +358,12 @@ def _build_folded_action_log(
         ("connected", "连线"),
         ("grouped", "分组"),
         ("layout", "排版"),
-        ("generated", "生成"),
+        ("generated", "生成请求"),
     ):
-        if summary[k] > 0:
+        if summary[k] > 0 and not (k == "generated" and outcomes):
             parts.append(f"{label} {summary[k]}")
+    if outcomes:
+        parts.extend(outcome_labels(outcomes))
 
     resolved_mcp_entries: list[str] = []
     resolved_mcp_titles: set[str] = set()
@@ -408,25 +413,13 @@ def _build_folded_action_log(
     return base_log
 
 
-async def _recompute_task_costs_ssot(db: AsyncSession, run_id: str) -> tuple[float, float]:
-    """Compute `(generation_cny, reserved_cny)` directly from `TaskItem` rows (zero drift/leaks!)."""
-    rows = list(
-        (
-            await db.scalars(
-                select(TaskItem).where(TaskItem.run_id == run_id).execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-    gen_cny = 0.0
-    res_cny = 0.0
-    for r in rows:
-        pl = dict(r.result_payload or {})
-        est = float(pl.get("estimated_cny") or 0.0)
-        if r.status == "completed":
-            gen_cny += est
-        elif r.status in ("pending", "ready", "running") and not pl.get("awaiting_approval"):
-            res_cny += est
-    return round(gen_cny, 6), round(res_cny, 6)
+async def _recompute_task_costs_ssot(
+    db: AsyncSession, run_id: str, cost: RunCostTracker | None = None
+) -> tuple[float, float]:
+    """Refresh all cost buckets while retaining the original two-value facade."""
+    tracker = cost if cost is not None else RunCostTracker()
+    await refresh_run_cost(db, run_id, tracker)
+    return tracker.generation_cny, tracker.reserved_cny
 
 
 def _call_prune_observations_for_deps(messages: list[ModelMessage], deps: AgentDeps) -> list[ModelMessage]:
@@ -668,10 +661,7 @@ async def _persist_run_state(
                 if await approval_gate.stage(sdb, deps):
                     new_status = "waiting_approval"
 
-            # Recompute generation_cny & reserved_cny from TaskItems SSOT!
-            gen_cny, res_cny = await _recompute_task_costs_ssot(sdb, run_id)
-            deps.cost.generation_cny = gen_cny
-            deps.cost.reserved_cny = res_cny
+            await _recompute_task_costs_ssot(sdb, run_id, deps.cost)
 
             # Merge `pending_confirmations` preserving any concurrent `/confirm` approvals/rejections!
             db_cfms = {
@@ -888,6 +878,8 @@ async def _persist_run_state(
                 prev_ti_dict = state.get("turn_intent") if isinstance(state.get("turn_intent"), dict) else {}
                 state["turn_intent"] = {**prev_ti_dict, **mid_guard_ti}
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
+            if make_reply is not None:
+                state["generation_outcomes"] = await generation_outcomes(sdb, run_id)
 
             fresh.state = state
             if new_status is not None:

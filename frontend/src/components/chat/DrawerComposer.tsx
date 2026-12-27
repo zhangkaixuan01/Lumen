@@ -2234,7 +2234,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                       ? '发送新指令（将取消上版待确认生成）'
                       : isRunBusy
                         ? '发送插话（将在下一步处理）'
-                        : '发送 (Enter)'
+                        : '发送 (Enter) · 对话和只读分析也可能产生模型费用'
                   }
                   aria-label="发送"
                   className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"

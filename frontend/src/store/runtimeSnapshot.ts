@@ -1,3 +1,4 @@
+import { liveProgress, taskStart } from '@/lib/taskProgress';
 import {
   registerKnownStyleMeta,
   normalizePairedStyleIdsAndTitles,
@@ -153,29 +154,24 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
             rawModality === 'audio'
               ? rawModality
               : undefined;
-          const rawExtra = t as Record<string, unknown>;
           const prevTask = prevTaskById.get(t.id);
           const snapStage =
-            typeof rawExtra.stage === 'string' && rawExtra.stage.trim()
-              ? rawExtra.stage.trim()
-              : typeof rawExtra.status_message === 'string' && rawExtra.status_message.trim()
-                ? rawExtra.status_message.trim()
+            typeof t.stage === 'string' && t.stage.trim()
+              ? t.stage.trim()
+              : typeof t.status_message === 'string' && t.status_message.trim()
+                ? t.status_message.trim()
                 : undefined;
           const snapStatusMsg =
-            typeof rawExtra.status_message === 'string' && rawExtra.status_message.trim()
-              ? rawExtra.status_message.trim()
+            typeof t.status_message === 'string' && t.status_message.trim()
+              ? t.status_message.trim()
               : snapStage;
-          const snapStartedAt =
-            typeof rawExtra.started_at === 'string' && rawExtra.started_at.trim()
-              ? rawExtra.started_at.trim()
-              : undefined;
           const resolvedStage = isLiveStatus ? (snapStage ?? prevTask?.stage) : undefined;
           const resolvedStatusMsg = isLiveStatus
             ? (snapStatusMsg ?? prevTask?.statusMessage)
             : undefined;
           const resolvedStartedAt = isLiveStatus
-            ? (snapStartedAt ?? prevTask?.startedAt ?? (t.status === 'running' ? new Date().toISOString() : undefined))
-            : (snapStartedAt ?? prevTask?.startedAt);
+            ? taskStart(t.started_at, prevTask?.startedAt)
+            : undefined;
           return {
             id: t.id,
             runId: t.run_id,
@@ -184,7 +180,10 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
             threadId: t.thread_id,
             targetNodeId: t.target_node_id,
             status: t.status as TaskBoardItem['status'],
-            progress: t.progress,
+            progress: isLiveStatus
+              ? liveProgress(t.progress, prevTask?.status === 'running' || prevTask?.status === 'ready'
+                ? prevTask.progress : undefined)
+              : t.progress,
             awaitingApproval: t.status === 'pending' && Boolean(t.awaiting_approval),
             ...(t.superseded_unapproved ? { supersededUnapproved: true } : {}),
             gracefulLanding: isTaskGracefulLanding,
@@ -607,8 +606,14 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
             const prevNode = prevState.nodeRuntime[nid];
             const liveTask = liveTaskByNodeId.get(nid);
             const isActiveStatus = st === 'generating' || st === 'planning' || st === 'queued';
+            const directStartedAt = taskStart(snapshot.direct_started_at_by_node?.[nid]);
+            // Same card can immediately be reused by a different generation.
+            const previousTask = liveTask ? prevTaskById.get(liveTask.id) : undefined;
+            const sameOwner = liveTask
+              ? previousTask?.status === 'running' || previousTask?.status === 'ready'
+              : !directStartedAt || Date.parse(directStartedAt) === Date.parse(prevNode?.startedAt ?? '');
             const sameActiveStatus = Boolean(
-              preserveTransientUi && prevNode && isActiveStatus && prevNode.status === st,
+              preserveTransientUi && sameOwner && isActiveStatus && prevNode?.status === st,
             );
             const preserveFailedMessage = Boolean(
               preserveTransientUi &&
@@ -621,36 +626,22 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
               (st === 'generating' || st === 'queued') &&
               (gracefulLandingNodeIds.has(nid) ||
                 Boolean(
-                  preserveTransientUi &&
+                  preserveTransientUi && sameOwner &&
                     (prevNode?.status === 'generating' || prevNode?.status === 'queued') &&
                     prevNode.gracefulLanding,
                 ));
-            const resolvedStage = isActiveStatus
-              ? ((sameActiveStatus ? prevNode?.stage : undefined) ?? liveTask?.stage)
-              : undefined;
+            const prior = sameActiveStatus ? prevNode : undefined;
+            const resolvedStage = isActiveStatus ? liveTask?.stage ?? prior?.stage : undefined;
             const resolvedStartedAt = isActiveStatus
-              ? ((sameActiveStatus ? prevNode?.startedAt : undefined) ?? liveTask?.startedAt)
+              ? taskStart(liveTask?.startedAt, directStartedAt, prior?.startedAt)
               : undefined;
-            const resolvedMessage =
-              sameActiveStatus && prevNode?.message
-                ? prevNode.message
-                : isActiveStatus && (liveTask?.statusMessage ?? liveTask?.stage)
-                  ? (liveTask?.statusMessage ?? liveTask?.stage)
-                  : preserveFailedMessage && prevNode?.message
-                    ? prevNode.message
-                    : undefined;
+            const resolvedMessage = isActiveStatus
+              ? liveTask?.statusMessage ?? liveTask?.stage ?? prior?.message
+              : preserveFailedMessage ? prevNode?.message : undefined;
             const candidate: NodeRuntimeInfo = {
               status: st,
-              progress:
-                st === 'done'
-                  ? 100
-                  : st === 'idle' || st === 'failed'
-                    ? 0
-                    : sameActiveStatus && prevNode
-                      ? Math.max(prevNode.progress, 15)
-                      : liveTask && typeof liveTask.progress === 'number' && liveTask.progress > 0
-                        ? liveTask.progress
-                        : 15,
+              progress: st === 'done' ? 100
+                : isActiveStatus ? liveProgress(liveTask?.progress, prior?.progress) : 0,
               lockedByAgent: isActiveStatus,
               ...(isGracefulLandingNode ? { gracefulLanding: true } : {}),
               ...(resolvedStage ? { stage: resolvedStage } : {}),
@@ -868,6 +859,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                   ),
                   reverted: latestMeaningful.reverted,
                   changesetSummary: latestMeaningful.changesetSummary,
+                  generationOutcomes: latestMeaningful.generationOutcomes,
                 };
               }
             }

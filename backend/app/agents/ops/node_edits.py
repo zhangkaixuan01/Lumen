@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node
+from app.agents.audio_guardrails import reconcile_voice_params
 from app.agents.character_cards import (
     match_character_cards_in_prompt,
 )
@@ -1125,6 +1126,13 @@ async def dispatch_update_node(batch: BatchContext, idx: int, raw_op: dict[str, 
             if refreshed_au_m and refreshed_au_m != cfg.get("model"):
                 cfg["model"] = refreshed_au_m
                 model_switch_note = f", 模型→{format_node_model_label(refreshed_au_m)}"
+        aud_params = dict(cfg.get("params") or {})
+        if reconcile_voice_params(
+            aud_params, (target.config or {}).get("model"), cfg.get("model"), base_upd_p, raw_params_patch
+        ):
+            model_switch_note += "，已清除旧模型音色，请在生成前核对或重选音色"
+        if aud_params != (cfg.get("params") or {}):
+            cfg["params"] = aud_params
     if "card_color" in raw_op or "color" in raw_op:
         cfg["card_color"] = raw_op.get("card_color") or raw_op.get("color")
     target.config = cfg

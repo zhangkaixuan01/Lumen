@@ -21,6 +21,10 @@ import { type MinimaxSpeechEmotion } from '@/config/models/options';
 import { MAX_AUDIO_REFS_FOR_AUDIO_CLONE, MAX_AUDIO_REFS_FOR_VOICE_CLONE } from '@/lib/mediaParams';
 import { isPurposeSupportedByAudioCaps, pickDefaultPurposeForAudioCaps } from './audioNodeRules';
 
+export function formatSpeechRate(rate: number): string {
+  return (Number.isFinite(rate) ? rate : 1).toFixed(2).replace(/0$/, '') + 'x';
+}
+
 type Params = Record<string, unknown>;
 
 export interface AudioInputSnapshot {

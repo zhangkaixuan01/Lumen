@@ -1274,9 +1274,7 @@ async def _run_stub_generation_dag(
     if fresh_run is not None:
         st = dict(fresh_run.state or {})
         cost_obj = RunCostTracker.from_dict(st.get("cost"))
-        gen_cny, res_cny = await _recompute_task_costs_ssot(db, fresh_run.id)
-        cost_obj.generation_cny = gen_cny
-        cost_obj.reserved_cny = res_cny
+        await _recompute_task_costs_ssot(db, fresh_run.id, cost_obj)
         st["cost"] = cost_obj.to_dict()
         st["pending_wake_reason"] = "generation_done"
         fresh_run.state = st

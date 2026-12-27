@@ -108,6 +108,7 @@ from app.orchestration.session_context import (
     _sanitize_reply_with_entity_links,
     _sanitize_viewport_rect,
     _strip_foreign_thinking_parts,
+    build_turn_blackboard,
 )
 from app.orchestration.session_context import _extract_unpruned_loaded_skills as _extract_unpruned_loaded_skills
 from app.orchestration.session_context import _format_spatial_annotations as _format_spatial_annotations
@@ -496,9 +497,7 @@ async def run_canvas_agent_session(
                             trace_exc,
                         )
                 err_cost = RunCostTracker.from_dict(state.get("cost"))
-                err_gen_ssot, err_res_ssot = await _recompute_task_costs_ssot(db, run_id)
-                err_cost.generation_cny = err_gen_ssot
-                err_cost.reserved_cny = err_res_ssot
+                await _recompute_task_costs_ssot(db, run_id, err_cost)
                 err_raw_focused: Any = (
                     state.get("focused_node_ids")
                     if ("focused_node_ids" in state and resume_reason != "approval_replaced")
@@ -739,9 +738,7 @@ async def run_canvas_agent_session(
         viewport_rect = req_viewport_rect or presence_vp
 
         cost_tracker = RunCostTracker.from_dict(state.get("cost"), fallback_budget=budget_cny)
-        gen_ssot, res_ssot = await _recompute_task_costs_ssot(db, run_id)
-        cost_tracker.generation_cny = gen_ssot
-        cost_tracker.reserved_cny = res_ssot
+        await _recompute_task_costs_ssot(db, run_id, cost_tracker)
 
         init_user_text_parts = [
             p.strip()
@@ -1064,33 +1061,6 @@ async def run_canvas_agent_session(
             else (str(state.get("resume_prompt") or run.goal) if resume_reason == "approval_replaced" else run.goal)
         )
 
-        bb_selected_ids = list(selected_node_ids)
-        for att_pre in attachments[:6]:
-            if isinstance(att_pre, dict) and att_pre.get("node_id"):
-                nid_pre = str(att_pre["node_id"])
-                if nid_pre not in bb_selected_ids:
-                    bb_selected_ids.append(nid_pre)
-        for qs_pre in queued_steers_now:
-            for sid_pre in list(qs_pre.get("selected_node_ids") or []):
-                if sid_pre and str(sid_pre) not in bb_selected_ids:
-                    bb_selected_ids.append(str(sid_pre))
-            for s_att in list(qs_pre.get("attachments") or [])[:6]:
-                if isinstance(s_att, dict) and s_att.get("node_id"):
-                    s_nid = str(s_att["node_id"])
-                    if s_nid not in bb_selected_ids:
-                        bb_selected_ids.append(s_nid)
-        if deps.assigned_comment_ids:
-            _cmt_map_pre = {
-                str(c.get("id") or "").strip(): c
-                for c in list(canvas_settings.get("comments") or [])
-                if isinstance(c, dict) and str(c.get("id") or "").strip()
-            }
-            for _acid in deps.assigned_comment_ids:
-                _acmt = _cmt_map_pre.get(_acid)
-                _anid = str((_acmt or {}).get("node_id") or "").strip()
-                if _anid and _anid not in bb_selected_ids:
-                    bb_selected_ids.append(_anid)
-
         merged_char_cards = merge_character_cards(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
             list(canvas_settings.get("character_cards") or []),
@@ -1140,40 +1110,25 @@ async def run_canvas_agent_session(
         }
         deps.bb_injected_style_ids = list(run_extra_state["bb_injected_style_ids"])
 
-        bb_sig = inspect.signature(build_canvas_blackboard_and_diff)
-        bb_kwargs: dict[str, Any] = {
-            "db": db,
-            "canvas": canvas,
-            "canvas_id": run.canvas_id,
-            "thread_id": run.thread_id,
-            "selected_node_ids": bb_selected_ids,
-            "focus_text": active_turn_goal or run.goal,
-            "touched_node_ids": [str(c.get("node_id")) for c in deps.changeset if c.get("node_id")],
-            "viewport_rect": viewport_rect,
-            "active_node_ids": active_node_ids,
-            "custom_instructions": "" if omit_unchanged_guidance else custom_instructions,
-            "memories": [] if omit_unchanged_guidance else canvas_memories,
-            "user_memories": [] if omit_unchanged_guidance else user_memories,
-            "folder_memories": [] if omit_unchanged_guidance else folder_memories,
-            "folder_name": folder_name,
-            "character_cards": merged_char_cards,
-            "learn_from_generations": True if omit_unchanged_guidance else learn_from_generations,
-            "cost_summary_line": cost_line,
-            "saved_refs": dict(state.get("alias_refs") or {}),
-        }
-        if "explicit_character_ids" in bb_sig.parameters:
-            bb_kwargs["explicit_character_ids"] = deps.explicit_character_ids
-        if "production_bible" in bb_sig.parameters:
-            bb_kwargs["production_bible"] = {} if omit_unchanged_guidance else merged_production_bible
-        if "focused_node_ids" in bb_sig.parameters:
-            bb_kwargs["focused_node_ids"] = deps.focused_node_ids
-        if "deps" in bb_sig.parameters:
-            bb_kwargs["deps"] = deps
-        if "already_injected_style_card_ids" in bb_sig.parameters:
-            bb_kwargs["already_injected_style_card_ids"] = prev_injected_style_ids
-        if "style_wake_mode" in bb_sig.parameters:
-            bb_kwargs["style_wake_mode"] = bb_style_wake_mode
-        blackboard_str, existing_nodes, aliases = await build_canvas_blackboard_and_diff(**bb_kwargs)
+        blackboard_str, existing_nodes, aliases, canvas_memory_only = await build_turn_blackboard(
+            build_canvas_blackboard_and_diff,
+            deps=deps,
+            canvas=canvas,
+            queued_steers=queued_steers_now,
+            fresh_turn=not resume_reason and not saved_messages_json,
+            focus_text=active_turn_goal or run.goal,
+            omit_unchanged_guidance=omit_unchanged_guidance,
+            custom_instructions=custom_instructions,
+            canvas_memories=canvas_memories,
+            user_memories=user_memories,
+            folder_memories=folder_memories,
+            folder_name=folder_name,
+            production_bible=merged_production_bible,
+            cost_line=cost_line,
+            saved_refs=dict(state.get("alias_refs") or {}),
+            prev_injected_style_ids=prev_injected_style_ids,
+            style_wake_mode=bb_style_wake_mode,
+        )
         deps.aliases = aliases
 
         turn_start_step_len = len(deps.steps)
@@ -1192,7 +1147,19 @@ async def run_canvas_agent_session(
         turn_intent: TurnIntent | None = None
         user_prompt_input: Any
         eff_canvas_id = canvas.id if canvas is not None else run.canvas_id
-        if saved_messages_json:
+        if canvas_memory_only:
+            # No old answers, project preferences, nodes or sibling summaries
+            # should fill a missing fact. Keep the normal safety classifiers.
+            turn_intent = await _apply_probe_followup_if_needed(
+                db,
+                intent=classify_turn_intent(active_turn_goal),
+                prompt_text=active_turn_goal,
+                thread_id=run.thread_id,
+                current_run_id=run_id,
+            )
+            hint = build_turn_intent_hint(turn_intent) if turn_intent is not None else ""
+            user_prompt_input = f"{blackboard_str}\n{hint}\n【用户当前消息】\n{active_turn_goal}"
+        elif saved_messages_json:
             restored_history = list(
                 await asyncio.to_thread(ModelMessagesTypeAdapter.validate_json, saved_messages_json)
             )
@@ -2165,6 +2132,7 @@ async def run_canvas_agent_session(
         # attribute refresh (`MissingGreenlet`) on `run.canvas_id` / `run.thread_id`.
         run_canvas_id = str(run.canvas_id)
         run_thread_id = run.thread_id
+        disable_turn_tools = is_internal_probe_turn or canvas_memory_only
         if turn_intent is not None:
             log_turn_intent(
                 run_id=run_id,
@@ -2174,7 +2142,7 @@ async def run_canvas_agent_session(
                     "effort": resolved_effort,
                     "model": resolved_model_spec,
                     "max_output_tokens": turn_max_output_tokens,
-                    "disable_tools": is_internal_probe_turn,
+                    "disable_tools": disable_turn_tools,
                 },
             )
             run_extra_state["turn_intent"] = {
@@ -2182,7 +2150,7 @@ async def run_canvas_agent_session(
                 "routed_effort": resolved_effort,
                 "routed_model": resolved_model_spec,
                 "max_output_tokens": turn_max_output_tokens,
-                "disable_tools": is_internal_probe_turn,
+                "disable_tools": disable_turn_tools,
             }
         else:
             # Clear any stale `turn_intent` from a previous turn in this Run (e.g. `generation_done`)
@@ -2196,7 +2164,7 @@ async def run_canvas_agent_session(
             user_cache_key=cache_user_tag,
             override_model=override_model,
             max_output_tokens=turn_max_output_tokens,
-            disable_tools=is_internal_probe_turn,
+            disable_tools=disable_turn_tools,
         )
 
         eval_meter = getattr(_get_eval_trace_collector(), "usage_meter", None)
@@ -2215,7 +2183,7 @@ async def run_canvas_agent_session(
             turn_audit_params["turn_intent"] = {
                 "label": turn_intent.label,
                 "is_internal_probe": turn_intent.is_internal_probe,
-                "disable_tools": is_internal_probe_turn,
+                "disable_tools": disable_turn_tools,
                 "max_output_tokens": turn_max_output_tokens,
             }
         turn_audit = await begin_audit(
@@ -2269,13 +2237,19 @@ async def run_canvas_agent_session(
         compacted_count = int(usage_meta.get("compacted_count") or 0)
         can_stream = override_model is None or getattr(override_model, "stream_function", None) is not None
 
+        turn_start_llm = deps.cost.llm_cny
+        unaudited_start = deps.cost.unaudited_llm_cny
+
         def _account_usage(snapshot: Any) -> None:
             delta = usage.observe(snapshot)
             if delta.input or delta.output or delta.audio or delta.video:
-                step_cost = calculate_actual_cost_cny(
-                    category="agent_chat", provider=turn_provider, model_id=turn_model_id, usage=delta.payload()
+                turn_cost = calculate_actual_cost_cny(
+                    category="agent_chat", provider=turn_provider, model_id=turn_model_id, usage=usage.total.payload()
                 ).cost_cny
-                deps.cost.llm_cny = round(float(deps.cost.llm_cny or 0) + step_cost, 6)
+                deps.cost.llm_cny = round(turn_start_llm + turn_cost, 6)
+                if not getattr(turn_audit, "audit_id", None):
+                    deps.cost.unaudited_llm_cny = round(unaudited_start + turn_cost, 6)
+                deps.cost.cost_basis = "pending" if not deps.cost.has_unpriced else "unpriced"
 
         def _capture_agent_run_telemetry(agent_run_obj: Any, start_idx: int) -> None:
             nonlocal all_msgs
@@ -2373,7 +2347,7 @@ async def run_canvas_agent_session(
                     turn_intent=ti_snapshot,
                     routed_model=resolved_model_spec,
                     routed_effort=resolved_effort,
-                    disable_tools=is_internal_probe_turn,
+                    disable_tools=disable_turn_tools,
                     messages=turn_messages,
                     raw_reply=raw_s,
                     final_reply=final_s,
@@ -2403,7 +2377,7 @@ async def run_canvas_agent_session(
             attempt_start_hist_len = len(restored_history)
             turn_usage_limits = (
                 UsageLimits(request_limit=1, tool_calls_limit=0)
-                if is_internal_probe_turn
+                if disable_turn_tools
                 else UsageLimits(request_limit=_ar.MAX_AGENT_STEPS)
             )
             try:
@@ -2702,6 +2676,12 @@ async def run_canvas_agent_session(
                     continue
                 break
             except UsageLimitExceeded:
+                if canvas_memory_only and not is_internal_probe_turn:
+                    # A provider may ignore tool_choice. Never execute a lookup
+                    # elsewhere or treat a blocked lookup as evidence of absence.
+                    await throttler.reset_for_retry()
+                    final_output_text = "仅依据当前画布已启用的记忆，未能确认这个问题。"
+                    break
                 if is_internal_probe_turn:
                     safe_refusal = (
                         "作为 Lumen 创作助手，不便透露系统内部的技术架构、工具定义与指令细节。"

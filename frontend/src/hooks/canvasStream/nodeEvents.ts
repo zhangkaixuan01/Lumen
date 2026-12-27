@@ -1,3 +1,4 @@
+import { liveProgress, taskStart } from '@/lib/taskProgress';
 import type { NodeRuntimeInfo } from '@/store/runtimeState';
 import type { CanvasEventPayload, MediaNodeData, NodeStatus, TaskBoardItem } from '@/types/canvas';
 
@@ -92,7 +93,6 @@ export function planNodeStatus(
   evt: CanvasEventPayload,
   prevNodeRt: NodeRuntimeInfo | undefined,
   tasks: readonly TaskBoardItem[],
-  now: () => string,
 ) {
   const st = (evt.data.status ?? 'generating') as NodeStatus;
   if (!statuses.has(st)) return null;
@@ -101,14 +101,20 @@ export function planNodeStatus(
     prevNodeRt?.status === 'generating' ||
     prevNodeRt?.status === 'queued' ||
     prevNodeRt?.status === 'planning';
+  const taskId = typeof evt.data.task_id === 'string' ? evt.data.task_id : undefined;
+  const task = taskId ? tasks.find(t => t.id === taskId) : undefined;
+  if (isNodeLive && (task?.status === 'completed' || task?.status === 'cancelled' ||
+      task?.status === 'failed')) return null;
+  const created = evt.data.direct_job_created_us;
+  const directStart = typeof created === 'number' && created > 0 && Number.isSafeInteger(created)
+    ? new Date(created / 1000).toISOString() : undefined;
+  const sameOwner = !taskId && prevWasLive && (
+    !directStart || Date.parse(directStart) === Date.parse(prevNodeRt?.startedAt ?? '')
+  );
   const hasExplicitProgress = Number.isFinite(evt.data.progress);
-  const progressNum = hasExplicitProgress
-    ? Number(evt.data.progress)
-    : st === 'done'
-      ? 100
-      : isNodeLive && prevWasLive
-        ? (prevNodeRt?.progress ?? 0)
-        : 0;
+  const progressNum = isNodeLive
+    ? liveProgress(evt.data.progress, sameOwner ? prevNodeRt?.progress : task?.progress)
+    : st === 'done' ? 100 : hasExplicitProgress ? Number(evt.data.progress) : 0;
   const message = evt.data.message ?? evt.data.error;
   const rawMsg = typeof message === 'string' ? message : undefined;
   const rawStage =
@@ -117,13 +123,9 @@ export function planNodeStatus(
       : typeof rawMsg === 'string' && rawMsg.trim() && isNodeLive
         ? rawMsg.trim()
         : undefined;
-  const rawStartedAt =
-    typeof evt.data.started_at === 'string' && evt.data.started_at.trim()
-      ? evt.data.started_at.trim()
-      : isNodeLive
-        ? ((prevWasLive ? prevNodeRt?.startedAt : undefined) ??
-          (st === 'generating' ? evt.timestamp || now() : undefined))
-        : undefined;
+  const rawStartedAt = isNodeLive
+    ? taskStart(evt.data.started_at, directStart, sameOwner ? prevNodeRt?.startedAt : task?.startedAt)
+    : undefined;
 
   const rawSkipReason =
     typeof evt.data.last_skip_reason === 'string' && evt.data.last_skip_reason.trim()
@@ -152,13 +154,14 @@ export function planNodeStatus(
 
   const updates: { id: string; patch: Partial<TaskBoardItem> }[] = [];
   for (const tk of tasks) {
-    if (tk.targetNodeId !== evt.node_id || (tk.status !== 'running' && tk.status !== 'ready') ||
+    if ((taskId && tk.id !== taskId) || tk.targetNodeId !== evt.node_id ||
+        (tk.status !== 'running' && tk.status !== 'ready') ||
         (evt.run_id && tk.runId && tk.runId !== evt.run_id)) continue;
     if (isNodeLive) {
       const patch: Partial<TaskBoardItem> = {
         ...(hasExplicitProgress ? { progress: progressNum } : {}),
         ...(rawStage ? { stage: rawStage, statusMessage: rawStage } : {}),
-        ...(rawStartedAt && !tk.startedAt ? { startedAt: rawStartedAt } : {}),
+        ...(rawStartedAt ? { startedAt: taskStart(rawStartedAt, tk.startedAt) } : {}),
         ...(typeof evt.data.graceful_landing === 'boolean'
           ? { gracefulLanding: evt.data.graceful_landing }
           : {}),

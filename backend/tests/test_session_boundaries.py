@@ -798,3 +798,133 @@ async def test_manual_edge_protects_created_node_during_revert(sessions, monkeyp
         async with sessions() as observer:
             assert await observer.get(CanvasNode, a.id)
             assert await observer.get(CanvasEdge, edge.id)
+
+
+async def test_final_reply_preserves_attempts_for_undo_but_reports_actual_outcomes(sessions, monkeypatch):
+    from sqlalchemy import select
+
+    from app.models.thread import Message
+    from app.orchestration.session_completion import conclude_run
+
+    events = []
+
+    async def emit(cid, event):
+        events.append(event)
+
+    monkeypatch.setattr(agent_runner, "publish_canvas_event", emit)
+    monkeypatch.setattr(agent_runner, "is_run_cancelled", AsyncMock(return_value=False))
+    async with sessions() as db:
+        c = Canvas(title="voice")
+        db.add(c)
+        await db.flush()
+        thread = Thread(canvas_id=c.id, role="reception_desk", title="test")
+        nd = CanvasNode(canvas_id=c.id, node_type="audio", status="failed")
+        db.add_all([nd, thread])
+        await db.flush()
+        run = AgentRun(canvas_id=c.id, thread_id=thread.id, goal="voice", status="running", state={"lease_epoch": 1})
+        db.add(run)
+        await db.flush()
+        deps = AgentDeps(
+            db=db,
+            canvas_id=c.id,
+            run_id=run.id,
+            thread_id=thread.id,
+            lease_epoch=1,
+            models=AsyncMock(),
+            storage=AsyncMock(),
+        )
+        for status in ("cancelled", "failed", "failed"):
+            task = TaskItem(
+                canvas_id=c.id,
+                run_id=run.id,
+                target_node_id=nd.id,
+                title="来信",
+                instruction="只读台词",
+                status=status,
+                assigned_agent="audio_agent",
+            )
+            db.add(task)
+            await db.flush()
+            if status == "failed":
+                deps.changeset.append({"kind": "generate", "node_id": nd.id, "task_id": task.id})
+        await db.commit()
+        assert await conclude_run(
+            db=db, get_session_factory=lambda: sessions, run=run, deps=deps, reply_text="配音失败", lease_epoch=1
+        )
+        message = await db.scalar(select(Message).where(Message.thread_id == thread.id))
+        meta = message.metadata_json
+        event = next(e for e in events if e.type == "reception.message.done")
+        assert meta["generation_outcomes"] == event.data["generation_outcomes"] == {"failed": 2, "cancelled": 1}
+        assert meta["changeset_summary"]["generated"] == 2
+        assert "生成失败 2" in meta["folded_action_log"]
+        assert "生成成功" not in meta["folded_action_log"]
+        assert meta["cost_basis"] == event.data["cost_basis"]
+
+
+@pytest.mark.skipif(os.getenv("LUMEN_TEST_POSTGRES") != "1", reason="requires real row locks")
+async def test_two_late_settlements_wait_for_the_final_reply_and_publish_once(sessions, monkeypatch):
+    """Both callbacks arrive before the transaction creating the reply commits."""
+    from decimal import Decimal
+
+    from sqlalchemy import event, select
+
+    from app.models import Message, UsageAuditLog
+    from app.orchestration import lease
+    from app.services.run_costs import reconcile_finished_run
+
+    publish = AsyncMock()
+    monkeypatch.setattr(lease, "_safe_publish", publish)
+    async with sessions() as db:
+        canvas = Canvas(title="settlement")
+        db.add(canvas)
+        await db.flush()
+        thread = Thread(canvas_id=canvas.id, role="reception_desk")
+        db.add(thread)
+        await db.flush()
+        run = AgentRun(canvas_id=canvas.id, thread_id=thread.id, goal="test", status="running")
+        db.add(run)
+        await db.flush()
+        for category, amount in (("agent_chat", "0.01"), ("vlm", "0.02")):
+            db.add(
+                UsageAuditLog(
+                    run_id=run.id,
+                    provider="test",
+                    model_id="test",
+                    category=category,
+                    cost_basis="exact_usage",
+                    status="success",
+                    cost_cny=Decimal(amount),
+                )
+            )
+        await db.commit()
+        await db.scalar(select(AgentRun).where(AgentRun.id == run.id).with_for_update())
+        run.status = "completed"
+        run.state = {"cost": {"budget_cny": 1}, "preserved": True}
+        message = Message(thread_id=thread.id, sender_role="assistant", metadata_json={"run_id": run.id})
+        db.add(message)
+        await db.flush()
+        arrivals = asyncio.Queue()
+
+        def observe_lock(conn, cursor, statement, params, context, executemany):
+            if "FOR UPDATE" in statement:
+                arrivals.put_nowait(True)
+
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", observe_lock)
+        async with asyncio.TaskGroup() as group:
+            for _ in range(2):
+                group.create_task(reconcile_finished_run(sessions, run.id))
+            try:
+                async with asyncio.timeout(15):
+                    await arrivals.get()
+                    await arrivals.get()
+                publish.assert_not_awaited()
+            finally:
+                event.remove(engine, "before_cursor_execute", observe_lock)
+                await db.commit()
+
+    publish.assert_awaited_once()
+    async with sessions() as observer:
+        state = (await observer.get(AgentRun, run.id)).state
+        assert state["preserved"] and state["cost"]["spent_cny"] == 0.03
+        assert (await observer.get(Message, message.id)).metadata_json["cost_cny"] == 0.03
